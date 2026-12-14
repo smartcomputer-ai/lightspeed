@@ -5475,6 +5475,53 @@
       ],
       "type": "object"
     },
+    "DeploymentBlobCopyParams": {
+      "additionalProperties": false,
+      "properties": {
+        "blobRefs": {
+          "description": "One or more root digests. Recorded dependencies are included recursively.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "sourceUniverseId": {
+          "description": "UUID of the universe holding the content.",
+          "type": "string"
+        },
+        "targetUniverseId": {
+          "description": "UUID of the universe receiving an independent copy.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceUniverseId",
+        "targetUniverseId",
+        "blobRefs"
+      ],
+      "type": "object"
+    },
+    "DeploymentBlobCopyResponse": {
+      "properties": {
+        "blobs": {
+          "description": "Distinct blobs including dependencies, even when already present.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bytes": {
+          "description": "Total logical size of those distinct blobs.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blobs",
+        "bytes"
+      ],
+      "type": "object"
+    },
     "DeploymentDeletedSessionsListParams": {
       "additionalProperties": false,
       "properties": {
@@ -6339,6 +6386,29 @@
       ],
       "type": "object"
     },
+    "DeploymentVfsSnapshotCopyParams": {
+      "additionalProperties": false,
+      "properties": {
+        "snapshotRef": {
+          "description": "Digest of the committed source manifest.",
+          "type": "string"
+        },
+        "sourceUniverseId": {
+          "description": "UUID of the universe holding the snapshot.",
+          "type": "string"
+        },
+        "targetUniverseId": {
+          "description": "UUID of the universe receiving an independent snapshot.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sourceUniverseId",
+        "targetUniverseId",
+        "snapshotRef"
+      ],
+      "type": "object"
+    },
     "EnvironmentAccess": {
       "description": "Per-attachment environment access, an ordered ladder: `edit` adds file\nediting to `read`, `exec` adds processes, `jobs` adds durable jobs.\nProcesses can write files regardless of the file-tool level, so\nread-only files with commands is deliberately not expressible.",
       "enum": [
@@ -6881,10 +6951,35 @@
       },
       "type": "object"
     },
+    "EnvironmentIngressAccess": {
+      "oneOf": [
+        {
+          "const": "universe",
+          "description": "Only members of the owning universe may connect.",
+          "type": "string"
+        },
+        {
+          "const": "public",
+          "description": "Anyone with the URL may connect.",
+          "type": "string"
+        }
+      ]
+    },
     "EnvironmentIngressPutParams": {
       "properties": {
+        "access": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnvironmentIngressAccess"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Defaults to universe access when enabled. Public access must be explicit."
+        },
         "enabled": {
-          "description": "Ensure (`true`) or remove (`false`) the provider's public ingress.",
+          "description": "Ensure or remove the provider's ingress.",
           "type": "boolean"
         },
         "environmentId": {
@@ -7915,6 +8010,17 @@
               ],
               "description": "The create-time idle policy, when one replaced the template's."
             },
+            "ingressAccess": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/EnvironmentIngressAccess"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Access to the reported ingress endpoint."
+            },
             "observed": {
               "anyOf": [
                 {
@@ -7930,7 +8036,7 @@
               "type": "string"
             },
             "publicEndpoint": {
-              "description": "The public endpoint the provider last reported.",
+              "description": "The ingress URL the provider last reported, including private routes.",
               "type": [
                 "string",
                 "null"
@@ -10384,6 +10490,8 @@
             "models",
             "mcp",
             "bots",
+            "deployment/blobs",
+            "deployment/vfs",
             "deployment/universes",
             "deployment/sessions"
           ],

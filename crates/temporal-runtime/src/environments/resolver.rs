@@ -364,6 +364,7 @@ mod tests {
                     observed_at_ms: at_ms,
                 },
                 public_endpoint: None,
+                ingress_access: None,
                 observed_at_ms: at_ms,
             })
             .await

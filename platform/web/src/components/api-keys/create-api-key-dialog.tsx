@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
+import { APPLICATION_ACCESS_OPERATION } from "@lightspeed-ai/platform-shared";
 import { useOrganizations } from "@/lib/platform-api";
 import { useUniverses } from "@/lib/universes";
 import { Button } from "@/components/ui/button";
@@ -65,7 +66,11 @@ function CreateApiKeyForm({ owner, close }: { owner: ManagedApiKeyOwner; close: 
     .map((universe) => ({ id: universe.lightspeedUniverseId, name: `${universe.name} · ${universe.handle}` }));
   const selectedUniverseIds = universeIds.filter((value) => universeChoices.some((choice) => choice.id === value));
   const creationUnavailable = readOnly || limitUniverses;
-  const invalid = !name.trim() || (owner.kind === "personal" && !allOrganizations && !organizationIds.length) || (limitUniverses && !selectedUniverseIds.length);
+  const allowedOperations = split(operations);
+  const includesApplicationAccess = allowedOperations.includes(APPLICATION_ACCESS_OPERATION);
+  // Don't silently remove an incompatible restriction: an empty list in the
+  // form means unrestricted, which would broaden the key's authority.
+  const invalid = (readOnly && includesApplicationAccess) || (operations.trim() !== "" && !allowedOperations.length) || !name.trim() || (owner.kind === "personal" && !allOrganizations && !organizationIds.length) || (limitUniverses && !selectedUniverseIds.length);
 
   const create = useMutation({
     mutationFn: async () => {
@@ -75,7 +80,7 @@ function CreateApiKeyForm({ owner, close }: { owner: ManagedApiKeyOwner; close: 
         restrictions: {
           ...(owner.kind === "serviceUser" ? { organizationIds: [owner.organizationId] } : allOrganizations ? {} : { organizationIds }),
           ...(limitUniverses ? { universeIds: selectedUniverseIds } : {}),
-          ...(operations.trim() ? { operations: split(operations) } : {}),
+          ...(allowedOperations.length ? { operations: allowedOperations } : {}),
           readOnly,
           allowUniverseCreation: allowCreation && !creationUnavailable,
           ...(allowKeys && !creationUnavailable ? { allowServiceUserKeys: true } : {}),
@@ -170,7 +175,7 @@ function CreateApiKeyForm({ owner, close }: { owner: ManagedApiKeyOwner; close: 
               empty={universes.isPending ? "Loading universes…" : "No accessible universes in the allowed organizations."} />
           )}
         </Field>
-        <SwitchRow id={`${id}-read-only`} label="Read only" description="The key cannot change anything."
+        <SwitchRow id={`${id}-read-only`} label="Read only" description="The key cannot change anything or open private applications."
           checked={readOnly} onChange={setReadOnly} />
         <SwitchRow id={`${id}-creation`} label="Allow creating universes"
           description={creationUnavailable ? "Not available for read-only keys or keys limited to existing universes."
@@ -180,12 +185,21 @@ function CreateApiKeyForm({ owner, close }: { owner: ManagedApiKeyOwner; close: 
           description={creationUnavailable ? "Not available for read-only keys or keys limited to existing universes."
             : "For a pipeline that declares service-user keys from a secret store. Needs the Organization Admin role; other key changes still need a person."}
           checked={allowKeys && !creationUnavailable} disabled={creationUnavailable} onChange={setAllowKeys} />
-        <SettingsDisclosure summary={operations.trim() ? `${split(operations).length} operations allowed` : "Every operation its roles allow"}
+        <SettingsDisclosure summary={allowedOperations.length
+          ? `${allowedOperations.length} ${allowedOperations.length === 1 ? "operation" : "operations"} allowed${includesApplicationAccess ? ", including private applications" : ""}`
+          : "Every operation its roles allow"}
           action="Restrict operations" label="Restrict API operations">
           <Field>
             <FieldLabel htmlFor={`${id}-operations`}>Operation IDs, comma separated</FieldLabel>
             <Input id={`${id}-operations`} aria-label="Allowed operations" value={operations} onChange={(event) => setOperations(event.target.value)}
               placeholder="For example: profiles/read, profiles/list" />
+            <Button type="button" variant="outline" disabled={readOnly || includesApplicationAccess}
+              onClick={() => setOperations([...allowedOperations, APPLICATION_ACCESS_OPERATION].join(", "))}>
+              Add private application access
+            </Button>
+            <p className="text-xs text-muted-foreground">{readOnly && includesApplicationAccess
+              ? `Remove ${APPLICATION_ACCESS_OPERATION} or turn off Read only.`
+              : "Leave blank to allow all operations within the key’s permissions. To allow only private application access, add just the application operation."}</p>
           </Field>
         </SettingsDisclosure>
         {[organizations.error, universes.error].filter(Boolean).map((error, index) => (

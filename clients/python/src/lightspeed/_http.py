@@ -2303,18 +2303,16 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                      'transfer': 'json'},
  'environments/ingress/put': {'access': {'action': 'configureResource',
                                          'kind': 'universe'},
-                              'description': 'Synchronously ensures or removes '
-                                             'public ingress of an open '
-                                             'provisioned environment through '
-                                             'its provider; '
-                                             'source.publicEndpoint carries '
-                                             'the reported endpoint. Rejected '
-                                             'when the provider offers no '
-                                             'ingress; an internal error, safe '
-                                             'to retry, when the provider is '
-                                             'unreachable or times out. The '
-                                             'provider owns hostname, guest '
-                                             'port, routing, TLS, and health.',
+                              'description': 'Enables or disables ingress for '
+                                             'an open provisioned environment. '
+                                             'Access defaults to universe '
+                                             'members. Specify public to allow '
+                                             'anyone to connect. Returns '
+                                             'source.publicEndpoint and '
+                                             'source.ingressAccess. Providers '
+                                             'without ingress reject the '
+                                             'request. Retry if the provider '
+                                             'is unreachable or times out.',
                               'events': None,
                               'group': 'environments',
                               'method': 'PUT',
@@ -2343,7 +2341,7 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                               'role': 'operator',
                               'scope': 'universe',
                               'success': 'ok',
-                              'summary': 'Configure environment public ingress',
+                              'summary': 'Configure environment ingress',
                               'target': None,
                               'transfer': 'json'},
  'environments/power/put': {'access': {'action': 'configureResource',
@@ -4934,6 +4932,58 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                                               'bindings',
                                                    'target': None,
                                                    'transfer': 'json'},
+ 'deployment/blobs/copy': {'access': {'kind': 'deployment'},
+                           'description': 'Copies the roots and all '
+                                          'recursively recorded dependencies, '
+                                          'preserving edges even for existing '
+                                          'blobs. Renews upload grace without '
+                                          'creating permanent roots. Safe to '
+                                          'retry.',
+                           'events': None,
+                           'group': 'deployment/blobs',
+                           'method': 'POST',
+                           'operationId': 'deployment/blobs/copy',
+                           'parameters': [],
+                           'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentBlobCopyParams'},
+                                      'type': 'DeploymentBlobCopyParams'},
+                           'path': '/api/v1/deployment/blobs/copy',
+                           'pathFields': [],
+                           'queryFields': [],
+                           'result': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentBlobCopyResponse'},
+                                      'type': 'DeploymentBlobCopyResponse'},
+                           'role': None,
+                           'scope': 'deployment',
+                           'success': 'ok',
+                           'summary': 'Copy blobs between universes',
+                           'target': None,
+                           'transfer': 'json'},
+ 'deployment/vfs/snapshots/copy': {'access': {'kind': 'deployment'},
+                                   'description': 'Copies the committed '
+                                                  'manifest and exactly its '
+                                                  'files. Registers the same '
+                                                  'immutable snapshot in the '
+                                                  'target without moving '
+                                                  'workspace heads. Safe to '
+                                                  'retry.',
+                                   'events': None,
+                                   'group': 'deployment/vfs',
+                                   'method': 'POST',
+                                   'operationId': 'deployment/vfs/snapshots/copy',
+                                   'parameters': [],
+                                   'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentVfsSnapshotCopyParams'},
+                                              'type': 'DeploymentVfsSnapshotCopyParams'},
+                                   'path': '/api/v1/deployment/vfs/snapshots/copy',
+                                   'pathFields': [],
+                                   'queryFields': [],
+                                   'result': {'schema': {'$ref': 'api.schema.json#/definitions/VfsSnapshotCommitResponse'},
+                                              'type': 'VfsSnapshotCommitResponse'},
+                                   'role': None,
+                                   'scope': 'deployment',
+                                   'success': 'ok',
+                                   'summary': 'Copy a VFS snapshot between '
+                                              'universes',
+                                   'target': None,
+                                   'transfer': 'json'},
  'deployment/universes/create': {'access': {'kind': 'deployment'},
                                  'description': 'Creates a universe for an '
                                                 'explicit UUID with optional '

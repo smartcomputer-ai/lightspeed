@@ -579,13 +579,13 @@ requests! {
         plane: Controller, direction: ClientToServer, family: Ingress, activity: None,
         capability: Some(Capability::Ingress), abortable: false,
         params: EnsureIngressParams, response: TargetResponse,
-        summary: "Route public ingress to a target.",
+        summary: "Route ingress to a target on the requested origin namespace.",
     }
     IngressRemove = "ingress/remove" {
         plane: Controller, direction: ClientToServer, family: Ingress, activity: None,
         capability: Some(Capability::Ingress), abortable: false,
         params: RemoveIngressParams, response: TargetResponse,
-        summary: "Stop routing public ingress to a target that stays.",
+        summary: "Stop routing ingress to a target that stays.",
     }
     RegistrationRegister = "registration/register" {
         plane: Registration, direction: ClientToServer, family: Registration, activity: None,

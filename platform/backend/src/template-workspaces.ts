@@ -1,8 +1,7 @@
 import { LightspeedApiError, type CallOptions, type LightspeedClient } from "@lightspeed-ai/sdk";
 import {
-  manifestsEqual, workspaceLeaves, workspaceManifest, type TemplateFile, type TemplateLeafFile, type TemplateManifest, type TemplateManifestEntry, type TemplateWorkspace,
+  manifestsEqual, workspaceLeaves, workspaceManifest, type TemplateFile, type TemplateLeafFile, type TemplateManifest, type TemplateWorkspace,
 } from "@lightspeed-ai/platform-shared";
-import { copyBlobs, type BlobToCopy } from "./blob-copy.js";
 import { workspaceContents } from "./template-plan.js";
 import { asManifest, type VfsManifest } from "./vfs.js";
 
@@ -74,43 +73,22 @@ export function inlineFiles(files: readonly TemplateFile[] | undefined): Workspa
   };
 }
 
-/// Files kept as a committed snapshot in `source`, whose manifest is
-/// `manifest` (null: not found). In the target universe itself the snapshot
-/// is used as it is. Elsewhere, in the template store, the blobs the target
-/// lacks are copied into it, streamed, and the manifest committed there.
-export function snapshotFiles(source: LightspeedClient, snapshotRef: string, manifest: TemplateManifest | null, options: { sameUniverse: boolean }): WorkspaceFiles {
-  return {
-    manifest, empty: false,
-    async commit(target, call) {
-      if (!manifest) throw missingSnapshot(snapshotRef);
-      if (options.sameUniverse) return snapshotRef;
-      await copyBlobs(source, target, manifestBlobs(manifest), call);
-      return (await target.call("vfs/snapshots/commit", { manifest: manifest as VfsManifest }, call())).snapshotRef;
-    },
-  };
-}
-
-/// Every file blob a manifest names, with its size.
-export function manifestBlobs(manifest: TemplateManifest): BlobToCopy[] {
-  const blobs: BlobToCopy[] = [];
-  const walk = (entries: Record<string, TemplateManifestEntry>) => {
-    for (const entry of Object.values(entries)) {
-      if (entry.kind === "file") blobs.push({ blobRef: entry.blob_ref, sizeBytes: entry.size_bytes });
-      else walk(entry.entries);
-    }
-  };
-  walk(manifest.root.entries);
-  return blobs;
-}
-
-/// Where a document's snapshots are kept: the universe it applies to, for a
-/// universe document, or the template store.
+/// A universe document already has its snapshots locally. For templates,
+/// copy through the deployment client only when a workspace needs a new head.
 export interface SnapshotSource {
   client: LightspeedClient;
-  /// The runtime universe the snapshots are in, which keys the cache.
   universeId: string;
-  /// Whether it is the universe the files are written into.
-  sameUniverse: boolean;
+  copy: ((snapshotRef: string) => Promise<string>) | null;
+}
+
+function snapshotFiles(source: SnapshotSource, snapshotRef: string, manifest: TemplateManifest | null): WorkspaceFiles {
+  return {
+    manifest, empty: false,
+    async commit() {
+      if (!manifest) throw missingSnapshot(snapshotRef);
+      return source.copy ? source.copy(snapshotRef) : snapshotRef;
+    },
+  };
 }
 
 /// Manifests already read, by universe and snapshot ref. A snapshot never
@@ -145,7 +123,7 @@ export async function declaredFiles(workspaces: readonly TemplateWorkspace[], so
     if (workspace.snapshotRef === undefined) { declared.set(workspace.workspaceId, inlineFiles(workspace.files)); continue; }
     resolved ??= await source();
     const manifest = await readSnapshotManifest(resolved, workspace.snapshotRef, call);
-    declared.set(workspace.workspaceId, snapshotFiles(resolved.client, workspace.snapshotRef, manifest, { sameUniverse: resolved.sameUniverse }));
+    declared.set(workspace.workspaceId, snapshotFiles(resolved, workspace.snapshotRef, manifest));
   }
   return declared;
 }

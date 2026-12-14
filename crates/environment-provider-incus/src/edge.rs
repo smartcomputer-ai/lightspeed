@@ -1,281 +1,147 @@
-//! Stateless provider edge proxy for public environment applications.
+//! Internal application relay. The gateway supplies a short-lived target
+//! ticket independently of any Authorization header intended for the guest.
+
+use std::{
+    net::{Ipv4Addr, SocketAddrV4},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
-    Router,
     body::Body,
-    extract::{Query, State, WebSocketUpgrade, ws::WebSocket},
-    http::{HeaderMap, Method, StatusCode, Uri, header},
+    extract::{State, WebSocketUpgrade, ws::rejection::WebSocketUpgradeRejection},
+    http::{HeaderMap, Method, StatusCode, header, uri::PathAndQuery},
     response::{IntoResponse, Response},
-    routing::any,
 };
-use futures_util::{SinkExt as _, StreamExt as _};
-use serde::Deserialize;
-use tokio_tungstenite::{connect_async, tungstenite::Message as UpstreamMessage};
+use environment_protocol::{
+    application::{ApplicationRoute, verify_ticket},
+    control::target::TargetOwner,
+    ids::{EnvironmentId, UniverseId},
+};
+use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest as _};
 
-use crate::IncusBackend;
+use crate::{IncusBackend, incus::InstanceStatus, policy, relay, server::App};
 
-#[derive(Clone)]
-struct EdgeState<B> {
-    backend: B,
-    http: reqwest::Client,
+mod headers;
+
+const TICKET: &str = "x-lightspeed-route";
+const PATH: &str = "x-lightspeed-path";
+
+fn single<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut values = headers.get_all(name).iter();
+    let value = values.next()?.to_str().ok()?;
+    values.next().is_none().then_some(value)
 }
 
-const AUTHORIZE_PATH: &str = "/.well-known/lightspeed-ingress-authorization";
-
-pub async fn serve<B: IncusBackend>(
-    listener: tokio::net::TcpListener,
-    backend: B,
-) -> anyhow::Result<()> {
-    let app = Router::new()
-        .route(AUTHORIZE_PATH, axum::routing::get(authorize::<B>))
-        .fallback(any(proxy::<B>))
-        .with_state(EdgeState {
-            backend,
-            http: reqwest::Client::new(),
-        });
-    axum::serve(listener, app).await?;
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct AuthorizeQuery {
-    domain: String,
-}
-
-/// Authorize Caddy on-demand TLS only for a currently enabled, ready ingress
-/// hostname. The edge remains tailnet-only; Caddy also blocks this path from
-/// the public reverse proxy.
-async fn authorize<B: IncusBackend>(
-    State(state): State<EdgeState<B>>,
-    Query(query): Query<AuthorizeQuery>,
-) -> StatusCode {
-    match resolve(&state, &query.domain).await {
-        Ok(Some(_)) => StatusCode::NO_CONTENT,
-        Ok(None) => StatusCode::NOT_FOUND,
-        Err(_) => StatusCode::BAD_GATEWAY,
+fn guest_path(headers: &HeaderMap) -> Option<&str> {
+    let path = single(headers, PATH)?;
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(['\\', '#'])
+        || !path.bytes().all(|b| b.is_ascii_graphic())
+        || path.parse::<PathAndQuery>().is_err()
+    {
+        return None;
     }
+    Some(path)
 }
 
-async fn proxy<B: IncusBackend>(
-    State(state): State<EdgeState<B>>,
-    upgrade: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+fn route<B>(app: &App<B>, headers: &HeaderMap) -> Option<ApplicationRoute> {
+    let credential = app.config.credential.as_ref()?;
+    let ticket = single(headers, TICKET)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    verify_ticket(credential.expose(), ticket, now)
+}
+
+async fn destination<B: IncusBackend>(
+    app: &App<B>,
+    route: ApplicationRoute,
+) -> Result<SocketAddrV4, StatusCode> {
+    let missing = StatusCode::NOT_FOUND;
+    let owner = TargetOwner {
+        universe_id: UniverseId::new(route.universe_id).map_err(|_| missing)?,
+        environment_id: EnvironmentId::new(route.environment_id).map_err(|_| missing)?,
+    };
+    if app.config.ingress.is_none() || policy::instance_name(&owner) != route.target_id {
+        return Err(missing);
+    }
+    // A ticket cannot keep a removed or reassigned ingress alive.
+    let target = app
+        .backend
+        .get_owned(&owner.universe_id, &route.target_id)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .ok_or(missing)?;
+    if target.owner != owner
+        || target.name() != route.target_id
+        || target.invalid_ingress
+        || target.ingress_hostname.as_deref() != Some(route.hostname.as_str())
+        || target.status != InstanceStatus::Running
+    {
+        return Err(missing);
+    }
+    let ip = target
+        .ipv4_address
+        .as_deref()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .ok_or(missing)?;
+    let port = target.ingress_port.filter(|p| *p != 0).ok_or(missing)?;
+    Ok(SocketAddrV4::new(ip, port))
+}
+
+pub(crate) async fn application<B: IncusBackend>(
+    State(app): State<App<B>>,
+    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     method: Method,
-    uri: Uri,
     headers: HeaderMap,
     body: Body,
-) -> Response {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(':').next())
-        .unwrap_or_default();
-    let route = match resolve(&state, host).await {
-        Ok(Some(route)) => route,
-        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
-    let path = uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/");
-    if let Ok(upgrade) = upgrade {
-        let endpoint = format!("ws://{}:{}{}", route.address, route.port, path);
-        return upgrade
-            .on_upgrade(move |socket| proxy_websocket(socket, endpoint))
-            .into_response();
-    }
-    let endpoint = format!("http://{}:{}{}", route.address, route.port, path);
-    let mut request = state
-        .http
-        .request(method, endpoint)
-        .body(reqwest::Body::wrap_stream(body.into_data_stream()));
-    for (name, value) in &headers {
-        if name != header::HOST && name != header::CONNECTION && name != header::UPGRADE {
-            request = request.header(name, value);
+) -> Result<Response, StatusCode> {
+    let route = route(&app, &headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    let path = guest_path(&headers).ok_or(StatusCode::BAD_REQUEST)?;
+    let address = destination(&app, route).await?;
+    let timeout = Duration::from_secs(app.config.dial_timeout_seconds);
+    let mut clean = headers::relay_headers(&headers)?;
+    if let Ok(mut upgrade) = upgrade {
+        let mut request = format!("ws://{address}{path}")
+            .into_client_request()
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        clean.remove(header::CONTENT_LENGTH);
+        request.headers_mut().extend(clean);
+        let (guest, handshake) = tokio::time::timeout(timeout, connect_async(request))
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if let Some(protocol) = handshake.headers().get(header::SEC_WEBSOCKET_PROTOCOL) {
+            upgrade.set_selected_protocol(protocol.clone());
         }
+        return Ok(upgrade
+            .on_upgrade(move |socket| relay::proxy(app.config, socket, guest))
+            .into_response());
     }
-    request = request
-        .header("x-forwarded-host", host)
-        .header("x-forwarded-proto", "https");
-    let upstream = match request.send().await {
-        Ok(response) => response,
-        Err(_) => return StatusCode::BAD_GATEWAY.into_response(),
-    };
+    if method == Method::CONNECT || headers.contains_key(header::UPGRADE) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Never reuse a connection after an address is reassigned to another VM.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(timeout)
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let upstream = client
+        .request(method, format!("http://{address}{path}"))
+        .headers(clean)
+        .body(reqwest::Body::wrap_stream(body.into_data_stream()))
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let status = upstream.status();
-    let response_headers = upstream.headers().clone();
+    let response_headers =
+        headers::relay_headers(upstream.headers()).map_err(|_| StatusCode::BAD_GATEWAY)?;
     let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
     *response.status_mut() = status;
-    for (name, value) in response_headers {
-        if let Some(name) = name
-            && name != header::CONNECTION
-            && name != header::UPGRADE
-        {
-            response.headers_mut().append(name, value);
-        }
-    }
-    response
-}
-
-struct Route {
-    address: String,
-    port: u16,
-}
-
-async fn resolve<B: IncusBackend>(
-    state: &EdgeState<B>,
-    hostname: &str,
-) -> anyhow::Result<Option<Route>> {
-    Ok(resolve_targets(
-        state.backend.list_all_owned().await?,
-        hostname,
-    ))
-}
-
-fn resolve_targets(targets: Vec<crate::incus::OwnedTarget>, hostname: &str) -> Option<Route> {
-    for target in targets {
-        if target.ingress_hostname.as_deref() == Some(hostname)
-            && target.status == crate::incus::InstanceStatus::Running
-            && let (Some(address), Some(port)) = (target.ipv4_address, target.ingress_port)
-        {
-            return Some(Route { address, port });
-        }
-    }
-    None
-}
-
-async fn proxy_websocket(mut client: WebSocket, endpoint: String) {
-    let Ok((mut upstream, _)) = connect_async(endpoint).await else {
-        return;
-    };
-    loop {
-        tokio::select! {
-            message = client.recv() => match message {
-                Some(Ok(message)) => {
-                    let close = matches!(message, axum::extract::ws::Message::Close(_));
-                    let mapped = match message {
-                        axum::extract::ws::Message::Text(v) => UpstreamMessage::Text(v.to_string().into()),
-                        axum::extract::ws::Message::Binary(v) => UpstreamMessage::Binary(v),
-                        axum::extract::ws::Message::Ping(v) => UpstreamMessage::Ping(v),
-                        axum::extract::ws::Message::Pong(v) => UpstreamMessage::Pong(v),
-                        axum::extract::ws::Message::Close(_) => UpstreamMessage::Close(None),
-                    };
-                    if upstream.send(mapped).await.is_err() || close { break }
-                }
-                _ => break,
-            },
-            message = upstream.next() => match message {
-                Some(Ok(message)) => {
-                    let close = matches!(message, UpstreamMessage::Close(_));
-                    let mapped = match message {
-                        UpstreamMessage::Text(v) => axum::extract::ws::Message::Text(v.to_string().into()),
-                        UpstreamMessage::Binary(v) => axum::extract::ws::Message::Binary(v),
-                        UpstreamMessage::Ping(v) => axum::extract::ws::Message::Ping(v),
-                        UpstreamMessage::Pong(v) => axum::extract::ws::Message::Pong(v),
-                        UpstreamMessage::Close(_) => axum::extract::ws::Message::Close(None),
-                        UpstreamMessage::Frame(_) => continue,
-                    };
-                    if client.send(mapped).await.is_err() || close { break }
-                }
-                _ => break,
-            },
-        }
-    }
-    // Complete both handshakes even when either peer disappears or errors.
-    let _ = upstream.close(None).await;
-    let _ = client.send(axum::extract::ws::Message::Close(None)).await;
+    *response.headers_mut() = response_headers;
+    Ok(response)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::incus::{InstanceStatus, OwnedTarget};
-    use axum::{Router, extract::WebSocketUpgrade, routing::get};
-    use std::time::Duration;
-
-    fn target(status: InstanceStatus, hostname: Option<&str>) -> OwnedTarget {
-        OwnedTarget {
-            status,
-            ingress_hostname: hostname.map(ToOwned::to_owned),
-            ingress_port: Some(8080),
-            ..crate::ingress::tests::target()
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn ingress_proxy_closes_upstream_when_client_disappears() {
-        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("upstream listener");
-        let upstream_address = upstream_listener.local_addr().expect("upstream address");
-        let upstream_observer = tokio::spawn(async move {
-            let (stream, _) = upstream_listener.accept().await.expect("upstream accept");
-            let mut socket = tokio_tungstenite::accept_async(stream)
-                .await
-                .expect("upstream websocket");
-            while let Some(message) = socket.next().await {
-                match message {
-                    Ok(UpstreamMessage::Close(_)) => return true,
-                    Ok(_) => {}
-                    Err(_) => return false,
-                }
-            }
-            false
-        });
-
-        let edge_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("edge listener");
-        let edge_address = edge_listener.local_addr().expect("edge address");
-        let endpoint = format!("ws://{upstream_address}");
-        let app = Router::new().route(
-            "/",
-            get(move |upgrade: WebSocketUpgrade| {
-                let endpoint = endpoint.clone();
-                async move { upgrade.on_upgrade(move |socket| proxy_websocket(socket, endpoint)) }
-            }),
-        );
-        let edge_server =
-            tokio::spawn(
-                async move { axum::serve(edge_listener, app).await.expect("edge server") },
-            );
-
-        let (client, _) = tokio_tungstenite::connect_async(format!("ws://{edge_address}"))
-            .await
-            .expect("connect edge");
-        drop(client);
-
-        let saw_close = tokio::time::timeout(Duration::from_secs(2), upstream_observer)
-            .await
-            .expect("upstream close timeout")
-            .expect("upstream observer");
-        edge_server.abort();
-        assert!(saw_close, "edge dropped upstream without a close frame");
-    }
-
-    #[test]
-    fn authorization_resolves_only_the_exact_ready_ingress_hostname() {
-        let hostname = "route.env.example.com";
-        let route = resolve_targets(
-            vec![target(InstanceStatus::Running, Some(hostname))],
-            hostname,
-        )
-        .expect("ready route");
-        assert_eq!(route.address, "10.0.0.2");
-        assert_eq!(route.port, 8080);
-
-        assert!(
-            resolve_targets(
-                vec![target(InstanceStatus::Starting, Some(hostname))],
-                hostname,
-            )
-            .is_none()
-        );
-        assert!(
-            resolve_targets(
-                vec![target(InstanceStatus::Running, Some(hostname))],
-                "other.env.example.com",
-            )
-            .is_none()
-        );
-    }
-}
+mod tests;

@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { BotIcon, CredentialIcon, EnvironmentIcon, McpServerIcon, MemberIcon, ModelIcon, ProfileIcon, SessionIcon, SettingsIcon, TemplateIcon, WorkspaceIcon } from "@/icons";
+import { ApplicationIcon, BotIcon, CredentialIcon, EnvironmentIcon, McpServerIcon, MemberIcon, ModelIcon, ProfileIcon, SessionIcon, SettingsIcon, TemplateIcon, WorkspaceIcon } from "@/icons";
 import { Navigate } from "react-router-dom";
 import type { FeatureKey, FeatureStates } from "@lightspeed-ai/platform-shared";
 import type { UniverseAction } from "@lightspeed-ai/platform-shared";
@@ -61,6 +61,7 @@ export const UNIVERSE_NAV: UniverseNavGroup[] = [
     items: [
       { path: "profiles", label: "Profiles", icon: ProfileIcon, action: "read" },
       { path: "environments", label: "Environments", icon: EnvironmentIcon, action: "read" },
+      { path: "applications", label: "Applications", icon: ApplicationIcon, action: "read" },
       { path: "mcp-servers", label: "MCP servers", icon: McpServerIcon, action: "read" },
       { path: "models", label: "Models", icon: ModelIcon, action: "read", badge: ModelsNeedKeyBadge },
       { path: "credentials", label: "Credentials", icon: CredentialIcon, action: "configureResource", badge: CredentialsNeedValueBadge },

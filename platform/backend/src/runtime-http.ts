@@ -1,3 +1,4 @@
+import { retireEnvironmentPublication } from "./application-retirement.js";
 import { listOrganizationsForPrincipal, withOwnerNames } from "./organization-access.js";
 import type { DeploymentAction, PlatformConnectionDetails } from "@lightspeed-ai/platform-shared";
 import { Agent } from "undici";
@@ -158,6 +159,9 @@ export function runtimeHttpRoutes(ctx: AppContext) {
         url.pathname = url.pathname.replace(/\/$/, "") + upstreamPath.replace(/^\/api\/v1/, "");
         url.search = incoming.search;
         const response = await forward(c.req.raw, url, options.headers, spec, body);
+        if (spec.operationId === "environments/close" && response.ok) {
+          await retireEnvironmentPublication(ctx.db, access, c.req.param("environmentId")!);
+        }
         // The runtime records the person as the actor; the Platform records
         // which app they acted through, so a change made in an app names both.
         if (auth.credential.kind === "oauthApp" && spec.method !== "GET" && response.ok) {

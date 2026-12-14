@@ -1,6 +1,7 @@
 import { runtimeHttpRoutes, problem } from "./runtime-http.js";
 import type { MiddlewareHandler } from "hono";
 import { authenticateRequest, CredentialRateLimit } from "./authentication.js";
+import { ingressRoutes } from "./ingress.js";
 import { enrollmentRoutes } from "./routes/enrollment.js";
 import { organizationUiRoutes, platformRoutes } from "./routes/platform.js";
 import { credentialRoutes } from "./credential-routes.js";
@@ -13,6 +14,7 @@ import { desc, eq, sql } from "drizzle-orm";
 import { auditQuerySchema, type AuditPage } from "@lightspeed-ai/platform-shared";
 import { schema } from "@lightspeed-ai/platform-db";
 import type { AppContext, ApiVariables } from "./context.js";
+import { applicationRoutes } from "./routes/applications.js";
 import { botRoutes } from "./routes/bots.js";
 import { environmentDeploymentRoutes } from "./routes/environment-deployment.js";
 import { modelCatalogAdminRoutes } from "./routes/model-catalog.js";
@@ -51,6 +53,7 @@ export function buildApp(ctx: AppContext) {
   // discovery; OpenID Connect discovery is under /api/auth.
   app.get(OAUTH_AUTHORIZATION_SERVER_METADATA_PATH, (c) => ctx.auth.handler(c.req.raw));
 
+  if (ctx.env.applicationBaseUrl) app.route("/api/ingress", ingressRoutes(ctx));
   if (ctx.env.federation) app.route("/", enrollmentRoutes(ctx.db, ctx.env.federation));
 
   const authenticated: MiddlewareHandler<{ Variables: ApiVariables }> = async (c, next) => {
@@ -113,6 +116,7 @@ export function buildApp(ctx: AppContext) {
   });
 
   api.route("/", organizationUiRoutes(ctx));
+  api.route("/", applicationRoutes(ctx));
   api.route("/universes", universeRoutes(ctx));
   api.route("/universes", gatewayRoutes(ctx));
   api.route("/", mcpOAuthRoutes(ctx));

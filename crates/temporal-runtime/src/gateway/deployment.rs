@@ -74,6 +74,27 @@ impl GatewayDeploymentApi {
         operation.await
     }
 
+    async fn copy_stores(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<(Arc<store_pg::PgStore>, Arc<store_pg::PgStore>), AgentApiError> {
+        let from = parse_universe_id(from)?;
+        let to = parse_universe_id(to)?;
+        for id in [from, to] {
+            if !store_pg::universe_exists(self.pool(), id)
+                .await
+                .map_err(map_store_error)?
+            {
+                return Err(AgentApiError::not_found(format!(
+                    "active universe not found: {id}"
+                )));
+            }
+        }
+        let stores = self.runtime.stores();
+        Ok((stores.store_for(from), stores.store_for(to)))
+    }
+
     async fn read_universe_view(
         &self,
         universe_id: Uuid,
@@ -198,6 +219,51 @@ impl DeploymentApiService for GatewayDeploymentApi {
                 .map(super::service::environment_providers::environment_provider_binding_view)
                 .collect();
             Ok(api::EnvironmentProviderBindingListResponse { bindings })
+        })
+        .await
+    }
+
+    async fn copy_blobs(
+        &self,
+        params: api::DeploymentBlobCopyParams,
+    ) -> Result<api::DeploymentBlobCopyResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_BLOBS_COPY, async {
+            if params.blob_refs.is_empty() {
+                return Err(AgentApiError::invalid_request("blobRefs must not be empty"));
+            }
+            let roots = params
+                .blob_refs
+                .iter()
+                .map(|value| super::service::parse_blob_ref(value))
+                .collect::<Result<Vec<_>, _>>()?;
+            let (source, target) = self
+                .copy_stores(&params.source_universe_id, &params.target_universe_id)
+                .await?;
+            let (blobs, bytes) = store_pg::content_copy::copy_blob_graph(&source, &target, &roots)
+                .await
+                .map_err(super::service::map_blob_read_error)?;
+            Ok(api::DeploymentBlobCopyResponse { blobs, bytes })
+        })
+        .await
+    }
+
+    async fn copy_vfs_snapshot(
+        &self,
+        params: api::DeploymentVfsSnapshotCopyParams,
+    ) -> Result<api::VfsSnapshotCommitResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_VFS_SNAPSHOTS_COPY, async {
+            let root = super::service::parse_blob_ref(&params.snapshot_ref)?;
+            let (source, target) = self
+                .copy_stores(&params.source_universe_id, &params.target_universe_id)
+                .await?;
+            let totals = store_pg::content_copy::copy_vfs_snapshot(&source, &target, &root)
+                .await
+                .map_err(super::service::map_blob_read_error)?;
+            Ok(api::VfsSnapshotCommitResponse {
+                snapshot_ref: params.snapshot_ref,
+                files: totals.files,
+                bytes: totals.bytes,
+            })
         })
         .await
     }

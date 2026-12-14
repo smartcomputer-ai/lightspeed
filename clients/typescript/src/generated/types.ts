@@ -209,12 +209,16 @@ export type EnvironmentSourceView =
        */
       idle?: EnvironmentIdlePolicyView | null;
       /**
+       * Access to the reported ingress endpoint.
+       */
+      ingressAccess?: EnvironmentIngressAccess | null;
+      /**
        * Absent until the provider first reported the target.
        */
       observed?: EnvironmentObservedTargetView | null;
       providerId: string;
       /**
-       * The public endpoint the provider last reported.
+       * The ingress URL the provider last reported, including private routes.
        */
       publicEndpoint?: string | null;
       /**
@@ -264,6 +268,7 @@ export type EnvironmentSourceView =
       registrationKeyId: string;
       type: "registered";
     };
+export type EnvironmentIngressAccess = "universe" | "public";
 /**
  * Lifecycle phase of a provider target, as the provider reports it.
  */
@@ -1179,6 +1184,8 @@ export type MethodGroup =
       | "models"
       | "mcp"
       | "bots"
+      | "deployment/blobs"
+      | "deployment/vfs"
       | "deployment/universes"
       | "deployment/sessions"
     )
@@ -4099,6 +4106,30 @@ export interface DeletedUniverseView {
   summary: unknown;
   universeId: string;
 }
+export interface DeploymentBlobCopyParams {
+  /**
+   * One or more root digests. Recorded dependencies are included recursively.
+   */
+  blobRefs: string[];
+  /**
+   * UUID of the universe holding the content.
+   */
+  sourceUniverseId: string;
+  /**
+   * UUID of the universe receiving an independent copy.
+   */
+  targetUniverseId: string;
+}
+export interface DeploymentBlobCopyResponse {
+  /**
+   * Distinct blobs including dependencies, even when already present.
+   */
+  blobs: number;
+  /**
+   * Total logical size of those distinct blobs.
+   */
+  bytes: number;
+}
 export interface DeploymentDeletedSessionsListParams {
   /**
    * Exclusive session ID cursor; each page contains at most 100 entries.
@@ -4673,6 +4704,20 @@ export interface DeploymentVaultReadParams {
 export interface DeploymentVaultReadResponse {
   vault: VaultView;
 }
+export interface DeploymentVfsSnapshotCopyParams {
+  /**
+   * Digest of the committed source manifest.
+   */
+  snapshotRef: string;
+  /**
+   * UUID of the universe holding the snapshot.
+   */
+  sourceUniverseId: string;
+  /**
+   * UUID of the universe receiving an independent snapshot.
+   */
+  targetUniverseId: string;
+}
 export interface EnvironmentAgentListParams {
   environmentId: string;
 }
@@ -4805,7 +4850,11 @@ export interface EnvironmentExternalCreateResponse {
 }
 export interface EnvironmentIngressPutParams {
   /**
-   * Ensure (`true`) or remove (`false`) the provider's public ingress.
+   * Defaults to universe access when enabled. Public access must be explicit.
+   */
+  access?: EnvironmentIngressAccess | null;
+  /**
+   * Ensure or remove the provider's ingress.
    */
   enabled: boolean;
   environmentId: string;

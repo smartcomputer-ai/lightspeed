@@ -1210,6 +1210,24 @@ function sandbox(init: SandboxInit): Environment {
   });
 }
 
+/// The CI runner's dashboard, published privately for the team.
+function seedApplications(store: DemoStore, universe: UniverseState): void {
+  const id = "4e1d9b2c-0f5a-4c1e-9d3b-7a8c6e5f4d21";
+  store.applications.set(id, {
+    id,
+    organizationId: universe.universe.organizationId ?? "demo-organization",
+    universeId: universe.universe.lightspeedUniverseId,
+    name: "CI dashboard",
+    enabled: true,
+    clientId: null,
+    endpoint: {
+      origin: "https://ci-runner-4e1d9b.env.acme.example",
+      access: "private",
+      target: { kind: "environment", environmentId: ENV.ci },
+    },
+  });
+}
+
 function seedEnvironments(universe: UniverseState): void {
   universe.providerBindings.push(
     providerBinding({
@@ -1253,6 +1271,7 @@ function seedEnvironments(universe: UniverseState): void {
     displayName: "CI runner",
     idle: { pauseAfterMs: 30 * MINUTE_MS, stopAfterMs: 6 * HOUR_MS },
     publicEndpoint: "https://ci-runner-4e1d9b.env.acme.example",
+    ingressAccess: "universe",
     metadata: { role: "ci", repo: "acme/acme-web", team: "platform" },
     createdAtMs: ago(30 * DAY_MS),
     updatedAtMs: p(13),
@@ -4509,6 +4528,7 @@ export function seedSoftwareFactory(store: DemoStore): void {
   seedProfiles(universe);
   seedWorkspaces(store, universe);
   seedEnvironments(universe);
+  seedApplications(store, universe);
   seedIntegrations(universe);
   seedSessions(store, universe);
   seedBots(store, universe);

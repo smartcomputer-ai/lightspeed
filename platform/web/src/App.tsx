@@ -1,6 +1,7 @@
 import { AdminGate, AdminIndexRedirect } from "@/components/admin/admin-gate";
 import { OrganizationMembersPage } from "@/pages/OrganizationMembersPage";
 import { OrganizationApiKeysPage } from "@/pages/OrganizationApiKeysPage";
+import { OrganizationApplicationsPage } from "@/pages/OrganizationApplicationsPage";
 import { OrganizationSettingsPage } from "@/pages/OrganizationSettingsPage";
 import { PlatformOrganizationsPage } from "@/pages/PlatformOrganizationsPage";
 import { PlatformSettingsPage } from "@/pages/PlatformSettingsPage";
@@ -28,6 +29,7 @@ import { AdminTemplatePage } from "@/pages/AdminTemplatePage";
 import { BotsPage } from "@/pages/BotsPage";
 import { CredentialsPage } from "@/pages/CredentialsPage";
 import { EnvironmentsPage } from "@/pages/EnvironmentsPage";
+import { UniverseApplicationsPage } from "@/pages/UniverseApplicationsPage";
 import { UniverseGeneralSettingsPage } from "@/pages/UniverseGeneralSettingsPage";
 import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
 import { HomeRedirect } from "@/pages/HomeRedirect";
@@ -113,7 +115,11 @@ export function App() {
 
   // An app can ask a signed-in person to sign in again before it continues.
   if (location.pathname === "/login" && appAuthorizationQuery(location.search)) return <LoginPage />;
-  if (location.pathname === "/login") return <Navigate to={loginReturnPath(location.search)} replace />;
+  if (location.pathname === "/login") {
+    const target = loginReturnPath(location.search);
+    if (target.startsWith("/api/")) return <ResumeIngress target={target} />;
+    return <Navigate to={target} replace />;
+  }
   if (location.pathname === "/device") return <DevicePage key={location.search} user={session.data.user} />;
 
   if (!me.data) return <div className="p-8">{me.error ? me.error.message : "Loading permissions…"}</div>;
@@ -163,6 +169,7 @@ export function App() {
         />
         <Route path="u/:handle/models" element={<ModelsPage />} />
         <Route path="u/:handle/environments" element={<EnvironmentsPage />} />
+        <Route path="u/:handle/applications" element={<UniverseApplicationsPage />} />
         <Route path="u/:handle/mcp-servers" element={<McpServersPage />} />
         <Route path="u/:handle/credentials" element={<CredentialsPage />} />
         <Route path="u/:handle/settings" element={<SettingsIndexRedirect />} />
@@ -186,7 +193,8 @@ export function App() {
             ))}
           </Route>
           <Route element={<AdminGate organizationAction="manageServiceUsers" />}>
-            <Route path="admin/organizations/:organizationId/apps" element={<Navigate to="../api-keys" relative="path" replace />} />
+            <Route path="admin/organizations/:organizationId/applications" element={<OrganizationApplicationsPage />} />
+            <Route path="admin/organizations/:organizationId/apps" element={<Navigate to="../applications" relative="path" replace />} />
           </Route>
           <Route element={<AdminGate organizationAction="managePolicy" />}>
             <Route path="admin/organizations/:organizationId/settings" element={<OrganizationSettingsPage />} />
@@ -225,4 +233,9 @@ export function App() {
       </Route>
     </Routes>
   );
+}
+
+function ResumeIngress({ target }: { target: string }) {
+  useEffect(() => { window.location.replace(target); }, [target]);
+  return null;
 }

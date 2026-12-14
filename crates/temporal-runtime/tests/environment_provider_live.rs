@@ -436,6 +436,7 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
             caller_a.clone(),
             api_a.put_environment_ingress(EnvironmentIngressPutParams {
                 environment_id: environment_id.clone(),
+                access: None,
                 enabled: true,
             }),
         )
@@ -445,16 +446,48 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
             public_endpoint(&ingress).as_deref(),
             Some(FAKE_INGRESS_ENDPOINT)
         );
+        assert!(matches!(
+            ingress.source,
+            EnvironmentSourceView::Provisioned {
+                ingress_access: Some(api::EnvironmentIngressAccess::Universe),
+                ..
+            }
+        ));
+        let public = calling(
+            caller_a.clone(),
+            api_a.put_environment_ingress(EnvironmentIngressPutParams {
+                environment_id: environment_id.clone(),
+                enabled: true,
+                access: Some(api::EnvironmentIngressAccess::Public),
+            }),
+        )
+        .await?
+        .environment;
+        assert!(matches!(
+            public.source,
+            EnvironmentSourceView::Provisioned {
+                ingress_access: Some(api::EnvironmentIngressAccess::Public),
+                ..
+            }
+        ));
         let removed = calling(
             caller_a.clone(),
             api_a.put_environment_ingress(EnvironmentIngressPutParams {
                 environment_id: environment_id.clone(),
+                access: None,
                 enabled: false,
             }),
         )
         .await?
         .environment;
         assert_eq!(public_endpoint(&removed), None);
+        assert!(matches!(
+            removed.source,
+            EnvironmentSourceView::Provisioned {
+                ingress_access: None,
+                ..
+            }
+        ));
 
         // Disabling direct attachment forbids new registrations. Previously
         // stored external environments can still be closed.
@@ -543,6 +576,7 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
             caller_a.clone(),
             api_a.put_environment_ingress(EnvironmentIngressPutParams {
                 environment_id: environment_id.clone(),
+                access: Some(api::EnvironmentIngressAccess::Public),
                 enabled: true,
             }),
         )

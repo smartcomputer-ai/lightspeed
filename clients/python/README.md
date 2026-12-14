@@ -334,7 +334,7 @@ For routes, request fields, and access requirements, see the
 | Vaults | `list_universe_vaults` |
 | Credentials | `lease_credential`, `create_credential`, `list_credentials`, `read_credential`, `put_credential`, `revoke_credential` |
 | Providers | `create_provider`, `list_providers`, `read_provider`, `put_provider`, `delete_provider`, `list_provider_installations`, `connect_provider_installation` |
-| Deployment | `list_deleted_universes`, `list_deleted_sessions`, `purge_session`, `list_deployment_environment_provider_bindings`, `create_universe`, `list_universes`, `read_universe`, `put_universe_configuration`, `put_universe_expiry`, `put_universe_handle`, `delete_universe`, `put_universe_vaults`, `create_vault`, `list_vaults`, `read_vault`, `put_vault`, `delete_vault`, `put_environment_provider`, `list_environment_providers`, `read_environment_provider`, `delete_environment_provider`, `put_universe_environment_provider_binding`, `delete_universe_environment_provider_binding`, `read_model_catalog` |
+| Deployment | `list_deleted_universes`, `list_deleted_sessions`, `purge_session`, `list_deployment_environment_provider_bindings`, `copy_blobs`, `copy_vfs_snapshot`, `create_universe`, `list_universes`, `read_universe`, `put_universe_configuration`, `put_universe_expiry`, `put_universe_handle`, `delete_universe`, `put_universe_vaults`, `create_vault`, `list_vaults`, `read_vault`, `put_vault`, `delete_vault`, `put_environment_provider`, `list_environment_providers`, `read_environment_provider`, `delete_environment_provider`, `put_universe_environment_provider_binding`, `delete_universe_environment_provider_binding`, `read_model_catalog` |
 | Universe | `watch` |
 
 | Native Platform area | `client.platform` helpers |

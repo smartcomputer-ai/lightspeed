@@ -5,8 +5,8 @@ use ::environments::{
     DaemonBuild, EnvironmentCloseReason, EnvironmentDisplayStatus,
     EnvironmentProviderBindingRecord, EnvironmentProviderBindingStore, EnvironmentProviderId,
     EnvironmentProviderRecord, EnvironmentProviderStore, EnvironmentRecord,
-    EnvironmentRegistryError, EnvironmentSource, EnvironmentState, IdlePolicy, ObservedTarget,
-    PowerState, TargetPhase,
+    EnvironmentRegistryError, EnvironmentSource, EnvironmentState, IdlePolicy, IngressAccess,
+    ObservedTarget, PowerState, TargetPhase,
 };
 use environment_protocol::{
     control::template::{EnvironmentTemplate, ListTemplatesParams},
@@ -248,6 +248,10 @@ pub(crate) fn environment_view(record: &EnvironmentRecord) -> EnvironmentView {
                 idle: source.idle.as_ref().map(idle_policy_view),
                 observed: source.observed.as_ref().map(observed_target_view),
                 public_endpoint: source.public_endpoint.clone(),
+                ingress_access: source.ingress_access.map(|access| match access {
+                    IngressAccess::Universe => EnvironmentIngressAccess::Universe,
+                    IngressAccess::Public => EnvironmentIngressAccess::Public,
+                }),
             },
             EnvironmentSource::External { endpoint } => EnvironmentSourceView::External {
                 endpoint: endpoint.as_str().to_owned(),

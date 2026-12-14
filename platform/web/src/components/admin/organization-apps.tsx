@@ -4,6 +4,7 @@ import type { PlatformOperationResult } from "@lightspeed-ai/platform-shared";
 import { platformApi } from "@/lib/platform-api";
 import { useUniverses } from "@/lib/universes";
 import type { ResourceStatusInfo } from "@/lib/resource-status";
+import { APPLICATIONS_QUERY_KEY } from "@/lib/applications";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -33,6 +34,14 @@ const AUTH_METHOD_LABELS: Record<TokenAuthMethod, string> = {
 };
 
 export const appsQueryKey = (organizationId: string) => ["organization-apps", organizationId];
+
+/// Sign-in settings belong to an application, so both lists change together.
+function refreshApps(client: ReturnType<typeof useQueryClient>, organizationId: string) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: appsQueryKey(organizationId) }),
+    client.invalidateQueries({ queryKey: APPLICATIONS_QUERY_KEY }),
+  ]);
+}
 
 export function appStatus(app: OrganizationApp): ResourceStatusInfo {
   return app.enabled ? { label: "Enabled", tone: "positive" } : { label: "Disabled", tone: "neutral" };
@@ -87,7 +96,7 @@ function useUniverseChoices(organizationId: string) {
   return { choices, loading: universes.isPending, error: universes.error };
 }
 
-interface AppDraft {
+export interface AppDraft {
   name: string;
   redirectUris: string;
   scope: AppUniverses["kind"];
@@ -95,15 +104,16 @@ interface AppDraft {
   tokenEndpointAuthMethod: TokenAuthMethod;
 }
 
-const draftOf = (app?: OrganizationApp): AppDraft => ({
+/// A universe's application signs people in to that universe only.
+export const draftOf = (app?: OrganizationApp, lockedUniverseId?: string): AppDraft => ({
   name: app?.name ?? "",
   redirectUris: app?.redirectUris.join("\n") ?? "",
-  scope: app?.universes.kind ?? "selected",
-  universeIds: app?.universes.kind === "selected" ? app.universes.universeIds : [],
+  scope: lockedUniverseId ? "selected" : app?.universes.kind ?? "selected",
+  universeIds: lockedUniverseId ? [lockedUniverseId] : app?.universes.kind === "selected" ? app.universes.universeIds : [],
   tokenEndpointAuthMethod: app?.tokenEndpointAuthMethod ?? "client_secret_basic",
 });
 
-function draftValues(draft: AppDraft) {
+export function draftValues(draft: AppDraft) {
   const redirectUris = parseRedirectUris(draft.redirectUris);
   const universes: AppUniverses = draft.scope === "organization" ? { kind: "organization" } : { kind: "selected", universeIds: draft.universeIds };
   const problem = redirectUris.map(redirectUriProblem).find(Boolean)
@@ -112,8 +122,11 @@ function draftValues(draft: AppDraft) {
   return { name: draft.name.trim(), redirectUris, universes, tokenEndpointAuthMethod: draft.tokenEndpointAuthMethod, problem };
 }
 
-function AppFields({ organizationId, draft, onChange, autoFocus }: {
+/// `lockedUniverseId` keeps the universes fixed: an application published in
+/// a universe signs people in to that universe only.
+export function AppFields({ organizationId, draft, onChange, autoFocus, lockedUniverseId }: {
   organizationId: string; draft: AppDraft; onChange: (draft: AppDraft) => void; autoFocus?: boolean;
+  lockedUniverseId?: string;
 }) {
   const id = useId();
   const universes = useUniverseChoices(organizationId);
@@ -131,7 +144,11 @@ function AppFields({ organizationId, draft, onChange, autoFocus }: {
           placeholder="https://app.example.com/oauth/callback" required rows={3} className="font-mono text-xs" />
         <FieldDescription>One per line, matched exactly. Use https, or http on localhost.</FieldDescription>
       </Field>
-      <Field>
+      {lockedUniverseId ? (
+        <p className="text-sm text-muted-foreground">
+          It acts as the signed-in person in this application's universe only, with their own access, never more.
+        </p>
+      ) : <Field>
         <FieldLabel htmlFor={`${id}-universes`}>Universes</FieldLabel>
         <Select value={draft.scope} onValueChange={(value) => value !== null && set({ scope: value as AppUniverses["kind"] })}>
           <SelectTrigger id={`${id}-universes`} aria-label="Universe access"><SelectValue /></SelectTrigger>
@@ -147,7 +164,7 @@ function AppFields({ organizationId, draft, onChange, autoFocus }: {
         )}
         <FieldDescription>In these universes the app acts with the signed-in person's own access, never more.</FieldDescription>
         {universes.error && <p role="alert" className="text-sm text-destructive">Could not load universes: {universes.error.message}</p>}
-      </Field>
+      </Field>}
       <Field>
         <FieldLabel htmlFor={`${id}-auth`}>Token endpoint authentication</FieldLabel>
         <Select value={draft.tokenEndpointAuthMethod} onValueChange={(value) => value !== null && set({ tokenEndpointAuthMethod: value as TokenAuthMethod })}>
@@ -180,7 +197,7 @@ export function NewAppDialog({ organizationId, close, created }: {
     }),
     onSuccess: async (result) => {
       created(result);
-      await client.invalidateQueries({ queryKey: appsQueryKey(organizationId) });
+      await refreshApps(client, organizationId);
     },
   });
   const submit = (event: FormEvent) => {
@@ -273,18 +290,22 @@ export function AppDetailsDialog({ organizationId, app, onOpenChange, onSecret, 
   );
 }
 
-function AppDetails({ organizationId, app, onSecret, onDeleted }: {
+/// An app's sign-in settings and controls. A universe's application keeps
+/// its universe (`lockedUniverseId`); deleting the sign-in of a published
+/// application keeps the application (`deleteDescription` says so).
+export function AppDetails({ organizationId, app, onSecret, onDeleted, lockedUniverseId, deleteDescription }: {
   organizationId: string; app: OrganizationApp; onSecret: (secret: AppSecret) => void; onDeleted: () => void;
+  lockedUniverseId?: string; deleteDescription?: string;
 }) {
   const formId = useId();
   const client = useQueryClient();
-  const refresh = () => client.invalidateQueries({ queryKey: appsQueryKey(organizationId) });
+  const refresh = () => refreshApps(client, organizationId);
   const { issuer, discovery } = appIssuer();
-  const [draft, setDraft] = useState(() => draftOf(app));
+  const [draft, setDraft] = useState(() => draftOf(app, lockedUniverseId));
   const [submitted, setSubmitted] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const values = draftValues(draft);
-  const saved = draftOf(app);
+  const saved = draftOf(app, lockedUniverseId);
   const dirty = values.name !== app.name || values.tokenEndpointAuthMethod !== app.tokenEndpointAuthMethod
     || values.redirectUris.join("\n") !== app.redirectUris.join("\n") || draft.scope !== saved.scope
     || (draft.scope === "selected" && [...draft.universeIds].sort().join() !== [...saved.universeIds].sort().join());
@@ -326,7 +347,7 @@ function AppDetails({ organizationId, app, onSecret, onDeleted }: {
       </ResourceDetailsGrid>
       <p className="text-sm text-muted-foreground">Apps use the authorization code flow with PKCE (S256), which is required.</p>
       <form id={formId} onSubmit={submit} className="grid gap-5" aria-label="App settings">
-        <AppFields organizationId={organizationId} draft={draft} onChange={setDraft} />
+        <AppFields organizationId={organizationId} draft={draft} onChange={setDraft} lockedUniverseId={lockedUniverseId} />
         {widens && <p role="status" className="text-sm text-muted-foreground">{SIGN_OUT_WARNING}</p>}
         {submitted && values.problem && <p role="alert" className="text-sm text-destructive">{values.problem}</p>}
         {save.error && <p role="alert" className="text-sm text-destructive">{save.error.message}</p>}
@@ -358,7 +379,7 @@ function AppDetails({ organizationId, app, onSecret, onDeleted }: {
           description="The current secret stops working at once. Give the app the new one."
           onConfirm={() => rotate.mutate()} />
         <ConfirmDangerButton label="Delete" title={`Delete ${app.name}?`} pending={remove.isPending}
-          description="No one can sign in to it any more, and everyone signed in to it is signed out. This cannot be undone."
+          description={deleteDescription ?? "No one can sign in to it any more, and everyone signed in to it is signed out. This cannot be undone."}
           onConfirm={() => remove.mutate()} />
         <SaveButton type="submit" form={formId} size="sm" className="ml-auto"
           dirty={dirty} saving={save.isPending} error={save.isError} />

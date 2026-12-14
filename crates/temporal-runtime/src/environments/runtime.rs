@@ -161,6 +161,7 @@ mod tests {
                 provider_target_id: Some(ProviderTargetId::new("target-a").unwrap()),
                 observed: None,
                 public_endpoint: None,
+                ingress_access: None,
                 next_attempt_at_ms: None,
                 attempts: 0,
             }),

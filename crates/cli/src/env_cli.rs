@@ -35,7 +35,7 @@ enum EnvCommand {
     /// Browse templates offered by the providers available to the universe.
     #[command(visible_alias = "templates")]
     Template(TemplateArgs),
-    /// Enable or disable provider-authorized public HTTPS ingress.
+    /// Enable or disable provider-managed HTTPS ingress.
     Ingress(IngressArgs),
     /// List universe environments, optionally filtered by metadata.
     List(EnvListArgs),
@@ -799,6 +799,9 @@ enum TemplateCommand {
 }
 #[derive(Args, Debug, Clone)]
 struct IngressArgs {
+    /// Limit access to universe members (default) or allow public access.
+    #[arg(long, value_enum, requires = "enable")]
+    access: Option<IngressAccess>,
     #[command(flatten)]
     common: EnvironmentResourceArgs,
     #[arg(long, conflicts_with = "disable", required_unless_present = "disable")]
@@ -806,6 +809,12 @@ struct IngressArgs {
     #[arg(long)]
     disable: bool,
 }
+#[derive(clap::ValueEnum, Debug, Clone, Copy)]
+enum IngressAccess {
+    Universe,
+    Public,
+}
+
 async fn create(args: CreateArgs) -> Result<()> {
     let response: api::EnvironmentCreateResponse = HttpAgentApi::from_active()
         .request(
@@ -984,6 +993,10 @@ async fn ingress(args: IngressArgs) -> Result<()> {
             api::EnvironmentIngressPutParams {
                 environment_id: args.common.environment_id,
                 enabled: args.enable,
+                access: args.access.map(|access| match access {
+                    IngressAccess::Universe => api::EnvironmentIngressAccess::Universe,
+                    IngressAccess::Public => api::EnvironmentIngressAccess::Public,
+                }),
             },
         )
         .await?;

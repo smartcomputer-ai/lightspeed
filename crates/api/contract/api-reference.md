@@ -716,16 +716,16 @@ Forgets the daemon bound to a declared environment and ends its connection, so a
 
 ### `environments/ingress/put`
 
-**Configure environment public ingress**
+**Configure environment ingress**
 
-Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.
+Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.
 
 - HTTP: `PUT /api/v1/universes/{universe}/environments/{environmentId}/ingress`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `environmentId` → `environmentId`
-- Request body: JSON object: `enabled`
+- Request body: JSON object: `access`, `enabled`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `environments`
 - Role: `operator`
@@ -1785,6 +1785,36 @@ Deployment configuration inventory of one universe's provider bindings.
 - Request body: none
 - Access: `{"kind":"deployment"}`
 - Group: `deployment/environment-providers`
+- Role: `none`
+
+### `deployment/blobs/copy`
+
+**Copy blobs between universes**
+
+Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.
+
+- HTTP: `POST /api/v1/deployment/blobs/copy`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Request body: JSON object: `blobRefs`, `sourceUniverseId`, `targetUniverseId`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/blobs`
+- Role: `none`
+
+### `deployment/vfs/snapshots/copy`
+
+**Copy a VFS snapshot between universes**
+
+Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.
+
+- HTTP: `POST /api/v1/deployment/vfs/snapshots/copy`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Request body: JSON object: `snapshotRef`, `sourceUniverseId`, `targetUniverseId`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/vfs`
 - Role: `none`
 
 ### `deployment/universes/create`

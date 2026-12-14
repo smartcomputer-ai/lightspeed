@@ -1,5 +1,6 @@
 {
   "params": {
+    "origin": "isolated",
     "target": {
       "owner": {
         "universeId": "u1",
@@ -18,6 +19,7 @@
       "phase": "active",
       "power": "running",
       "ingress": {
+        "ingressOrigin": "isolated",
         "endpoint": "https://env-1.apps.example.com"
       }
     }

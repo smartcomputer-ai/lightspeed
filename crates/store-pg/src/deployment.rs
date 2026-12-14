@@ -285,11 +285,26 @@ pub async fn delete_universe(pool: &PgPool, universe_id: Uuid) -> Result<bool, P
     sqlx::query("SET CONSTRAINTS ALL DEFERRED")
         .execute(&mut *tx)
         .await?;
+    let deleted = delete_universe_rows(&mut tx, universe_id).await?;
+    tx.commit().await?;
+    Ok(deleted)
+}
+
+/// The child FK on an edge is RESTRICT. When the universe cascades to its
+/// blobs, PostgreSQL may visit a child before its parent. Remove the edges
+/// first, in the same transaction, after protection and lifecycle checks.
+async fn delete_universe_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    universe_id: Uuid,
+) -> Result<bool, PgStoreError> {
+    sqlx::query("DELETE FROM cas_blob_edges WHERE universe_id = $1")
+        .bind(universe_id)
+        .execute(&mut **tx)
+        .await?;
     let result = sqlx::query("DELETE FROM universes WHERE universe_id = $1")
         .bind(universe_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-    tx.commit().await?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -663,10 +678,7 @@ pub async fn finish_universe_deletion_in_transaction(
         ON CONFLICT (universe_id) DO NOTHING
     "#).bind(universe_id).bind(now).execute(&mut **tx).await?;
     if result.rows_affected() > 0 {
-        sqlx::query("DELETE FROM universes WHERE universe_id = $1")
-            .bind(universe_id)
-            .execute(&mut **tx)
-            .await?;
+        delete_universe_rows(tx, universe_id).await?;
     }
     Ok(result.rows_affected() > 0)
 }

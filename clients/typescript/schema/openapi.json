@@ -5576,6 +5576,54 @@
         ],
         "type": "object"
       },
+      "DeploymentBlobCopyParams": {
+        "additionalProperties": false,
+        "properties": {
+          "blobRefs": {
+            "description": "One or more root digests. Recorded dependencies are included recursively.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sourceUniverseId": {
+            "description": "UUID of the universe holding the content.",
+            "type": "string"
+          },
+          "targetUniverseId": {
+            "description": "UUID of the universe receiving an independent copy.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sourceUniverseId",
+          "targetUniverseId",
+          "blobRefs"
+        ],
+        "type": "object"
+      },
+      "DeploymentBlobCopyResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "blobs": {
+            "description": "Distinct blobs including dependencies, even when already present.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bytes": {
+            "description": "Total logical size of those distinct blobs.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "blobs",
+          "bytes"
+        ],
+        "type": "object"
+      },
       "DeploymentDeletedSessionsListParams": {
         "additionalProperties": false,
         "properties": {
@@ -6479,6 +6527,29 @@
         ],
         "type": "object"
       },
+      "DeploymentVfsSnapshotCopyParams": {
+        "additionalProperties": false,
+        "properties": {
+          "snapshotRef": {
+            "description": "Digest of the committed source manifest.",
+            "type": "string"
+          },
+          "sourceUniverseId": {
+            "description": "UUID of the universe holding the snapshot.",
+            "type": "string"
+          },
+          "targetUniverseId": {
+            "description": "UUID of the universe receiving an independent snapshot.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sourceUniverseId",
+          "targetUniverseId",
+          "snapshotRef"
+        ],
+        "type": "object"
+      },
       "EnvironmentAccess": {
         "description": "Per-attachment environment access, an ordered ladder: `edit` adds file\nediting to `read`, `exec` adds processes, `jobs` adds durable jobs.\nProcesses can write files regardless of the file-tool level, so\nread-only files with commands is deliberately not expressible.",
         "enum": [
@@ -7041,11 +7112,36 @@
         },
         "type": "object"
       },
+      "EnvironmentIngressAccess": {
+        "oneOf": [
+          {
+            "const": "universe",
+            "description": "Only members of the owning universe may connect.",
+            "type": "string"
+          },
+          {
+            "const": "public",
+            "description": "Anyone with the URL may connect.",
+            "type": "string"
+          }
+        ]
+      },
       "EnvironmentIngressPutParams": {
         "additionalProperties": false,
         "properties": {
+          "access": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EnvironmentIngressAccess"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Defaults to universe access when enabled. Public access must be explicit."
+          },
           "enabled": {
-            "description": "Ensure (`true`) or remove (`false`) the provider's public ingress.",
+            "description": "Ensure or remove the provider's ingress.",
             "type": "boolean"
           },
           "environmentId": {
@@ -8077,6 +8173,17 @@
                 ],
                 "description": "The create-time idle policy, when one replaced the template's."
               },
+              "ingressAccess": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EnvironmentIngressAccess"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Access to the reported ingress endpoint."
+              },
               "observed": {
                 "anyOf": [
                   {
@@ -8092,7 +8199,7 @@
                 "type": "string"
               },
               "publicEndpoint": {
-                "description": "The public endpoint the provider last reported.",
+                "description": "The ingress URL the provider last reported, including private routes.",
                 "type": [
                   "string",
                   "null"
@@ -19515,6 +19622,397 @@
           }
         ],
         "summary": "List deleted universes",
+        "x-lightspeed-access": {
+          "kind": "deployment"
+        },
+        "x-lightspeed-scope": "deployment",
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "json"
+      }
+    },
+    "/api/v1/deployment/blobs/copy": {
+      "post": {
+        "description": "Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.",
+        "operationId": "deployment/blobs/copy",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "blobRefs": {
+                    "description": "One or more root digests. Recorded dependencies are included recursively.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "sourceUniverseId": {
+                    "description": "UUID of the universe holding the content.",
+                    "type": "string"
+                  },
+                  "targetUniverseId": {
+                    "description": "UUID of the universe receiving an independent copy.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sourceUniverseId",
+                  "targetUniverseId",
+                  "blobRefs"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeploymentBlobCopyResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "Copy blobs between universes",
+        "x-lightspeed-access": {
+          "kind": "deployment"
+        },
+        "x-lightspeed-scope": "deployment",
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "json"
+      }
+    },
+    "/api/v1/deployment/vfs/snapshots/copy": {
+      "post": {
+        "description": "Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.",
+        "operationId": "deployment/vfs/snapshots/copy",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "snapshotRef": {
+                    "description": "Digest of the committed source manifest.",
+                    "type": "string"
+                  },
+                  "sourceUniverseId": {
+                    "description": "UUID of the universe holding the snapshot.",
+                    "type": "string"
+                  },
+                  "targetUniverseId": {
+                    "description": "UUID of the universe receiving an independent snapshot.",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "sourceUniverseId",
+                  "targetUniverseId",
+                  "snapshotRef"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VfsSnapshotCommitResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "Copy a VFS snapshot between universes",
         "x-lightspeed-access": {
           "kind": "deployment"
         },
@@ -31837,7 +32335,7 @@
     },
     "/api/v1/universes/{universe}/environments/{environmentId}/ingress": {
       "put": {
-        "description": "Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.",
+        "description": "Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.",
         "operationId": "environments/ingress/put",
         "parameters": [
           {
@@ -31864,8 +32362,19 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "access": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/EnvironmentIngressAccess"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Defaults to universe access when enabled. Public access must be explicit."
+                  },
                   "enabled": {
-                    "description": "Ensure (`true`) or remove (`false`) the provider's public ingress.",
+                    "description": "Ensure or remove the provider's ingress.",
                     "type": "boolean"
                   }
                 },
@@ -32025,7 +32534,7 @@
             "runtimeToken": []
           }
         ],
-        "summary": "Configure environment public ingress",
+        "summary": "Configure environment ingress",
         "x-lightspeed-access": {
           "action": "configureResource",
           "kind": "universe"

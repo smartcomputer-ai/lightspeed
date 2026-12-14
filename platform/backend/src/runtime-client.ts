@@ -141,6 +141,7 @@ export function universeClient(
     caller,
     effectiveFeatures(universe.features),
     templateLock(ctx.db, universe.id),
+    ctx.env.allowAnonymousApplications !== false,
   );
 }
 
@@ -186,6 +187,7 @@ export class UniverseClient extends LightspeedClient {
     private readonly caller: UniverseCaller,
     private readonly features: FeatureStates,
     private readonly lock: TemplateLock,
+    private readonly allowAnonymousApplications: boolean,
   ) {
     super(options);
   }
@@ -217,6 +219,7 @@ export class UniverseClient extends LightspeedClient {
   needsPolicyBody(operation: string): boolean {
     return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
       || ((operation === "session/runs/start" || operation === "session/config/put") && !this.can("configureSession"))
+      || operation === "environments/ingress/put"
       || TEMPLATE_LOCK_BODIES.has(operation);
   }
 
@@ -232,6 +235,9 @@ export class UniverseClient extends LightspeedClient {
   }
 
   async authorizeOperation(method: string, params: Record<string, unknown>, options: CallOptions = {}): Promise<{ params: Record<string, unknown>; response?: OperationResult<"transcriptions/read"> }> {
+    if (method === "environments/ingress/put" && params.enabled && params.access === "public" && !this.allowAnonymousApplications) {
+      throw new GateRefusal(403, "Anonymous application access is disabled for this deployment");
+    }
     const required = memberMethodAction(method);
     if (!required) throw new GateRefusal(403, `${method} is not a universe operation`);
     // A shared vault is deployment state: through a universe, only its own vault.

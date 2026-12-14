@@ -125,6 +125,8 @@ export const CLIENT_HELPERS = {
   listDeletedSessions: "deployment/sessions/deleted/list",
   purgeSession: "deployment/sessions/purge",
   listDeploymentEnvironmentProviderBindings: "deployment/environment-provider-bindings/list",
+  copyBlobs: "deployment/blobs/copy",
+  copyVfsSnapshot: "deployment/vfs/snapshots/copy",
   createUniverse: "deployment/universes/create",
   listUniverses: "deployment/universes/list",
   readUniverse: "deployment/universes/read",
@@ -692,9 +694,9 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Configure environment public ingress
+   * Configure environment ingress
    *
-   * Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.
+   * Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.
    */
   putEnvironmentIngress(environmentId: Api.EnvironmentIngressPutParams["environmentId"], options: Omit<Api.EnvironmentIngressPutParams, "environmentId"> & CallOptions): Promise<Api.EnvironmentIngressPutResponse> {
     return this.invoke("environments/ingress/put", { environmentId }, options);
@@ -1229,6 +1231,24 @@ export abstract class LightspeedHelpers {
    */
   listDeploymentEnvironmentProviderBindings(universe: Api.DeploymentUniverseReadParams["universe"], options: Omit<Api.DeploymentUniverseReadParams, "universe"> & CallOptions = {}): Promise<Api.EnvironmentProviderBindingListResponse> {
     return this.invoke("deployment/environment-provider-bindings/list", { universe }, options);
+  }
+
+  /**
+   * Copy blobs between universes
+   *
+   * Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.
+   */
+  copyBlobs(options: Api.DeploymentBlobCopyParams & CallOptions): Promise<Api.DeploymentBlobCopyResponse> {
+    return this.invoke("deployment/blobs/copy", {  }, options);
+  }
+
+  /**
+   * Copy a VFS snapshot between universes
+   *
+   * Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.
+   */
+  copyVfsSnapshot(options: Api.DeploymentVfsSnapshotCopyParams & CallOptions): Promise<Api.VfsSnapshotCommitResponse> {
+    return this.invoke("deployment/vfs/snapshots/copy", {  }, options);
   }
 
   /**

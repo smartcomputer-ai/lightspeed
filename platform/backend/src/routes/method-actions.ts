@@ -167,6 +167,7 @@ export const SESSION_TARGET_OPERATIONS: ReadonlySet<string> = new Set([
 /** Deployment and service methods: never called on a member's behalf. */
 export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
   "credentials/lease",
+  "deployment/blobs/copy",
   "deployment/environment-provider-bindings/list",
   "deployment/environment-providers/bindings/delete",
   "deployment/environment-providers/bindings/put",
@@ -191,5 +192,6 @@ export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/vaults/list",
   "deployment/vaults/put",
   "deployment/vaults/read",
+  "deployment/vfs/snapshots/copy",
   "initialize",
 ]);

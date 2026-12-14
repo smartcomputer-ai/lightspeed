@@ -434,6 +434,7 @@ export interface McpServerAuthDiscovery {
 
 /// Exact projections of the generated Lightspeed environment contract.
 export type Environment = EnvironmentView;
+export type { EnvironmentIngressAccess } from "@lightspeed-ai/sdk";
 export type EnvironmentProviderBinding = EnvironmentProviderBindingView;
 /// A provider this universe may create environments from.
 export type AvailableEnvironmentProvider = AvailableEnvironmentProviderView;

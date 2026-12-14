@@ -22,7 +22,7 @@ vi.mock("@/components/universe-switcher", () => ({ UniverseSwitcher: () => null 
 vi.mock("@/components/user-menu", () => ({ UserMenu: () => null }));
 
 const WORK = ["Bots", "Sessions", "Workspaces"];
-const SETUP = ["Profiles", "Environments", "MCP servers", "Models"];
+const SETUP = ["Profiles", "Environments", "Applications", "MCP servers", "Models"];
 
 let root: Root;
 let container: HTMLDivElement;
@@ -197,7 +197,7 @@ it("links each page at its flat route", async () => {
   await sidebarFor("owner");
   expect([...container.querySelectorAll("a")].map((link) => link.getAttribute("href"))).toEqual([
     "/u/test/bots", "/u/test/sessions", "/u/test/workspaces",
-    "/u/test/profiles", "/u/test/environments", "/u/test/mcp-servers", "/u/test/models",
+    "/u/test/profiles", "/u/test/environments", "/u/test/applications", "/u/test/mcp-servers", "/u/test/models",
     "/u/test/credentials",
     "/u/test/settings/general", "/u/test/settings/templates", "/u/test/settings/members",
   ]);
@@ -291,11 +291,11 @@ it("offers a personal organization's owner no administration", async () => {
 
 it("still shows a Platform Admin a personal organization's administration", async () => {
   personalOrganization = true;
-  expect(await sidebarFor("viewer", undefined, true, "/admin/organizations/team/settings", "admin")).toMatchObject({ "": ["Universes", "Members", "API keys & apps", "Settings"] });
+  expect(await sidebarFor("viewer", undefined, true, "/admin/organizations/team/settings", "admin")).toMatchObject({ "": ["Universes", "Members", "API keys", "Applications", "Settings"] });
 });
 
 it("shows organization administration without deployment controls to an Organization Admin", async () => {
-  expect(await sidebarFor("viewer", undefined, false, "/admin/organizations/team/settings", "admin")).toEqual({ "": ["Universes", "Members", "API keys & apps", "Settings"] });
+  expect(await sidebarFor("viewer", undefined, false, "/admin/organizations/team/settings", "admin")).toEqual({ "": ["Universes", "Members", "API keys", "Applications", "Settings"] });
   expect(container.querySelector('[data-sidebar="separator"]')).toBeNull();
 });
 

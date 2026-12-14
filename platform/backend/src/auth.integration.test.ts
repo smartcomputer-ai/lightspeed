@@ -335,7 +335,9 @@ it("resumes an app authorization through company sign-in, for members of the app
   await fixture.db.insert(schema.oauthClient).values({ id: crypto.randomUUID(), clientId: "lsapp_sso", clientSecret: createHash("sha256").update(secret).digest("base64url"),
     name: "Reviews", redirectUris: [redirect], skipConsent: true, scopes: ["openid", "profile", "email", "offline_access"], grantTypes: ["authorization_code", "refresh_token"],
     responseTypes: ["code"], tokenEndpointAuthMethod: "client_secret_basic", requirePKCE: true, referenceId: "sso-apps" });
-  await fixture.db.insert(schema.oauthApps).values({ clientId: "lsapp_sso", organizationId: "sso-apps", universeScope: "organization", createdBy: "test" });
+  const applicationId = crypto.randomUUID();
+  await fixture.db.insert(schema.applications).values({ id: applicationId, organizationId: "sso-apps", name: "Reviews", createdBy: "test" });
+  await fixture.db.insert(schema.oauthApps).values({ applicationId, clientId: "lsapp_sso", organizationId: "sso-apps", universeScope: "organization", createdBy: "test" });
   const verifier = "v".repeat(64);
   const authorize = await fixture.request(`/api/auth/oauth2/authorize?${new URLSearchParams({ response_type: "code", client_id: "lsapp_sso", redirect_uri: redirect,
     scope: "openid email", state: "app-state", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" })}`);

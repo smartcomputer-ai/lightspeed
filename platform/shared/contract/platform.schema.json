@@ -134,6 +134,7 @@
               }
             },
             "operations": {
+              "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
               "maxItems": 1000,
               "type": "array",
               "items": {
@@ -360,6 +361,7 @@
                     }
                   },
                   "operations": {
+                    "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                     "maxItems": 1000,
                     "type": "array",
                     "items": {
@@ -446,6 +448,7 @@
               }
             },
             "operations": {
+              "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
               "maxItems": 1000,
               "type": "array",
               "items": {
@@ -538,6 +541,7 @@
                   }
                 },
                 "operations": {
+                  "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                   "maxItems": 1000,
                   "type": "array",
                   "items": {
@@ -661,6 +665,7 @@
                   }
                 },
                 "operations": {
+                  "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                   "maxItems": 1000,
                   "type": "array",
                   "items": {
@@ -812,6 +817,7 @@
                     }
                   },
                   "operations": {
+                    "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                     "maxItems": 1000,
                     "type": "array",
                     "items": {
@@ -996,6 +1002,7 @@
                     }
                   },
                   "operations": {
+                    "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                     "maxItems": 1000,
                     "type": "array",
                     "items": {
@@ -1082,6 +1089,7 @@
               }
             },
             "operations": {
+              "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
               "maxItems": 1000,
               "type": "array",
               "items": {
@@ -1185,6 +1193,7 @@
                   }
                 },
                 "operations": {
+                  "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                   "maxItems": 1000,
                   "type": "array",
                   "items": {
@@ -1319,6 +1328,7 @@
                   }
                 },
                 "operations": {
+                  "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                   "maxItems": 1000,
                   "type": "array",
                   "items": {
@@ -1415,6 +1425,7 @@
               }
             },
             "operations": {
+              "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
               "maxItems": 1000,
               "type": "array",
               "items": {
@@ -1525,6 +1536,7 @@
                       }
                     },
                     "operations": {
+                      "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                       "maxItems": 1000,
                       "type": "array",
                       "items": {
@@ -4403,6 +4415,7 @@
                           }
                         },
                         "operations": {
+                          "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                           "maxItems": 1000,
                           "type": "array",
                           "items": {
@@ -4561,6 +4574,7 @@
                         }
                       },
                       "operations": {
+                        "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                         "maxItems": 1000,
                         "type": "array",
                         "items": {
@@ -4724,6 +4738,7 @@
                         }
                       },
                       "operations": {
+                        "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                         "maxItems": 1000,
                         "type": "array",
                         "items": {
@@ -4840,6 +4855,7 @@
                     }
                   },
                   "operations": {
+                    "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                     "maxItems": 1000,
                     "type": "array",
                     "items": {
@@ -4949,6 +4965,7 @@
               }
             },
             "operations": {
+              "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
               "maxItems": 1000,
               "type": "array",
               "items": {
@@ -5040,6 +5057,7 @@
                   }
                 },
                 "operations": {
+                  "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                   "maxItems": 1000,
                   "type": "array",
                   "items": {

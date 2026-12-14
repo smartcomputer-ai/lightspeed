@@ -61,6 +61,7 @@ import { EmptyState, LoadingNote, PageHeader, SectionHeader, ShowHiddenToggle, U
 import type { EnvironmentIdlePolicyView } from "@lightspeed-ai/sdk";
 import { isKeyIdConflict, KeyIdField } from "@/components/key-id-field";
 import { EnvironmentPowerControls } from "@/components/environment/power-controls";
+import { EnvironmentApplication } from "@/components/applications/environment-application";
 import { EnvironmentAgents, EnvironmentAgentsCell } from "@/components/environment/agents";
 import { IdlePolicyFields, idlePolicyProblem, idleStagesFor } from "@/components/environment/idle-policy-fields";
 import { MetadataMapEditor } from "@/components/session/metadata-editor";
@@ -109,6 +110,7 @@ const REFRESH_MS = 10_000;
 
 function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId: string; mintsKeys?: boolean }) {
   const watchConnected = useWatchConnected(universeId);
+  const { handle } = useActiveUniverse();
   const permissions = useActionPermissions(universeId);
   const viewerId = usePermissionIdentity();
   const writable = permissions.can("configureResource");
@@ -281,6 +283,7 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
             template={environmentTemplate(selectedEnvironment, templateRows)}
             registrationKey={registrationKeyOf(selectedEnvironment)}
             secrets={secrets.data}
+            applicationsPath={handle ? `/u/${encodeURIComponent(handle)}/applications` : undefined}
           />
         )}
       </ResourceDetailsDialog>
@@ -351,15 +354,17 @@ function EnvironmentDetails({
   template,
   registrationKey,
   secrets,
+  applicationsPath,
 }: {
   universeId: string;
   environment: Environment;
   agentViewerId: string | null;
-  /** Configuring this environment: rename, power, ingress, close. */
+  /** Configuring this environment: rename, power, publishing, close. */
   configurable: boolean;
   template: EnvironmentTemplate | undefined;
   registrationKey: EnvironmentRegistrationKey | undefined;
   secrets: SecretsInventory | undefined;
+  applicationsPath?: string;
 }) {
   const [editOpen, setEditOpen] = useState(false);
   const source = environment.source;
@@ -379,13 +384,6 @@ function EnvironmentDetails({
         )}
         {closeReason && <Detail label="Close reason" value={closeReason} />}
         <Detail label="Source" value={sourceLabel(environment)} />
-        {source.type === "provisioned" && (
-          <ResourceDetail label="Public endpoint" mono>
-            {source.publicEndpoint
-              ? <a className="text-primary underline-offset-4 hover:underline" href={source.publicEndpoint} target="_blank" rel="noreferrer">{source.publicEndpoint}</a>
-              : "Private environment"}
-          </ResourceDetail>
-        )}
         {source.type === "external" && <Detail label="Connection endpoint" value={source.endpoint} mono />}
         {source.type === "registered" && (
           <>
@@ -442,6 +440,14 @@ function EnvironmentDetails({
         <Detail label="Updated" value={resourceTimestamp(environment.updatedAtMs)} />
       </ResourceDetailsGrid>
       {agentViewerId && <EnvironmentAgents userId={agentViewerId} universeId={universeId} environment={environment} />}
+      <EnvironmentApplication
+        universeId={universeId}
+        environment={environment}
+        environmentName={environmentName(environment)}
+        configurable={configurable}
+        available={Boolean(template?.publicIngress)}
+        applicationsPath={applicationsPath}
+      />
       <EnvironmentCredentials
         universeId={universeId}
         environment={environment}
@@ -466,9 +472,6 @@ function EnvironmentDetails({
                 powerStates={template?.powerStates ?? []}
                 size="sm"
               />
-            )}
-            {source.type === "provisioned" && template?.publicIngress && environment.state === "open" && (
-              <EnvironmentIngressButton universeId={universeId} environment={environment} />
             )}
           </div>
         </ResourceActions>
@@ -1516,42 +1519,6 @@ function AvailableProviders({ providers }: { providers: AvailableEnvironmentProv
         </CollapsibleContent>
       </TableCard>
     </Collapsible>
-  );
-}
-
-/// One-shot `environments/ingress/put`: the provider adds or removes the
-/// public endpoint during the call, and the details show what it returned.
-function EnvironmentIngressButton({
-  universeId,
-  environment,
-}: {
-  universeId: string;
-  environment: Environment;
-}) {
-  const queryClient = useQueryClient();
-  const publicEndpoint = environment.source.type === "provisioned" ? environment.source.publicEndpoint : null;
-  const ingress = useMutation({
-    mutationFn: (enabled: boolean) => api<Environment>(
-      "PUT",
-      `/api/ui/universes/${universeId}/environments/${encodeURIComponent(environment.environmentId)}/ingress`,
-      { enabled },
-    ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["environments", universeId] }),
-  });
-  return (
-    <>
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={ingress.isPending}
-        onClick={() => ingress.mutate(!publicEndpoint)}
-      >
-        {ingress.isPending
-          ? "Updating ingress…"
-          : publicEndpoint ? "Disable public ingress" : "Enable public ingress"}
-      </Button>
-      {ingress.error && <span className="text-xs text-destructive">{ingress.error.message}</span>}
-    </>
   );
 }
 

@@ -3,6 +3,7 @@ import { universeIconSchema, universeIconColorSchema } from "./universe-appearan
 import { universeRoleSchema } from "./access.js";
 import { workspaceIdSchema } from "./workspace-transfers.js";
 export * from "./access.js";
+export * from "./applications.js";
 export * from "./universe-appearance.js";
 export * from "./workspace-transfers.js";
 export * from "./template-files.js";

@@ -37,7 +37,7 @@ fn decode<T: DeserializeOwned>(value: &Value) -> T {
 #[test]
 fn data_and_controller_versions_are_independent() {
     assert_eq!(ENVD_PROTOCOL_VERSION, 7);
-    assert_eq!(CONTROLLER_PROTOCOL_VERSION, 4);
+    assert_eq!(CONTROLLER_PROTOCOL_VERSION, 5);
 }
 
 #[test]
@@ -304,6 +304,27 @@ fn templates_carry_power_states_and_a_default_idle_policy() {
     assert_eq!(idle.validate(), Ok(()));
     let create: CreateTargetParams = decode(&fixture("controller/target.create.json")["params"]);
     assert_eq!(create.idle.expect("override").pause_after_ms, Some(600_000));
+}
+
+#[test]
+fn controller_ingress_requires_explicit_origin_in_both_directions() {
+    use environment_protocol::control::ingress::{EnsureIngressParams, IngressOrigin};
+
+    let fixture = fixture("controller/ingress.ensure.json");
+    let mut params = fixture["params"].clone();
+    assert_eq!(
+        decode::<EnsureIngressParams>(&params).origin,
+        IngressOrigin::Isolated
+    );
+    params.as_object_mut().unwrap().remove("origin");
+    assert!(serde_json::from_value::<EnsureIngressParams>(params).is_err());
+
+    let mut response = fixture["response"].clone();
+    response["target"]["ingress"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ingressOrigin");
+    assert!(serde_json::from_value::<TargetResponse>(response).is_err());
 }
 
 #[test]

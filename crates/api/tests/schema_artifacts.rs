@@ -344,6 +344,31 @@ fn vfs_skills_support_default_roots_and_nonempty_overrides() {
 }
 
 #[test]
+fn ingress_accepts_legacy_requests_and_explicit_access_modes() {
+    let bundle = api::export_schemas().schema_bundle;
+    let mut params = json!({"environmentId": "env_1", "enabled": true});
+    for access in [None, Some("universe"), Some("public")] {
+        if let Some(value) = access {
+            params["access"] = json!(value);
+        }
+        assert_validates(&bundle, "EnvironmentIngressPutParams", &params);
+        let decoded: api::EnvironmentIngressPutParams =
+            serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), params);
+    }
+    params["access"] = json!("unknown");
+    assert!(serde_json::from_value::<api::EnvironmentIngressPutParams>(params).is_err());
+
+    let legacy = json!({
+        "type": "provisioned", "providerId": "provider_1", "templateId": "template_1",
+        "publicEndpoint": "https://legacy.example.test"
+    });
+    assert_validates(&bundle, "EnvironmentSourceView", &legacy);
+    let source: api::EnvironmentSourceView = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(serde_json::to_value(source).unwrap(), legacy);
+}
+
+#[test]
 fn environment_sources_use_attachment_directory_and_reject_old_scope_fields() {
     let bundle = api::export_schemas().schema_bundle;
     let config = json!({

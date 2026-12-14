@@ -193,7 +193,7 @@ it("uses a universe document's snapshot as it is, without uploading or committin
   const snapshotRef = await committed(runtime, managed.files);
   runtime.calls.length = 0;
   const declaration: TemplateWorkspace = { workspaceId: "skills", contents: "managed", snapshotRef };
-  const files = await declaredFiles([declaration], async () => ({ client: runtime.client, universeId: "u", sameUniverse: true }), call);
+  const files = await declaredFiles([declaration], async () => ({ client: runtime.client, universeId: "u", copy: null }), call);
   expect(await writeWorkspace(runtime.client, declaration, files.get("skills")!, call)).toEqual({ result: "created", revision: 1 });
   expect(runtime.workspaces.get("skills")!.head).toBe(snapshotRef);
   expect(runtime.calls).toEqual(["vfs/snapshots/read", "vfs/workspaces/read", "vfs/workspaces/create"]);
@@ -201,15 +201,21 @@ it("uses a universe document's snapshot as it is, without uploading or committin
   expect(await writeWorkspace(runtime.client, declaration, files.get("skills")!, call)).toMatchObject({ result: "unchanged" });
 });
 
-it("copies a template's snapshot from the store into the universe and commits it there", async () => {
+it("copies a template snapshot once through the deployment before creating the workspace", async () => {
   const store = fakeRuntime(), target = fakeRuntime();
   const snapshotRef = await committed(store, managed.files);
-  // Blobs the target holds are not copied: here, all of them.
-  for (const blob of store.blobs) target.blobs.add(blob);
   const declaration: TemplateWorkspace = { workspaceId: "skills", contents: "managed", snapshotRef };
-  const files = await declaredFiles([declaration], async () => ({ client: store.client, universeId: "store", sameUniverse: false }), call);
+  const files = await declaredFiles([declaration], async () => ({
+    client: store.client, universeId: "store",
+    async copy(ref) {
+      expect(ref).toBe(snapshotRef);
+      target.calls.push("copy");
+      target.snapshots.set(ref, store.snapshots.get(ref)!);
+      return ref;
+    },
+  }), call);
   expect(await writeWorkspace(target.client, declaration, files.get("skills")!, call)).toEqual({ result: "created", revision: 1 });
-  expect(target.calls).toEqual(["vfs/workspaces/read", "blobs/has", "vfs/snapshots/commit", "vfs/workspaces/create"]);
+  expect(target.calls).toEqual(["vfs/workspaces/read", "copy", "vfs/workspaces/create"]);
   expect(subtreeAt(target.head("skills"), ".agents/skills/review/SKILL.md")).not.toBeNull();
   expect(store.calls.filter(operation => operation.startsWith("vfs/workspaces"))).toEqual([]);
 });
@@ -217,7 +223,7 @@ it("copies a template's snapshot from the store into the universe and commits it
 it("asks for the store only when a workspace names a snapshot, and fails an entry whose snapshot is gone", async () => {
   const runtime = fakeRuntime();
   let asked = 0;
-  const source = async () => { asked++; return { client: runtime.client, universeId: "gone", sameUniverse: false }; };
+  const source = async () => { asked++; return { client: runtime.client, universeId: "gone", copy: null }; };
   await declaredFiles([managed, { workspaceId: "scratch" }], source, call);
   expect(asked).toBe(0);
 
@@ -230,7 +236,7 @@ it("asks for the store only when a workspace names a snapshot, and fails an entr
 it("refuses a put whose snapshot is not stored or too large, and lets a dry run through", async () => {
   const runtime = fakeRuntime();
   const snapshotRef = await committed(runtime, managed.files);
-  const source = async () => ({ client: runtime.client, universeId: "limits", sameUniverse: false });
+  const source = async () => ({ client: runtime.client, universeId: "limits", copy: null });
   const missing: TemplateWorkspace = { workspaceId: "other", snapshotRef: `sha256:${"1".repeat(64)}` };
   const stored: TemplateWorkspace = { workspaceId: "skills", snapshotRef };
   expect(await snapshotProblems([stored], source, "the template store", { dryRun: false, limits: { bytes: 1_000, files: 10 } }, call)).toEqual([]);

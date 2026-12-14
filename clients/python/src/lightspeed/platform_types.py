@@ -81,6 +81,9 @@ class Restrictions(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -138,6 +141,9 @@ class Restrictions1(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -169,6 +175,9 @@ class Restrictions2(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -190,6 +199,9 @@ class Restrictions3(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -226,6 +238,9 @@ class Restrictions4(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -270,6 +285,9 @@ class Restrictions5(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -324,6 +342,9 @@ class Restrictions6(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -355,6 +376,9 @@ class Restrictions7(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -378,6 +402,9 @@ class Restrictions8(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -416,6 +443,9 @@ class Restrictions9(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -448,6 +478,9 @@ class Restrictions10(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -482,6 +515,9 @@ class Restrictions11(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1370,6 +1406,9 @@ class Restrictions12(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1409,6 +1448,9 @@ class Restrictions13(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1450,6 +1492,9 @@ class Restrictions14(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1488,6 +1533,9 @@ class Restrictions15(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1514,6 +1562,9 @@ class Restrictions16(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]
@@ -1536,6 +1587,9 @@ class Restrictions17(TypedDict):
     organizationIds: NotRequired[list[OrganizationId]]
     universeIds: NotRequired[list[UniverseId]]
     operations: NotRequired[list[Operation]]
+    """
+    Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+    """
     readOnly: NotRequired[bool]
     allowUniverseCreation: NotRequired[bool]
     allowServiceUserKeys: NotRequired[bool]

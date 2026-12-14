@@ -73,6 +73,25 @@ describe("shared resource API admission", () => {
     // It is never looked up as a universe.
     expect(mocks.access).not.toHaveBeenCalled();
   });
+  it("keeps cross-universe copies internal even for Platform administrators", async () => {
+    const calls = runtime();
+    const admin = app("owner", undefined, true);
+    for (const route of ["blobs/copy", "vfs/snapshots/copy"]) {
+      expect((await admin.request(`/api/v1/deployment/${route}`, { method: "POST" })).status).toBe(404);
+    }
+    expect(calls).toHaveLength(0);
+  });
+  it("keeps environment routing behind application publication even for administrators", async () => {
+    const calls = runtime();
+    const admin = app("owner", undefined, true);
+    for (const prefix of ["/api/v1", "/api/ui"]) {
+      const result = await admin.request(`${prefix}/universes/acme/environments/env/ingress`, {
+        method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled: true, access: "public" }),
+      });
+      expect(result.status).toBe(404);
+    }
+    expect(calls).toHaveLength(0);
+  });
   it("never forwards unknown or service routes", async () => {
     const calls = runtime(); const api = app();
     expect((await api.request(path("/credentials/token/lease"), { method: "POST" })).status).toBe(404);

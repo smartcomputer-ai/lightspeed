@@ -23,8 +23,7 @@ interface RuntimeUniverse {
   workspaces: Map<string, { revision: number; head: string; displayName: string | null }>;
   snapshots: Map<string, VfsManifest>;
   blobs: Set<string>;
-  /// The bytes of blobs written with `blobs/upload` or put into the template
-  /// store by a test, which `blobs/read` serves.
+  /// The template files stored by the fixture and copied by the deployment.
   bytes: Map<string, Uint8Array>;
 }
 let fixture: Awaited<ReturnType<typeof organizationFixture>>;
@@ -77,6 +76,21 @@ beforeEach(async () => {
       const prior = runtime.has(id);
       if (!prior) runtime.set(id, runtimeUniverse(params.handle));
       return Response.json({ created: !prior, universe: universeView(id) });
+    }
+    if (request.operation === "deployment/vfs/snapshots/copy") {
+      const source = runtime.get(params.sourceUniverseId)!;
+      const target = runtime.get(params.targetUniverseId)!;
+      const manifest = source.snapshots.get(params.snapshotRef)!;
+      const copy = (entry: TemplateManifestEntry) => {
+        if (entry.kind === "directory") Object.values(entry.entries).forEach(copy);
+        else {
+          target.blobs.add(entry.blob_ref);
+          target.bytes.set(entry.blob_ref, source.bytes.get(entry.blob_ref)!);
+        }
+      };
+      copy({ kind: "directory", entries: manifest.root.entries as Record<string, TemplateManifestEntry> });
+      target.snapshots.set(params.snapshotRef, structuredClone(manifest));
+      return Response.json({ snapshotRef: params.snapshotRef, files: manifest.totals.files, bytes: manifest.totals.bytes });
     }
     const universe = runtime.get(id);
     if (!universe) return problemResponse({ status: 404, kind: "notFound", detail: "universe not found" });
@@ -158,19 +172,6 @@ beforeEach(async () => {
         const manifest = universe.snapshots.get(params.snapshotRef);
         if (!manifest) return notFound("snapshot not found");
         return Response.json({ manifest, snapshotRef: params.snapshotRef, files: manifest.totals.files, bytes: manifest.totals.bytes });
-      }
-      case "blobs/read": {
-        const bytes = universe.bytes.get(params.blobRef);
-        if (!bytes) return notFound("blob not found");
-        const range = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "");
-        const sent = range ? bytes.subarray(Number(range[1]), Number(range[2]) + 1) : bytes;
-        return new Response(sent, { status: range ? 206 : 200, headers: { "content-length": String(sent.length) } });
-      }
-      case "blobs/upload": {
-        const bytes = new Uint8Array(await new Response(init!.body as ConstructorParameters<typeof Response>[0]).arrayBuffer());
-        if (templateBlobRef(bytes) !== params.blobRef) return problemResponse({ status: 400, kind: "invalidRequest", detail: "digest mismatch" });
-        universe.blobs.add(params.blobRef); universe.bytes.set(params.blobRef, bytes);
-        return Response.json({ blobRef: params.blobRef, bytes: bytes.length });
       }
       case "vfs/snapshots/commit": {
         const snapshotRef = `snapshot-${++snapshotCount}`;
@@ -1675,15 +1676,19 @@ it("installs a template's files from the template store, copying into each unive
     expect(manifestsEqual(universe.snapshots.get(universe.workspaces.get("kit")!.head)!, manifest)).toBe(true);
     for (const leaf of workspaceLeaves(files)) expect(universe.bytes.get(leaf.blobRef)).toEqual(leaf.bytes);
   }
-  // An apply only reads the store.
-  const applied = requests.findIndex(request => request.operation === "blobs/upload");
-  expect(requests.slice(applied).filter(request => request.universe === storeId && !["vfs/snapshots/read", "blobs/read"].includes(request.operation))).toEqual([]);
+  const copies = writes("deployment/vfs/snapshots/copy");
+  expect(copies).toHaveLength(2);
+  for (const targetUniverseId of [universes.work, universes.lab]) {
+    expect(copies.map(request => request.params)).toContainEqual({ sourceUniverseId: storeId, targetUniverseId, snapshotRef });
+  }
+  expect(writes("blobs/read")).toEqual([]);
+  expect(writes("blobs/upload")).toEqual([]);
 
   // Applied again unchanged: nothing is copied or written.
   requests = [];
   await fixture.request("/templates/kit/apply", "POST", {});
   await runTemplatePass(fixture.context);
-  expect(writes("blobs/upload")).toEqual([]);
+  expect(writes("deployment/vfs/snapshots/copy")).toEqual([]);
   expect(writes("vfs/workspaces/update")).toEqual([]);
   expect(await entriesOf("work", "kit")).toEqual([{ kind: "workspace", resourceId: "kit", outcome: "unchanged" }]);
 

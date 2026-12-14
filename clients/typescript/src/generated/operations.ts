@@ -116,6 +116,8 @@ export const OPERATIONS = [
   "deployment/sessions/deleted/list",
   "deployment/sessions/purge",
   "deployment/environment-provider-bindings/list",
+  "deployment/blobs/copy",
+  "deployment/vfs/snapshots/copy",
   "deployment/universes/create",
   "deployment/universes/list",
   "deployment/universes/read",
@@ -509,8 +511,8 @@ export const OPERATION_INFO = {
     streaming: false,
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
-    summary: "Configure environment public ingress",
-    description: "Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.",
+    summary: "Configure environment ingress",
+    description: "Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.",
   },
   "environments/power/put": {
     scope: "universe",
@@ -1039,6 +1041,22 @@ export const OPERATION_INFO = {
     access: {"kind":"deployment"},
     summary: "List a universe's deployment provider bindings",
     description: "Deployment configuration inventory of one universe's provider bindings.",
+  },
+  "deployment/blobs/copy": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Copy blobs between universes",
+    description: "Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.",
+  },
+  "deployment/vfs/snapshots/copy": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Copy a VFS snapshot between universes",
+    description: "Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.",
   },
   "deployment/universes/create": {
     scope: "deployment",
@@ -1721,9 +1739,9 @@ export interface OperationMap {
     result: Api.EnvironmentRegisteredReleaseResponse;
   };
   /**
-   * Configure environment public ingress
+   * Configure environment ingress
    *
-   * Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.
+   * Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.
    */
   "environments/ingress/put": {
     params: Api.EnvironmentIngressPutParams;
@@ -2322,6 +2340,24 @@ export interface OperationMap {
   "deployment/environment-provider-bindings/list": {
     params: Api.DeploymentUniverseReadParams;
     result: Api.EnvironmentProviderBindingListResponse;
+  };
+  /**
+   * Copy blobs between universes
+   *
+   * Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.
+   */
+  "deployment/blobs/copy": {
+    params: Api.DeploymentBlobCopyParams;
+    result: Api.DeploymentBlobCopyResponse;
+  };
+  /**
+   * Copy a VFS snapshot between universes
+   *
+   * Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.
+   */
+  "deployment/vfs/snapshots/copy": {
+    params: Api.DeploymentVfsSnapshotCopyParams;
+    result: Api.VfsSnapshotCommitResponse;
   };
   /**
    * Create a universe

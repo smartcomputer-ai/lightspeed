@@ -1,7 +1,7 @@
 import type { ComponentType } from "react";
 import { matchPath } from "react-router-dom";
 import type { OrganizationAction } from "@lightspeed-ai/platform-shared";
-import { ApiKeyIcon, MemberIcon, SettingsIcon, UniversesIcon } from "@/icons";
+import { ApiKeyIcon, ApplicationIcon, MemberIcon, SettingsIcon, UniversesIcon } from "@/icons";
 import { organizationAdminPath } from "@/lib/admin-access";
 import { organizationAllows } from "@/lib/permissions";
 
@@ -19,7 +19,8 @@ export interface OrganizationNavItem {
 export const ORGANIZATION_NAV: OrganizationNavItem[] = [
   { path: "universes", icon: UniversesIcon, label: "Universes" },
   { path: "members", icon: MemberIcon, label: "Members", actions: ["manageMembers"] },
-  { path: "api-keys", icon: ApiKeyIcon, label: "API keys & apps", actions: ["manageMembers", "manageServiceUsers"] },
+  { path: "api-keys", icon: ApiKeyIcon, label: "API keys", actions: ["manageMembers"] },
+  { path: "applications", icon: ApplicationIcon, label: "Applications", actions: ["manageServiceUsers"] },
   { path: "settings", icon: SettingsIcon, label: "Settings", actions: ["managePolicy"] },
 ];
 

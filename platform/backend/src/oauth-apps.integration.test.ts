@@ -107,6 +107,39 @@ beforeEach(async () => {
 });
 afterAll(async () => { await fixture?.postgres.close(); });
 
+it("attaches OAuth once as an organization admin and keeps hosted identity and universe scope", async () => {
+  const id = crypto.randomUUID();
+  await fixture.db.insert(schema.applications).values({ id, organizationId: ORG, universeId: LEGAL, name: "Review", createdBy: adminId });
+  const origin = "https://review.example.test";
+  await fixture.db.insert(schema.applicationEndpoints).values({ applicationId: id, universeId: LEGAL, environmentId: "env", origin, access: "private" });
+  const path = `/api/ui/organizations/${ORG}/applications/${id}/oauth`;
+  const body = { name: "Reviews", redirectUris: [REDIRECT], universes: { kind: "selected", universeIds: [LEGAL] } };
+  const member = await createUser("attach@example.test", true);
+  expect((await api(path, { cookie: member.cookie, body })).status).toBe(403);
+  expect((await api(path, { cookie: admin, body: { ...body, universes: { kind: "organization" } } })).status).toBe(400);
+  const response = await api(path, { cookie: admin, body });
+  expect(response.status, await response.clone().text()).toBe(201);
+  const attached = await response.json() as Awaited<ReturnType<typeof registerApp>>;
+  expect((await api(path, { cookie: admin, body })).status).toBe(409);
+  expect(await fixture.db.select().from(schema.applications)).toMatchObject([{ id, name: body.name }]);
+  expect(await fixture.db.select().from(schema.oauthApps)).toMatchObject([{ applicationId: id, clientId: attached.app.clientId }]);
+
+  const tokens = await signInToApp(attached, admin);
+  const client = `/api/v1/platform/organizations/${ORG}/apps/${attached.app.clientId}`;
+  const patch = (body: unknown) => api(client, { cookie: admin, method: "PATCH", body });
+  expect((await patch({ universes: { kind: "selected", universeIds: [LEGAL, FINANCE] } })).status).toBe(400);
+  expect((await patch({ universes: { kind: "organization" } })).status).toBe(400);
+  await fixture.db.insert(schema.ingressGrants).values({ applicationId: id, organizationId: ORG, origin, universeId: LEGAL,
+    environmentId: "env", digest: "grant", nonceDigest: "nonce", stage: "login", expiresAt: new Date(Date.now() + 60000) });
+  expect((await patch({ name: "Disabled review", enabled: false })).status).toBe(200);
+  expect((await api("/api/v1/platform/session", { token: tokens.access_token })).status).toBe(401);
+  expect(await fixture.db.select().from(schema.ingressGrants)).toHaveLength(0);
+  expect((await api(client, { cookie: admin, method: "DELETE" })).status).toBe(200);
+  expect(await fixture.db.select().from(schema.oauthApps)).toHaveLength(0);
+  expect(await fixture.db.select().from(schema.applications)).toMatchObject([{ id, name: "Disabled review", enabled: false }]);
+  expect(await fixture.db.select().from(schema.applicationEndpoints)).toMatchObject([{ applicationId: id, origin }]);
+});
+
 it("signs a member in and acts as them inside the app's universes only", async () => {
   const app = await registerApp();
   expect(app.app.clientId).toMatch(/^lsapp_/);
@@ -249,6 +282,7 @@ it("refreshes tokens, rotates the secret and deletes the app with its tokens", a
   expect((await api(`/api/v1/platform/organizations/${ORG}/apps/${app.app.clientId}`, { cookie: admin, method: "DELETE" })).status).toBe(200);
   expect(await fixture.db.select().from(schema.oauthAccessToken)).toHaveLength(0);
   expect(await fixture.db.select().from(schema.oauthClient)).toHaveLength(0);
+  expect(await fixture.db.select().from(schema.applications)).toHaveLength(0);
 });
 
 it("resumes the authorization after the person signs in", async () => {
@@ -351,11 +385,13 @@ it("provisions an app with an organization admin service key and preserves grant
   expect((await api(path.replace(ORG, OTHER_ORG), { token })).status).toBe(403);
   expect(await (await put({ dryRun: true })).json()).toMatchObject({ action: "create", clientId: null });
   expect(await (await api(path, { token })).json()).toEqual({ apps: [] });
+  expect(await fixture.db.select().from(schema.applications)).toHaveLength(0);
   const installs = await Promise.all([put(), put()]);
   for (const response of installs) expect(response.status, await response.clone().text()).toBe(200);
   const results = await Promise.all(installs.map(response => response.json() as Promise<{ action: string; clientId: string }>));
   expect(results.map(result => result.action).sort()).toEqual(["create", "unchanged"]);
   const created = results[0]!;
+  expect(await fixture.db.select().from(schema.applications)).toMatchObject([{ organizationId: ORG, universeId: null, name: desired.name }]);
   expect(created.clientId).toBe(results[1]!.clientId);
   expect(await (await api(path, { token })).json()).toMatchObject({ apps: [{ handle: "user-guide", clientId: created.clientId, createdBy: `serviceUser:${installer!.id}` }] });
   const tokens = await signInToApp({ app: created, clientSecret }, admin);

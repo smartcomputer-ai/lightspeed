@@ -24,7 +24,7 @@ use environments::{
     EnvironmentRecord, EnvironmentRegistrationKeyId, EnvironmentRegistrationKeyRecord,
     EnvironmentRegistrationKeyStore, EnvironmentRegistryError, EnvironmentSource, EnvironmentState,
     EnvironmentStore, EnvironmentTemplateId, FailEnvironment, FinishCloseEnvironment,
-    ListEnvironmentCredentials, ListEnvironments, MarkRegisteredConnected,
+    IngressAccess, ListEnvironmentCredentials, ListEnvironments, MarkRegisteredConnected,
     MarkRegisteredDisconnected, ObservedTarget, OpenEnvironment, PowerState,
     ProviderCredentialChange, ProvisionedSource, PutEnvironmentCredential, PutEnvironmentProvider,
     PutEnvironmentProviderBinding, REGISTERED_LIVENESS_STAMP_MS, REGISTERED_STALE_AFTER_MS,
@@ -57,7 +57,7 @@ const ENVIRONMENT_COLUMNS: &str = r#"
     e.provider_id, e.template_id, e.create_idle_json, e.provider_target_id,
     e.next_attempt_at_ms, e.attempts,
     e.observed_phase, e.observed_power, e.observed_message, e.observed_at_ms,
-    e.public_endpoint, e.daemon_endpoint,
+    e.public_endpoint, e.ingress_access, e.daemon_endpoint,
     e.registration_key_id, e.registration_name, e.daemon_public_key, e.connected,
     e.connection_changed_at_ms, e.last_seen_at_ms,
     e.created_at_ms, e.updated_at_ms, e.closed_at_ms,
@@ -185,36 +185,7 @@ impl EnvironmentProviderStore for PgStore {
         .await
         .map_err(|error| sql_error("read environment provider credential", error))?
         .ok_or_else(|| not_found("environment_provider", provider_id))?;
-        let key_id: Option<String> = row
-            .try_get("credential_key_id")
-            .map_err(|error| sql_error("decode provider credential key id", error))?;
-        let nonce: Option<Vec<u8>> = row
-            .try_get("credential_nonce")
-            .map_err(|error| sql_error("decode provider credential nonce", error))?;
-        let ciphertext: Option<Vec<u8>> = row
-            .try_get("credential_ciphertext")
-            .map_err(|error| sql_error("decode provider credential", error))?;
-        let (key_id, nonce, ciphertext) = match (key_id, nonce, ciphertext) {
-            (None, None, None) => return Ok(None),
-            (Some(key_id), Some(nonce), Some(ciphertext)) => (key_id, nonce, ciphertext),
-            _ => return Err(store_message("provider credential columns are incomplete")),
-        };
-        if key_id != LOCAL_KEY_ID {
-            return Err(store_message(format!(
-                "unsupported provider credential key id '{key_id}'"
-            )));
-        }
-        let (cipher, _) = self
-            .secrets_cipher()
-            .map_err(|error| store_message(error.to_string()))?;
-        open_secret(
-            &cipher,
-            &provider_credential_aad(provider_id),
-            &nonce,
-            &ciphertext,
-        )
-        .map(Some)
-        .map_err(|error| store_message(format!("open provider credential: {error}")))
+        self.provider_credential_from_row(provider_id, &row)
     }
 
     async fn list_providers(
@@ -286,7 +257,104 @@ impl EnvironmentProviderStore for PgStore {
     }
 }
 
+/// Deployment-wide routing facts from one registry snapshot.
+pub struct ApplicationRouteTarget {
+    pub universe_id: Uuid,
+    pub environment_id: EnvironmentId,
+    pub target_id: ProviderTargetId,
+    pub access: IngressAccess,
+    pub data_route_base: DataRouteBase,
+    pub credential: SecretValue,
+}
+
 impl PgStore {
+    /// Resolve an exact origin across universes. Count matches before checking
+    /// availability so a revoked binding cannot disambiguate a duplicate URL.
+    pub async fn application_route_target(
+        &self,
+        origin: &str,
+    ) -> Result<Option<ApplicationRouteTarget>, EnvironmentRegistryError> {
+        let row = sqlx::query(
+            r#"
+            WITH candidates AS (
+                SELECT universe_id, environment_id, provider_id, provider_target_id, ingress_access
+                FROM environments
+                WHERE public_endpoint = $1 AND source_kind = 'provisioned' AND state = 'open'
+                LIMIT 2
+            )
+            SELECT e.universe_id, e.environment_id, e.provider_target_id, e.ingress_access,
+                   p.*, p.credential_key_id IS NOT NULL AS has_credential
+            FROM candidates e
+            JOIN universes u ON u.universe_id = e.universe_id AND u.deleting_at_ms IS NULL
+            JOIN environment_providers p ON p.provider_id = e.provider_id
+            LEFT JOIN environment_provider_bindings b
+              ON b.provider_id = e.provider_id AND b.universe_id = e.universe_id
+            WHERE (SELECT count(*) FROM candidates) = 1
+              AND e.provider_target_id IS NOT NULL AND e.ingress_access IS NOT NULL
+              AND (p.available_to_all_universes OR b.provider_id IS NOT NULL)
+              AND p.credential_key_id IS NOT NULL
+            "#,
+        )
+        .bind(origin)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| sql_error("resolve application route", error))?;
+        let Some(row) = row else { return Ok(None) };
+        let provider = provider_from_row(&row)?;
+        let Some(credential) = self.provider_credential_from_row(&provider.provider_id, &row)?
+        else {
+            return Ok(None);
+        };
+        environments::validate_provider_credential(&credential)?;
+        Ok(Some(ApplicationRouteTarget {
+            universe_id: row
+                .try_get("universe_id")
+                .map_err(|error| sql_error("decode application universe", error))?,
+            environment_id: parse_id(&row, "environment_id", EnvironmentId::try_new)?,
+            target_id: parse_id(&row, "provider_target_id", ProviderTargetId::new)?,
+            access: ingress_access_from_str(&column(&row, "ingress_access")?)?,
+            data_route_base: provider.effective_data_route_base()?,
+            credential,
+        }))
+    }
+
+    fn provider_credential_from_row(
+        &self,
+        provider_id: &EnvironmentProviderId,
+        row: &PgRow,
+    ) -> Result<Option<SecretValue>, EnvironmentRegistryError> {
+        let key_id: Option<String> = row
+            .try_get("credential_key_id")
+            .map_err(|error| sql_error("decode provider credential key id", error))?;
+        let nonce: Option<Vec<u8>> = row
+            .try_get("credential_nonce")
+            .map_err(|error| sql_error("decode provider credential nonce", error))?;
+        let ciphertext: Option<Vec<u8>> = row
+            .try_get("credential_ciphertext")
+            .map_err(|error| sql_error("decode provider credential", error))?;
+        let (key_id, nonce, ciphertext) = match (key_id, nonce, ciphertext) {
+            (None, None, None) => return Ok(None),
+            (Some(key_id), Some(nonce), Some(ciphertext)) => (key_id, nonce, ciphertext),
+            _ => return Err(store_message("provider credential columns are incomplete")),
+        };
+        if key_id != LOCAL_KEY_ID {
+            return Err(store_message(format!(
+                "unsupported provider credential key id '{key_id}'"
+            )));
+        }
+        let (cipher, _) = self
+            .secrets_cipher()
+            .map_err(|error| store_message(error.to_string()))?;
+        open_secret(
+            &cipher,
+            &provider_credential_aad(provider_id),
+            &nonce,
+            &ciphertext,
+        )
+        .map(Some)
+        .map_err(|error| store_message(format!("open provider credential: {error}")))
+    }
+
     fn seal_provider_credential(
         &self,
         provider_id: &EnvironmentProviderId,
@@ -1554,6 +1622,7 @@ struct EnvironmentColumns {
     observed_message: Option<String>,
     observed_at_ms: Option<i64>,
     public_endpoint: Option<String>,
+    ingress_access: Option<&'static str>,
     daemon_endpoint: Option<String>,
     registration_key_id: Option<String>,
     registration_name: Option<String>,
@@ -1591,6 +1660,7 @@ impl EnvironmentColumns {
             observed_message: None,
             observed_at_ms: None,
             public_endpoint: None,
+            ingress_access: None,
             daemon_endpoint: None,
             registration_key_id: None,
             registration_name: None,
@@ -1632,6 +1702,10 @@ impl EnvironmentColumns {
                     columns.observed_at_ms = Some(observed.observed_at_ms);
                 }
                 columns.public_endpoint = source.public_endpoint.clone();
+                columns.ingress_access = source.ingress_access.map(|access| match access {
+                    IngressAccess::Universe => "universe",
+                    IngressAccess::Public => "public",
+                });
             }
             EnvironmentSource::External { endpoint } => {
                 columns.daemon_endpoint = Some(endpoint.as_str().to_owned());
@@ -1669,10 +1743,10 @@ async fn insert_environment_row(
             public_endpoint, daemon_endpoint,
             registration_key_id, daemon_public_key, connected,
             connection_changed_at_ms, last_seen_at_ms,
-            created_at_ms, updated_at_ms, closed_at_ms, registration_name
+            created_at_ms, updated_at_ms, closed_at_ms, registration_name, ingress_access
         ) VALUES (
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-            $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34
+            $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35
         )
         ON CONFLICT (universe_id, request_id) WHERE request_id IS NOT NULL DO NOTHING
         "#,
@@ -1711,6 +1785,7 @@ async fn insert_environment_row(
     .bind(columns.updated_at_ms)
     .bind(columns.closed_at_ms)
     .bind(columns.registration_name)
+    .bind(columns.ingress_access)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -1735,7 +1810,7 @@ async fn update_environment_row(
             observed_phase = $15, observed_power = $16, observed_message = $17,
             observed_at_ms = $18, public_endpoint = $19,
             connected = $20, connection_changed_at_ms = $21, last_seen_at_ms = $22,
-            updated_at_ms = $23, closed_at_ms = $24, daemon_public_key = $25,
+            updated_at_ms = $23, closed_at_ms = $24, daemon_public_key = $25, ingress_access = $26,
             owner_instance_id = CASE WHEN $20 AND $3 = 'open' THEN owner_instance_id ELSE NULL END,
             control_connection_id = CASE WHEN $20 AND $3 = 'open' THEN control_connection_id ELSE NULL END
         WHERE universe_id = $1 AND environment_id = $2
@@ -1766,6 +1841,7 @@ async fn update_environment_row(
     .bind(columns.updated_at_ms)
     .bind(columns.closed_at_ms)
     .bind(columns.daemon_public_key)
+    .bind(columns.ingress_access)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1817,6 +1893,10 @@ fn environment_from_row(row: &PgRow) -> Result<EnvironmentRecord, EnvironmentReg
             provider_target_id: optional_id(row, "provider_target_id", ProviderTargetId::new)?,
             observed: observed_from_row(row)?,
             public_endpoint: optional_string(row, "public_endpoint")?,
+            ingress_access: optional_string(row, "ingress_access")?
+                .as_deref()
+                .map(ingress_access_from_str)
+                .transpose()?,
             next_attempt_at_ms: optional_i64(row, "next_attempt_at_ms")?,
             attempts: u32::try_from(
                 row.try_get::<i32, _>("attempts")
@@ -1935,6 +2015,14 @@ fn target_phase_from_str(value: &str) -> Result<TargetPhase, EnvironmentRegistry
     .into_iter()
     .find(|phase| target_phase_str(*phase) == value)
     .ok_or_else(|| store_message(format!("unknown target phase: {value}")))
+}
+
+fn ingress_access_from_str(value: &str) -> Result<IngressAccess, EnvironmentRegistryError> {
+    match value {
+        "universe" => Ok(IngressAccess::Universe),
+        "public" => Ok(IngressAccess::Public),
+        other => Err(store_message(format!("unknown ingress access: {other}"))),
+    }
 }
 
 fn power_state_from_str(value: &str) -> Result<PowerState, EnvironmentRegistryError> {

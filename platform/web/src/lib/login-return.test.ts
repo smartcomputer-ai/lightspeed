@@ -19,3 +19,11 @@ it("keeps only the signed parameters of an app authorization request", () => {
   expect(appAuthorizationQuery(`?auto=1&${signed}&error=company_sign_in_failed`)).toBe(signed);
   expect(loginReturnPath(`?${signed}`)).toBe("/");
 });
+it("resumes only exact same-origin ingress tickets outside the SPA", () => {
+  const path = `/api/ingress/login/${"a".repeat(43)}`;
+  const search = (target: string) => `?${new URLSearchParams({ returnTo: target })}`;
+  expect(appReturnUrl(search(path), "https://platform.test", "/app/")).toBe(`https://platform.test${path}`);
+  for (const invalid of [path.slice(0, -1), `${path}?next=https://elsewhere.test`, `${path}/..`, `//evil.test${path}`]) {
+    expect(loginReturnPath(search(invalid))).toBe("/");
+  }
+});

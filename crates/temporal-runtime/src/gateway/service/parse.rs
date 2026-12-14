@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn parse_blob_ref(value: &str) -> Result<BlobRef, AgentApiError> {
+pub(in crate::gateway) fn parse_blob_ref(value: &str) -> Result<BlobRef, AgentApiError> {
     BlobRef::parse(value).map_err(|error| AgentApiError::invalid_request(error.to_string()))
 }
 

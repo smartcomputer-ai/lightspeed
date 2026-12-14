@@ -14,4 +14,4 @@
 pub const ENVD_PROTOCOL_VERSION: u32 = 7;
 
 /// Version of the provider controller plane.
-pub const CONTROLLER_PROTOCOL_VERSION: u32 = 4;
+pub const CONTROLLER_PROTOCOL_VERSION: u32 = 5;

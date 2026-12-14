@@ -132,6 +132,63 @@ it("lets a pipeline key declare service-user keys only when asked, and never whe
   }));
 });
 
+const switchFor = (label: string) => {
+  const labelElement = [...document.body.querySelectorAll("label")].find((node) => node.textContent === label);
+  if (!labelElement) throw new Error(`Missing switch ${label}`);
+  // The row holds the label's text and its switch.
+  return labelElement.parentElement!.parentElement!.querySelector<HTMLElement>('[data-slot="switch"]')!;
+};
+const restrictOperations = () => act(async () =>
+  document.body.querySelector<HTMLButtonElement>('[aria-label="Restrict API operations"]')!.click());
+
+it("adds private applications to a personal key's operations when chosen", async () => {
+  await show();
+  await click("New key");
+  await type("API key name", "Ingress");
+  await restrictOperations();
+  await type("Allowed operations", "profiles/read, profiles/read");
+  await click("Add private application access");
+  expect(document.body.textContent).toContain("2 operations allowed, including private applications");
+  await create();
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("platform/credentials/create", {
+    name: "Ingress",
+    restrictions: {
+      organizationIds: ["team"], operations: ["profiles/read", "applications/access"],
+      readOnly: false, allowUniverseCreation: false,
+    },
+  }));
+});
+
+it("creates a service user key limited to private applications", async () => {
+  await show(robot);
+  await click("New key");
+  await type("API key name", "Edge visitor");
+  await restrictOperations();
+  await click("Add private application access");
+  await create();
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("platform/service-users/credentials/create", {
+    name: "Edge visitor", organizationId: "team", serviceUserId: "robot",
+    restrictions: { organizationIds: ["team"], operations: ["applications/access"], readOnly: false, allowUniverseCreation: false },
+  }));
+});
+
+it("never offers private applications to a read-only key", async () => {
+  await show();
+  await click("New key");
+  await type("API key name", "Reader");
+  await restrictOperations();
+  await click("Add private application access");
+  await act(async () => switchFor("Read only").click());
+  expect(button("Add private application access")!.disabled).toBe(true);
+  expect(button("Create key")!.disabled).toBe(true);
+  expect(document.body.textContent).toContain("Remove applications/access or turn off Read only.");
+  await type("Allowed operations", "");
+  await create();
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("platform/credentials/create", {
+    name: "Reader", restrictions: { organizationIds: ["team"], readOnly: true, allowUniverseCreation: false },
+  }));
+});
+
 it("pins a service user's key to its organization without offering others", async () => {
   await show(robot);
   await click("New key");

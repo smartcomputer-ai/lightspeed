@@ -180,10 +180,22 @@ pub struct EnvironmentCloseResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+pub enum EnvironmentIngressAccess {
+    /// Only members of the owning universe may connect.
+    Universe,
+    /// Anyone with the URL may connect.
+    Public,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentIngressPutParams {
     pub environment_id: EnvironmentId,
-    /// Ensure (`true`) or remove (`false`) the provider's public ingress.
+    /// Ensure or remove the provider's ingress.
     pub enabled: bool,
+    /// Defaults to universe access when enabled. Public access must be explicit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<EnvironmentIngressAccess>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -429,7 +441,10 @@ pub enum EnvironmentSourceView {
         /// Absent until the provider first reported the target.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         observed: Option<EnvironmentObservedTargetView>,
-        /// The public endpoint the provider last reported.
+        /// Access to the reported ingress endpoint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ingress_access: Option<EnvironmentIngressAccess>,
+        /// The ingress URL the provider last reported, including private routes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         public_endpoint: Option<String>,
     },

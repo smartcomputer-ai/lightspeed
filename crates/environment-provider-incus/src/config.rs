@@ -44,7 +44,7 @@ struct RawConfig {
     dial_timeout_seconds: Option<u64>,
     idle_check_seconds: Option<u64>,
     envd_port: Option<u16>,
-    ingress: Option<IngressConfig>,
+    ingress: Option<RawIngressConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -129,9 +129,39 @@ pub struct TemplatePolicy {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawIngressConfig {
+    public_base_url: String,
+    // Older configurations supplied a separate listener. Application
+    // requests now arrive on the controller listener.
+    #[serde(rename = "listen")]
+    _listen: Option<SocketAddr>,
+}
+
+#[derive(Clone, Debug)]
 pub struct IngressConfig {
     pub public_base_url: String,
-    pub listen: SocketAddr,
+}
+
+impl RawIngressConfig {
+    fn validate(self) -> anyhow::Result<IngressConfig> {
+        let url =
+            reqwest::Url::parse(&self.public_base_url).context("parse ingress publicBaseUrl")?;
+        if url.scheme() != "https"
+            || url.domain().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!(
+                "ingress publicBaseUrl must be an HTTPS origin with a domain and without credentials, path, query, or fragment"
+            )
+        }
+        Ok(IngressConfig {
+            public_base_url: url.origin().ascii_serialization(),
+        })
+    }
 }
 
 impl ProviderArgs {
@@ -219,20 +249,10 @@ impl ProviderArgs {
                 bail!("duplicate provider template: {template_id}")
             }
         }
-        if let Some(ingress) = &raw.ingress {
-            let url = reqwest::Url::parse(&ingress.public_base_url)
-                .context("parse ingress publicBaseUrl")?;
-            if url.scheme() != "https"
-                || url.host_str().is_none()
-                || url.path() != "/"
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                bail!(
-                    "ingress publicBaseUrl must be an HTTPS origin without path, query, or fragment"
-                )
-            }
+        if raw.ingress.is_some() && credential.is_none() {
+            bail!("ingress requires credentialFile to authenticate application tickets")
         }
+        let ingress = raw.ingress.map(RawIngressConfig::validate).transpose()?;
         Ok(Config(Arc::new(ConfigInner {
             controller_listen: raw.controller_listen,
             credential,
@@ -243,7 +263,7 @@ impl ProviderArgs {
             dial_timeout_seconds: raw.dial_timeout_seconds.unwrap_or(10).max(1),
             idle_check_seconds,
             envd_port,
-            ingress: raw.ingress,
+            ingress,
         })))
     }
     pub fn config_path(&self) -> &PathBuf {
@@ -640,6 +660,48 @@ mod tests {
         assert!(parse_incus_size("GiB").is_err());
         assert!(parse_incus_size("1.5GiB").is_err());
         assert!(parse_incus_size("0").is_err());
+    }
+
+    #[tokio::test]
+    async fn ingress_requires_provider_credential_and_accepts_legacy_listen() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut document = base();
+        document["ingress"] = serde_json::json!({"publicBaseUrl": "https://env.test:8443/"});
+        assert!(load(&directory, document.clone(), None).await.is_err());
+        for legacy in [false, true] {
+            if legacy {
+                document["ingress"]["listen"] = "127.0.0.1:19092".into();
+            }
+            let config = load(&directory, document.clone(), Some(CREDENTIAL))
+                .await
+                .unwrap();
+            assert_eq!(
+                config.ingress.as_ref().unwrap().public_base_url,
+                "https://env.test:8443"
+            );
+            let endpoint = crate::ingress::public_endpoint(&config, "app.env.test").unwrap();
+            assert_eq!(endpoint.as_str(), "https://app.env.test:8443");
+        }
+    }
+
+    #[tokio::test]
+    async fn ingress_accepts_only_an_https_base_origin() {
+        let directory = tempfile::tempdir().unwrap();
+        for url in [
+            "http://env.test",
+            "https://user@env.test",
+            "https://env.test/app",
+            "https://env.test/?secret",
+            "https://env.test/#fragment",
+            "https://127.0.0.1",
+        ] {
+            let mut document = base();
+            document["ingress"] = serde_json::json!({"publicBaseUrl": url});
+            assert!(
+                load(&directory, document, Some(CREDENTIAL)).await.is_err(),
+                "{url}"
+            );
+        }
     }
 
     #[test]

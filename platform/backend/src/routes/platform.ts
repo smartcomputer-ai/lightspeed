@@ -1,8 +1,9 @@
+import { z } from "zod";
 import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { and, count, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
-import { ORGANIZATION_ROLES, PLATFORM_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef, type UniverseAction, type UniverseDocumentContent } from "@lightspeed-ai/platform-shared";
+import { oauthAppCreateSchema, ORGANIZATION_ROLES, PLATFORM_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef, type UniverseAction, type UniverseDocumentContent } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
 import { administersDeployment, deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireOrganizationAction, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
@@ -48,9 +49,22 @@ export async function organizationMemberCandidates(ctx: AppContext, auth: AuthCo
     .sort((a, b) => a.name.localeCompare(b.name) || a.email.localeCompare(b.email));
 }
 
-/** Browser-only organization reads that are not part of the Platform API. */
+/** Browser-only organization operations that are not part of the Platform API. */
 export function organizationUiRoutes(ctx: AppContext) {
   const app = new Hono<{ Variables: ApiVariables }>();
+  app.post("/organizations/:organizationId/applications/:appId/oauth", async c => {
+    const id = z.uuid().safeParse(c.req.param("appId"));
+    if (!id.success) return problem(c, 400, "invalidRequest", "Invalid application ID");
+    let body;
+    try { body = await policyBody(c.req.raw); }
+    catch (error) {
+      if (error instanceof HTTPException) throw error;
+      return problem(c, 400, "invalidRequest", "JSON object required");
+    }
+    const input = oauthAppCreateSchema.safeParse(body);
+    if (!input.success) return problem(c, 400, "invalidRequest", input.error.issues[0]!.message);
+    return c.json(await createOAuthApp(ctx, getAuth(c), c.req.param("organizationId"), input.data, id.data), 201);
+  });
   app.get("/organizations/:organizationId/member-candidates", async c => c.json({ users: await organizationMemberCandidates(ctx, getAuth(c), c.req.param("organizationId")) }));
   return app;
 }

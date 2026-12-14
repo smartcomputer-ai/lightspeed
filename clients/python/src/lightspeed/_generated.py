@@ -121,6 +121,8 @@ OPERATIONS = (
     'deployment/sessions/deleted/list',
     'deployment/sessions/purge',
     'deployment/environment-provider-bindings/list',
+    'deployment/blobs/copy',
+    'deployment/vfs/snapshots/copy',
     'deployment/universes/create',
     'deployment/universes/list',
     'deployment/universes/read',
@@ -215,7 +217,7 @@ OPERATION_INFO = {
     'environments/external/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register an external environment', 'description': 'Creates an open environment backed by a Lightspeed-reachable envd endpoint, attributed to the caller. Idempotent per requestId. Reachability is checked on use.', 'streaming': False, 'notifications': []},
     'environments/registered/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a registered environment', 'description': 'Declares a fixed machine as an open environment with a chosen id before its daemon registers. The first daemon its persistent key admits under the given name is bound to it; until then it is away and tools wait. Repeating it changes nothing; display name and metadata converge. The key and name are fixed. Conflict: an id or name in use.', 'streaming': False, 'notifications': []},
     'environments/registered/release': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': "Release a declared environment's daemon", 'description': 'Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.', 'streaming': False, 'notifications': []},
-    'environments/ingress/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Configure environment public ingress', 'description': 'Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.', 'streaming': False, 'notifications': []},
+    'environments/ingress/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Configure environment ingress', 'description': 'Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.', 'streaming': False, 'notifications': []},
     'environments/power/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set environment power', 'description': "Synchronously moves an open provisioned environment's target to running, paused, suspended, or stopped via its provider and records the observation; the provider may also change power on idle. Rejected without provider power control or when the template lacks the state; an internal error, safe to retry, when the provider is unreachable or times out.", 'streaming': False, 'notifications': []},
     'environments/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available environment providers', 'description': 'Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.', 'streaming': False, 'notifications': []},
     'environments/providers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an available environment provider', 'description': 'Returns one provider this universe may create environments from; not found when it may not. Templates and physical resource, network, and ingress policy remain provider-owned.', 'streaming': False, 'notifications': []},
@@ -282,6 +284,8 @@ OPERATION_INFO = {
     'deployment/sessions/deleted/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List deleted sessions', 'description': 'Administrative metadata for soft-deleted sessions, ordered by session ID. Unavailable through universe-scoped methods.', 'streaming': False, 'notifications': []},
     'deployment/sessions/purge': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Permanently delete a session', 'description': 'Removes a soft-deleted session and its soft-deleted history subtree. Rejects any selected session that has not been soft-deleted. Releases event, checkpoint and blob references; unreferenced blobs follow normal garbage collection. Does not delete external workspaces, environments, backups or Temporal history.', 'streaming': False, 'notifications': []},
     'deployment/environment-provider-bindings/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': "List a universe's deployment provider bindings", 'description': "Deployment configuration inventory of one universe's provider bindings.", 'streaming': False, 'notifications': []},
+    'deployment/blobs/copy': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Copy blobs between universes', 'description': 'Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.', 'streaming': False, 'notifications': []},
+    'deployment/vfs/snapshots/copy': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Copy a VFS snapshot between universes', 'description': 'Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.', 'streaming': False, 'notifications': []},
     'deployment/universes/create': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Create a universe', 'description': 'Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict.', 'streaming': False, 'notifications': []},
     'deployment/universes/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List universes', 'description': 'Returns deployment-wide summaries, including metadata, protection, expiry and deleting universes. The metadata filter requires every supplied key/value pair. Aggregate counts and last session activity are approximate.', 'streaming': False, 'notifications': []},
     'deployment/universes/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read a universe', 'description': 'Returns one deployment tenant summary, addressed by UUID or active handle, with aggregate session, workspace, profile, and blob usage. Deleting universes remain readable by UUID. A permanently deleted UUID returns gone with its deletion record; an unknown UUID returns notFound.', 'streaming': False, 'notifications': []},
@@ -435,6 +439,8 @@ CLIENT_HELPERS = {
     'list_deleted_sessions': 'deployment/sessions/deleted/list',
     'purge_session': 'deployment/sessions/purge',
     'list_deployment_environment_provider_bindings': 'deployment/environment-provider-bindings/list',
+    'copy_blobs': 'deployment/blobs/copy',
+    'copy_vfs_snapshot': 'deployment/vfs/snapshots/copy',
     'create_universe': 'deployment/universes/create',
     'list_universes': 'deployment/universes/list',
     'read_universe': 'deployment/universes/read',
@@ -815,6 +821,12 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['deployment/environment-provider-bindings/list'], params: Api.DeploymentUniverseReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentProviderBindingListResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/blobs/copy'], params: Api.DeploymentBlobCopyParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentBlobCopyResponse: ...
+    @overload
+    async def call(self, method: Literal['deployment/vfs/snapshots/copy'], params: Api.DeploymentVfsSnapshotCopyParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsSnapshotCommitResponse: ...
     @overload
     async def call(self, method: Literal['deployment/universes/create'], params: Api.DeploymentUniverseCreateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentUniverseCreateResponse: ...
@@ -1968,18 +1980,21 @@ class GeneratedClient:
         params['environmentId'] = environment_id
         return cast(Api.EnvironmentRegisteredReleaseResponse, await self._invoke('environments/registered/release', params, headers))
 
-    async def put_environment_ingress(self, environment_id: str, *, enabled: bool, headers: HeadersInput | None = None) -> Api.EnvironmentIngressPutResponse:
-        """Configure environment public ingress
+    async def put_environment_ingress(self, environment_id: str, *, access: Api.EnvironmentIngressAccess | None | Unset = UNSET, enabled: bool, headers: HeadersInput | None = None) -> Api.EnvironmentIngressPutResponse:
+        """Configure environment ingress
 
-        Synchronously ensures or removes public ingress of an open provisioned environment through
-        its provider; source.publicEndpoint carries the reported endpoint. Rejected when the
-        provider offers no ingress; an internal error, safe to retry, when the provider is
-        unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.
+        Enables or disables ingress for an open provisioned environment. Access defaults to universe
+        members. Specify public to allow anyone to connect. Returns source.publicEndpoint and
+        source.ingressAccess. Providers without ingress reject the request. Retry if the provider is
+        unreachable or times out.
 
         Args:
-            enabled: Ensure (`true`) or remove (`false`) the provider's public ingress.
+            access: Defaults to universe access when enabled. Public access must be explicit.
+            enabled: Ensure or remove the provider's ingress.
         """
         params: dict[str, Any] = {}
+        if access is not UNSET:
+            params['access'] = access
         params['enabled'] = enabled
         params['environmentId'] = environment_id
         return cast(Api.EnvironmentIngressPutResponse, await self._invoke('environments/ingress/put', params, headers))
@@ -2978,6 +2993,40 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         params['universe'] = universe
         return cast(Api.EnvironmentProviderBindingListResponse, await self._invoke('deployment/environment-provider-bindings/list', params, headers))
+
+    async def copy_blobs(self, *, blob_refs: list[str], source_universe_id: str, target_universe_id: str, headers: HeadersInput | None = None) -> Api.DeploymentBlobCopyResponse:
+        """Copy blobs between universes
+
+        Copies the roots and all recursively recorded dependencies, preserving edges even for
+        existing blobs. Renews upload grace without creating permanent roots. Safe to retry.
+
+        Args:
+            blob_refs: One or more root digests. Recorded dependencies are included recursively.
+            source_universe_id: UUID of the universe holding the content.
+            target_universe_id: UUID of the universe receiving an independent copy.
+        """
+        params: dict[str, Any] = {}
+        params['blobRefs'] = blob_refs
+        params['sourceUniverseId'] = source_universe_id
+        params['targetUniverseId'] = target_universe_id
+        return cast(Api.DeploymentBlobCopyResponse, await self._invoke('deployment/blobs/copy', params, headers))
+
+    async def copy_vfs_snapshot(self, *, snapshot_ref: str, source_universe_id: str, target_universe_id: str, headers: HeadersInput | None = None) -> Api.VfsSnapshotCommitResponse:
+        """Copy a VFS snapshot between universes
+
+        Copies the committed manifest and exactly its files. Registers the same immutable snapshot
+        in the target without moving workspace heads. Safe to retry.
+
+        Args:
+            snapshot_ref: Digest of the committed source manifest.
+            source_universe_id: UUID of the universe holding the snapshot.
+            target_universe_id: UUID of the universe receiving an independent snapshot.
+        """
+        params: dict[str, Any] = {}
+        params['snapshotRef'] = snapshot_ref
+        params['sourceUniverseId'] = source_universe_id
+        params['targetUniverseId'] = target_universe_id
+        return cast(Api.VfsSnapshotCommitResponse, await self._invoke('deployment/vfs/snapshots/copy', params, headers))
 
     async def create_universe(self, universe_id: str, *, expires_at_ms: int | None | Unset = UNSET, handle: str | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, protected: bool | Unset = UNSET, vaults: list[str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentUniverseCreateResponse:
         """Create a universe

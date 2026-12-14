@@ -322,13 +322,22 @@
     },
     "EnsureIngressParams": {
       "additionalProperties": false,
-      "description": "`ingress/ensure` params: route the template's public ingress to the\ntarget. Idempotent. A target whose template has no `publicIngress` is\n`failedPrecondition` (`ingressUnsupported`).",
+      "description": "`ingress/ensure` params: route the template's ingress to the\ntarget. Idempotent. A target whose template has no `publicIngress` is\n`failedPrecondition` (`ingressUnsupported`).",
       "properties": {
+        "origin": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/IngressOrigin"
+            }
+          ],
+          "description": "Reject unsupported origin namespaces rather than reusing another host."
+        },
         "target": {
           "$ref": "#/definitions/TargetRef"
         }
       },
       "required": [
+        "origin",
         "target"
       ],
       "type": "object"
@@ -821,7 +830,7 @@
     },
     "IngressObservation": {
       "additionalProperties": false,
-      "description": "Realized public ingress of a target.",
+      "description": "Realized ingress of a target.",
       "properties": {
         "endpoint": {
           "allOf": [
@@ -829,13 +838,25 @@
               "$ref": "#/definitions/PublicUrl"
             }
           ],
-          "description": "Public URL that reaches the target's application."
+          "description": "URL that reaches the target's application."
+        },
+        "ingressOrigin": {
+          "$ref": "#/definitions/IngressOrigin"
         }
       },
       "required": [
+        "ingressOrigin",
         "endpoint"
       ],
       "type": "object"
+    },
+    "IngressOrigin": {
+      "description": "A choice of browser origin, not a visitor authorization decision. Both\nrequire the same route ticket; switching must change hostnames. The\noriginal namespace preserves pre-existing application URLs.",
+      "enum": [
+        "isolated",
+        "original"
+      ],
+      "type": "string"
     },
     "ListTemplatesParams": {
       "additionalProperties": false,
@@ -1153,7 +1174,7 @@
     },
     "RemoveIngressParams": {
       "additionalProperties": false,
-      "description": "`ingress/remove` params: stop routing public ingress to the target.\nIdempotent.",
+      "description": "`ingress/remove` params: stop routing ingress to the target.\nIdempotent.",
       "properties": {
         "target": {
           "$ref": "#/definitions/TargetRef"
@@ -1196,7 +1217,7 @@
               "$ref": "#/definitions/IngressObservation"
             }
           ],
-          "description": "Public ingress as realized; absent when disabled."
+          "description": "Ingress as realized; absent when disabled."
         },
         "message": {
           "anyOf": [
@@ -1362,7 +1383,7 @@
       "type": "string"
     }
   },
-  "description": "Every wire type of the controller plane, protocol version 4.",
+  "description": "Every wire type of the controller plane, protocol version 5.",
   "title": "Lightspeed environment controller plane",
   "x-lightspeed-data-route": {
     "maxHoldMs": 5000,

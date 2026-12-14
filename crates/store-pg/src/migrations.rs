@@ -138,9 +138,19 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "remove_credential_flows",
         sql: include_str!("../migrations/013_remove_credential_flows.sql"),
     },
+    EmbeddedMigration {
+        version: 14,
+        name: "environment_ingress_access",
+        sql: include_str!("../migrations/014_environment_ingress_access.sql"),
+    },
+    EmbeddedMigration {
+        version: 15,
+        name: "application_route_index",
+        sql: include_str!("../migrations/015_application_route_index.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 13;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

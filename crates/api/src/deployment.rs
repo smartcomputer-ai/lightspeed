@@ -13,6 +13,40 @@ use super::*;
 /// mechanically, so the scope of every method is visible in its name.
 pub const DEPLOYMENT_METHOD_PREFIX: &str = "deployment/";
 
+pub const METHOD_DEPLOYMENT_BLOBS_COPY: &str = "deployment/blobs/copy";
+pub const METHOD_DEPLOYMENT_VFS_SNAPSHOTS_COPY: &str = "deployment/vfs/snapshots/copy";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentBlobCopyParams {
+    /// UUID of the universe holding the content.
+    pub source_universe_id: String,
+    /// UUID of the universe receiving an independent copy.
+    pub target_universe_id: String,
+    /// One or more root digests. Recorded dependencies are included recursively.
+    pub blob_refs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentBlobCopyResponse {
+    /// Distinct blobs including dependencies, even when already present.
+    pub blobs: u64,
+    /// Total logical size of those distinct blobs.
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeploymentVfsSnapshotCopyParams {
+    /// UUID of the universe holding the snapshot.
+    pub source_universe_id: String,
+    /// UUID of the universe receiving an independent snapshot.
+    pub target_universe_id: String,
+    /// Digest of the committed source manifest.
+    pub snapshot_ref: String,
+}
+
 pub const METHOD_DEPLOYMENT_UNIVERSES_CREATE: &str = "deployment/universes/create";
 pub const METHOD_DEPLOYMENT_UNIVERSES_LIST: &str = "deployment/universes/list";
 pub const METHOD_DEPLOYMENT_UNIVERSES_READ: &str = "deployment/universes/read";
@@ -480,6 +514,16 @@ pub trait DeploymentApiService: Send + Sync {
             "deployment binding inventory unavailable",
         ))
     }
+    async fn copy_blobs(
+        &self,
+        params: DeploymentBlobCopyParams,
+    ) -> Result<DeploymentBlobCopyResponse, AgentApiError>;
+
+    async fn copy_vfs_snapshot(
+        &self,
+        params: DeploymentVfsSnapshotCopyParams,
+    ) -> Result<VfsSnapshotCommitResponse, AgentApiError>;
+
     async fn create_universe(
         &self,
         params: DeploymentUniverseCreateParams,
@@ -678,6 +722,12 @@ macro_rules! for_each_deployment_operation {
         ["List a universe's deployment provider bindings", "Deployment configuration inventory of one universe's provider bindings."], access: $crate::MethodAccess::Deployment,
         http: (GET, "/api/v1/universes/{universe}/deployment-provider-bindings", [("universe", "universe")], [], Json, Ok),
 
+    $crate::METHOD_DEPLOYMENT_BLOBS_COPY => copy_blobs($crate::DeploymentBlobCopyParams) -> $crate::DeploymentBlobCopyResponse =>
+        ["Copy blobs between universes", "Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry."], access: $crate::MethodAccess::Deployment,
+        http: (POST, "/api/v1/deployment/blobs/copy", [], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_VFS_SNAPSHOTS_COPY => copy_vfs_snapshot($crate::DeploymentVfsSnapshotCopyParams) -> $crate::VfsSnapshotCommitResponse =>
+        ["Copy a VFS snapshot between universes", "Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry."], access: $crate::MethodAccess::Deployment,
+        http: (POST, "/api/v1/deployment/vfs/snapshots/copy", [], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_UNIVERSES_CREATE => create_universe($crate::DeploymentUniverseCreateParams) -> $crate::DeploymentUniverseCreateResponse =>
         ["Create a universe", "Creates a universe for an explicit UUID with optional handle, metadata, protection, future expiry and shared vaults. Protection and expiry are mutually exclusive. Idempotent: existing universes retain all settings. A claimed handle or deleting/deleted UUID returns conflict."], access: $crate::MethodAccess::Deployment,
         http: (POST, "/api/v1/universes", [], [], Json, CreatedFlag),

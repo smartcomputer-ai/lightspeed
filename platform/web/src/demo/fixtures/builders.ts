@@ -6,6 +6,7 @@
 /// defaults, bot event logs, bot state — lives here.
 import type {
   Environment,
+  EnvironmentIngressAccess,
   EnvironmentProviderBinding,
   EnvironmentTemplate,
   DeclaredWorkflowTool,
@@ -531,6 +532,9 @@ export interface ProvisionedEnvironmentInit extends EnvironmentInit {
   /// What the provider last reported; running when absent.
   power?: EnvironmentPowerStateView;
   publicEndpoint?: string;
+  /// Who may connect to `publicEndpoint`; absent reads as public, as for
+  /// endpoints enabled before ingress access existed.
+  ingressAccess?: EnvironmentIngressAccess;
   idle?: EnvironmentIdlePolicyView;
 }
 
@@ -549,6 +553,7 @@ export function provisionedEnvironment(init: ProvisionedEnvironmentInit): Enviro
         ? { phase: "closed", observedAtMs: init.closedAtMs! }
         : { phase: "active", power: init.power ?? "running", observedAtMs: init.updatedAtMs },
       ...(init.publicEndpoint && !closed ? { publicEndpoint: init.publicEndpoint } : {}),
+      ...(init.publicEndpoint && init.ingressAccess && !closed ? { ingressAccess: init.ingressAccess } : {}),
     },
   };
   return { ...environment, status: displayStatus(environment) };

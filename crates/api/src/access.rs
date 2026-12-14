@@ -105,6 +105,10 @@ pub enum MethodGroup {
     /// including the installations of GitHub Apps.
     #[serde(rename = "providers")]
     Providers,
+    #[serde(rename = "deployment/blobs")]
+    DeploymentBlobs,
+    #[serde(rename = "deployment/vfs")]
+    DeploymentVfs,
     #[serde(rename = "deployment/universes")]
     DeploymentUniverses,
     /// Environment providers and their universe bindings.
@@ -124,7 +128,7 @@ pub enum MethodGroup {
 }
 
 impl MethodGroup {
-    pub const ALL: [MethodGroup; 19] = [
+    pub const ALL: [MethodGroup; 21] = [
         Self::Session,
         Self::SessionDelete,
         Self::BlobsPut,
@@ -138,6 +142,8 @@ impl MethodGroup {
         Self::Credentials,
         Self::CredentialsLease,
         Self::Providers,
+        Self::DeploymentBlobs,
+        Self::DeploymentVfs,
         Self::DeploymentUniverses,
         Self::DeploymentEnvironmentProviders,
         Self::DeploymentSessions,
@@ -162,6 +168,8 @@ impl MethodGroup {
             Self::Credentials => "credentials",
             Self::CredentialsLease => "credentials/lease",
             Self::Providers => "providers",
+            Self::DeploymentBlobs => "deployment/blobs",
+            Self::DeploymentVfs => "deployment/vfs",
             Self::DeploymentUniverses => "deployment/universes",
             Self::DeploymentEnvironmentProviders => "deployment/environment-providers",
             Self::DeploymentSessions => "deployment/sessions",
@@ -179,7 +187,9 @@ impl MethodGroup {
     pub fn is_deployment(self) -> bool {
         matches!(
             self,
-            Self::DeploymentUniverses
+            Self::DeploymentBlobs
+                | Self::DeploymentVfs
+                | Self::DeploymentUniverses
                 | Self::DeploymentEnvironmentProviders
                 | Self::DeploymentSessions
                 | Self::DeploymentVaults
@@ -234,6 +244,10 @@ impl MethodGroup {
                 Self::Vaults
             } else if group("deployment/vaults/") || group("deployment/universes/vaults/") {
                 Self::DeploymentVaults
+            } else if group("deployment/blobs/") {
+                Self::DeploymentBlobs
+            } else if group("deployment/vfs/") {
+                Self::DeploymentVfs
             } else if group("deployment/universes/") {
                 Self::DeploymentUniverses
             } else if group("deployment/environment-provider") {

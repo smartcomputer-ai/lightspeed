@@ -12,6 +12,7 @@ mod blob_cache;
 mod bots;
 mod cas_sweep;
 pub mod changes;
+pub mod content_copy;
 mod credentials;
 mod deployment;
 mod drafts;
@@ -430,7 +431,7 @@ pub use deployment::{
     resolve_universe_reference, update_universe_deletion,
 };
 pub use environment::{
-    list_revoked_environment_routes, list_universes_with_environment_work,
+    ApplicationRouteTarget, list_revoked_environment_routes, list_universes_with_environment_work,
     list_universes_with_open_provisioned_environments, list_universes_with_registered_environments,
     repair_registered_connections,
 };

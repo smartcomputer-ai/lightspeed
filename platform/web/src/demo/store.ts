@@ -1,7 +1,7 @@
 /// In-memory state behind the browser demo. Fixtures fill it at boot, the
 /// stub routes read and mutate it, and nothing survives a reload.
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
-import { effectiveFeatures, mergeFeatureOverrides, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult, type TemplateApplyReport, type TemplateContent, type TemplateLinkView, type TemplateResourceKind, type TemplateWorkspaceContents, type VaultRuleMode, type VaultRuleScope } from "@lightspeed-ai/platform-shared";
+import { effectiveFeatures, mergeFeatureOverrides, type ApplicationView, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult, type TemplateApplyReport, type TemplateContent, type TemplateLinkView, type TemplateResourceKind, type TemplateWorkspaceContents, type VaultRuleMode, type VaultRuleScope } from "@lightspeed-ai/platform-shared";
 import type {
   BlobContent,
   EngineUniverse,
@@ -257,6 +257,8 @@ export interface DemoOwnedResource {
   revision: number | null;
 }
 
+export type DemoApplication = Omit<ApplicationView, "canManage">;
+
 export interface UniverseState {
   universe: Universe;
   /// The offered templates the universe's Owners linked, by template id.
@@ -349,6 +351,9 @@ export class DemoStore {
   readonly templates = new Map<string, DemoTemplate>();
   /// Deployment keys; universe keys live on their universe.
   readonly blobs = new Map<string, BlobContent>();
+  /// Published applications, by id, as the Platform stores them: who may
+  /// manage one is worked out per request.
+  readonly applications = new Map<string, DemoApplication>();
   readonly defaultInstructionsRef: string;
   /// Debug commands (`debug: …` messages); see debug-commands.ts.
   debug?: DemoDebugHandler;

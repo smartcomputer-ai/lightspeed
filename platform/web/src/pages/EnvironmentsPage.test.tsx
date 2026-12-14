@@ -83,6 +83,7 @@ beforeEach(() => {
     if (path.endsWith("/environment-templates")) return [template];
     if (path.endsWith("/secrets")) return { credentials: [], providers: [] };
     if (path.endsWith("/hints")) return { devEnvdEndpoint: null };
+    if (path.endsWith("/applications")) return { applications: [], services: [], canPublish: mocks.role === "operator", allowPublic: true };
     if (path.endsWith("/environment-providers") || path.endsWith("/credentials")) return [];
     throw new Error(`Unexpected request: ${path}`);
   });
@@ -267,7 +268,7 @@ it.each(["viewer", "operator"])("preserves source-specific controls for %s", asy
   expect(buttonLabels().includes("Resume")).toBe(operator);
   expect(buttonLabels()).not.toContain("Pause");
   expect(buttonLabels()).not.toContain("Suspend");
-  expect(buttonLabels().includes("Enable public ingress")).toBe(operator);
+  expect(buttonLabels().includes("Publish application…")).toBe(operator);
   expect(container.textContent?.includes("Enrollment")).toBe(operator);
   await closeDetails();
   for (const name of ["Runner", "External box"]) {
@@ -275,7 +276,8 @@ it.each(["viewer", "operator"])("preserves source-specific controls for %s", asy
     expect(buttonLabels().includes("Close environment")).toBe(operator);
     expect(buttonLabels().includes("Rename…")).toBe(operator);
     expect(buttonLabels()).not.toContain("Resume");
-    expect(buttonLabels()).not.toContain("Enable public ingress");
+    expect(buttonLabels()).not.toContain("Publish application…");
+    expect(dialog().textContent).not.toContain("Application");
     await closeDetails();
   }
 });

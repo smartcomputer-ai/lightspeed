@@ -1061,6 +1061,32 @@ class DeletedUniverseView(TypedDict):
     universeId: str
 
 
+class DeploymentBlobCopyParams(TypedDict):
+    blobRefs: list[str]
+    """
+    One or more root digests. Recorded dependencies are included recursively.
+    """
+    sourceUniverseId: str
+    """
+    UUID of the universe holding the content.
+    """
+    targetUniverseId: str
+    """
+    UUID of the universe receiving an independent copy.
+    """
+
+
+class DeploymentBlobCopyResponse(TypedDict):
+    blobs: int
+    """
+    Distinct blobs including dependencies, even when already present.
+    """
+    bytes: int
+    """
+    Total logical size of those distinct blobs.
+    """
+
+
 class DeploymentDeletedSessionsListParams(TypedDict):
     after: NotRequired[str | None]
     """
@@ -1389,6 +1415,21 @@ class DeploymentVaultReadParams(TypedDict):
     """
 
 
+class DeploymentVfsSnapshotCopyParams(TypedDict):
+    snapshotRef: str
+    """
+    Digest of the committed source manifest.
+    """
+    sourceUniverseId: str
+    """
+    UUID of the universe holding the snapshot.
+    """
+    targetUniverseId: str
+    """
+    UUID of the universe receiving an independent snapshot.
+    """
+
+
 EnvironmentAccess: TypeAlias = Literal['read', 'edit', 'exec', 'jobs']
 """
 Per-attachment environment access, an ordered ladder: `edit` adds file
@@ -1597,10 +1638,17 @@ class EnvironmentIdlePolicyView(TypedDict):
     suspendAfterMs: NotRequired[int | None]
 
 
+EnvironmentIngressAccess: TypeAlias = Literal['universe', 'public']
+
+
 class EnvironmentIngressPutParams(TypedDict):
+    access: NotRequired[EnvironmentIngressAccess | None]
+    """
+    Defaults to universe access when enabled. Public access must be explicit.
+    """
     enabled: bool
     """
-    Ensure (`true`) or remove (`false`) the provider's public ingress.
+    Ensure or remove the provider's ingress.
     """
     environmentId: str
 
@@ -2583,6 +2631,8 @@ MethodGroup: TypeAlias = (
         'models',
         'mcp',
         'bots',
+        'deployment/blobs',
+        'deployment/vfs',
         'deployment/universes',
         'deployment/sessions',
     ]
@@ -6034,6 +6084,10 @@ class EnvironmentSourceViewProvisioned(TypedDict):
     """
     The create-time idle policy, when one replaced the template's.
     """
+    ingressAccess: NotRequired[EnvironmentIngressAccess | None]
+    """
+    Access to the reported ingress endpoint.
+    """
     observed: NotRequired[EnvironmentObservedTargetView | None]
     """
     Absent until the provider first reported the target.
@@ -6041,7 +6095,7 @@ class EnvironmentSourceViewProvisioned(TypedDict):
     providerId: str
     publicEndpoint: NotRequired[str | None]
     """
-    The public endpoint the provider last reported.
+    The ingress URL the provider last reported, including private routes.
     """
     targetId: NotRequired[str | None]
     """

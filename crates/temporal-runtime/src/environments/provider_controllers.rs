@@ -86,7 +86,7 @@ impl ControllerFeature {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Power => "power control",
-            Self::Ingress => "public ingress",
+            Self::Ingress => "ingress",
         }
     }
 

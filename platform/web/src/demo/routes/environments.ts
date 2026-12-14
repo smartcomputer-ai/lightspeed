@@ -1,8 +1,9 @@
 /// Universe environments: provisioned, external and registered records, the
 /// provider bindings and templates they come from, credential bindings, and a
 /// simulated provider lifecycle (provisioning → open, closing → closed) so
-/// the Environments page has state to watch. Power and ingress are
-/// synchronous provider calls, as in the core.
+/// the Environments page has state to watch. Power is a synchronous
+/// provider call, as in the core; addresses come from publishing an
+/// application (routes/applications.ts).
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { keyIdConflictMessage } from "@lightspeed-ai/platform-shared";
@@ -216,6 +217,7 @@ export function closeEnvironment(
   schedule(environment, [[2_000, () => {
     source.observed = { phase: "closed", observedAtMs: Date.now() };
     source.publicEndpoint = null;
+    delete source.ingressAccess;
     setState(environment, "closed");
   }]]);
   return environment;
@@ -701,31 +703,6 @@ export function environmentRoutes(store: DemoStore): Hono {
       return badRequest(c, `the template does not support power state ${power}`);
     }
     source.observed = { phase: "active", power, observedAtMs: Date.now() };
-    return c.json(settle(environment));
-  });
-
-  /// `environments/ingress/put`: a synchronous provider call that returns
-  /// the public endpoint.
-  app.put("/:id/environments/:environmentId/ingress", async (c) => {
-    const found = locate(store, c);
-    if (!found) return notFound(c);
-    const { universe, environment } = found;
-    const body = await readBody<{ enabled?: unknown }>(c);
-    if (typeof body.enabled !== "boolean") return badRequest(c, "enabled must be a boolean");
-    const source = environment.source;
-    if (source.type !== "provisioned") {
-      return badRequest(c, "public ingress is available only for provisioned environments");
-    }
-    if (environment.state !== "open") return badRequest(c, `environment is ${environment.state}`);
-    const template = universe.environmentTemplates.find(
-      (candidate) => candidate.providerId === source.providerId && candidate.templateId === source.templateId,
-    );
-    if (body.enabled && !template?.publicIngress) {
-      return badRequest(c, "provider template does not permit public ingress");
-    }
-    source.publicEndpoint = body.enabled
-      ? `https://${environment.environmentId.replace(/[^a-z0-9]/gi, "")}.env.lightspeed.demo`
-      : null;
     return c.json(settle(environment));
   });
 

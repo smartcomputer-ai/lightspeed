@@ -43,6 +43,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
+mod application;
 mod resource;
 
 use crate::{
@@ -494,10 +495,15 @@ pub fn gateway_router_with_limits(
         .route("/health", get(|| async { "ok" }))
         .route("/ready", get(readiness));
     if routes.api {
-        router = router.merge(resource::router(
-            max_request_body_bytes,
-            max_blob_upload_bytes,
-        ));
+        router = router
+            .route(
+                "/api/v1/internal/application-route",
+                post(application::resolve),
+            )
+            .merge(resource::router(
+                max_request_body_bytes,
+                max_blob_upload_bytes,
+            ));
     }
     if routes.public {
         router = router.route(

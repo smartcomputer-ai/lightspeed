@@ -1,3 +1,4 @@
+import { applicationServicesFromEnv, type ApprovedApplicationService } from "./application-services.js";
 import { WorkloadFederation } from "./federation.js";
 import { readFederationConfig } from "./federation-config.js";
 import { readFileSync } from "node:fs";
@@ -30,6 +31,12 @@ export interface ServerEnv {
   /// Set when the database login uses a Microsoft Entra token instead of a password.
   databaseWorkloadIdentity?: DatabaseWorkloadIdentity | null;
   authSecret: string;
+  /** HTTPS suffix shared by all application origins; absent disables the gateway. */
+  applicationBaseUrl?: string;
+  applicationServices?: ApprovedApplicationService[];
+  /** Internal service origin for backend clients and the TLS issuance check. */
+  internalOrigin?: string;
+  allowAnonymousApplications?: boolean;
   /// Public origin the platform is served from.
   baseUrl: string;
   /// Additional browser origins accepted by Better Auth.
@@ -94,6 +101,27 @@ export function loadEnv(): ServerEnv {
   if (lightspeedApiToken !== null && (lightspeedApiToken.length < 32 || /[^\x21-\x7e]/u.test(lightspeedApiToken))) {
     throw new Error("LIGHTSPEED_PLATFORM_API_TOKEN must contain at least 32 printable ASCII characters without whitespace");
   }
+  const baseUrl = process.env.LIGHTSPEED_PLATFORM_BASE_URL ?? "http://localhost:3000";
+  const applicationBaseUrl = process.env.LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL;
+  const internalOrigin = process.env.LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN;
+  if (internalOrigin !== undefined) {
+    const internal = URL.parse(internalOrigin);
+    const apps = applicationBaseUrl && URL.parse(applicationBaseUrl);
+    if (!internal || internal.origin !== internalOrigin || !["http:", "https:"].includes(internal.protocol) ||
+        internal.hostname === URL.parse(baseUrl)?.hostname || (apps && (internal.hostname === apps.hostname || internal.hostname.endsWith(`.${apps.hostname}`)))) {
+      throw new Error("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN must be a separate HTTP(S) service origin outside the application domain");
+    }
+  }
+  if (applicationBaseUrl !== undefined) {
+    const platform = URL.parse(baseUrl);
+    const apps = URL.parse(applicationBaseUrl);
+    if (platform?.protocol !== "https:" || platform.origin !== baseUrl || apps?.protocol !== "https:" ||
+        apps.origin !== applicationBaseUrl || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*$/.test(apps.hostname) ||
+        platform.hostname === apps.hostname || platform.hostname.endsWith(`.${apps.hostname}`)) {
+      throw new Error("LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL requires a dedicated HTTPS suffix and a separate HTTPS Platform origin");
+    }
+    if (!lightspeedApiToken || !process.env.LIGHTSPEED_API_URL) throw new Error("Application gateway requires an authenticated runtime");
+  }
   const github =
     process.env.LIGHTSPEED_PLATFORM_GITHUB_CLIENT_ID &&
     process.env.LIGHTSPEED_PLATFORM_GITHUB_CLIENT_SECRET
@@ -110,8 +138,13 @@ export function loadEnv(): ServerEnv {
   return {
     databaseUrl: required("LIGHTSPEED_PLATFORM_DATABASE_URL"),
     databaseWorkloadIdentity: databaseWorkloadIdentityFromEnv(process.env),
+    applicationBaseUrl,
+    applicationServices: applicationServicesFromEnv(process.env.LIGHTSPEED_PLATFORM_APPLICATION_SERVICES,
+      applicationBaseUrl, [baseUrl, internalOrigin, process.env.LIGHTSPEED_API_URL]),
+    internalOrigin,
+    allowAnonymousApplications: booleanEnv("LIGHTSPEED_PLATFORM_ALLOW_ANONYMOUS_APPLICATIONS", true),
     authSecret: required("LIGHTSPEED_PLATFORM_AUTH_SECRET"),
-    baseUrl: process.env.LIGHTSPEED_PLATFORM_BASE_URL ?? "http://localhost:3000",
+    baseUrl,
     trustedOrigins: csv(process.env.LIGHTSPEED_PLATFORM_TRUSTED_ORIGINS),
     port: Number(process.env.PORT ?? 3000),
     adminEmail: process.env.LIGHTSPEED_PLATFORM_ADMIN_EMAIL ?? null,

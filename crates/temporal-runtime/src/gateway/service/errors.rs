@@ -13,7 +13,7 @@ pub(super) fn map_blob_store_error(error: BlobStoreError) -> AgentApiError {
     }
 }
 
-pub(super) fn map_blob_read_error(error: BlobStoreError) -> AgentApiError {
+pub(in crate::gateway) fn map_blob_read_error(error: BlobStoreError) -> AgentApiError {
     match error {
         BlobStoreError::NotFound { blob_ref } => {
             AgentApiError::not_found(format!("blob not found: {blob_ref}"))

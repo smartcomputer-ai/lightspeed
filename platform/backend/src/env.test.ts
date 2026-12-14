@@ -7,6 +7,10 @@ import { loadEnv } from "./env.js";
 beforeEach(() => {
   vi.stubEnv("LIGHTSPEED_PLATFORM_API_TOKEN", undefined);
   vi.stubEnv("LIGHTSPEED_PLATFORM_API_TOKEN_FILE", undefined);
+  vi.stubEnv("LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL", undefined);
+  vi.stubEnv("LIGHTSPEED_PLATFORM_APPLICATION_SERVICES", undefined);
+  vi.stubEnv("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN", undefined);
+  vi.stubEnv("LIGHTSPEED_PLATFORM_ALLOW_ANONYMOUS_APPLICATIONS", undefined);
   for (const name of Object.keys(process.env).filter((name) => name.startsWith("LIGHTSPEED_PLATFORM_OIDC_"))) {
     vi.stubEnv(name, "");
   }
@@ -198,4 +202,47 @@ describe("runtime token configuration", () => {
     vi.stubEnv("LIGHTSPEED_PLATFORM_API_TOKEN", token);
     expect(() => loadEnv()).toThrow("at least 32 printable ASCII");
   });
+});
+
+test("application hosts are opt-in, isolated and can be private-only", () => {
+  vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
+  vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "a".repeat(32));
+  vi.stubEnv("LIGHTSPEED_PLATFORM_BASE_URL", "https://platform.example.test");
+  expect(loadEnv().applicationBaseUrl).toBeUndefined();
+  for (const value of ["https://example.test", "https://platform.example.test", "http://apps.example.test", "https://apps.example.test/path"]) {
+    vi.stubEnv("LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL", value);
+    expect(() => loadEnv()).toThrow("dedicated HTTPS suffix");
+  }
+  vi.stubEnv("LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL", "https://apps.example.test");
+  expect(() => loadEnv()).toThrow("authenticated runtime");
+  vi.stubEnv("LIGHTSPEED_API_URL", "http://runtime/api/v1");
+  vi.stubEnv("LIGHTSPEED_PLATFORM_API_TOKEN", "b".repeat(32));
+  vi.stubEnv("LIGHTSPEED_PLATFORM_ALLOW_ANONYMOUS_APPLICATIONS", "false");
+  for (const bad of ["http://app:3000/path", "http://platform.example.test", "https://dashboard.apps.example.test"]) {
+    vi.stubEnv("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN", bad);
+    expect(() => loadEnv()).toThrow("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN");
+  }
+  vi.stubEnv("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN", "http://app:3000");
+  expect(loadEnv()).toMatchObject({ internalOrigin: "http://app:3000", applicationBaseUrl: "https://apps.example.test", allowAnonymousApplications: false });
+});
+
+test("standalone applications require explicit service scope and dedicated origins", () => {
+  vi.stubEnv("LIGHTSPEED_PLATFORM_DATABASE_URL", "postgres://platform");
+  vi.stubEnv("LIGHTSPEED_PLATFORM_AUTH_SECRET", "a".repeat(32));
+  vi.stubEnv("LIGHTSPEED_PLATFORM_BASE_URL", "https://example.test");
+  vi.stubEnv("LIGHTSPEED_PLATFORM_INTERNAL_ORIGIN", "http://app:3000");
+  vi.stubEnv("LIGHTSPEED_API_URL", "http://runtime/api/v1");
+  vi.stubEnv("LIGHTSPEED_PLATFORM_API_TOKEN", "b".repeat(32));
+  const setting = "LIGHTSPEED_PLATFORM_APPLICATION_SERVICES";
+  const service = { id: "reporting", name: "Reporting", organizationId: "sales", universeId: null, origin: "http://reports:8080" };
+  vi.stubEnv(setting, JSON.stringify([service]));
+  expect(() => loadEnv()).toThrow(setting);
+  vi.stubEnv("LIGHTSPEED_PLATFORM_APPLICATION_BASE_URL", "https://apps.example.test");
+  expect(loadEnv().applicationServices).toEqual([{ ...service, allowPublic: false }]);
+  for (const invalid of ["{", JSON.stringify([service, service]), JSON.stringify([{ ...service, universeId: undefined }]),
+    ...["file:///tmp", "https://example.test", "http://runtime", "http://app:3000", "https://one.apps.example.test",
+      "http://reports:8080/path", "https://secret@reports", "https://reports?query"].map(origin => JSON.stringify([{ ...service, origin }]))]) {
+    vi.stubEnv(setting, invalid);
+    expect(() => loadEnv()).toThrow(setting);
+  }
 });

@@ -5833,32 +5833,6 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     }
   },
   {
-    "name": "lightspeed_environments_ingress_put",
-    "method": "environments/ingress/put",
-    "group": "environments",
-    "summary": "Configure environment public ingress",
-    "description": "Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.",
-    "paramsType": "EnvironmentIngressPutParams",
-    "resultType": "EnvironmentIngressPutResponse",
-    "inputSchema": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "enabled": {
-          "description": "Ensure (`true`) or remove (`false`) the provider's public ingress.",
-          "type": "boolean"
-        },
-        "environmentId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "environmentId",
-        "enabled"
-      ],
-      "type": "object"
-    }
-  },
-  {
     "name": "lightspeed_environments_power_put",
     "method": "environments/power/put",
     "group": "environments",

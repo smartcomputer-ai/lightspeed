@@ -188,14 +188,16 @@ Each `files` entry has a `path` relative to the workspace root and one of:
 
 Set `executable: true` on a file written inline to make it executable.
 
-The CLI reads the files and turns each workspace's files into one snapshot.
-`config diff` uploads nothing. `config apply` uploads the files to the
-template store, a universe Platform keeps for template files and nobody
-else can see, then stores the template, which names each workspace's
-snapshot. When the template is installed in a universe, Platform copies in
-the files that universe does not have yet. Large files are copied in parts,
-and a copy that is interrupted continues where it stopped at the next
-apply.
+The CLI builds one snapshot per workspace. `config diff` uploads nothing.
+`config apply` uploads the files to the template store, a hidden universe
+that Platform maintains, then saves the template with each workspace's
+snapshot reference.
+
+When a workspace needs a new snapshot, Platform asks the runtime to copy
+it into the target universe. The runtime transfers only the files the
+target lacks. If the copy is interrupted, the next apply reuses any files
+already stored there. The target owns an independent copy of the snapshot
+under the same reference.
 
 ### What a template refuses
 

@@ -322,13 +322,22 @@
       },
       "EnsureIngressParams": {
         "additionalProperties": false,
-        "description": "`ingress/ensure` params: route the template's public ingress to the\ntarget. Idempotent. A target whose template has no `publicIngress` is\n`failedPrecondition` (`ingressUnsupported`).",
+        "description": "`ingress/ensure` params: route the template's ingress to the\ntarget. Idempotent. A target whose template has no `publicIngress` is\n`failedPrecondition` (`ingressUnsupported`).",
         "properties": {
+          "origin": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IngressOrigin"
+              }
+            ],
+            "description": "Reject unsupported origin namespaces rather than reusing another host."
+          },
           "target": {
             "$ref": "#/components/schemas/TargetRef"
           }
         },
         "required": [
+          "origin",
           "target"
         ],
         "type": "object"
@@ -821,7 +830,7 @@
       },
       "IngressObservation": {
         "additionalProperties": false,
-        "description": "Realized public ingress of a target.",
+        "description": "Realized ingress of a target.",
         "properties": {
           "endpoint": {
             "allOf": [
@@ -829,13 +838,25 @@
                 "$ref": "#/components/schemas/PublicUrl"
               }
             ],
-            "description": "Public URL that reaches the target's application."
+            "description": "URL that reaches the target's application."
+          },
+          "ingressOrigin": {
+            "$ref": "#/components/schemas/IngressOrigin"
           }
         },
         "required": [
+          "ingressOrigin",
           "endpoint"
         ],
         "type": "object"
+      },
+      "IngressOrigin": {
+        "description": "A choice of browser origin, not a visitor authorization decision. Both\nrequire the same route ticket; switching must change hostnames. The\noriginal namespace preserves pre-existing application URLs.",
+        "enum": [
+          "isolated",
+          "original"
+        ],
+        "type": "string"
       },
       "ListTemplatesParams": {
         "additionalProperties": false,
@@ -1153,7 +1174,7 @@
       },
       "RemoveIngressParams": {
         "additionalProperties": false,
-        "description": "`ingress/remove` params: stop routing public ingress to the target.\nIdempotent.",
+        "description": "`ingress/remove` params: stop routing ingress to the target.\nIdempotent.",
         "properties": {
           "target": {
             "$ref": "#/components/schemas/TargetRef"
@@ -1196,7 +1217,7 @@
                 "$ref": "#/components/schemas/IngressObservation"
               }
             ],
-            "description": "Public ingress as realized; absent when disabled."
+            "description": "Ingress as realized; absent when disabled."
           },
           "message": {
             "anyOf": [
@@ -1364,9 +1385,9 @@
     }
   },
   "info": {
-    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 4. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
+    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 5. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
     "title": "Lightspeed environment controller plane",
-    "version": "4"
+    "version": "5"
   },
   "methods": [
     {
@@ -1578,6 +1599,18 @@
       "paramStructure": "by-name",
       "params": [
         {
+          "name": "origin",
+          "required": true,
+          "schema": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IngressOrigin"
+              }
+            ],
+            "description": "Reject unsupported origin namespaces rather than reusing another host."
+          }
+        },
+        {
           "name": "target",
           "required": true,
           "schema": {
@@ -1591,7 +1624,7 @@
           "$ref": "#/components/schemas/TargetResponse"
         }
       },
-      "summary": "Route public ingress to a target.",
+      "summary": "Route ingress to a target on the requested origin namespace.",
       "x-lightspeed-capability": "ingress",
       "x-lightspeed-direction": "clientToServer",
       "x-lightspeed-family": "ingress",
@@ -1617,7 +1650,7 @@
           "$ref": "#/components/schemas/TargetResponse"
         }
       },
-      "summary": "Stop routing public ingress to a target that stays.",
+      "summary": "Stop routing ingress to a target that stays.",
       "x-lightspeed-capability": "ingress",
       "x-lightspeed-direction": "clientToServer",
       "x-lightspeed-family": "ingress",

@@ -5,6 +5,7 @@
 /// and the provider logos stay as they are.
 
 import {
+  AppWindowIcon,
   ArchiveIcon,
   ArrowBendDownRightIcon,
   ArrowClockwiseIcon,
@@ -198,6 +199,7 @@ export const phosphor = {
     UserAdminIcon: duotone(UserGearIcon),
     AuditLogIcon: duotone(ScrollIcon),
     UniversesIcon: duotone(GlobeIcon),
+    ApplicationIcon: duotone(AppWindowIcon),
     SettingsIcon: duotone(GearIcon),
     FeatureOffIcon: duotone(PowerIcon),
     BotIcon: BotFaceIcon,

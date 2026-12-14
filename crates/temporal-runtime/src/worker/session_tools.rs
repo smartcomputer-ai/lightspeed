@@ -5196,6 +5196,7 @@ mod tests {
                     observed_at_ms: opened_at_ms,
                 },
                 public_endpoint: None,
+                ingress_access: None,
                 observed_at_ms: opened_at_ms,
             })
             .await
@@ -5322,6 +5323,7 @@ mod tests {
                         observed_at_ms: 11,
                     },
                     public_endpoint: None,
+                    ingress_access: None,
                     observed_at_ms: 11,
                 })
                 .await

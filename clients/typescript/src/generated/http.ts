@@ -6239,7 +6239,7 @@ export const HTTP_OPERATIONS = {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Synchronously ensures or removes public ingress of an open provisioned environment through its provider; source.publicEndpoint carries the reported endpoint. Rejected when the provider offers no ingress; an internal error, safe to retry, when the provider is unreachable or times out. The provider owns hostname, guest port, routing, TLS, and health.",
+    "description": "Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.",
     "events": null,
     "group": "environments",
     "method": "PUT",
@@ -6285,7 +6285,7 @@ export const HTTP_OPERATIONS = {
     "role": "operator",
     "scope": "universe",
     "success": "ok",
-    "summary": "Configure environment public ingress",
+    "summary": "Configure environment ingress",
     "target": null,
     "transfer": "json",
     "operationId": "environments/ingress/put",
@@ -14741,6 +14741,214 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "deployment/environment-provider-bindings/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "deployment/blobs/copy": {
+    "access": {
+      "kind": "deployment"
+    },
+    "description": "Copies the roots and all recursively recorded dependencies, preserving edges even for existing blobs. Renews upload grace without creating permanent roots. Safe to retry.",
+    "events": null,
+    "group": "deployment/blobs",
+    "method": "POST",
+    "parameters": [],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/DeploymentBlobCopyParams"
+      },
+      "type": "DeploymentBlobCopyParams"
+    },
+    "path": "/api/v1/deployment/blobs/copy",
+    "pathFields": [],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/DeploymentBlobCopyResponse"
+      },
+      "type": "DeploymentBlobCopyResponse"
+    },
+    "role": null,
+    "scope": "deployment",
+    "success": "ok",
+    "summary": "Copy blobs between universes",
+    "target": null,
+    "transfer": "json",
+    "operationId": "deployment/blobs/copy",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "deployment/vfs/snapshots/copy": {
+    "access": {
+      "kind": "deployment"
+    },
+    "description": "Copies the committed manifest and exactly its files. Registers the same immutable snapshot in the target without moving workspace heads. Safe to retry.",
+    "events": null,
+    "group": "deployment/vfs",
+    "method": "POST",
+    "parameters": [],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/DeploymentVfsSnapshotCopyParams"
+      },
+      "type": "DeploymentVfsSnapshotCopyParams"
+    },
+    "path": "/api/v1/deployment/vfs/snapshots/copy",
+    "pathFields": [],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsSnapshotCommitResponse"
+      },
+      "type": "VfsSnapshotCommitResponse"
+    },
+    "role": null,
+    "scope": "deployment",
+    "success": "ok",
+    "summary": "Copy a VFS snapshot between universes",
+    "target": null,
+    "transfer": "json",
+    "operationId": "deployment/vfs/snapshots/copy",
     "responses": {
       "200": {
         "contentTypes": [

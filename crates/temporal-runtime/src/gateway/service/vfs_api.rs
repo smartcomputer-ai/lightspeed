@@ -218,8 +218,8 @@ pub(super) async fn validate_vfs_manifest_blob_refs(
     store: &dyn BlobStore,
     manifest: &vfs::VfsSnapshotManifest,
 ) -> Result<(), AgentApiError> {
-    let mut refs = BTreeMap::new();
-    collect_vfs_manifest_blob_refs(&manifest.root, &mut refs)?;
+    let refs = vfs::manifest_blob_sizes(manifest)
+        .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
     for (blob_ref, expected_bytes) in refs {
         let info = store
             .stat_blob(&blob_ref)
@@ -230,30 +230,6 @@ pub(super) async fn validate_vfs_manifest_blob_refs(
                 "vfs manifest file size for {blob_ref} is {expected_bytes}, but stored blob size is {}",
                 info.byte_len
             )));
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn collect_vfs_manifest_blob_refs(
-    directory: &vfs::VfsDirectory,
-    refs: &mut BTreeMap<BlobRef, u64>,
-) -> Result<(), AgentApiError> {
-    for entry in directory.entries.values() {
-        match entry {
-            vfs::VfsEntry::File(file) => {
-                if let Some(existing) = refs.insert(file.blob_ref.clone(), file.size_bytes)
-                    && existing != file.size_bytes
-                {
-                    return Err(AgentApiError::invalid_request(format!(
-                        "vfs manifest references blob {} with conflicting sizes: {existing} and {}",
-                        file.blob_ref, file.size_bytes
-                    )));
-                }
-            }
-            vfs::VfsEntry::Directory(directory) => {
-                collect_vfs_manifest_blob_refs(directory, refs)?;
-            }
         }
     }
     Ok(())

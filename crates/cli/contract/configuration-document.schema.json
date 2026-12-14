@@ -1582,6 +1582,7 @@
                           "type": "boolean"
                         },
                         "operations": {
+                          "description": "Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.",
                           "items": {
                             "maxLength": 200,
                             "minLength": 1,

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    control::ingress::IngressOrigin,
     idle::IdlePolicy,
     ids::{EnvironmentId, ProviderTargetId, TemplateId, UniverseId},
     metadata::{DescriptiveText, DisplayName},
@@ -54,17 +55,18 @@ pub struct TargetObservation {
     /// whatever their backend reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<DescriptiveText>,
-    /// Public ingress as realized; absent when disabled.
+    /// Ingress as realized; absent when disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingress: Option<IngressObservation>,
 }
 
-/// Realized public ingress of a target.
+/// Realized ingress of a target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressObservation {
-    /// Public URL that reaches the target's application.
+    pub ingress_origin: IngressOrigin,
+    /// URL that reaches the target's application.
     pub endpoint: PublicUrl,
 }
 

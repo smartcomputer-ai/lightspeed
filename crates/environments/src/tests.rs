@@ -91,6 +91,7 @@ fn observation(
         observed_at_ms: target.observed_at_ms,
         observed: target,
         public_endpoint: None,
+        ingress_access: None,
     }
 }
 
@@ -780,6 +781,7 @@ async fn observations_keep_the_target_id_and_never_go_back_in_time() {
     let stale = store
         .record_target_observation(RecordTargetObservation {
             public_endpoint: Some("https://stale.example".to_owned()),
+            ingress_access: Some(IngressAccess::Universe),
             ..observation(
                 &created.environment_id,
                 None,
@@ -792,6 +794,7 @@ async fn observations_keep_the_target_id_and_never_go_back_in_time() {
     assert_eq!(source.provider_target_id, Some(target(natural)));
     assert_eq!(source.observed.as_ref().unwrap().phase, TargetPhase::Active);
     assert_eq!(source.public_endpoint, None);
+    assert_eq!(source.ingress_access, None);
     assert_eq!(stale.state, EnvironmentState::Provisioning);
 
     assert!(matches!(
@@ -870,6 +873,7 @@ async fn a_closed_environment_keeps_no_public_endpoint() {
     let with_endpoint =
         |environment_id: &EnvironmentId, target: ObservedTarget| RecordTargetObservation {
             public_endpoint: Some("https://env.example.test".to_owned()),
+            ingress_access: Some(IngressAccess::Universe),
             ..observation(environment_id, None, target)
         };
 
@@ -886,6 +890,10 @@ async fn a_closed_environment_keeps_no_public_endpoint() {
         exposed.provisioned().unwrap().public_endpoint.as_deref(),
         Some("https://env.example.test")
     );
+    assert_eq!(
+        exposed.provisioned().unwrap().ingress_access,
+        Some(IngressAccess::Universe)
+    );
     let ended = store
         .end_provisioned_environment(EndProvisionedEnvironment {
             environment_id: open.environment_id.clone(),
@@ -894,6 +902,7 @@ async fn a_closed_environment_keeps_no_public_endpoint() {
         .await
         .expect("end");
     assert_eq!(ended.provisioned().unwrap().public_endpoint, None);
+    assert_eq!(ended.provisioned().unwrap().ingress_access, None);
     // A late observation does not bring it back.
     let late = store
         .record_target_observation(with_endpoint(

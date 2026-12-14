@@ -17,6 +17,7 @@ import type {
   ModelDefaults,
 } from "@/api";
 import type { RunView } from "@lightspeed-ai/sdk";
+import type { ApplicationList, ApplicationView } from "@lightspeed-ai/platform-shared";
 import { SOFTWARE_FACTORY_UNIVERSE_ID } from "./fixtures/software-factory";
 import { TECHNICAL_SUPPORT_UNIVERSE_ID } from "./fixtures/technical-support";
 import { undeliveredMessage } from "@/lib/sessions/queued-message";
@@ -938,6 +939,39 @@ describe("demo router", () => {
     expect((released.json as Environment).source).not.toHaveProperty("daemonId");
     const undeclared = listed.find((environment) => environment.source.type !== "registered")!;
     expect((await call("POST", `${base}/environments/${undeclared.environmentId}/release`)).status).toBe(400);
+  });
+
+  it("publishes an open environment privately by default and unpublishes it", async () => {
+    const { call } = await boot();
+    const base = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}`;
+    const applications = async () => (await call("GET", `${base}/applications`)).json as ApplicationList;
+    const seeded = await applications();
+    expect(seeded).toMatchObject({ canPublish: true, services: [] });
+    expect(seeded.applications.map((application) => application.endpoint?.target)).toEqual([
+      { kind: "environment", environmentId: "env-ci-runner" },
+    ]);
+    // One application per environment; nothing but an approved target.
+    const ci = { name: "Again", target: { kind: "environment", environmentId: "env-ci-runner" } };
+    expect((await call("POST", `${base}/applications`, ci)).status).toBe(409);
+    expect((await call("POST", `${base}/applications`, { name: "Raw", target: { kind: "url", url: "http://10.0.0.1" } })).status).toBe(400);
+    expect((await call("POST", `${base}/applications`, { name: "Service", target: { kind: "service", serviceId: "grafana" } })).status).toBe(400);
+    const environments = ((await call("GET", `${base}/environments`)).json as { environments: Environment[] }).environments;
+    const open = environments.find((environment) => environment.source.type === "provisioned" && environment.state === "open" &&
+      environment.environmentId !== "env-ci-runner")!;
+    const created = await call("POST", `${base}/applications`, { name: "Preview", target: { kind: "environment", environmentId: open.environmentId } });
+    expect(created.status).toBe(201);
+    const { application } = created.json as { application: ApplicationView };
+    expect(application).toMatchObject({ name: "Preview", canManage: true, clientId: null,
+      endpoint: { access: "private", target: { kind: "environment", environmentId: open.environmentId } } });
+    expect(application.endpoint!.origin).toMatch(/^https:\/\/[0-9a-f-]{36}\.apps\.lightspeed\.demo$/);
+    expect((await call("DELETE", `${base}/applications/${application.id}/publication`)).json).toEqual({ unpublished: true });
+    const republished = await call("POST", `${base}/applications`, { name: "Preview", access: "public", target: { kind: "environment", environmentId: open.environmentId } });
+    expect((republished.json as { application: ApplicationView }).application.endpoint).toMatchObject({ access: "public" });
+    expect((await applications()).applications).toHaveLength(2);
+    // The organization lists its universes' applications to its administrators.
+    const organization = (await call("GET", "/api/ui/organizations/demo-organization/applications")).json as ApplicationList;
+    expect(organization.applications).toHaveLength(2);
+    expect((await call("POST", `/api/ui/organizations/demo-organization/applications/${application.id}/oauth`, {})).status).toBe(400);
   });
 
   it("rejects unlisted activation and clears removed selections without filling defaults", async () => {

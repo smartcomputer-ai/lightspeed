@@ -39,6 +39,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Gateway policy. Providers route distinct browser origins, never users.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IngressAccess {
+    Universe,
+    Public,
+}
+
 macro_rules! registry_string_id {
     ($name:ident) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1016,8 +1024,9 @@ pub struct ProvisionedSource {
     pub provider_target_id: Option<ProviderTargetId>,
     /// Display only; no loop selects on it.
     pub observed: Option<ObservedTarget>,
-    /// The public endpoint the provider last reported.
+    /// The ingress URL the provider last reported.
     pub public_endpoint: Option<String>,
+    pub ingress_access: Option<IngressAccess>,
     /// Work schedule; `Some` exactly while `provisioning` or `closing`.
     pub next_attempt_at_ms: Option<i64>,
     /// Consecutive failures of the current work normally drive backoff. While
@@ -1440,6 +1449,9 @@ impl EnvironmentRecord {
                 if let Some(observed) = &source.observed {
                     observed.validate()?;
                 }
+                if source.public_endpoint.is_some() != source.ingress_access.is_some() {
+                    return invalid("ingress access and endpoint must be reported together");
+                }
                 if let Some(endpoint) = &source.public_endpoint {
                     if endpoint.is_empty() || endpoint.len() > MAX_ENDPOINT_BYTES {
                         return invalid(format!(
@@ -1536,6 +1548,7 @@ impl EnvironmentRecord {
         // A closed target serves nothing.
         if let Some(source) = self.provisioned_mut() {
             source.public_endpoint = None;
+            source.ingress_access = None;
         }
     }
 }
@@ -1584,6 +1597,7 @@ impl CreateEnvironment {
                 provider_target_id: None,
                 observed: None,
                 public_endpoint: None,
+                ingress_access: None,
                 next_attempt_at_ms: Some(self.created_at_ms),
                 attempts: 0,
             }),
@@ -2162,12 +2176,16 @@ pub struct RecordTargetObservation {
     pub provider_target_id: Option<ProviderTargetId>,
     pub observed: ObservedTarget,
     pub public_endpoint: Option<String>,
+    pub ingress_access: Option<IngressAccess>,
     pub observed_at_ms: i64,
 }
 
 impl RecordTargetObservation {
     pub fn apply(&self, record: &mut EnvironmentRecord) -> Result<bool, EnvironmentRegistryError> {
         validate_nonnegative_i64(self.observed_at_ms, "observed_at_ms")?;
+        if self.public_endpoint.is_some() != self.ingress_access.is_some() {
+            return invalid("ingress access and endpoint must be reported together");
+        }
         let closed = record.state == EnvironmentState::Closed;
         let Some(source) = record.provisioned_mut() else {
             return invalid("provider observations apply only to provisioned environments");
@@ -2195,6 +2213,7 @@ impl RecordTargetObservation {
             });
             if !closed {
                 source.public_endpoint = self.public_endpoint.clone();
+                source.ingress_access = self.ingress_access;
             }
             changed = true;
         }

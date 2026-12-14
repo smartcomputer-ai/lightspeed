@@ -58,7 +58,7 @@ use environment_protocol::{
     bytes::SecretString,
     control::{
         handshake::{ControllerInitializeParams, ControllerInitializeResponse},
-        ingress::{EnsureIngressParams, RemoveIngressParams},
+        ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, PowerState,
             SetTargetPowerParams, TargetObservation, TargetOwner, TargetPhase, TargetRef,
@@ -454,6 +454,7 @@ async fn check_optional_methods(
         };
         let ensured = client
             .ensure_ingress(&EnsureIngressParams {
+                origin: IngressOrigin::Isolated,
                 target: target.clone(),
             })
             .await;

@@ -113,6 +113,11 @@ async function requirePlatformShape(pool: pg.Pool): Promise<void> {
   await requireTable(pool, "member");
   await requireTable(pool, "identity_audit");
   await requireTable(pool, "platform_settings");
+  await requireTable(pool, "applications");
+  await requireTable(pool, "application_endpoints");
+  await requireColumn(pool, "oauth_apps", "application_id");
+  await requireColumn(pool, "ingress_grants", "application_id");
+  await requireColumn(pool, "ingress_grants", "organization_id");
   for (const table of ["apikey", "service_users", "credential_bindings", "federated_credentials", "organization_enrollments", "universe_grants", "device_code", "vault_rules", "universe_vault_choices", "mcp_oauth_sign_ins"]) {
     await requireTable(pool, table);
   }
@@ -167,9 +172,40 @@ async function checkUpgrade(
     const baselineIndex = journal.entries.findIndex((entry) => entry.tag === upgradeFrom);
     await requireLedgerLength(handle.pool, baselineIndex + 1);
     await handle.pool.query(`INSERT INTO "user" (id, name, email) VALUES ('retained-user', 'Retained user', 'retained@example.test')`);
+    // Exercise the populated database immediately before application hosting.
+    await preparePreviousMigrations(previousFolder, journal, "0010_ingress_grants");
+    await migrate(handle.db, { migrationsFolder: previousFolder });
+    await handle.pool.query(`
+      INSERT INTO organization (id, name, slug, created_at) VALUES ('org', 'Org', 'org', now());
+      INSERT INTO oauth_client (id, client_id, name, disabled, redirect_uris)
+        VALUES ('1', 'one', 'First', true, '{}'), ('2', 'two', NULL, false, '{}');
+      INSERT INTO oauth_apps (client_id, organization_id, universe_scope, created_by)
+        VALUES ('one', 'org', 'organization', 'owner'), ('two', 'org', 'selected', 'owner');
+      INSERT INTO ingress_grants (digest, stage, universe_id, environment_id, origin, nonce_digest, expires_at)
+        VALUES ('old', 'login', gen_random_uuid(), 'env', 'https://old.example', 'nonce', now());
+    `);
     await migrateDb(handle);
     await requirePlatformShape(handle.pool);
     await requireLedgerLength(handle.pool, journal.entries.length);
+    const apps = await handle.pool.query(`
+      SELECT a.name, a.enabled, a.organization_id, a.created_by, a.universe_id
+      FROM applications a JOIN oauth_apps o ON o.application_id = a.id ORDER BY o.client_id
+    `);
+    assert.deepEqual(apps.rows, [
+      { name: "First", enabled: false, organization_id: "org", created_by: "owner", universe_id: null },
+      { name: "two", enabled: true, organization_id: "org", created_by: "owner", universe_id: null },
+    ]);
+    assert.equal((await handle.pool.query("SELECT * FROM ingress_grants")).rowCount, 0);
+    const publish = (clientId: string, environmentId: string | null, serviceId: string | null) => handle.pool.query(`
+      INSERT INTO application_endpoints (application_id, origin, access, universe_id, environment_id, service_id)
+      SELECT application_id, 'https://' || client_id || '.example', 'private',
+        '11111111-1111-4111-8111-111111111111', $2, $3 FROM oauth_apps WHERE client_id = $1
+    `, [clientId, environmentId, serviceId]);
+    await assert.rejects(publish("one", null, null), { constraint: "application_endpoints_one_target" });
+    await assert.rejects(publish("one", "env", "service"), { constraint: "application_endpoints_one_target" });
+    await publish("one", "env", null);
+    await assert.rejects(publish("two", "env", null), { constraint: "application_endpoints_environment_idx" });
+    await publish("two", null, "service");
     const retained = await handle.pool.query(`SELECT identity_source, company_admitted, emergency_admin, access_version, directory_groups FROM "user" WHERE id = 'retained-user'`);
     const user = retained.rows[0];
     if (!user || user.identity_source !== "local" || user.company_admitted !== false || user.emergency_admin !== false || user.access_version !== 0 || JSON.stringify(user.directory_groups) !== "[]") {
@@ -190,8 +226,8 @@ async function requireLedgerLength(pool: pg.Pool, expected: number): Promise<voi
   }
 }
 
-async function preparePreviousMigrations(destination: string, journal: Journal): Promise<void> {
-  const baselineIndex = journal.entries.findIndex((entry) => entry.tag === upgradeFrom);
+async function preparePreviousMigrations(destination: string, journal: Journal, through = upgradeFrom): Promise<void> {
+  const baselineIndex = journal.entries.findIndex((entry) => entry.tag === through);
   if (baselineIndex < 0 || baselineIndex === journal.entries.length - 1) {
     throw new Error("platform upgrade baseline must exist before the current migration");
   }

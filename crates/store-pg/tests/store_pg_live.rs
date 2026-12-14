@@ -5432,6 +5432,7 @@ async fn pg_live_provisioned_environment_lifecycle_follows_the_domain_rules() {
             observed_at_ms: 0,
         },
         public_endpoint: Some("https://a.example.test".to_owned()),
+        ingress_access: Some(environments::IngressAccess::Universe),
         observed_at_ms: at,
     };
     let observed = store
@@ -5455,6 +5456,10 @@ async fn pg_live_provisioned_environment_lifecycle_follows_the_domain_rules() {
     assert_eq!(
         source.public_endpoint.as_deref(),
         Some("https://a.example.test")
+    );
+    assert_eq!(
+        source.ingress_access,
+        Some(environments::IngressAccess::Universe)
     );
     let stale = store
         .record_target_observation(observe(None, TargetPhase::Provisioning, None, 90))
@@ -7011,6 +7016,101 @@ async fn pg_live_registration_keys_rotate_update_and_resolve_live_secrets() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_application_routes_require_one_open_target_and_a_bound_credential() {
+    use environments::{
+        IngressAccess, ObservedTarget, OpenEnvironment, RecordTargetObservation, TargetPhase,
+    };
+
+    let store = live_store("application-routes", 1024).await;
+    let universe_id = store.config().universe_id;
+    let provider_id = bound_test_provider(&store, "applications").await;
+    let origin = format!("https://{universe_id}.apps.example");
+    let open = async |name: &str| {
+        let created = store
+            .create_environment(create_environment(&provider_id, name, name, 100))
+            .await
+            .unwrap();
+        store
+            .record_target_observation(RecordTargetObservation {
+                environment_id: created.environment_id.clone(),
+                provider_target_id: Some(ProviderTargetId::new(name).unwrap()),
+                observed: ObservedTarget {
+                    phase: TargetPhase::Active,
+                    power: None,
+                    message: None,
+                    observed_at_ms: 101,
+                },
+                public_endpoint: Some(origin.clone()),
+                ingress_access: Some(IngressAccess::Universe),
+                observed_at_ms: 101,
+            })
+            .await
+            .unwrap();
+        store
+            .open_environment(OpenEnvironment {
+                environment_id: created.environment_id,
+                daemon_build: test_build("1.0.0"),
+                at_ms: 102,
+            })
+            .await
+            .unwrap()
+    };
+    let first = open("first").await;
+    let lookup = async || store.application_route_target(&origin).await.unwrap();
+    assert!(lookup().await.is_none());
+    store
+        .put_provider(PutEnvironmentProvider {
+            provider_id: provider_id.clone(),
+            display_name: None,
+            controller_endpoint: EnvironmentEndpoint::parse("wss://provider.example/control")
+                .unwrap(),
+            data_route_base: None,
+            credential: ProviderCredentialChange::Set(SecretValue::new("application-secret")),
+            available_to_all_universes: None,
+            updated_at_ms: 103,
+        })
+        .await
+        .unwrap();
+    let route = lookup().await.unwrap();
+    assert_eq!(route.universe_id, universe_id);
+    assert_eq!(route.environment_id, first.environment_id);
+    assert_eq!(route.target_id.as_str(), "first");
+    assert_eq!(route.access, IngressAccess::Universe);
+    assert_eq!(route.credential.expose(), "application-secret");
+    assert_eq!(
+        route.data_route_base.as_str(),
+        "wss://provider.example/routes"
+    );
+    assert!(
+        store
+            .application_route_target(&format!("{origin}:8443"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let duplicate = open("duplicate").await;
+    assert!(lookup().await.is_none());
+    store
+        .begin_close_environment(BeginCloseEnvironment {
+            environment_id: duplicate.environment_id,
+            reason: EnvironmentCloseReason::Requested,
+            at_ms: 104,
+        })
+        .await
+        .unwrap();
+    assert!(lookup().await.is_some());
+    store
+        .delete_provider_binding(universe_id, &provider_id)
+        .await
+        .unwrap();
+    assert!(lookup().await.is_none());
+    delete_fixture_universe(&store).await;
+    store.delete_provider(&provider_id).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_environment_deployment_queries_find_work_and_revoked_routes() {
     use environments::{ObservedTarget, OpenEnvironment, RecordTargetObservation, TargetPhase};
 
@@ -7065,6 +7165,7 @@ async fn pg_live_environment_deployment_queries_find_work_and_revoked_routes() {
                 observed_at_ms: 0,
             },
             public_endpoint: None,
+            ingress_access: None,
             observed_at_ms: 101,
         })
         .await

@@ -30,6 +30,8 @@ export interface IconSet {
   UserAdminIcon: IconComponent;
   AuditLogIcon: IconComponent;
   UniversesIcon: IconComponent;
+  /** An application: a web app published at its own address. */
+  ApplicationIcon: IconComponent;
   SettingsIcon: IconComponent;
   FeatureOffIcon: IconComponent;
   BotIcon: IconComponent;

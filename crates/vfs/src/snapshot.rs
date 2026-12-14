@@ -2,7 +2,7 @@ use harness::{
     BlobRef,
     storage::{BlobGraphStore, BlobStore, record_contains_edges},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     manifest::{VfsDirectory, VfsEntry, VfsError, VfsFile, VfsSnapshotManifest, VfsTotals},
@@ -167,6 +167,36 @@ pub async fn create_inline_snapshot(
         snapshot_ref,
         manifest,
     })
+}
+
+/// Distinct file sizes for bulk presence checks on snapshot commit or copy.
+/// Two paths sharing a digest must also agree on its length.
+pub fn manifest_blob_sizes(
+    manifest: &VfsSnapshotManifest,
+) -> Result<BTreeMap<BlobRef, u64>, VfsError> {
+    fn walk(dir: &VfsDirectory, files: &mut BTreeMap<BlobRef, u64>) -> Result<(), VfsError> {
+        for entry in dir.entries.values() {
+            match entry {
+                VfsEntry::Directory(dir) => walk(dir, files)?,
+                VfsEntry::File(file) => {
+                    if let Some(existing) = files.insert(file.blob_ref.clone(), file.size_bytes)
+                        && existing != file.size_bytes
+                    {
+                        return Err(VfsError::InvalidManifest {
+                            message: format!(
+                                "vfs manifest references blob {} with conflicting sizes: {existing} and {}",
+                                file.blob_ref, file.size_bytes
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    let mut files = BTreeMap::new();
+    walk(&manifest.root, &mut files)?;
+    Ok(files)
 }
 
 /// Every file blob a manifest names, in path order without duplicates. This
@@ -851,6 +881,33 @@ mod tests {
             VfsEntry::Directory(_) => panic!("build.sh should be a file"),
         };
         assert!(build.executable);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn repeated_file_digests_must_agree_on_size() {
+        let blobs = InMemoryBlobStore::new();
+        let mut manifest = create_inline_snapshot(
+            &blobs,
+            None,
+            CreateInlineSnapshotRequest::new(vec![
+                InlineFile::new("one", b"same".to_vec()).unwrap(),
+                InlineFile::new("two", b"same".to_vec()).unwrap(),
+            ]),
+        )
+        .await
+        .unwrap()
+        .manifest;
+        let sizes = manifest_blob_sizes(&manifest).unwrap();
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[&BlobRef::from_bytes(b"same")], 4);
+        let VfsEntry::File(file) = manifest.root.entries.get_mut("two").unwrap() else {
+            unreachable!()
+        };
+        file.size_bytes = 3;
+        assert!(matches!(
+            manifest_blob_sizes(&manifest),
+            Err(VfsError::InvalidManifest { .. })
+        ));
     }
 
     /// The one place bytes are scanned for refs: the recorded edge set must

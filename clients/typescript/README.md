@@ -312,6 +312,8 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | bots/sessions | `rotateBotSession` |
 | bots/triggers | `putBotTrigger`, `readBotTrigger`, `listBotTriggers`, `readBotTriggerSecrets`, `deleteBotTrigger` |
 | bots/filters | `testBotFilter` |
+| deployment/blobs | `copyBlobs` |
+| deployment/vfs | `copyVfsSnapshot` |
 | deployment/universes | `listDeletedUniverses`, `createUniverse`, `listUniverses`, `readUniverse`, `putUniverseConfiguration`, `putUniverseExpiry`, `putUniverseHandle`, `deleteUniverse`, `putUniverseVaults` |
 | deployment/vaults | `createVault`, `listVaults`, `readVault`, `putVault`, `deleteVault` |
 | deployment/sessions | `listDeletedSessions`, `purgeSession` |
@@ -320,6 +322,15 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `deleteUniverseEnvironmentProviderBinding` |
 | universe | `watch` |
 | session/events | `readEvents`, `followSession` |
+
+Cross-universe copies require a direct runtime connection with deployment
+access. Pass `sourceUniverseId` and `targetUniverseId` to either helper.
+
+- `copyBlobs` takes `blobRefs` and follows all recorded dependencies recursively.
+  The copied blobs have the same retention rules as new uploads.
+- `copyVfsSnapshot` takes a committed `snapshotRef` and copies the manifest and
+  its files. The target keeps the same snapshot reference. Use it to create a
+  workspace or update an existing workspace’s head in a separate call.
 
 Use `client.platform` for the following helpers.
 

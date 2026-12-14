@@ -130,12 +130,29 @@ impl PgStore {
             return Err(put_race_exhausted(&blob_ref));
         }
 
-        let mut upload = self
+        let upload = self
             .object_write_guard()
             .await
             .map_err(|error| blob_store_error("admit object upload", error))?;
         let object_key = direct_blob_key(&self.config, &blob_ref)?;
         let put_result = self.put_object(&object_key, bytes).await?;
+        self.publish_object(upload, &blob_ref, byte_len, object_key, put_result)
+            .await?;
+        Ok(blob_ref)
+    }
+
+    /// Publish an upload or native copy under the same deletion guard and
+    /// handle concurrent writers through both unique indexes.
+    pub(crate) async fn publish_object(
+        &self,
+        mut upload: sqlx::Transaction<'_, sqlx::Postgres>,
+        blob_ref: &BlobRef,
+        byte_len: i64,
+        object_key: String,
+        put_result: object_store::PutResult,
+    ) -> Result<(), BlobStoreError> {
+        let digest = sha256_hex(blob_ref)?;
+        let now_ms = unix_now_ms();
         // Each upload has its own physical key. A delayed sweep can only
         // delete the previous incarnation, never this replacement's bytes.
         let mut stored_key = None;
@@ -179,7 +196,7 @@ impl PgStore {
             }
         }
         let Some(stored_key) = stored_key else {
-            return Err(put_race_exhausted(&blob_ref));
+            return Err(put_race_exhausted(blob_ref));
         };
         if stored_key.as_deref() != Some(object_key.as_str()) {
             // Another writer won (possibly with inline storage). Only our
@@ -193,7 +210,7 @@ impl PgStore {
             .commit()
             .await
             .map_err(|error| blob_sql_error("commit object blob", error))?;
-        Ok(blob_ref)
+        Ok(())
     }
 
     /// Move an existing row's `touched_at_ms` forward. `None` when no row
@@ -426,7 +443,6 @@ impl BlobStore for PgStore {
         self.require_active_universe()
             .await
             .map_err(|error| blob_store_error("admit streamed blob write", error))?;
-        let digest = sha256_hex(expected)?;
         // Admission renews existing content without downloading or re-uploading it.
         if self.has_blob(expected).await? {
             if self.stat_blob(expected).await?.byte_len != size {
@@ -463,7 +479,7 @@ impl BlobStore for PgStore {
                 message: "streamed blob exceeds one TiB limit".into(),
             });
         }
-        let mut upload = self
+        let upload = self
             .object_write_guard()
             .await
             .map_err(|error| blob_store_error("admit streamed object upload", error))?;
@@ -477,35 +493,8 @@ impl BlobStore for PgStore {
         let result =
             crate::object::put_streamed_object(store.as_ref(), &key, expected, size, source)
                 .await?;
-        let stored: Option<String> = sqlx::query_scalar(
-            r#"
-            INSERT INTO cas_blobs (
-                universe_id, digest, byte_len, storage_kind, object_key,
-                object_etag, object_version, created_at_ms, touched_at_ms
-            )
-            VALUES ($1, $2, $3, 'object', $4, $5, $6, $7, $7)
-            ON CONFLICT (universe_id, digest) DO UPDATE
-            SET touched_at_ms = GREATEST(cas_blobs.touched_at_ms, EXCLUDED.touched_at_ms)
-            RETURNING object_key
-            "#,
-        )
-        .bind(self.config.universe_id)
-        .bind(digest)
-        .bind(size as i64)
-        .bind(&key)
-        .bind(result.e_tag)
-        .bind(result.version)
-        .bind(unix_now_ms())
-        .fetch_one(&mut *upload)
-        .await
-        .map_err(|e| blob_sql_error("publish streamed blob", e))?;
-        if stored.as_deref() != Some(key.as_str()) {
-            let _ = self.delete_blob_objects(&[key]).await;
-        }
-        upload
-            .commit()
-            .await
-            .map_err(|error| blob_sql_error("commit streamed blob", error))?;
+        self.publish_object(upload, expected, size as i64, key, result)
+            .await?;
         Ok(expected.clone())
     }
 

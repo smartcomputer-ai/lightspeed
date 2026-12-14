@@ -12,7 +12,6 @@ import { ReadError } from "@/components/read-error";
 import { ResourceIdentityCell, ResourceRow, ResourceStatusBadge, ResourceTable, ResourceValue } from "@/components/resource-table";
 import { ApiKeyDetailsDialog } from "@/components/api-keys/api-key-details-dialog";
 import { apiKeyExpiry, apiKeyStatus, type ApiKeyOwner } from "@/components/api-keys/api-keys";
-import { OrganizationAppsSection } from "@/components/admin/organization-apps-section";
 
 type OrganizationKey = PlatformOperationResult<"platform/organizations/credentials/list">["credentials"][number];
 
@@ -21,17 +20,13 @@ export function OrganizationApiKeysPage() {
   const { organizationId = "" } = useParams();
   const organization = organizations.data?.organizations.find(candidate => candidate.id === organizationId);
   const showKeys = organizationAllows(organization, "manageMembers");
-  const showApps = organizationAllows(organization, "manageServiceUsers");
   if (organizations.isLoading) return <LoadingNote />;
   if (organizations.error) return <ReadError error={organizations.error} loading={false} prefix="Organizations unavailable" />;
   return (
     <>
-      <PageHeader title="API keys & apps" description={organization?.name} />
-      {!showKeys && !showApps && <p role="alert">This organization is unavailable or you do not have permission to administer it.</p>}
-      <div key={organizationId} className="grid gap-10">
-        {showKeys && <section><OrganizationKeysSection organizationId={organizationId} /></section>}
-        {showApps && <section><OrganizationAppsSection organizationId={organizationId} /></section>}
-      </div>
+      <PageHeader title="API keys" description={organization?.name} />
+      {!showKeys && <p role="alert">This organization is unavailable or you do not have permission to administer it.</p>}
+      {showKeys && <section key={organizationId}><OrganizationKeysSection organizationId={organizationId} /></section>}
     </>
   );
 }

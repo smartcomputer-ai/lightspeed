@@ -71,6 +71,20 @@
       "when": 1797068318089,
       "tag": "0009_oauth_apps",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1797165086393,
+      "tag": "0010_ingress_grants",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1797187531316,
+      "tag": "0011_applications",
+      "breakpoints": true
     }
   ]
 }

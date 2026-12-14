@@ -126,6 +126,11 @@ async fn exercise(
         second.read_bytes(&reference).await,
         Err(BlobStoreError::NotFound { .. })
     ));
+    let copied =
+        store_pg::content_copy::copy_blob_graph(&first, &second, std::slice::from_ref(&reference))
+            .await
+            .unwrap();
+    assert_eq!(copied, (1, payload.len() as u64));
     assert_eq!(second.put_bytes(payload.clone()).await.unwrap(), reference);
     let kinds: Vec<String> =
         sqlx::query_scalar("SELECT storage_kind FROM cas_blobs WHERE digest = $1")

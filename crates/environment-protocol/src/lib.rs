@@ -80,6 +80,7 @@
 //! 15. **Boundaries.** Wire types are not persistence, workflow or
 //!     model-facing types; each layer maps at its own boundary.
 
+pub mod application;
 pub mod bootstrap;
 pub mod bytes;
 #[cfg(feature = "schema")]

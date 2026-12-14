@@ -449,16 +449,29 @@ function managedWorkspaces(entries: readonly TemplateEntry[]): string[] {
 /// Where the snapshots the workspaces of a template or universe document
 /// name are kept: a universe document's in the universe it applies to,
 /// which the CLI loads them into; a template's in the template store.
-function snapshotSource(ctx: AppContext, universe: ManagedUniverse, document: boolean): () => Promise<SnapshotSource> {
-  return async () => document
-    ? { client: deploymentClient(ctx.env, universe.lightspeedUniverseId), universeId: universe.lightspeedUniverseId, sameUniverse: true }
-    : { client: await templateStoreClient(ctx), universeId: await templateStoreUniverseId(ctx), sameUniverse: false };
+function snapshotSource(ctx: AppContext, universe: ManagedUniverse, document: boolean, signal?: AbortSignal): () => Promise<SnapshotSource> {
+  const targetUniverseId = universe.lightspeedUniverseId;
+  return async () => {
+    if (document) return { client: deploymentClient(ctx.env, targetUniverseId), universeId: targetUniverseId, copy: null };
+    const sourceUniverseId = await templateStoreUniverseId(ctx);
+    return {
+      client: await templateStoreClient(ctx), universeId: sourceUniverseId,
+      async copy(snapshotRef) {
+        // One request can now move a whole workspace. Respect the caller's
+        // earlier deadline while allowing background copies up to the lease.
+        const limit = AbortSignal.timeout(PASS_LEASE_MS);
+        const result = await deploymentClient(ctx.env).call("deployment/vfs/snapshots/copy",
+          { sourceUniverseId, targetUniverseId, snapshotRef }, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+        return result.snapshotRef;
+      },
+    };
+  };
 }
 
 /// The files of the workspaces among `entries`, by workspace id.
 function entryFiles(ctx: AppContext, universe: ManagedUniverse, document: boolean, entries: readonly TemplateEntry[], signal?: AbortSignal): Promise<Map<string, WorkspaceFiles>> {
   const workspaces = entries.filter(entry => entry.kind === "workspace").map(entry => entry.body as TemplateWorkspace);
-  return declaredFiles(workspaces, snapshotSource(ctx, universe, document), () => callOptions(signal));
+  return declaredFiles(workspaces, snapshotSource(ctx, universe, document, signal), () => callOptions(signal));
 }
 
 /// What the universe has of each kind a template writes, the head manifests
@@ -1685,7 +1698,7 @@ export async function putTemplate(ctx: AppContext, auth: AuthContext, reference:
     const problems = templateContentProblems(input.content);
     if (problems.length) throw new GateRefusal(400, problems.slice(0, 20).join(" "));
     // The files a template names are in the template store before it is stored.
-    const stored = await snapshotProblems(input.content.workspaces ?? [], async () => ({ client: await templateStoreClient(ctx), universeId: await templateStoreUniverseId(ctx), sameUniverse: false }),
+    const stored = await snapshotProblems(input.content.workspaces ?? [], async () => ({ client: await templateStoreClient(ctx), universeId: await templateStoreUniverseId(ctx), copy: null }),
       "the template store", { dryRun, limits: { bytes: MAX_TEMPLATE_SNAPSHOT_BYTES, files: MAX_TEMPLATE_SNAPSHOT_FILES } }, () => callOptions());
     if (stored.length) throw new GateRefusal(400, stored.slice(0, 20).join(" "));
   }

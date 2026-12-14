@@ -48,7 +48,6 @@ export const MEMBER_OPERATIONS: ReadonlySet<string> = new Set([
   "environments/external/create",
   "environments/registered/put",
   "environments/registered/release",
-  "environments/ingress/put",
   "environments/power/put",
   "environments/providers/list",
   "environments/providers/read",
@@ -156,6 +155,11 @@ export const NATIVE_OPERATIONS: ReadonlySet<string> = new Set([
  * the Platform writes itself (vault-attachments.ts), so the list is never
  * set through this passthrough. */
 export const DENIED_OPERATIONS: ReadonlySet<string> = new Set([
+  // Template application selects both universes internally. Never proxy
+  // caller-selected cross-universe transfers.
+  "deployment/blobs/copy", "deployment/vfs/snapshots/copy",
+  // Only a manual application publication may configure workload routing.
+  "environments/ingress/put",
   "credentials/lease",
   "deployment/sessions/deleted/list", "deployment/sessions/purge",
   "deployment/universes/vaults/put",

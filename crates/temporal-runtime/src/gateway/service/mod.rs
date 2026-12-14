@@ -55,6 +55,7 @@ pub use environment_lifecycle::ReconcileFailureLog;
 use environment_lifecycle::parse_registry_environment_id;
 use environment_providers::map_environments_error;
 use environments::{activate_environment_command, deactivate_environment_command};
+pub(super) use errors::map_blob_read_error;
 use errors::*;
 use github_api::{
     credential_provider_create_draft, credential_provider_put_draft, credential_provider_view,
@@ -70,6 +71,7 @@ use mcp_discovery::{HttpMcpToolDiscoverer, McpDiscoveryGate, McpToolDiscoverer};
 pub(crate) use models_api::views::model_catalog_view;
 pub(crate) use models_api::{FactsLookup, ModelDiscoveryCache, ModelDiscoveryService};
 use oauth_api::{OAuthTokenSetDraft, default_oauth_provider_id, oauth_token_set_draft};
+pub(super) use parse::parse_blob_ref;
 use parse::*;
 use provider_controllers::{ProviderControllerConnector, WebSocketProviderControllerConnector};
 use request_headers::{

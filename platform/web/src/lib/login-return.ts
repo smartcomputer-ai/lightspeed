@@ -1,7 +1,8 @@
-/** Only the device review screen may survive authentication redirects. Never
+/** Only an opaque ingress ticket or the device review screen can resume. Never
  * accept an arbitrary external URL or interpret a login link as approval. */
 export function loginReturnPath(search: string): string {
   const target = new URLSearchParams(search).get("returnTo");
+  if (target && /^\/api\/ingress\/login\/[A-Za-z0-9_-]{43}$/.test(target)) return target;
   if (!target?.startsWith("/device")) return "/";
   const parsed = new URL(target, "https://platform.invalid");
   if (parsed.origin !== "https://platform.invalid" || parsed.pathname !== "/device") return "/";
@@ -14,7 +15,8 @@ export function deviceLoginPath(search: string, automatic = false): string {
   return `/login?${new URLSearchParams({ returnTo: target, ...(automatic ? { auto: "1" } : {}) }).toString()}`;
 }
 export function appReturnUrl(search: string, origin: string, base = import.meta.env.BASE_URL): string {
-  return new URL(`${base.replace(/\/$/, "")}${loginReturnPath(search)}`, origin).href;
+  const path = loginReturnPath(search);
+  return new URL(path.startsWith("/api/") ? path : `${base.replace(/\/$/, "")}${path}`, origin).href;
 }
 
 /** The signed request of an app the person is signing in to, as the sign-in

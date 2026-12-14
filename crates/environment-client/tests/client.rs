@@ -434,6 +434,26 @@ async fn a_controller_answering_a_data_client_is_the_wrong_plane() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn controllers_predating_ingress_origins_are_rejected_at_initialize() {
+    let url = server(|mut socket| async move {
+        let request = next_request(&mut socket).await.expect("initialize");
+        let mut response = fixture("controller");
+        response["protocolVersion"] = json!(4);
+        send(&mut socket, Response::success(request.id, &response)).await;
+        while socket.next().await.is_some() {}
+    })
+    .await;
+    assert!(matches!(
+        ControllerClient::connect_initialized(&url, options()).await,
+        Err(ClientError::VersionMismatch {
+            plane: Plane::Controller,
+            local: CONTROLLER_PROTOCOL_VERSION,
+            remote: 4,
+        })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn controller_clients_check_their_own_plane_and_version() {
     let url = server(|mut socket| async move {
         let request = next_request(&mut socket).await.expect("initialize");

@@ -139,6 +139,8 @@ export const HELPERS = [
   ["deployment/sessions/deleted/list", "listDeletedSessions", "universe"],
   ["deployment/sessions/purge", "purgeSession", "universe", "sessionId"],
   ["deployment/environment-provider-bindings/list", "listDeploymentEnvironmentProviderBindings", "universe"],
+  ["deployment/blobs/copy", "copyBlobs"],
+  ["deployment/vfs/snapshots/copy", "copyVfsSnapshot"],
   ["deployment/universes/create", "createUniverse", "universeId"],
   ["deployment/universes/list", "listUniverses"],
   ["deployment/universes/read", "readUniverse", "universe"],

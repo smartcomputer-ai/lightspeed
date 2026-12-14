@@ -42,7 +42,7 @@ use environment_protocol::{
         handshake::{
             ControllerCapabilities, ControllerInitializeParams, ControllerInitializeResponse,
         },
-        ingress::{EnsureIngressParams, RemoveIngressParams},
+        ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, IngressObservation, PowerState,
             SetTargetPowerParams, TargetObservation, TargetOwner, TargetPhase, TargetRef,
@@ -248,7 +248,7 @@ struct FakeTarget {
     target_id: ProviderTargetId,
     owner: TargetOwner,
     power: PowerState,
-    ingress: bool,
+    ingress: Option<IngressOrigin>,
     booting_dials: u32,
 }
 
@@ -260,7 +260,8 @@ impl FakeTarget {
             phase: TargetPhase::Active,
             power: Some(self.power),
             message: None,
-            ingress: self.ingress.then(|| IngressObservation {
+            ingress: self.ingress.map(|ingress_origin| IngressObservation {
+                ingress_origin,
                 endpoint: PublicUrl::new(FAKE_INGRESS_ENDPOINT).expect("valid fake endpoint"),
             }),
         }
@@ -607,12 +608,12 @@ async fn controller_call(app: &App, request: &Request) -> Result<Value, Protocol
         TargetSetPower::NAME => targets.set_power(params::<TargetSetPower>(request)?)?,
         TargetClose::NAME => targets.close(params::<TargetClose>(request)?)?,
         IngressEnsure::NAME => {
-            let EnsureIngressParams { target } = params::<IngressEnsure>(request)?;
-            targets.set_ingress(&target, true)?
+            let EnsureIngressParams { target, origin } = params::<IngressEnsure>(request)?;
+            targets.set_ingress(&target, Some(origin))?
         }
         IngressRemove::NAME => {
             let RemoveIngressParams { target } = params::<IngressRemove>(request)?;
-            targets.set_ingress(&target, false)?
+            targets.set_ingress(&target, None)?
         }
         other => return Err(ProtocolError::method_not_found(other)),
     };
@@ -710,7 +711,7 @@ impl Targets {
             target_id: target_id.clone(),
             owner: params.owner.clone(),
             power: PowerState::Running,
-            ingress: false,
+            ingress: None,
             booting_dials,
         };
         let observation = target.observation();
@@ -758,11 +759,11 @@ impl Targets {
     fn set_ingress(
         &mut self,
         target: &TargetRef,
-        enabled: bool,
+        origin: Option<IngressOrigin>,
     ) -> Result<TargetObservation, ProtocolError> {
         let target_id = self.resolve(target)?.target_id.clone();
         let target = self.by_id.get_mut(&target_id).expect("resolved target");
-        target.ingress = enabled;
+        target.ingress = origin;
         Ok(target.observation())
     }
 }

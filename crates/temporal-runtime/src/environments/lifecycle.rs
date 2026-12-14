@@ -26,14 +26,14 @@ use ::environments::{
     EnvironmentCloseReason, EnvironmentEndpoint, EnvironmentId, EnvironmentProviderId,
     EnvironmentProviderStore, EnvironmentProvisionRequestId, EnvironmentRecord,
     EnvironmentRegistryError, EnvironmentState, EnvironmentStore, EnvironmentTemplateId,
-    FailEnvironment, FinishCloseEnvironment, ListEnvironments, ObservedTarget, OpenEnvironment,
-    RecordTargetObservation, ReleaseRegisteredEnvironment, ScheduleEnvironmentAttempt,
-    UpdateEnvironment, WAIT_RETRY_AFTER_MS,
+    FailEnvironment, FinishCloseEnvironment, IngressAccess, ListEnvironments, ObservedTarget,
+    OpenEnvironment, RecordTargetObservation, ReleaseRegisteredEnvironment,
+    ScheduleEnvironmentAttempt, UpdateEnvironment, WAIT_RETRY_AFTER_MS,
 };
 use environment_client::{ClientError, DataClient};
 use environment_protocol::{
     control::{
-        ingress::{EnsureIngressParams, RemoveIngressParams},
+        ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, SetTargetPowerParams,
             TargetObservation, TargetOwner, TargetPhase, TargetRef,
@@ -140,12 +140,29 @@ fn observation_request(
         environment_id: environment.environment_id.clone(),
         provider_target_id: observation.target_id.clone(),
         observed: observed_target(observation, now_ms),
+        ingress_access: observation
+            .ingress
+            .as_ref()
+            .map(|ingress| match ingress.ingress_origin {
+                IngressOrigin::Original => IngressAccess::Public,
+                IngressOrigin::Isolated => IngressAccess::Universe,
+            }),
         public_endpoint: observation
             .ingress
             .as_ref()
             .map(|ingress| ingress.endpoint.as_str().to_owned()),
         observed_at_ms: now_ms,
     }
+}
+
+fn requested_ingress_access(
+    enabled: bool,
+    access: Option<EnvironmentIngressAccess>,
+) -> Option<IngressAccess> {
+    enabled.then_some(match access {
+        None | Some(EnvironmentIngressAccess::Universe) => IngressAccess::Universe,
+        Some(EnvironmentIngressAccess::Public) => IngressAccess::Public,
+    })
 }
 
 /// Wall-clock milliseconds for reconciler writes.
@@ -350,7 +367,7 @@ impl EnvironmentService {
         params: EnvironmentIngressPutParams,
     ) -> Result<EnvironmentIngressPutResponse, AgentApiError> {
         let environment_id = parse_registry_environment_id(params.environment_id)?;
-        let enabled = params.enabled;
+        let access = requested_ingress_access(params.enabled, params.access);
         let environment = self
             .open_provisioned(&environment_id, "provider-managed ingress")
             .await?;
@@ -360,14 +377,30 @@ impl EnvironmentService {
                 ControllerFeature::Ingress,
                 |controller, target| {
                     Box::pin(async move {
-                        if enabled {
-                            controller
+                        if let Some(access) = access {
+                            let origin = match access {
+                                IngressAccess::Public => IngressOrigin::Original,
+                                IngressAccess::Universe => IngressOrigin::Isolated,
+                            };
+                            let response = controller
                                 .client
                                 .call_with_timeout::<IngressEnsure>(
-                                    &EnsureIngressParams { target },
+                                    &EnsureIngressParams { target, origin },
                                     PASS_THROUGH_TIMEOUT,
                                 )
-                                .await
+                                .await?;
+                            if response
+                                .target
+                                .ingress
+                                .as_ref()
+                                .map(|route| route.ingress_origin)
+                                != Some(origin)
+                            {
+                                return Err(ClientError::Decode(
+                                    "provider did not confirm the requested ingress access".into(),
+                                ));
+                            }
+                            Ok(response)
                         } else {
                             controller
                                 .client
@@ -1599,6 +1632,26 @@ mod tests {
         ProviderCredentialChange, PutEnvironmentProvider, PutEnvironmentProviderBinding,
     };
     use environment_protocol::ENVD_PROTOCOL_VERSION;
+
+    #[test]
+    fn only_an_explicit_public_request_enables_public_ingress() {
+        assert_eq!(
+            requested_ingress_access(true, None),
+            Some(IngressAccess::Universe)
+        );
+        assert_eq!(
+            requested_ingress_access(true, Some(EnvironmentIngressAccess::Universe)),
+            Some(IngressAccess::Universe)
+        );
+        assert_eq!(
+            requested_ingress_access(true, Some(EnvironmentIngressAccess::Public)),
+            Some(IngressAccess::Public)
+        );
+        assert_eq!(
+            requested_ingress_access(false, Some(EnvironmentIngressAccess::Public)),
+            None
+        );
+    }
 
     #[test]
     fn backoff_doubles_from_two_seconds_up_to_five_minutes() {

@@ -5,6 +5,7 @@ import { identityFixture, identityEnv, responseCookies } from "../test/identity-
 import { authenticateRequest } from "./authentication.js";
 import { decodeHttpRequest } from "../../test/http-fixture.js";
 import { enforceRestrictions } from "./auth-context.js";
+import { APPLICATION_ACCESS_OPERATION } from "@lightspeed-ai/platform-shared";
 import type { AppContext } from "./context.js";
 
 let fixture: Awaited<ReturnType<typeof identityFixture>>;
@@ -194,4 +195,33 @@ it("lets only a key created to declare service-user keys declare them, within it
   const audits = await fixture.db.select().from(schema.identityAudit).where(eq(schema.identityAudit.action, "credential.put"));
   expect(audits.some(audit => (audit.details as Record<string, unknown>).principalId === serviceUser!.id
     && (audit.details as Record<string, unknown>).credentialKind === "personalKey")).toBe(true);
+});
+
+it("creates personal and service-user keys that may open private ingress, which read-only keys never can", async () => {
+  const organizationId = crypto.randomUUID();
+  await fixture.db.insert(schema.organization).values({ id: organizationId, name: "Edge", slug: organizationId, createdAt: new Date() });
+  const [serviceUser] = await fixture.db.insert(schema.serviceUsers).values({ organizationId, name: "Visitor", role: "creator" }).returning();
+  const created = async (path: string, restrictions: Record<string, unknown>) => {
+    const response = await fixture.request(path, { name: "Ingress", restrictions }, cookie);
+    expect(response.status).toBe(201);
+    const body = await response.json() as { credential: { restrictions: unknown }; secret: string };
+    return { restrictions: body.credential.restrictions, auth: (await admission(body.secret))!.auth };
+  };
+  const ingress = { operation: APPLICATION_ACCESS_OPERATION, write: true, organizationId };
+  const personal = await created("/api/v1/platform/credentials", { operations: [APPLICATION_ACCESS_OPERATION] });
+  expect(personal.restrictions).toEqual({ operations: [APPLICATION_ACCESS_OPERATION] });
+  expect(() => enforceRestrictions(personal.auth, ingress)).not.toThrow();
+  expect(() => enforceRestrictions(personal.auth, { operation: "environments/read", organizationId })).toThrow("does not permit this operation");
+
+  const robot = await created(`/api/v1/platform/organizations/${organizationId}/service-users/${serviceUser!.id}/credentials`, {
+    organizationIds: [organizationId], operations: [APPLICATION_ACCESS_OPERATION],
+  });
+  expect(robot.auth.principal).toMatchObject({ kind: "serviceUser", id: serviceUser!.id });
+  expect(() => enforceRestrictions(robot.auth, ingress)).not.toThrow();
+
+  // Unrestricted writable keys may open ingress; read-only keys never may.
+  const writable = await created("/api/v1/platform/credentials", {});
+  expect(() => enforceRestrictions(writable.auth, ingress)).not.toThrow();
+  const readOnly = await created("/api/v1/platform/credentials", { readOnly: true, operations: [APPLICATION_ACCESS_OPERATION] });
+  expect(() => enforceRestrictions(readOnly.auth, ingress)).toThrow("Credential is read-only");
 });

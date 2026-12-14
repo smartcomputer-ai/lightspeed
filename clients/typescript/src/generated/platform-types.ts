@@ -59,6 +59,8 @@ export interface PlatformConnectionDetails {
      */
     universeIds?: string[];
     /**
+     * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+     *
      * @maxItems 1000
      */
     operations?: string[];
@@ -149,6 +151,8 @@ export interface PlatformCredentialsListResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -181,6 +185,8 @@ export interface PlatformCredentialsCreateParams {
      */
     universeIds?: string[];
     /**
+     * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+     *
      * @maxItems 1000
      */
     operations?: string[];
@@ -219,6 +225,8 @@ export interface PlatformCredentialsCreateResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -266,6 +274,8 @@ export interface PlatformCredentialsReplaceResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -330,6 +340,8 @@ export interface PlatformOrganizationsCredentialsListResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -390,6 +402,8 @@ export interface PlatformServiceUsersCredentialsListResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -422,6 +436,8 @@ export interface PlatformServiceUsersCredentialsCreateParams {
      */
     universeIds?: string[];
     /**
+     * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+     *
      * @maxItems 1000
      */
     operations?: string[];
@@ -462,6 +478,8 @@ export interface PlatformServiceUsersCredentialsCreateResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -511,6 +529,8 @@ export interface PlatformServiceUsersCredentialsReplaceResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -551,6 +571,8 @@ export interface PlatformServiceUsersCredentialsPutParams {
      */
     universeIds?: string[];
     /**
+     * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+     *
      * @maxItems 1000
      */
     operations?: string[];
@@ -598,6 +620,8 @@ export interface PlatformServiceUsersCredentialsPutResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -2005,6 +2029,8 @@ export interface PlatformOrganizationsServiceUsersListResult {
          */
         universeIds?: string[];
         /**
+         * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+         *
          * @maxItems 1000
          */
         operations?: string[];
@@ -2053,6 +2079,8 @@ export interface PlatformOrganizationsServiceUsersCreateResult {
          */
         universeIds?: string[];
         /**
+         * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+         *
          * @maxItems 1000
          */
         operations?: string[];
@@ -2103,6 +2131,8 @@ export interface PlatformOrganizationsServiceUsersUpdateResult {
          */
         universeIds?: string[];
         /**
+         * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+         *
          * @maxItems 1000
          */
         operations?: string[];
@@ -2143,6 +2173,8 @@ export interface PlatformServiceUsersFederatedCredentialsListResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];
@@ -2176,6 +2208,8 @@ export interface PlatformServiceUsersFederatedCredentialsPutParams {
      */
     universeIds?: string[];
     /**
+     * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+     *
      * @maxItems 1000
      */
     operations?: string[];
@@ -2209,6 +2243,8 @@ export interface PlatformServiceUsersFederatedCredentialsPutResult {
        */
       universeIds?: string[];
       /**
+       * Operation IDs the key may perform; absent allows every operation. Include `applications/access` to open private applications.
+       *
        * @maxItems 1000
        */
       operations?: string[];

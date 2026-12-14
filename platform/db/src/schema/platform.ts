@@ -1,6 +1,6 @@
 import { relations, sql } from "drizzle-orm";
 import { boolean, check, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
-import { apikey, oauthClient, organization, user } from "./auth.js";
+import { apikey, oauthClient, organization, session, user } from "./auth.js";
 
 const createdAt = () => timestamp("created_at", { withTimezone: true }).defaultNow().notNull();
 const updatedAt = () =>
@@ -346,6 +346,39 @@ export const universesRelations = relations(universes, ({ one }) => ({
   }),
 }));
 
+// Applications share one identity across hosting and OAuth. Universe IDs here
+// and on endpoints are runtime IDs, as used in ingress and OAuth scopes.
+export const applications = pgTable("applications", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
+  universeId: uuid("universe_id").references(() => universes.lightspeedUniverseId, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  enabled: boolean("enabled").default(true).notNull(),
+  createdBy: text("created_by").notNull(),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+}, table => [
+  index("applications_organization_idx").on(table.organizationId),
+  index("applications_universe_idx").on(table.universeId),
+]);
+
+export const applicationEndpoints = pgTable("application_endpoints", {
+  id: uuid("id").defaultRandom().primaryKey(),
+  applicationId: uuid("application_id").notNull().unique().references(() => applications.id, { onDelete: "cascade" }),
+  origin: text("origin").notNull().unique(),
+  access: text("access", { enum: ["private", "public"] }).notNull(),
+  universeId: uuid("universe_id"),
+  environmentId: text("environment_id"),
+  serviceId: text("service_id"),
+  createdAt: createdAt(),
+}, table => [
+  check("application_endpoints_access", sql`${table.access} IN ('private', 'public')`),
+  check("application_endpoints_one_target", sql`
+    (${table.environmentId} IS NOT NULL AND ${table.universeId} IS NOT NULL AND ${table.serviceId} IS NULL)
+    OR (${table.environmentId} IS NULL AND ${table.serviceId} IS NOT NULL)
+  `),
+  uniqueIndex("application_endpoints_environment_idx").on(table.universeId, table.environmentId),
+]);
 
 /// An app an organization registered for "Sign in with Lightspeed": the
 /// organization's side of a Better Auth OAuth client. The client authenticates
@@ -355,6 +388,7 @@ export const universesRelations = relations(universes, ({ one }) => ({
 /// `selected` names the universes by runtime universe id; `organization`
 /// covers every universe the organization has now or creates later.
 export const oauthApps = pgTable("oauth_apps", {
+  applicationId: uuid("application_id").notNull().unique().references(() => applications.id, { onDelete: "cascade" }),
   clientId: text("client_id").primaryKey().references(() => oauthClient.clientId, { onDelete: "cascade" }),
   organizationId: text("organization_id").notNull().references(() => organization.id, { onDelete: "cascade" }),
   universeScope: text("universe_scope", { enum: ["selected", "organization"] }).notNull(),
@@ -376,3 +410,19 @@ export const oauthAppGrants = pgTable("oauth_app_grants", {
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 }, (table) => [primaryKey({ columns: [table.clientId, table.userId] }), index("oauth_app_grants_user_idx").on(table.userId)]);
+
+// Each transition replaces the lookup digest, consuming the previous bearer
+// atomically. Only the browser session id (never its token) links to Better Auth.
+export const ingressGrants = pgTable("ingress_grants", {
+  digest: text("digest").primaryKey(),
+  stage: text("stage", { enum: ["login", "code", "session"] }).notNull(),
+  applicationId: uuid("application_id").notNull(),
+  organizationId: text("organization_id").notNull(),
+  universeId: uuid("universe_id"),
+  environmentId: text("environment_id"),
+  origin: text("origin").notNull(),
+  nonceDigest: text("nonce_digest").notNull(),
+  returnPath: text("return_path"),
+  sessionId: text("session_id").references(() => session.id, { onDelete: "cascade" }),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+}, table => [index("ingress_grants_expiry_idx").on(table.expiresAt), index("ingress_grants_session_idx").on(table.sessionId)]);

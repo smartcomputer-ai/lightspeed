@@ -12,6 +12,7 @@ import { templateRoutes } from "./routes/templates";
 import { authRoutes } from "./routes/auth";
 import { botRoutes, hookRoutes } from "./routes/bots";
 import { environmentRoutes } from "./routes/environments";
+import { applicationRoutes } from "./routes/applications";
 import { mcpRoutes } from "./routes/mcp";
 import { platformRoutes } from "./routes/platform";
 import { profileRoutes } from "./routes/profiles";
@@ -85,6 +86,7 @@ export function createDemoRouter(store: DemoStore): Hono {
   api.route("/", platformRoutes(store));
   api.route("/", adminRoutes(store));
   api.route("/", vaultAdminRoutes(store));
+  api.route("/", applicationRoutes(store));
   for (const routes of [
     sessionRoutes,
     transcriptionRoutes,

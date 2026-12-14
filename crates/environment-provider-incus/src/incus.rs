@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use environment_protocol::{
+    control::ingress::IngressOrigin,
     control::target::{PowerState, TargetOwner},
     idle::{IdleAction, IdlePolicy},
     ids::{EnvironmentId, ProviderTargetId, UniverseId},
@@ -37,6 +38,9 @@ pub struct OwnedTarget {
     pub idle: Option<IdlePolicy>,
     pub status: InstanceStatus,
     pub ipv4_address: Option<String>,
+    pub ingress_origin: Option<IngressOrigin>,
+    // Malformed metadata is never routable, but remove must still clear it.
+    pub(crate) invalid_ingress: bool,
     pub ingress_hostname: Option<String>,
     pub ingress_port: Option<u16>,
     /// Current Incus cluster member. Diagnostic only; target identity remains
@@ -116,7 +120,7 @@ pub trait IncusBackend: Clone + Send + Sync + 'static {
     async fn set_ingress(
         &self,
         target: &OwnedTarget,
-        route: Option<(&str, u16)>,
+        route: Option<(&str, u16, IngressOrigin)>,
     ) -> anyhow::Result<()>;
     /// Converge the instance toward `power`. A stopped VM asked to pause is
     /// started; a later call freezes it.
@@ -515,7 +519,11 @@ impl IncusClient {
             )
             .await
             .unwrap_or_default();
-        Ok(owned_from_instance(instance, state))
+        Ok(owned_from_instance(
+            instance,
+            state,
+            self.config.ingress.as_ref(),
+        ))
     }
 
     async fn instance_state_action(
@@ -780,7 +788,8 @@ impl IncusBackend for IncusClient {
                     )
                     .await
                     .unwrap_or_default();
-                if let Some(target) = owned_from_instance(instance, state)
+                if let Some(target) =
+                    owned_from_instance(instance, state, self.config.ingress.as_ref())
                     && project.name == policy::project_name(target.universe())
                 {
                     targets.push(target);
@@ -950,7 +959,7 @@ impl IncusBackend for IncusClient {
     async fn set_ingress(
         &self,
         target: &OwnedTarget,
-        route: Option<(&str, u16)>,
+        route: Option<(&str, u16, IngressOrigin)>,
     ) -> anyhow::Result<()> {
         let project = policy::project_name(target.universe());
         let name = target.name();
@@ -963,18 +972,7 @@ impl IncusBackend for IncusClient {
             )
             .await?;
         let mut config = instance.config;
-        let hostname_key = format!("{}ingress_hostname", policy::META_PREFIX);
-        let port_key = format!("{}ingress_port", policy::META_PREFIX);
-        match route {
-            Some((hostname, port)) => {
-                config.insert(hostname_key, hostname.to_owned());
-                config.insert(port_key, port.to_string());
-            }
-            None => {
-                config.remove(&hostname_key);
-                config.remove(&port_key);
-            }
-        }
+        write_ingress(&mut config, route);
         let update = self.request_unit(Method::PUT, &format!("/instances/{name}"), Some(&project), Some(json!({"config":config,"description":instance.description,"profiles":instance.profiles,"devices":instance.devices,"ephemeral":instance.ephemeral}))).await;
         let observed = self
             .instance(&project, name)
@@ -983,8 +981,10 @@ impl IncusBackend for IncusClient {
         let realized = observed
             .ingress_hostname
             .as_deref()
-            .zip(observed.ingress_port);
-        if realized != route {
+            .zip(observed.ingress_port)
+            .zip(observed.ingress_origin)
+            .map(|((host, port), origin)| (host, port, origin));
+        if observed.invalid_ingress || realized != route {
             return Err(update.err().unwrap_or_else(|| {
                 anyhow::anyhow!("Incus did not realize the requested ingress metadata")
             }));
@@ -1214,9 +1214,75 @@ fn ownership_config(owner: &TargetOwner) -> BTreeMap<String, String> {
     ])
 }
 
+// A legacy edge routes whenever ingress_hostname and ingress_port exist.
+// Switch both keys out in the same instance PUT that sets private origin.
+const PUBLIC_HOST: &str = "user.lightspeed.ingress_hostname";
+const PUBLIC_PORT: &str = "user.lightspeed.ingress_port";
+const PRIVATE_HOST: &str = "user.lightspeed.ingress_private_hostname";
+const PRIVATE_PORT: &str = "user.lightspeed.ingress_private_port";
+const ORIGIN: &str = "user.lightspeed.ingress_origin";
+
+fn write_ingress(config: &mut BTreeMap<String, String>, route: Option<(&str, u16, IngressOrigin)>) {
+    for key in [PUBLIC_HOST, PUBLIC_PORT, PRIVATE_HOST, PRIVATE_PORT, ORIGIN] {
+        config.remove(key);
+    }
+    if let Some((hostname, port, origin)) = route {
+        let (host_key, port_key, mode) = match origin {
+            IngressOrigin::Original => (PUBLIC_HOST, PUBLIC_PORT, "original"),
+            IngressOrigin::Isolated => (PRIVATE_HOST, PRIVATE_PORT, "isolated"),
+        };
+        config.insert(host_key.into(), hostname.into());
+        config.insert(port_key.into(), port.to_string());
+        config.insert(ORIGIN.into(), mode.into());
+    }
+}
+
+fn read_ingress(
+    target: &mut OwnedTarget,
+    config: &BTreeMap<String, String>,
+    ingress: Option<&crate::config::IngressConfig>,
+) {
+    let get = |key: &str| config.get(key).map(String::as_str);
+    let (host, port, origin) = match (
+        get(ORIGIN),
+        get(PUBLIC_HOST),
+        get(PUBLIC_PORT),
+        get(PRIVATE_HOST),
+        get(PRIVATE_PORT),
+    ) {
+        (None, None, None, None, None) => return,
+        (None | Some("original"), Some(host), Some(port), None, None) => {
+            (host, port, IngressOrigin::Original)
+        }
+        (Some("isolated"), None, None, Some(host), Some(port)) => {
+            (host, port, IngressOrigin::Isolated)
+        }
+        _ => {
+            target.invalid_ingress = true;
+            return;
+        }
+    };
+    if let Some(ingress) = ingress
+        && let Ok(expected) = crate::ingress::hostname(target, &ingress.public_base_url, origin)
+        && host == expected
+        && let Ok(port) = port.parse::<u16>()
+        && port != 0
+    {
+        target.ingress_hostname = Some(expected);
+        target.ingress_port = Some(port);
+        target.ingress_origin = Some(origin);
+    } else {
+        target.invalid_ingress = true;
+    }
+}
+
 /// The owned target an instance describes, or `None` when its ownership
 /// metadata is missing, invalid or does not match its deterministic name.
-fn owned_from_instance(instance: Instance, state: InstanceState) -> Option<OwnedTarget> {
+fn owned_from_instance(
+    instance: Instance,
+    state: InstanceState,
+    ingress: Option<&crate::config::IngressConfig>,
+) -> Option<OwnedTarget> {
     let get = |key: &str| {
         instance
             .config
@@ -1233,7 +1299,7 @@ fn owned_from_instance(instance: Instance, state: InstanceState) -> Option<Owned
     if instance.name != policy::instance_name(&owner) {
         return None;
     }
-    Some(OwnedTarget {
+    let mut target = OwnedTarget {
         target_id: ProviderTargetId::new(instance.name.clone()).ok()?,
         owner,
         template_id: get("template")?,
@@ -1242,10 +1308,14 @@ fn owned_from_instance(instance: Instance, state: InstanceState) -> Option<Owned
         idle: get("idle").and_then(|value| serde_json::from_str(&value).ok()),
         status: InstanceStatus::from_incus(&instance.status),
         ipv4_address: managed_ipv4_address(&state),
-        ingress_hostname: get("ingress_hostname"),
-        ingress_port: get("ingress_port").and_then(|value| value.parse().ok()),
+        ingress_hostname: None,
+        ingress_port: None,
+        ingress_origin: None,
+        invalid_ingress: false,
         location: (!instance.location.is_empty()).then_some(instance.location),
-    })
+    };
+    read_ingress(&mut target, &instance.config, ingress);
+    Some(target)
 }
 
 #[cfg(test)]
@@ -1302,26 +1372,104 @@ mod tests {
     }
 
     #[test]
+    fn ingress_metadata_keeps_private_routes_invisible_to_legacy_edges() {
+        use IngressOrigin::{Isolated, Original};
+        let target = crate::ingress::tests::target();
+        let ingress = crate::config::IngressConfig {
+            public_base_url: "https://env.test".into(),
+        };
+        let hostname =
+            |origin| crate::ingress::hostname(&target, &ingress.public_base_url, origin).unwrap();
+        let public = hostname(Original);
+        let private = hostname(Isolated);
+        assert_eq!(private, format!("u-{public}"));
+        let mut config = ownership_config(&target.owner);
+        config.insert(
+            "user.lightspeed.template".into(),
+            target.template_id.clone(),
+        );
+        let read = |config: &BTreeMap<String, String>| {
+            owned_from_instance(
+                instance(target.name(), config.clone()),
+                InstanceState::default(),
+                Some(&ingress),
+            )
+            .expect("ingress errors must not affect ownership")
+        };
+
+        write_ingress(&mut config, Some((&public, 8080, Original)));
+        assert_eq!(config[ORIGIN], "original");
+        assert_eq!(config[PUBLIC_HOST], public);
+        config.remove(ORIGIN);
+        assert_eq!(read(&config).ingress_origin, Some(Original));
+        for (key, value) in [
+            (ORIGIN, ""),
+            (ORIGIN, "other"),
+            (ORIGIN, "isolated"),
+            (PUBLIC_HOST, private.as_str()),
+            (PUBLIC_PORT, "0"),
+            (PRIVATE_HOST, private.as_str()),
+        ] {
+            let mut broken = config.clone();
+            broken.insert(key.into(), value.into());
+            let route = read(&broken);
+            assert!(route.invalid_ingress);
+            assert_eq!(route.ingress_origin, None);
+            assert_eq!(route.ingress_hostname, None);
+            assert_eq!(route.ingress_port, None);
+        }
+
+        write_ingress(&mut config, Some((&private, 8080, Isolated)));
+        assert!(!config.contains_key(PUBLIC_HOST));
+        assert!(!config.contains_key(PUBLIC_PORT));
+        assert_eq!(config[ORIGIN], "isolated");
+        let route = read(&config);
+        assert_eq!(route.ingress_origin, Some(Isolated));
+        assert_eq!(route.ingress_hostname.as_ref(), Some(&private));
+        assert_eq!(route.ingress_port, Some(8080));
+        for key in [ORIGIN, PRIVATE_HOST, PRIVATE_PORT] {
+            let mut broken = config.clone();
+            broken.remove(key);
+            assert!(read(&broken).invalid_ingress);
+            assert_eq!(read(&broken).ingress_hostname, None);
+        }
+
+        write_ingress(&mut config, Some((&public, 8080, Original)));
+        assert_eq!(read(&config).ingress_origin, Some(Original));
+        write_ingress(&mut config, None);
+        assert!(!read(&config).invalid_ingress);
+        assert_eq!(read(&config).ingress_origin, None);
+        assert!(!config.keys().any(|key| key.contains("ingress")));
+    }
+
+    #[test]
     fn ownership_metadata_must_match_the_deterministic_name() {
         let owner = policy::tests::owner("u", "e");
         let mut config = ownership_config(&owner);
         config.insert("user.lightspeed.template".to_owned(), "t".to_owned());
         config.insert("user.lightspeed.image".to_owned(), "f".to_owned());
         let name = policy::instance_name(&owner);
-        let owned = owned_from_instance(instance(&name, config.clone()), InstanceState::default())
-            .expect("owned");
+        let owned = owned_from_instance(
+            instance(&name, config.clone()),
+            InstanceState::default(),
+            None,
+        )
+        .expect("owned");
         assert_eq!(owned.owner, owner);
         assert_eq!(owned.status, InstanceStatus::Running);
         assert_eq!(owned.idle, None);
         assert!(
             owned_from_instance(
                 instance("ls-other", config.clone()),
-                InstanceState::default()
+                InstanceState::default(),
+                None
             )
             .is_none()
         );
         config.insert("user.lightspeed.universe".to_owned(), "bad id!".to_owned());
-        assert!(owned_from_instance(instance(&name, config), InstanceState::default()).is_none());
+        assert!(
+            owned_from_instance(instance(&name, config), InstanceState::default(), None).is_none()
+        );
     }
 
     #[test]
@@ -1351,12 +1499,16 @@ mod tests {
             serde_json::to_string(&idle).unwrap(),
         );
         let name = policy::instance_name(&owner);
-        let owned = owned_from_instance(instance(&name, config.clone()), InstanceState::default())
-            .expect("owned");
+        let owned = owned_from_instance(
+            instance(&name, config.clone()),
+            InstanceState::default(),
+            None,
+        )
+        .expect("owned");
         assert_eq!(owned.idle, Some(idle));
 
         config.insert("user.lightspeed.idle".to_owned(), "not json".to_owned());
-        let owned = owned_from_instance(instance(&name, config), InstanceState::default())
+        let owned = owned_from_instance(instance(&name, config), InstanceState::default(), None)
             .expect("an undecodable idle policy keeps ownership");
         assert_eq!(owned.idle, None);
     }

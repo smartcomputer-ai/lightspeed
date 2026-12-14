@@ -1,6 +1,6 @@
 //! The provider's listener: the controller plane on `/control` and the data
 //! routes under `/routes`, both behind the provider credential when one is
-//! configured.
+//! configured. The internal application relay requires its own route ticket.
 //!
 //! Every target method answers promptly with the current observation. Slow
 //! Incus work (an image pull, a boot, a graceful shutdown) runs as one
@@ -41,7 +41,7 @@ use environment_protocol::{
         handshake::{
             ControllerCapabilities, ControllerInitializeParams, ControllerInitializeResponse,
         },
-        ingress::{EnsureIngressParams, RemoveIngressParams},
+        ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, IngressObservation, PowerState,
             SetTargetPowerParams, TargetObservation, TargetOwner, TargetPhase, TargetRef,
@@ -173,6 +173,10 @@ pub async fn serve_on<B: IncusBackend>(
 fn router<B: IncusBackend>(app: App<B>) -> Router {
     Router::new()
         .route("/health", get(health::<B>))
+        .route(
+            "/application",
+            axum::routing::any(crate::edge::application::<B>),
+        )
         .route("/control", get(control_upgrade::<B>))
         .route(
             "/routes/{universe}/{environment}/{target}",
@@ -786,11 +790,15 @@ async fn ensure_ingress<B: IncusBackend>(
                 format!("the template of target {name} has no public ingress"),
             )
         })?;
-    let hostname = ingress::allocated_hostname(&app.config, &instance).map_err(|error| {
-        ProtocolError::internal(format!("allocate ingress hostname: {error:#}"))
-    })?;
+    let origin = params.origin;
+    let hostname =
+        ingress::allocated_hostname(&app.config, &instance, origin).map_err(|error| {
+            ProtocolError::internal(format!("allocate ingress hostname: {error:#}"))
+        })?;
     if instance.ingress_hostname.as_deref() == Some(hostname.as_str())
         && instance.ingress_port == Some(port)
+        && instance.ingress_origin == Some(origin)
+        && !app.work.busy(&name)
     {
         return observed_response(app, owner, &name, &observed);
     }
@@ -802,17 +810,24 @@ async fn ensure_ingress<B: IncusBackend>(
             .get_owned(&universe_id, &job_name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("the Incus instance disappeared"))?;
-        backend.set_ingress(&target, Some((&hostname, port))).await
+        backend
+            .set_ingress(&target, Some((&hostname, port, origin)))
+            .await
     };
     let target = mutate(
         app,
         owner,
         &name,
-        WorkKind::Ingress { enabled: true },
+        WorkKind::Ingress(Some(origin)),
         job.boxed(),
     )
     .await?
     .ok_or_else(|| ProtocolError::not_found(format!("target {name} disappeared")))?;
+    if target.ingress.as_ref().map(|route| route.ingress_origin) != Some(origin) {
+        return Err(ProtocolError::unavailable(
+            "requested ingress origin is not yet realized",
+        ));
+    }
     Ok(TargetResponse { target })
 }
 
@@ -826,7 +841,11 @@ async fn remove_ingress<B: IncusBackend>(
     let Some(instance) = ingress_subject(app, owner, &name, &observed)? else {
         return observed_response(app, owner, &name, &observed);
     };
-    if instance.ingress_hostname.is_none() && instance.ingress_port.is_none() {
+    if !instance.invalid_ingress
+        && instance.ingress_hostname.is_none()
+        && instance.ingress_port.is_none()
+        && !app.work.busy(&name)
+    {
         return observed_response(app, owner, &name, &observed);
     }
     let backend = app.backend.clone();
@@ -839,15 +858,9 @@ async fn remove_ingress<B: IncusBackend>(
             .ok_or_else(|| anyhow::anyhow!("the Incus instance disappeared"))?;
         backend.set_ingress(&target, None).await
     };
-    let target = mutate(
-        app,
-        owner,
-        &name,
-        WorkKind::Ingress { enabled: false },
-        job.boxed(),
-    )
-    .await?
-    .ok_or_else(|| ProtocolError::not_found(format!("target {name} disappeared")))?;
+    let target = mutate(app, owner, &name, WorkKind::Ingress(None), job.boxed())
+        .await?
+        .ok_or_else(|| ProtocolError::not_found(format!("target {name} disappeared")))?;
     Ok(TargetResponse { target })
 }
 
@@ -1018,12 +1031,15 @@ fn observation<B>(
         Some(_) => Some(ProviderTargetId::new(name).ok()?),
         None => None,
     };
-    let ingress = observed
-        .instance
-        .as_ref()
-        .and_then(|instance| instance.ingress_hostname.as_deref())
-        .and_then(|hostname| ingress::public_endpoint(&app.config, hostname).ok())
-        .map(|endpoint| IngressObservation { endpoint });
+    let ingress = observed.instance.as_ref().and_then(|instance| {
+        let ingress_origin = instance.ingress_origin?;
+        let hostname = instance.ingress_hostname.as_deref()?;
+        let endpoint = ingress::public_endpoint(&app.config, hostname).ok()?;
+        Some(IngressObservation {
+            endpoint,
+            ingress_origin,
+        })
+    });
     Some(TargetObservation {
         target_id,
         owner: owner.clone(),
@@ -1115,7 +1131,7 @@ async fn wait_for_work<B>(app: &App<B>, name: &str) {
 pub(crate) enum WorkKind {
     Create,
     Power(PowerState),
-    Ingress { enabled: bool },
+    Ingress(Option<IngressOrigin>),
     Close,
 }
 
@@ -1322,6 +1338,8 @@ pub(crate) mod tests {
                     idle: None,
                     status,
                     ipv4_address: None,
+                    ingress_origin: None,
+                    invalid_ingress: false,
                     ingress_hostname: None,
                     ingress_port: None,
                     location: None,
@@ -1404,11 +1422,13 @@ pub(crate) mod tests {
         async fn set_ingress(
             &self,
             target: &OwnedTarget,
-            route: Option<(&str, u16)>,
+            route: Option<(&str, u16, IngressOrigin)>,
         ) -> anyhow::Result<()> {
             if let Some(instance) = self.instances.lock().unwrap().get_mut(target.name()) {
-                instance.ingress_hostname = route.map(|(hostname, _)| hostname.to_owned());
-                instance.ingress_port = route.map(|(_, port)| port);
+                instance.ingress_hostname = route.map(|(hostname, _, _)| hostname.to_owned());
+                instance.ingress_port = route.map(|(_, port, _)| port);
+                instance.ingress_origin = route.map(|(_, _, origin)| origin);
+                instance.invalid_ingress = false;
             }
             Ok(())
         }
@@ -1561,6 +1581,69 @@ pub(crate) mod tests {
         assert_eq!(repeat.kind(), ProtocolErrorKind::InvalidRequest);
     }
 
+    #[tokio::test]
+    async fn switching_ingress_origin_changes_origins() {
+        let backend = FakeBackend::default();
+        let owner = owner("u", "e");
+        backend.insert(&owner, "small", InstanceStatus::Running);
+        let mut config = config();
+        let inner = Arc::get_mut(&mut config.0).unwrap();
+        let template = inner
+            .templates
+            .get_mut(&TemplateId::new("small").unwrap())
+            .unwrap();
+        template.public_ingress = true;
+        template.ingress_port = Some(8080);
+        inner.ingress = Some(crate::config::IngressConfig {
+            public_base_url: "https://env.test".into(),
+        });
+        let app = App::new(config, backend);
+        let params = |origin| EnsureIngressParams {
+            target: by_owner(&owner),
+            origin,
+        };
+        let public = params(IngressOrigin::Original);
+        let private = params(IngressOrigin::Isolated);
+        let original = call(&app, IngressEnsure::NAME, &public)
+            .await
+            .unwrap()
+            .ingress
+            .unwrap();
+        assert_eq!(original.ingress_origin, IngressOrigin::Original);
+        // An in-flight public ensure must not absorb a private ensure as
+        // duplicate work. The fake backend is synchronous until the job wait.
+        app.work.start(
+            &policy::instance_name(&owner),
+            WorkKind::Ingress(Some(IngressOrigin::Original)),
+            async { Ok(()) }.boxed(),
+        );
+        for _ in 0..2 {
+            let route = call(&app, IngressEnsure::NAME, &private)
+                .await
+                .unwrap()
+                .ingress
+                .unwrap();
+            assert_eq!(route.ingress_origin, IngressOrigin::Isolated);
+            assert_ne!(route.endpoint, original.endpoint);
+        }
+        let restored = call(&app, IngressEnsure::NAME, &public)
+            .await
+            .unwrap()
+            .ingress
+            .unwrap();
+        assert_eq!(restored, original);
+        let removed = call(
+            &app,
+            IngressRemove::NAME,
+            &RemoveIngressParams {
+                target: by_owner(&owner),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(removed.ingress.is_none());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn templates_offer_power_states_and_their_idle_default() {
         let (app, _) = app();
@@ -1607,6 +1690,7 @@ pub(crate) mod tests {
             &app,
             IngressEnsure::NAME,
             &EnsureIngressParams {
+                origin: IngressOrigin::Original,
                 target: by_owner(&owner("u", "e")),
             },
         )

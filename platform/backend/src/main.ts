@@ -1,5 +1,5 @@
 import { startDeclaredUniverseSync } from "./declared-universes.js";
-import { serve } from "@hono/node-server";
+import { platformServer } from "./application-gateway.js";
 import { createDb, migrateDb } from "@lightspeed-ai/platform-db";
 import { buildApp } from "./api.js";
 import { createAuth } from "./auth.js";
@@ -32,8 +32,8 @@ void reconcileAllUniverseVaults(context).catch(error => {
   console.error("[vaults] Startup repair of universe shared vaults failed", error instanceof Error ? error.message : "unknown error");
 });
 
-const server = serve({ fetch: app.fetch, port: env.port, serverOptions: { requestTimeout: env.requestTimeoutMs } }, (info) => {
-  console.log(`[main] Lightspeed platform listening on :${info.port}`);
+const server = platformServer(context, app.fetch).listen(env.port, () => {
+  console.log(`[main] Lightspeed platform listening on :${env.port}`);
 });
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {

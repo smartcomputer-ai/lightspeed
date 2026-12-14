@@ -18,6 +18,7 @@
       "phase": "active",
       "power": "running",
       "ingress": {
+        "ingressOrigin": "original",
         "endpoint": "https://env-1.apps.example.com"
       }
     }

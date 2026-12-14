@@ -1,10 +1,16 @@
 import { z } from "zod";
 
 const ids = z.array(z.string().min(1).max(200)).max(1000);
+/// The operation a key needs to open private applications as its
+/// principal. Not a runtime method: the Platform checks it, as a write, when
+/// it authorizes an ingress visit, so read-only keys never pass. Keys without
+/// an operation list allow it like any other operation.
+export const APPLICATION_ACCESS_OPERATION = "applications/access";
 export const credentialRestrictionsSchema = z.object({
   organizationIds: ids.optional(),
   universeIds: z.array(z.uuid()).max(1000).optional(),
-  operations: z.array(z.string().min(1).max(200)).max(1000).optional(),
+  operations: z.array(z.string().min(1).max(200)).max(1000).optional()
+    .describe(`Operation IDs the key may perform; absent allows every operation. Include \`${APPLICATION_ACCESS_OPERATION}\` to open private applications.`),
   readOnly: z.boolean().optional(),
   allowUniverseCreation: z.boolean().optional(),
   allowServiceUserKeys: z.boolean().optional().describe("Lets this key declare service-user keys with supplied secrets in organizations where its principal manages service users. Off by default: keys otherwise never create keys."),

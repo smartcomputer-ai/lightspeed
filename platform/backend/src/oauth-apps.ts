@@ -305,8 +305,26 @@ export async function readOAuthApp(ctx: AppContext, auth: AuthContext, organizat
 
 type AppScope = Awaited<ReturnType<typeof validatedScope>>;
 
+// Serialize capability changes with publish, unpublish and environment retirement.
+async function lockApplication(tx: Pick<Db, "select">, organizationId: string, applicationId: string) {
+  const [application] = await tx.select().from(schema.applications)
+    .where(and(eq(schema.applications.id, applicationId), eq(schema.applications.organizationId, organizationId))).for("update");
+  if (!application) throw new HTTPException(404, { message: "Application not found" });
+  return application;
+}
+
+function checkApplicationScope(universeId: string | null, scope: AppScope) {
+  if (universeId && (scope.universeScope !== "selected" || scope.universeIds.some(id => id !== universeId))) {
+    throw new HTTPException(400, { message: "OAuth access must stay within the application's universe" });
+  }
+}
+
 async function insertApp(tx: Pick<Db, "insert">, auth: AuthContext, organizationId: string, input: OAuthAppCreate,
-  scope: AppScope, hash: string, enabled: boolean, handle?: string) {
+  scope: AppScope, hash: string, { enabled, handle, applicationId: existingId }: { enabled: boolean; handle?: string; applicationId?: string }) {
+  const applicationId = existingId ?? crypto.randomUUID();
+  if (!existingId) {
+    await tx.insert(schema.applications).values({ id: applicationId, organizationId, name: input.name, enabled, createdBy: auth.actorId });
+  }
   const clientId = `lsapp_${randomToken(32)}`;
   const now = new Date();
   await tx.insert(schema.oauthClient).values({
@@ -316,19 +334,28 @@ async function insertApp(tx: Pick<Db, "insert">, auth: AuthContext, organization
     tokenEndpointAuthMethod: input.tokenEndpointAuthMethod ?? "client_secret_basic", applicationType: "web",
     requirePKCE: true, subjectType: "public", userId: auth.principal.kind === "user" ? auth.principal.id : null, referenceId: organizationId, createdAt: now, updatedAt: now,
   });
-  await tx.insert(schema.oauthApps).values({ clientId, organizationId, ...scope, createdBy: auth.actorId });
+  await tx.insert(schema.oauthApps).values({ applicationId, clientId, organizationId, ...scope, createdBy: auth.actorId });
   await auditAsSubject(tx, auth, { action: "app.create", targetId: clientId,
-    details: { organizationId, universeScope: scope.universeScope } });
+    details: { organizationId, applicationId, universeScope: scope.universeScope } });
   return clientId;
 }
 
-export async function createOAuthApp(ctx: AppContext, auth: AuthContext, organizationId: string, input: OAuthAppCreate) {
+export async function createOAuthApp(ctx: AppContext, auth: AuthContext, organizationId: string, input: OAuthAppCreate, applicationId?: string) {
   await requireAppManagement(ctx, auth, organizationId);
   checkRedirects(input.redirectUris);
   const scope = await validatedScope(ctx.db, organizationId, input.universes);
   const secret = randomToken(48);
   const hash = await oauthHash(secret);
-  const clientId = await ctx.db.transaction(tx => insertApp(tx, auth, organizationId, input, scope, hash, true));
+  const clientId = await ctx.db.transaction(async tx => {
+    if (!applicationId) return insertApp(tx, auth, organizationId, input, scope, hash, { enabled: true });
+    const application = await lockApplication(tx, organizationId, applicationId);
+    checkApplicationScope(application.universeId, scope);
+    const [existing] = await tx.select({ clientId: schema.oauthApps.clientId }).from(schema.oauthApps)
+      .where(eq(schema.oauthApps.applicationId, applicationId));
+    if (existing) throw new HTTPException(409, { message: "Application already has OAuth enabled" });
+    await tx.update(schema.applications).set({ name: input.name, updatedAt: new Date() }).where(eq(schema.applications.id, applicationId));
+    return insertApp(tx, auth, organizationId, input, scope, hash, { enabled: application.enabled, applicationId });
+  });
   return { app: view(await readApp(ctx.db, organizationId, clientId)), clientSecret: `${OAUTH_CLIENT_SECRET_PREFIX}${secret}` };
 }
 
@@ -340,8 +367,13 @@ function widens(current: typeof schema.oauthApps.$inferSelect, next: { universeS
   return next.universeIds.some(id => !current.universeIds.includes(id));
 }
 
-async function updateApp(tx: Pick<Db, "insert" | "update" | "delete">, auth: AuthContext, current: AppRow, input: OAuthAppUpdate, scope?: AppScope) {
-  const { clientId, organizationId } = current.app;
+async function updateApp(tx: Pick<Db, "select" | "insert" | "update" | "delete">, auth: AuthContext, current: AppRow, input: OAuthAppUpdate, scope?: AppScope) {
+  const { clientId, organizationId, applicationId } = current.app;
+  const application = await lockApplication(tx, organizationId, applicationId);
+  if (scope) checkApplicationScope(application.universeId, scope);
+  await tx.update(schema.applications).set({ name: input.name, enabled: input.enabled, updatedAt: new Date() })
+    .where(eq(schema.applications.id, applicationId));
+  if (input.enabled === false) await tx.delete(schema.ingressGrants).where(eq(schema.ingressGrants.applicationId, applicationId));
   const redirectsAdded = !!input.redirectUris?.some(uri => !current.client.redirectUris.includes(uri));
   const widened = (scope ? widens(current.app, scope) : false) || redirectsAdded;
   await tx.update(schema.oauthClient).set({
@@ -386,11 +418,17 @@ export async function rotateOAuthAppSecret(ctx: AppContext, auth: AuthContext, o
 
 export async function deleteOAuthApp(ctx: AppContext, auth: AuthContext, organizationId: string, clientId: string) {
   await requireAppManagement(ctx, auth, organizationId);
-  await readApp(ctx.db, organizationId, clientId);
   await ctx.db.transaction(async (tx) => {
+    await tx.select({ id: schema.oauthClient.id }).from(schema.oauthClient)
+      .where(eq(schema.oauthClient.clientId, clientId)).for("update");
+    const { app: { applicationId } } = await readApp(tx, organizationId, clientId);
+    await lockApplication(tx, organizationId, applicationId);
     await revokeAppAuthorizations(tx, clientId);
-    // The client cascades to the app row.
+    // The client cascades to the OAuth registration. Keep a hosted application.
     await tx.delete(schema.oauthClient).where(eq(schema.oauthClient.clientId, clientId));
+    const [endpoint] = await tx.select({ id: schema.applicationEndpoints.id }).from(schema.applicationEndpoints)
+      .where(eq(schema.applicationEndpoints.applicationId, applicationId));
+    if (!endpoint) await tx.delete(schema.applications).where(eq(schema.applications.id, applicationId));
     await auditAsSubject(tx, auth, { action: "app.delete", targetId: clientId, details: { organizationId } });
   });
   return { deleted: true as const };
@@ -411,7 +449,7 @@ export async function putOAuthApp(ctx: AppContext, auth: AuthContext, input: OAu
     const [current] = await tx.select().from(schema.oauthClient)
       .where(and(eq(schema.oauthClient.referenceId, organizationId), eq(schema.oauthClient.softwareId, handle))).for("update");
     if (!current) {
-      const clientId = dryRun ? null : await insertApp(tx, auth, organizationId, input, scope, hash, enabled, handle);
+      const clientId = dryRun ? null : await insertApp(tx, auth, organizationId, input, scope, hash, { enabled, handle });
       return { clientId, action: "create" as const, updated: [], secretReplaced: false };
     }
     const clientId = current.clientId;

@@ -1,3 +1,4 @@
+import { retireEnvironmentPublication } from "../application-retirement.js";
 import { deploymentClient, universeClient, GateRefusal } from "../runtime-client.js";
 import { Hono } from "hono";
 import { proxyRuntimeResponse } from "../runtime-http.js";
@@ -206,10 +207,6 @@ const environmentListQuerySchema = z.object({
   includeClosed: z.enum(["true", "false"]).optional(),
   limit: z.coerce.number().int().min(1).max(500).optional(),
   after: z.string().trim().min(1).optional(),
-});
-
-const environmentIngressPutSchema = z.object({
-  enabled: z.boolean(),
 });
 
 const environmentPowerPutSchema = z.object({
@@ -1767,25 +1764,6 @@ export function gatewayRoutes(ctx: AppContext) {
     });
   });
 
-  app.put("/:id/environments/:environmentId/ingress", async (c) => {
-    const access = await universeForRequest(ctx, c, c.req.param("id"));
-    if (!access) {
-      return c.json({ error: "not found" }, 404);
-    }
-    const body = await parseBody(c, environmentIngressPutSchema);
-    if (!body.ok) {
-      return body.response;
-    }
-    return withApiErrors(c, async () => {
-      const client = universeClient(ctx, access.universe, access.caller);
-      const response = await client.call("environments/ingress/put", {
-        environmentId: c.req.param("environmentId"),
-        enabled: body.data.enabled,
-      });
-      return c.json(response.environment);
-    });
-  });
-
   app.put("/:id/environments/:environmentId/power", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
@@ -1980,6 +1958,7 @@ export function gatewayRoutes(ctx: AppContext) {
       const response = await client.call("environments/close", {
         environmentId: c.req.param("environmentId"),
       });
+      await retireEnvironmentPublication(ctx.db, access, c.req.param("environmentId"));
       return c.json(response.environment);
     });
   });
