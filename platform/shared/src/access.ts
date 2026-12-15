@@ -137,12 +137,25 @@ export const DEPLOYMENT_ACTIONS = [
   "manageUnclaimedUniverses",
   /// Inspect and permanently remove deleted sessions.
   "purgeSessions",
+  /// Create and update company users ahead of their first sign-in, keyed by
+  /// a directory's external ID; suspend and restore them; and list and look
+  /// up users by ID, email or external ID.
+  "provisionCompanyUsers",
+  /// Clear or replace the company issuer and subject a user is bound to.
+  "resetCompanyIdentities",
+  /// List, add, change and remove the members of every shared organization
+  /// and the explicit grants on its universes, with no organization or
+  /// universe role of its own: it reads nothing inside a universe. Personal
+  /// organizations are left out.
+  "manageMemberships",
 ] as const;
 export type DeploymentAction = (typeof DEPLOYMENT_ACTIONS)[number];
 
 /// The deployment actions a deployment workload, declared in the federation
 /// file, may be given. Each is narrow enough to hand to one pipeline.
-export const WORKLOAD_DEPLOYMENT_ACTIONS = ["manageVaults", "manageTemplates", "managePersonalUniverses"] as const satisfies readonly DeploymentAction[];
+export const WORKLOAD_DEPLOYMENT_ACTIONS = [
+  "manageVaults", "manageTemplates", "managePersonalUniverses", "provisionCompanyUsers", "resetCompanyIdentities", "manageMemberships",
+] as const satisfies readonly DeploymentAction[];
 export type WorkloadDeploymentAction = (typeof WORKLOAD_DEPLOYMENT_ACTIONS)[number];
 export const deploymentActionSchema = z.enum(DEPLOYMENT_ACTIONS);
 

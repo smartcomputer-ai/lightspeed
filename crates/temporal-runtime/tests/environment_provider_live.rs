@@ -95,7 +95,6 @@ async fn provider_universe(
             data_route_base: None,
             credential: controller.credential().map(str::to_owned),
             clear_credential: false,
-            available_to_all_universes: Some(false),
         }),
     )
     .await?;
@@ -219,6 +218,26 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
         provider_universe(&operator, universe_a, &guarded_id, &guarded).await?;
         provider_universe(&operator, universe_b, &open_id, &open).await?;
 
+        let replace = |provider_ids| {
+            calling(
+                deployment_caller(),
+                operator.replace_environment_provider_bindings(
+                    api::DeploymentProviderBindingsReplaceParams {
+                        universe: universe_a.to_string(),
+                        provider_ids,
+                    },
+                ),
+            )
+        };
+        let original = replace(vec![guarded_id.clone(), guarded_id.clone()]).await?;
+        assert_eq!(original.bindings.len(), 1);
+        assert_eq!(original.bindings[0].provider_id, guarded_id);
+        let missing = replace(vec![format!("missing-{suffix}")])
+            .await
+            .unwrap_err();
+        assert_eq!(missing.kind, api::AgentApiErrorKind::NotFound);
+        assert_eq!(replace(vec![guarded_id.clone()]).await?, original);
+
         // Registration ran the handshake; nothing it advertised is stored,
         // and the data route base is derived from the controller endpoint.
         let read = |provider_id: String| {
@@ -256,7 +275,6 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
                     data_route_base: None,
                     credential,
                     clear_credential: false,
-                    available_to_all_universes: Some(false),
                 }),
             )
             .await
@@ -272,7 +290,6 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
                 data_route_base: None,
                 credential: Some("token".to_owned()),
                 clear_credential: true,
-                available_to_all_universes: Some(false),
             }),
         )
         .await
@@ -554,14 +571,21 @@ async fn environment_provider_lifecycle_round_trip() -> anyhow::Result<()> {
         );
 
         // Unbinding cuts off tenant controller calls even on an open target.
-        calling(
-            deployment_caller(),
-            operator.delete_environment_provider_binding(DeploymentProviderBindingDeleteParams {
-                universe: universe_a.to_string(),
-                provider_id: guarded_id.clone(),
+        assert!(replace(vec![]).await?.bindings.is_empty());
+        let inventory = calling(
+            caller_a.clone(),
+            api_a.read_environment(api::EnvironmentReadParams {
+                environment_id: environment_id.clone(),
             }),
         )
         .await?;
+        assert_eq!(inventory.environment.state, EnvironmentStateView::Open);
+        let templates = calling(
+            caller_a.clone(),
+            api_a.list_environment_templates(EnvironmentTemplateListParams { provider_id: None }),
+        )
+        .await?;
+        assert!(templates.templates.is_empty());
         let power = calling(
             caller_a.clone(),
             api_a.put_environment_power(EnvironmentPowerPutParams {

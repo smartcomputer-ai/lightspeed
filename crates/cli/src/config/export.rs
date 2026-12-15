@@ -180,6 +180,14 @@ pub(crate) async fn universe(
         let (organization, access) = super::platform::export_universe(&probe).await?;
         exported.organization = organization;
         exported.access = access;
+        // Through Platform a universe declares only the offered providers
+        // it chose.
+        exported.environment_providers = super::environment_providers::chosen(&probe, &universe_id)
+            .await
+            .context("read environmentProviders")?
+            .into_iter()
+            .map(|id| Ordered::new("providerId", json!({ "providerId": id })))
+            .collect();
         let templates = super::templates::read_universe_templates(&probe, &universe_id)
             .await
             .context("read templates")?;

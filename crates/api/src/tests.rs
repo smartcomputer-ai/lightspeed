@@ -1274,7 +1274,6 @@ fn test_deployment_environment_provider(provider_id: &str) -> DeploymentEnvironm
         data_route_base: None,
         effective_data_route_base: Some("ws://127.0.0.1:19090/routes".to_owned()),
         has_credential: false,
-        available_to_all_universes: true,
         created_at_ms: 10,
         updated_at_ms: 20,
     }
@@ -1289,7 +1288,6 @@ fn environment_provider_put_params_redact_credential_and_view_omits_it() {
     }))
     .expect("put params");
     assert!(!params.clear_credential);
-    assert!(params.available_to_all_universes.is_none());
     assert!(params.data_route_base.is_none());
     assert!(!format!("{params:?}").contains("provider-bearer-secret"));
     let view = serde_json::to_value(test_deployment_environment_provider("incus-local"))

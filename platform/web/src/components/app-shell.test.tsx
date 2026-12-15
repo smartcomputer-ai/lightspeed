@@ -51,7 +51,7 @@ afterEach(async () => {
 });
 
 /// The sidebar as label → nav items, with the unlabelled first group as "".
-async function sidebarFor(role: string, features = { bots: true }, platformAdmin = false, adminPath?: string, organizationRole?: string): Promise<Record<string, string[]>> {
+async function sidebarFor(role: string, features: Record<string, boolean> = { bots: true, applications: true }, platformAdmin = false, adminPath?: string, organizationRole?: string): Promise<Record<string, string[]>> {
   mocks.role = role;
   mocks.api.mockReset().mockImplementation(async (_method: string, path: string) => {
     if (path === "/api/v1/platform/organizations") {
@@ -156,14 +156,20 @@ it("gives an Owner the universe's own settings and members in its menu", async (
   expect(await sidebarFor("owner")).toEqual({
     "": WORK,
     Setup: [...SETUP, "Credentials"],
-    Settings: ["General", "Templates", "Members"],
+    Settings: ["General", "Library", "Members"],
   });
 });
 
 it("leaves bots out of the menu", async () => {
   expect(await sidebarFor("owner", { bots: false })).toMatchObject({
     "": ["Sessions", "Workspaces"],
-    Settings: ["General", "Templates", "Members"],
+    Settings: ["General", "Library", "Members"],
+  });
+});
+
+it("leaves the universe's Applications out while the feature is off", async () => {
+  expect(await sidebarFor("operator", { bots: true })).toMatchObject({
+    Setup: ["Profiles", "Environments", "MCP servers", "Models", "Credentials"],
   });
 });
 
@@ -173,6 +179,7 @@ it("titles the tab with the page and its universe, read backwards", async () => 
 });
 
 it.each([
+  ["/u/test/settings/library", ["Library", "Settings", "Test"]],
   ["/u/test/sessions", ["Sessions", "Test"]],
   ["/u/test/sessions/s-1", ["Sessions", "Test"]],
   ["/u/test/workspaces/w-1/files/src/main.rs", ["Workspaces", "Test"]],
@@ -199,7 +206,7 @@ it("links each page at its flat route", async () => {
     "/u/test/bots", "/u/test/sessions", "/u/test/workspaces",
     "/u/test/profiles", "/u/test/environments", "/u/test/applications", "/u/test/mcp-servers", "/u/test/models",
     "/u/test/credentials",
-    "/u/test/settings/general", "/u/test/settings/templates", "/u/test/settings/members",
+    "/u/test/settings/general", "/u/test/settings/library", "/u/test/settings/members",
   ]);
 });
 

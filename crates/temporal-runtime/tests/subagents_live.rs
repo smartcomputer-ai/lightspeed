@@ -2038,7 +2038,6 @@ async fn register_fake_provider(
                 }
                 None => ProviderCredentialChange::Keep,
             },
-            available_to_all_universes: Some(false),
             updated_at_ms: 1,
         })
         .await?;

@@ -14,6 +14,7 @@ import { VAULT_METHOD_ACTIONS } from "./routes/method-actions.js";
 import { deleteManagedUniverse, listUniverseAccesses, renameManagedUniverse, universeForRequest, updateUniverseLifecycle } from "./routes/universes.js";
 import { auditAsSubject } from "./identity-audit.js";
 import { TEMPLATE_STORE_REFERENCE, templateStoreUniverseId } from "./template-store.js";
+import { deleteEnvironmentProvider } from "./environment-provider-attachments.js";
 import { deleteSharedVault, resolveSharedVault } from "./vault-attachments.js";
 import type { AuthContext } from "./auth-context.js";
 
@@ -338,6 +339,11 @@ async function nativeOperation(ctx: AppContext, c: ApiContext, operation: string
     const { email: _, ...identity } = principalIdentity(principal);
     const platform: PlatformConnectionDetails = { principal: { ...identity, platformAdmin: principal.platformAdmin, deploymentActions: principalDeploymentActions(principal) }, credential: { kind: auth.credential.kind, id: auth.credential.id }, organizations, restrictions: auth.credential.restrictions };
     return c.json({ ...connection, defaultUniverse, runtime: "platform", caller: { single: false }, platform });
+  }
+  if (operation === "deployment/environment-providers/delete") {
+    if (!administersDeployment(auth, "configureDeployment")) throw new GateRefusal(403, "deployment permission required: configureDeployment");
+    enforceRestrictions(auth, { operation, write: true });
+    return c.json(await deleteEnvironmentProvider(ctx, c.req.param("providerId")!));
   }
   if (operation === "deployment/vaults/delete") {
     if (!administersSharedVaults(auth)) throw new GateRefusal(403, "deployment permission required: manageVaults");

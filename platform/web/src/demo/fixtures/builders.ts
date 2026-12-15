@@ -7,7 +7,6 @@
 import type {
   Environment,
   EnvironmentIngressAccess,
-  EnvironmentProviderBinding,
   EnvironmentTemplate,
   DeclaredWorkflowTool,
   McpServer,
@@ -416,23 +415,6 @@ export function workspace(store: DemoStore, universe: UniverseState, init: Works
     },
     manifest,
   });
-}
-
-export interface ProviderBindingInit {
-  /// Defaults to the platform's Incus provider.
-  providerId?: string;
-  createdAtMs: number;
-  updatedAtMs: number;
-}
-
-/// The universe's binding to an operator-registered provider that is not
-/// available to every universe.
-export function providerBinding(init: ProviderBindingInit): EnvironmentProviderBinding {
-  return {
-    providerId: init.providerId ?? INCUS_PROVIDER_ID,
-    createdAtMs: init.createdAtMs,
-    updatedAtMs: init.updatedAtMs,
-  };
 }
 
 /// The Incus provider's power states; it has no suspend.

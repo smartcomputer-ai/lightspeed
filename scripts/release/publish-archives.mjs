@@ -10,7 +10,7 @@ if (!/^ghcr\.io\/[a-z0-9_/-]+$/.test(root ?? '') || !/^staging-[0-9]+-[0-9]+$/.t
   throw new Error('expected GHCR_ROOT and run-specific STAGING_TAG');
 }
 const files = fs.readdirSync('dist/archives');
-const specs = ['runtime', 'provider-incus', 'cli', 'demo', 'docs'].map((name) => {
+const specs = ['runtime', 'provider-incus', 'provider-kubernetes', 'cli', 'demo', 'docs'].map((name) => {
   const matches = files.filter((file) => file.startsWith(`lightspeed-${name}-${metadata.LIGHTSPEED_PRODUCT_VERSION}-`) ||
     file === `lightspeed-${name}-${metadata.LIGHTSPEED_PRODUCT_VERSION}.tar.gz`);
   if (matches.length !== 1) throw new Error(`expected exactly one ${name} archive`);

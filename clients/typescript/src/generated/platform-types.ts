@@ -32,6 +32,9 @@ export interface PlatformConnectionDetails {
       | "managePersonalUniverses"
       | "manageUnclaimedUniverses"
       | "purgeSessions"
+      | "provisionCompanyUsers"
+      | "resetCompanyIdentities"
+      | "manageMemberships"
     )[];
   };
   credential: {
@@ -1451,6 +1454,289 @@ export interface PlatformOrganizationsAppsDeleteResult {
 }
 /**
  * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersListParams".
+ */
+export interface PlatformUsersListParams {
+  cursor?: string;
+  limit?: number;
+  identitySource?: "local" | "company";
+  bindingState?: "local" | "unbound" | "bound";
+  /**
+   * Active means not suspended; it does not imply SSO admission.
+   */
+  status?: "active" | "suspended";
+  email?: string;
+  /**
+   * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+   */
+  externalId?: string;
+  /**
+   * Substring of the name, email or external ID.
+   */
+  search?: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersListResult".
+ */
+export interface PlatformUsersListResult {
+  users: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  }[];
+  nextCursor: string | null;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersGetParams".
+ */
+export interface PlatformUsersGetParams {
+  userId?: string;
+  /**
+   * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+   */
+  externalId?: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersGetResult".
+ */
+export interface PlatformUsersGetResult {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersPutParams".
+ */
+export interface PlatformUsersPutParams {
+  /**
+   * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+   */
+  externalId: string;
+  name: string;
+  email: string;
+  /**
+   * Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+   */
+  identity?: {
+    issuer: string;
+    subject: string;
+  };
+  /**
+   * Explicitly associate an existing company user with this external ID. Requires expectedRevision.
+   */
+  adoptUserId?: string;
+  expectedRevision?: number;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersPutResult".
+ */
+export interface PlatformUsersPutResult {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  };
+  created: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersResetIdentityParams".
+ */
+export interface PlatformUsersResetIdentityParams {
+  userId: string;
+  expectedRevision: number;
+  /**
+   * Administrative reason for the audit log.
+   */
+  reason: string;
+  /**
+   * Exact replacement identity; omit to await a new binding from the configured issuer.
+   */
+  identity?: {
+    issuer: string;
+    subject: string;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersResetIdentityResult".
+ */
+export interface PlatformUsersResetIdentityResult {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersSuspendParams".
+ */
+export interface PlatformUsersSuspendParams {
+  userId: string;
+  expectedRevision?: number;
+  /**
+   * Administrative reason for the audit log.
+   */
+  reason: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersSuspendResult".
+ */
+export interface PlatformUsersSuspendResult {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersRestoreParams".
+ */
+export interface PlatformUsersRestoreParams {
+  userId: string;
+  expectedRevision?: number;
+  /**
+   * Administrative reason for the audit log.
+   */
+  reason: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUsersRestoreResult".
+ */
+export interface PlatformUsersRestoreResult {
+  user: {
+    id: string;
+    name: string;
+    email: string;
+    emailVerified: boolean;
+    role: string;
+    emergencyAdmin: boolean;
+    identitySource: "local" | "company";
+    externalId: string | null;
+    bindingState: "local" | "unbound" | "bound";
+    suspended: boolean;
+    identity: {
+      issuer: string;
+      subject: string;
+    } | null;
+    /**
+     * The only issuer allowed to claim a pending binding.
+     */
+    expectedIssuer: string | null;
+    revision: number;
+    createdAt: string;
+    provisionedAt: string | null;
+    providerCheckedAt: string | null;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
  * via the `definition` "PlatformSettingsListParams".
  */
 export interface PlatformSettingsListParams {}
@@ -1528,7 +1814,7 @@ export interface PlatformOrganizationsListParams {}
  */
 export interface PlatformOrganizationsListResult {
   /**
-   * The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only.
+   * The organizations the caller holds a role in, or administers. A deployment workload that manages providers, vaults, templates or memberships gets every shared organization as its id, handle and name only.
    */
   organizations: (
     | {
@@ -2611,6 +2897,170 @@ export interface PlatformUniversesAccessPolicyPutResult {
       role: "viewer" | "contributor" | "operator" | "owner";
     }[];
   };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesListParams".
+ */
+export interface PlatformEnvironmentProvidersRulesListParams {}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesListResult".
+ */
+export interface PlatformEnvironmentProvidersRulesListResult {
+  rules: {
+    providerId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    mode: "required" | "offered";
+    organizationId: string | null;
+    organizationHandle: string | null;
+  }[];
+  universes: {
+    universeId: string;
+    handle: string;
+    providerIds: string[];
+    sync: {
+      status: "pending" | "synced" | "failed";
+      error: string | null;
+    };
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesReadParams".
+ */
+export interface PlatformEnvironmentProvidersRulesReadParams {
+  providerId: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesReadResult".
+ */
+export interface PlatformEnvironmentProvidersRulesReadResult {
+  providerId: string;
+  rules: {
+    providerId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    mode: "required" | "offered";
+    organizationId: string | null;
+    organizationHandle: string | null;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesPutParams".
+ */
+export interface PlatformEnvironmentProvidersRulesPutParams {
+  providerId: string;
+  /**
+   * @maxItems 50
+   */
+  rules: {
+    scope: "deployment" | "organization" | "personalOrganizations";
+    /**
+     * Organization id or handle; required for, and only for, the organization scope.
+     */
+    organization?: string;
+    mode: "required" | "offered";
+  }[];
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformEnvironmentProvidersRulesPutResult".
+ */
+export interface PlatformEnvironmentProvidersRulesPutResult {
+  providerId: string;
+  rules: {
+    providerId: string;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    mode: "required" | "offered";
+    organizationId: string | null;
+    organizationHandle: string | null;
+  }[];
+  changes: {
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    before: string[];
+    after: string[];
+    /**
+     * Existing environments affected by revocation, or null if the inventory is unavailable.
+     */
+    affectedEnvironments: number | null;
+  }[];
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesEnvironmentProvidersReadParams".
+ */
+export interface PlatformUniversesEnvironmentProvidersReadParams {
+  universe: string;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesEnvironmentProvidersReadResult".
+ */
+export interface PlatformUniversesEnvironmentProvidersReadResult {
+  providers: {
+    providerId: string;
+    displayName: string | null;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    mode: "required" | "offered";
+    chosen: boolean;
+    attached: boolean;
+  }[];
+  sync: {
+    status: "pending" | "synced" | "failed";
+    error: string | null;
+  };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesEnvironmentProvidersPutParams".
+ */
+export interface PlatformUniversesEnvironmentProvidersPutParams {
+  universe: string;
+  /**
+   * The offered providers chosen by this universe's Owner.
+   */
+  providerIds: string[];
+  /**
+   * Compute the result and the universes it would change without writing anything.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformUniversesEnvironmentProvidersPutResult".
+ */
+export interface PlatformUniversesEnvironmentProvidersPutResult {
+  providers: {
+    providerId: string;
+    displayName: string | null;
+    scope: "deployment" | "organization" | "personalOrganizations";
+    mode: "required" | "offered";
+    chosen: boolean;
+    attached: boolean;
+  }[];
+  sync: {
+    status: "pending" | "synced" | "failed";
+    error: string | null;
+  };
+  changes: {
+    universeId: string;
+    handle: string;
+    organizationId: string;
+    before: string[];
+    after: string[];
+    /**
+     * Existing environments affected by revocation, or null if the inventory is unavailable.
+     */
+    affectedEnvironments: number | null;
+  }[];
 }
 /**
  * This interface was referenced by `PlatformApi`'s JSON-Schema

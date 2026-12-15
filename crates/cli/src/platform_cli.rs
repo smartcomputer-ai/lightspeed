@@ -21,6 +21,8 @@ enum PlatformCommand {
     ServiceUser(ServiceUserArgs),
     /// Manage personal or service user API keys.
     ApiKey(ApiKeyArgs),
+    /// Provision, find, suspend and restore the deployment's users.
+    User(crate::platform_user_cli::UserArgs),
 }
 
 impl PlatformArgs {
@@ -50,6 +52,7 @@ pub(crate) async fn handle(args: PlatformArgs) -> Result<()> {
         PlatformCommand::Organization(args) => organization(args).await,
         PlatformCommand::ServiceUser(args) => service_user(args).await,
         PlatformCommand::ApiKey(args) => api_key(args).await,
+        PlatformCommand::User(args) => crate::platform_user_cli::user(args).await,
     }
 }
 
@@ -378,13 +381,13 @@ fn require_platform() -> Result<()> {
     );
     Ok(())
 }
-async fn call(operation: &str, params: Value) -> Result<Value> {
+pub(crate) async fn call(operation: &str, params: Value) -> Result<Value> {
     require_platform()?;
     Ok(HttpAgentApi::from_active()
         .call_platform(operation, params)
         .await?)
 }
-fn show(value: &Value) -> Result<()> {
+pub(crate) fn show(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
 }

@@ -134,9 +134,6 @@ export const ADMIN_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/environment-providers/put",
   "deployment/environment-providers/list",
   "deployment/environment-providers/read",
-  "deployment/environment-providers/delete",
-  "deployment/environment-providers/bindings/put",
-  "deployment/environment-providers/bindings/delete",
   "deployment/model-catalog/read",
 ]);
 
@@ -146,7 +143,7 @@ export const NATIVE_OPERATIONS: ReadonlySet<string> = new Set([
   "initialize", "deployment/universes/create", "deployment/universes/list",
   "deployment/universes/read", "deployment/universes/delete", "deployment/universes/handle/put",
   "deployment/universes/configuration/put", "deployment/universes/expiry/put",
-  "deployment/vaults/delete",
+  "deployment/vaults/delete", "deployment/environment-providers/delete",
 ]);
 
 /** Service ingress, credential leases, purge and declared-universe administration have
@@ -163,4 +160,8 @@ export const DENIED_OPERATIONS: ReadonlySet<string> = new Set([
   "credentials/lease",
   "deployment/sessions/deleted/list", "deployment/sessions/purge",
   "deployment/universes/vaults/put",
+  // Only the Platform reconciler writes effective provider bindings.
+  "deployment/environment-providers/bindings/put",
+  "deployment/environment-providers/bindings/delete",
+  "deployment/environment-providers/bindings/replace",
 ]);

@@ -20,7 +20,7 @@ export function EnvironmentApplication({ universeId, environment, environmentNam
   environmentName: string;
   configurable: boolean;
   available: boolean;
-  /// The universe's Applications page, for sign-in and other settings.
+  /// The universe's Applications page.
   applicationsPath?: string;
 }) {
   const scope: ApplicationScope = { kind: "universe", universeId };
@@ -58,7 +58,7 @@ export function EnvironmentApplication({ universeId, environment, environmentNam
           {application?.endpoint && application.canManage && (
             <ConfirmDangerButton label="Unpublish" title={`Unpublish ${application.name}?`} pending={unpublish.isPending}
               description={application.clientId
-                ? "Its address stops working. People can still sign in to it with Lightspeed."
+                ? "Its address stops working. Publishing again gives it a new address."
                 : "Its address stops working and the application is removed. Publishing again gives it a new address."}
               onConfirm={() => unpublish.mutate()} />
           )}

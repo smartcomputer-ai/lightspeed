@@ -641,10 +641,6 @@
     "AvailableEnvironmentProviderView": {
       "description": "A provider this universe may create environments from.",
       "properties": {
-        "availableToAllUniverses": {
-          "description": "Available to every universe; otherwise to this one through its\nbinding.",
-          "type": "boolean"
-        },
         "displayName": {
           "type": [
             "string",
@@ -656,8 +652,7 @@
         }
       },
       "required": [
-        "providerId",
-        "availableToAllUniverses"
+        "providerId"
       ],
       "type": "object"
     },
@@ -5639,13 +5634,6 @@
     "DeploymentEnvironmentProviderPutParams": {
       "description": "Register or replace a provider. `credential` is the optional bearer\ntoken Lightspeed presents to the provider's controller and data routes:\nit is sealed on receipt and never returned by any method. `Debug` output\nredacts it; request logging must never echo these params.",
       "properties": {
-        "availableToAllUniverses": {
-          "description": "Allow every universe to use the provider. Set to `false` to require a binding.\nOmit to keep the current setting. New providers default to `true`.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "clearCredential": {
           "description": "Remove the stored credential. Excludes `credential`.",
           "type": "boolean"
@@ -5719,10 +5707,6 @@
     },
     "DeploymentEnvironmentProviderView": {
       "properties": {
-        "availableToAllUniverses": {
-          "description": "Every universe may use the provider. Otherwise only the universes it\nis bound to may.",
-          "type": "boolean"
-        },
         "controllerEndpoint": {
           "description": "`ws://`, `wss://` or `unix://` URL of the provider controller.",
           "type": "string"
@@ -5767,7 +5751,6 @@
         "providerId",
         "controllerEndpoint",
         "hasCredential",
-        "availableToAllUniverses",
         "createdAtMs",
         "updatedAtMs"
       ],
@@ -5836,7 +5819,7 @@
       "type": "object"
     },
     "DeploymentProviderBindingPutParams": {
-      "description": "Allow a universe to use a provider that is not available to all\nuniverses. Repeating it changes nothing; for a provider available to all\nuniverses it has no effect.",
+      "description": "Allow one universe to use one provider.",
       "properties": {
         "providerId": {
           "type": "string"
@@ -5860,6 +5843,26 @@
       },
       "required": [
         "binding"
+      ],
+      "type": "object"
+    },
+    "DeploymentProviderBindingsReplaceParams": {
+      "properties": {
+        "providerIds": {
+          "description": "Complete set of provider IDs. An empty set revokes all access.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "universe": {
+          "description": "The universe's UUID or handle.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "universe",
+        "providerIds"
       ],
       "type": "object"
     },
@@ -7392,7 +7395,7 @@
       "type": "object"
     },
     "EnvironmentProviderBindingView": {
-      "description": "A universe allowed to use a provider that is not available to all\nuniverses.",
+      "description": "An explicit grant allowing one universe to use a deployment provider.",
       "properties": {
         "createdAtMs": {
           "format": "int64",

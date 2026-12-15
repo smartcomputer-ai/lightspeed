@@ -8,6 +8,7 @@
 //! do one resource at a time.
 
 mod document;
+mod environment_providers;
 mod export;
 mod plan;
 mod platform;
@@ -37,13 +38,15 @@ pub(crate) struct ConfigArgs {
 enum ConfigCommand {
     /// Write the configuration of the selected universe, with `--kind vault`
     /// of a shared vault, with `--kind organization` of the selected
-    /// organization, or with `--kind template` of a template, as a document.
+    /// organization, with `--kind template` of a template, or with
+    /// `--kind environment-provider` of a deployment environment provider,
+    /// as a document.
     Export(ExportArgs),
     /// Report what `apply` would change, without writing anything. Exits
     /// with status 2 when something would change.
     Diff(DocumentArgs),
-    /// Make universes, shared vaults, organizations and templates match
-    /// configuration documents. Safe to repeat: a document that already
+    /// Make universes, shared vaults, organizations, templates and
+    /// environment providers match configuration documents. Safe to repeat: a document that already
     /// matches changes nothing.
     Apply(ApplyArgs),
     /// Print the JSON Schema of a configuration document, for editors and
@@ -150,6 +153,8 @@ enum ExportKind {
     Organization,
     /// The Platform template `--template` names.
     Template,
+    /// The deployment environment provider `--provider` names.
+    EnvironmentProvider,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -164,6 +169,9 @@ pub(crate) struct ExportArgs {
     /// The template to export with `--kind template`, by handle or id.
     #[arg(long, value_name = "HANDLE")]
     template: Option<String>,
+    /// The provider to export with `--kind environment-provider`, by id.
+    #[arg(long, value_name = "ID")]
+    provider: Option<String>,
     /// Write the document to this file instead of standard output.
     #[arg(short = 'o', long = "output")]
     output: Option<PathBuf>,
@@ -236,13 +244,14 @@ async fn plan_all(
 }
 
 /// The order documents are planned and applied in: organizations first, so
-/// the universes and grants that need them find them, then shared vaults, so
-/// the universes that use them and the credentials in them find them, then
-/// templates, which name shared vaults and which universes link.
+/// the universes and grants that need them find them, then shared vaults and
+/// environment providers, so the universes that use them and the credentials
+/// in them find them, then templates, which name shared vaults and which
+/// universes link.
 fn apply_rank(document: &document::Document) -> u8 {
     match document {
         document::Document::Organization(_) => 0,
-        document::Document::Vault(_) => 1,
+        document::Document::Vault(_) | document::Document::EnvironmentProvider(_) => 1,
         document::Document::Template(_) => 2,
         document::Document::Universe(_) => 3,
     }
@@ -301,6 +310,22 @@ async fn export(args: ExportArgs) -> Result<()> {
         args.template.is_none() || args.kind == ExportKind::Template,
         "--template names the template to export with --kind template"
     );
+    anyhow::ensure!(
+        args.provider.is_none() || args.kind == ExportKind::EnvironmentProvider,
+        "--provider names the provider to export with --kind environment-provider"
+    );
+    if args.kind == ExportKind::EnvironmentProvider {
+        anyhow::ensure!(
+            args.profiles_dir.is_none() && args.files_dir.is_none(),
+            "--profiles-dir and --files-dir apply to universe documents and templates"
+        );
+        let provider = args
+            .provider
+            .as_deref()
+            .context("name the provider to export with --provider")?;
+        let document = environment_providers::export(&base, provider).await?;
+        return write_export(&args, &document);
+    }
     if args.kind == ExportKind::Template {
         platform::require_platform(&base, "a template")?;
         anyhow::ensure!(

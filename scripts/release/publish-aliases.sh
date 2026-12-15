@@ -88,6 +88,8 @@ copy_image_alias "$(jq -er .images.runtime "$manifest")" \
   "$root/runtime:$alias_name"
 copy_image_alias "$(jq -er .images.configuratorMcp "$manifest")" \
   "$root/configurator-mcp:$alias_name"
+copy_image_alias "$(jq -er .images.providerKubernetes "$manifest")" \
+  "$root/provider-kubernetes:$alias_name"
 copy_image_alias "$(jq -er .images.platform "$manifest")" \
   "$root/platform:$alias_name"
 
@@ -99,6 +101,7 @@ while IFS=$'\t' read -r manifest_key target_name; do
 done <<'EOF'
 runtime	runtime
 providerIncus	provider-incus
+providerKubernetes	provider-kubernetes
 cli	cli
 EOF
 
@@ -117,6 +120,9 @@ for site in demo docs; do
   [[ "$source_ref" != "$source_url" ]]
   copy_oras_alias "$source_ref" "$root/$site-bundle:$alias_name"
 done
+
+chart_url="$(jq -er .charts.kubernetesOperator.url "$manifest")"
+copy_oras_alias "${chart_url#oci://}" "$root/charts/lightspeed-kubernetes-operator:$alias_name"
 
 # This is also the completion marker for the official OCI artifact set.
 copy_oras_alias "$root/release-bundle@$bundle_digest" \

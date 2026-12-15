@@ -1,4 +1,4 @@
-import type { AuditPage } from "@lightspeed-ai/platform-shared";
+import { USER_OPERATIONS, type AuditPage } from "@lightspeed-ai/platform-shared";
 import { defaultEnvironmentAttachment, environmentAttachments } from "@/lib/sessions/resource-features";
 import { describe, expect, it, vi } from "vitest";
 import { createDemoStore } from "./fixtures";
@@ -157,10 +157,10 @@ describe("demo router", () => {
     const seeded = (await call("GET", "/api/ui/universes")).json as Universe[];
     expect(seeded).toHaveLength(3);
     for (const universe of seeded) {
-      expect(universe.features, universe.handle).toEqual({ bots: true, externalSessions: false });
+      expect(universe.features, universe.handle).toEqual({ bots: true, externalSessions: false, applications: false });
     }
     const created = (await call("POST", "/api/ui/universes", { name: "New universe" })).json as Universe;
-    expect(created.features).toEqual({ bots: false, externalSessions: false });
+    expect(created.features).toEqual({ bots: false, externalSessions: false, applications: false });
     // A switch is stored only while it differs from the default, as on the Platform.
     const path = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}`;
     expect(store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!.featureOverrides).toEqual({ bots: true });
@@ -636,13 +636,27 @@ describe("demo router", () => {
     expect(store.auditEvents.at(-1)).toMatchObject({ action: "universe.delete", targetId: state.universe.lightspeedUniverseId });
   });
 
+  it("lists and looks up local users through the platform directory", async () => {
+    const { store, call } = await boot();
+    const path = "/api/v1/platform/users";
+    const { id, email } = store.currentUser;
+    const page = await call("GET", `${path}?bindingState=local&search=${encodeURIComponent(email)}`);
+    const { users } = USER_OPERATIONS["platform/users/list"].result.parse(page.json);
+    expect(users).toMatchObject([{ id, bindingState: "local", suspended: false }]);
+    const details = await call("GET", `${path}/lookup?userId=${encodeURIComponent(id)}`);
+    expect(USER_OPERATIONS["platform/users/get"].result.parse(details.json).user).toEqual(users[0]);
+    expect((await call("GET", `${path}?bindingState=unbound`)).json).toEqual({ users: [], nextCursor: null });
+    store.currentUser.role = "user";
+    expect((await call("GET", path)).status).toBe(403);
+  });
+
   it("answers the admin pages", async () => {
     const { call } = await boot();
     for (const path of [
       "/api/ui/users",
       "/api/ui/universes/reconcile",
       "/api/ui/admin/environment-providers",
-      "/api/ui/admin/environment-provider-bindings",
+      "/api/v1/platform/environment-provider-rules",
       "/api/ui/admin/model-catalog",
       "/api/auth/admin/list-users",
     ]) {
@@ -1378,4 +1392,75 @@ it("lets an operator set the key of a model provider declared without one", asyn
   const after = await discovery();
   expect(after.providers.find((provider) => provider.providerId === "regional-gateway")).toMatchObject({ credential: "configured" });
   expect(after.models.filter((model) => model.providerId === "regional-gateway").map((model) => model.model)).toEqual(["regional-chat-1"]);
+});
+
+describe("environment provider distribution", () => {
+  const id = "incus-eu-1";
+  const rules = `/api/v1/platform/environment-providers/${id}/rules`;
+  const choices = `/api/v1/platform/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/environment-providers`;
+  const runtime = `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}`;
+  const offered = { scope: "deployment", mode: "offered" };
+  const required = { scope: "deployment", mode: "required" };
+
+  it("gives a newly attached demo provider a usable catalog and hides it on detach", async () => {
+    const { call } = await boot();
+    const available = runtime + "/environment-templates?providerId=incus-us-1";
+    expect((await call("GET", available)).json).toEqual([]);
+    expect((await call("PUT", choices, { providerIds: ["incus-us-1"] })).status).toBe(200);
+    expect((await call("GET", available)).json).toEqual(expect.arrayContaining([
+      expect.objectContaining({ providerId: "incus-us-1", templateId: "dev-small-v1" }),
+    ]));
+    expect((await call("PUT", choices, { providerIds: [] })).status).toBe(200);
+    expect((await call("GET", available)).json).toEqual([]);
+  });
+
+  it("previews real usage without revoking, then applies rules and choices to provisioning", async () => {
+    const { call, store } = await boot();
+    const state = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!;
+    const affectedEnvironments = [...state.environments.values()].filter((env) =>
+      env.source.type === "provisioned" && env.source.providerId === id && env.state !== "closed").length;
+    expect(affectedEnvironments).toBeGreaterThan(0);
+    expect((await call("PUT", choices, { providerIds: [id] })).status).toBe(400);
+    const preview = await call("PUT", rules, { rules: [offered], dryRun: true });
+    expect(preview.json).toMatchObject({ changes: expect.arrayContaining([expect.objectContaining({
+      handle: state.universe.handle, before: [id], after: [], affectedEnvironments,
+    })]) });
+    expect((await call("GET", choices)).json).toMatchObject({
+      providers: expect.arrayContaining([expect.objectContaining({ providerId: id, mode: "required", attached: true, chosen: false })]),
+    });
+    expect((await call("PUT", rules, { rules: [offered] })).status).toBe(200);
+    expect((await call("GET", runtime + "/environment-templates")).json).toEqual([]);
+    expect((await call("PUT", choices, { providerIds: [id], dryRun: true })).status).toBe(200);
+    expect((await call("GET", runtime + "/environment-providers")).json).toEqual([]);
+    expect((await call("PUT", choices, { providerIds: [id] })).json).toMatchObject({
+      providers: expect.arrayContaining([expect.objectContaining({ providerId: id, mode: "offered", attached: true, chosen: true })]), sync: { status: "synced" },
+    });
+    expect((await call("GET", runtime + "/environment-templates")).json).toEqual(state.environmentTemplates);
+    expect((await call("PUT", choices, { providerIds: [], dryRun: true })).json).toMatchObject({
+      changes: [{ before: [id], after: [], affectedEnvironments }],
+    });
+    expect((await call("DELETE", `/api/ui/admin/environment-providers/${id}`)).status).toBe(409);
+    await call("PUT", rules, { rules: [] });
+    await call("PUT", rules, { rules: [offered] });
+    expect((await call("GET", choices)).json).toMatchObject({ providers: expect.arrayContaining([expect.objectContaining({ providerId: id, attached: false, chosen: false })]) });
+  });
+
+  it("uses the winning scope and enforces admin and owner permissions", async () => {
+    const { call, store } = await boot();
+    const state = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!;
+    const organization = state.universe.organizationId;
+    const orgRule = { scope: "organization", mode: "offered", organization };
+    expect((await call("PUT", rules, { rules: [orgRule, orgRule] })).status).toBe(400);
+    expect((await call("PUT", rules, { rules: [orgRule, required] })).status).toBe(200);
+    expect((await call("GET", choices)).json).toMatchObject({ providers: expect.arrayContaining([expect.objectContaining({ providerId: id, mode: "required", scope: "deployment" })]) });
+    await call("PUT", rules, { rules: [offered, orgRule] });
+    expect((await call("GET", choices)).json).toMatchObject({ providers: expect.arrayContaining([expect.objectContaining({ providerId: id, mode: "offered", scope: "organization" })]) });
+    store.currentUser.role = "user";
+    expect((await call("GET", "/api/ui/admin/environment-providers")).status).toBe(403);
+    expect((await call("PUT", rules, { rules: [] })).status).toBe(403);
+    expect((await call("PUT", choices, { providerIds: [id] })).status).toBe(200);
+    state.universe.organizationRole = "member";
+    state.universe.role = null;
+    expect((await call("PUT", choices, { providerIds: [] })).status).toBe(403);
+  });
 });

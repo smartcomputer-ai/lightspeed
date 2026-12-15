@@ -69,6 +69,8 @@ pub enum DeploymentAction {
     Templates,
     /// The universes of every personal organization, as its Admin.
     PersonalUniverses,
+    /// Deployment configuration: environment providers and their rules.
+    Deployment,
 }
 
 impl DeploymentAction {
@@ -77,6 +79,7 @@ impl DeploymentAction {
             Self::Vaults => "manageVaults",
             Self::Templates => "manageTemplates",
             Self::PersonalUniverses => "managePersonalUniverses",
+            Self::Deployment => "configureDeployment",
         }
     }
 }

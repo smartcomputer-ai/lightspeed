@@ -85,6 +85,20 @@
       "when": 1797187531316,
       "tag": "0011_applications",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797251417043,
+      "tag": "0012_company_provisioning",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "7",
+      "when": 1797331345232,
+      "tag": "0013_environment_provider_distribution",
+      "breakpoints": true
     }
   ]
 }

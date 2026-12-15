@@ -154,6 +154,7 @@ jobs:
     outputs:
       build_environment: ${{ steps.build_environment.outputs.digest }}
       runtime: ${{ steps.runtime.outputs.digest }}
+      provider_kubernetes: ${{ steps.provider_kubernetes.outputs.digest }}
       configurator: ${{ steps.configurator.outputs.digest }}
       platform: ${{ steps.platform.outputs.digest }}
     services:
@@ -223,6 +224,21 @@ jobs:
           tags: ghcr.io/${{ github.repository }}/runtime:${{ needs.identity.outputs.staging_tag }}
           provenance: mode=max
           sbom: true
+      - name: Build and publish the Kubernetes provider image to staging
+        id: provider_kubernetes
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: release/kubernetes-operator.Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
+            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
+            LIGHTSPEED_SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+          tags: ghcr.io/${{ github.repository }}/provider-kubernetes:${{ needs.identity.outputs.staging_tag }}
+          provenance: mode=max
+          sbom: true
       - name: Build and publish Configurator MCP image to staging
         id: configurator
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -255,6 +271,7 @@ jobs:
           sbom: true
       - name: Verify the staged runtime images
         env:
+          LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ steps.provider_kubernetes.outputs.digest }}
           RUNTIME_IMAGE: ghcr.io/${{ github.repository }}/runtime@${{ steps.runtime.outputs.digest }}
           CONFIGURATOR_IMAGE: ghcr.io/${{ github.repository }}/configurator-mcp@${{ steps.configurator.outputs.digest }}
           PLATFORM_IMAGE: ghcr.io/${{ github.repository }}/platform@${{ steps.platform.outputs.digest }}
@@ -307,6 +324,8 @@ jobs:
       packages: write
     outputs:
       bundle_digest: ${{ steps.release_bundle.outputs.digest }}
+    env:
+      LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ needs.linux.outputs.provider_kubernetes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -329,18 +348,29 @@ jobs:
         with:
           name: windows-envd-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-build
-      - name: Verify and assemble both targets
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.8
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install Helm
+        run: scripts/ci/install-helm.sh
+      - name: Assemble both targets and package the Kubernetes chart
         run: |
           set -euo pipefail
           tar -xzf linux-build.tar.gz
           node scripts/release/import-windows.mjs windows-build "${{ needs.identity.outputs.sha }}"
+          scripts/release/package-kubernetes-chart.sh "${{ needs.identity.outputs.version }}" "$LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE"
           node scripts/release/create-manifest.mjs "${{ needs.identity.outputs.version }}" "${{ needs.identity.outputs.sha }}"
           node scripts/release/verify-manifest.mjs
-      - name: Publish every standalone archive to staging
+      - name: Publish standalone archives and the Kubernetes chart to staging
         env:
           GHCR_ROOT: ghcr.io/${{ github.repository }}
           STAGING_TAG: ${{ needs.identity.outputs.staging_tag }}
-        run: node scripts/release/publish-archives.mjs
+        run: |
+          set -euo pipefail
+          node scripts/release/publish-archives.mjs
+          uv run --no-project --with PyYAML==6.0.3 bash scripts/release/publish-kubernetes-chart.sh "${{ needs.identity.outputs.version }}"
       - name: Finalize the digest-pinned manifest and staged bundle
         id: release_bundle
         env:

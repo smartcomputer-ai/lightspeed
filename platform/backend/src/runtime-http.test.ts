@@ -9,7 +9,8 @@ import { policyBody, runtimeHttpRoutes } from "./runtime-http.js";
 import { gatewayRoutes } from "./routes/gateway.js";
 import { ADMIN_OPERATIONS, DENIED_OPERATIONS, MEMBER_OPERATIONS, NATIVE_OPERATIONS } from "./runtime-admission.js";
 
-const mocks = vi.hoisted(() => ({ access: vi.fn(), create: vi.fn(), remove: vi.fn(), handle: vi.fn() }));
+const mocks = vi.hoisted(() => ({ deleteProvider: vi.fn(), access: vi.fn(), create: vi.fn(), remove: vi.fn(), handle: vi.fn() }));
+vi.mock("./environment-provider-attachments.js", () => ({ deleteEnvironmentProvider: mocks.deleteProvider }));
 vi.mock("./routes/universes.js", () => ({ universeForRequest: mocks.access, listUniverseAccesses: vi.fn(async () => []), deleteManagedUniverse: mocks.remove, renameManagedUniverse: vi.fn(), updateUniverseLifecycle: vi.fn() }));
 vi.mock(import("./universe-handles.js"), async (original) => ({ ...await original(), requireAvailableCachedHandle: mocks.handle }));
 vi.mock("./organization-access.js", () => ({ listOrganizationsForPrincipal: vi.fn(async () => []), withOwnerNames: vi.fn(async (_db: unknown, organizations: unknown[]) => organizations) }));
@@ -372,58 +373,31 @@ describe("shared resource API admission", () => {
     expect(mocks.remove).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ handle: "acme" }));
     expect(calls).toHaveLength(1);
   });
-  it.each(["member", "creator", "admin"] as const)("does not let an organization %s who owns a universe allocate deployment providers", async organizationRole => {
+  it.each([false, true])("keeps direct binding writes internal, even for admins (admin: %s)", async admin => {
     const calls = runtime();
-    const api = app("owner", undefined, false, { organizationRole });
-    for (const method of ["PUT", "DELETE"]) {
-      const response = await api.request(path("/deployment-provider-bindings/compute"), {
-        method,
-        ...(method === "PUT" ? { body: '{"enabled":true}', headers: { "content-type": "application/json" } } : {}),
-      });
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({ kind: "forbidden", detail: "deployment permission required: configureDeployment" });
+    const api = app("owner", undefined, admin);
+    for (const [method, suffix] of [["PUT", "/compute"], ["DELETE", "/compute"], ["PUT", ""]] as const) {
+      const response = await api.request(path(`/deployment-provider-bindings${suffix}`), { method });
+      expect(response.status).toBe(404);
     }
     expect(mocks.access).not.toHaveBeenCalled();
-    expect(calls.every(call => call.url.pathname.endsWith("/connection"))).toBe(true);
+    expect(calls).toHaveLength(0);
   });
-  it.each(["PUT", "DELETE"])("allows scoped Platform Admin %s requests to manage a universe's provider bindings", async method => {
-    const auth = userSubject("alice", true);
-    const operation = method === "PUT" ? "deployment/environment-providers/bindings/put" : "deployment/environment-providers/bindings/delete";
-    auth.credential = { kind: "personalKey", id: "admin-key", restrictions: { organizationIds: ["organization"], universeIds: [runtimeUniverse], operations: [operation] } };
-    let forwarded = "";
-    const calls = runtime(async (_url, init) => {
-      forwarded = await new Response(init.body).text();
-      return Response.json({ binding: { universeId: runtimeUniverse, providerId: "compute", enabled: true } });
-    });
-    const response = await app("owner", undefined, true, { auth }).request(path("/deployment-provider-bindings/compute"), {
-      method,
-      ...(method === "PUT" ? { body: '{"enabled":true}', headers: { "content-type": "application/json" } } : {}),
-    });
-    expect(response.status).toBe(200);
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.url.pathname).toBe(`/api/v1/universes/${runtimeUniverse}/deployment-provider-bindings/compute`);
-    expect(calls[1]!.init.method).toBe(method);
-    expect(forwarded).toBe(method === "PUT" ? '{"enabled":true}' : "");
-    expect(new Headers(calls[1]!.init.headers).get("x-lightspeed-actor")).toBe("alice");
-  });
-  it.each([
-    ["read-only", { readOnly: true }],
-    ["another organization", { organizationIds: ["another-organization"] }],
-    ["another universe", { universeIds: ["00000000-0000-0000-0000-000000000002"] }],
-    ["another operation", { operations: ["environments/provider-bindings/list"] }],
-  ] satisfies Array<[string, CredentialRestrictions]>)("honors %s restrictions on a Platform Admin binding key", async (_label, restrictions) => {
-    const auth = userSubject("alice", true);
-    auth.credential = { kind: "personalKey", id: "admin-key", restrictions };
+  it("only lets unrestricted deployment administrators delete a provider through the native lifecycle", async () => {
     const calls = runtime();
-    const api = app("owner", undefined, true, { auth });
-    for (const method of ["PUT", "DELETE"]) {
-      const response = await api.request(path("/deployment-provider-bindings/compute"), {
-        method,
-        ...(method === "PUT" ? { body: '{"enabled":true}', headers: { "content-type": "application/json" } } : {}),
-      });
-      expect(response.status).toBe(403);
-      expect(await response.json()).toMatchObject({ kind: "forbidden" });
+    const url = "/api/v1/environment-providers/compute";
+    const request = { method: "DELETE" };
+    expect((await app().request(url, request)).status).toBe(403);
+    for (const restrictions of [{ readOnly: true }, { organizationIds: ["organization"] }, { universeIds: [runtimeUniverse] }, { operations: ["deployment/environment-providers/list"] }]) {
+      const auth = userSubject("alice", true);
+      auth.credential = { kind: "personalKey", id: "key", restrictions };
+      expect((await app("owner", undefined, true, { auth }).request(url, request)).status).toBe(403);
     }
+    expect(mocks.deleteProvider).not.toHaveBeenCalled();
+    mocks.deleteProvider.mockResolvedValue({ provider: { providerId: "compute" } });
+    const result = await app("owner", undefined, true).request(url, request);
+    expect(await result.json()).toEqual({ provider: { providerId: "compute" } });
+    expect(mocks.deleteProvider).toHaveBeenCalledWith(expect.anything(), "compute");
     expect(calls.every(call => call.url.pathname.endsWith("/connection"))).toBe(true);
   });
   it("forwards a Platform Admin's model catalog read to the runtime", async () => {
@@ -433,14 +407,6 @@ describe("shared resource API admission", () => {
     expect(calls.at(-1)!.url.pathname).toBe("/api/v1/model-catalog");
     expect(calls.at(-1)!.init.method).toBe("GET");
     expect(audits).toEqual([]);
-  });
-  it("requires a Platform-owned universe for administrative binding writes", async () => {
-    const calls = runtime();
-    const api = app("owner", undefined, true);
-    mocks.access.mockResolvedValue(null);
-    const response = await api.request(path("/deployment-provider-bindings/compute"), { method: "PUT", body: '{"enabled":true}' });
-    expect(response.status).toBe(404);
-    expect(calls).toHaveLength(1);
   });
   it.each([false, true])("reports live user Platform Admin authority (%s) in discovery", async platformAdmin => {
     runtime();
@@ -456,7 +422,7 @@ describe("shared resource API admission", () => {
     const response = await api.request("/api/v1/connection");
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ platform: { principal: { kind: "serviceUser", id: "pipeline", platformAdmin: false } } });
-    expect((await api.request(path("/deployment-provider-bindings/compute"), { method: "PUT", body: '{"enabled":true}' })).status).toBe(403);
+    expect((await api.request("/api/v1/environment-providers/compute", { method: "PUT", body: '{}' })).status).toBe(403);
     expect(calls.every(call => call.url.pathname.endsWith("/connection"))).toBe(true);
   });
   it("does not expose the upstream credential name in Platform discovery", async () => {

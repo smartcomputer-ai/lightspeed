@@ -19,6 +19,8 @@ sign-in](../deployment/upgrades-and-recovery.md#enable-company-sign-in-on-an-exi
 and designate an [emergency administrator](#emergency-administrator-access).
 Company identities are matched by issuer and subject. An email already in
 use by a different account needs to be resolved before that person can sign in.
+To move to a different provider without new accounts, see [Migrate to another
+provider](company-user-provisioning.md#migrate-to-another-provider).
 
 Set these deployment variables and restart the Platform:
 
@@ -61,6 +63,10 @@ grants determine what they see. Company group policies can grant that access
 at sign-in. For the manual procedure, see [Add people to a shared
 organization](people-and-roles.md#add-people-to-a-shared-organization).
 
+To prepare accounts and access before people first sign in, or to admit only
+people your directory lists, see [Pre-provision company
+users](company-user-provisioning.md).
+
 ## Emergency administrator access
 
 Open `/app/login` directly and choose **Admins** to use the emergency password
@@ -92,7 +98,8 @@ personal API keys require the user to renew their admission by signing in
 within the same configured window.
 
 To block a person's access immediately, open **Admin → Platform → Users** and
-suspend their account. Suspension blocks subsequent requests and fresh sign-ins.
+suspend their account. A directory sync job can also [suspend
+users](company-user-provisioning.md#suspend-and-revoke-access). Suspension blocks subsequent requests and fresh sign-ins.
 Reinstatement requires a fresh login. To end browser or CLI sessions only,
 choose **Sign out all sessions**. Revoke API keys separately if those
 credentials should stop working. Running work must be stopped separately.

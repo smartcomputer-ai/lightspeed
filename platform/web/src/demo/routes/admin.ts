@@ -1,39 +1,10 @@
-/// Deployment-scoped administration: deployment environment providers and
-/// their per-universe bindings and
-/// connector health.
+/// Deployment-scoped provider registration and connector health.
 import { Hono } from "hono";
-import type { EnvironmentProviderBinding, EnvironmentTemplate } from "@/api";
-import type {
-  DeploymentEnvironmentProviderView,
-} from "@lightspeed-ai/sdk";
+import type { DeploymentEnvironmentProviderView } from "@lightspeed-ai/sdk";
 import { demoDeploymentAllows } from "../access";
-import { DEMO_POWER_STATES } from "../fixtures/builders";
 import { demoModelCatalog } from "../fixtures/model-catalog";
-import { type DemoStore, type UniverseState } from "../store";
+import type { DemoStore } from "../store";
 import { badRequest, conflict, notFound, readBody } from "./common";
-
-/// What a fresh binding provisions from when no other universe already
-/// lists this provider's templates.
-const DEFAULT_TEMPLATES: Array<Omit<EnvironmentTemplate, "providerId">> = [
-  {
-    templateId: "dev-small-v1",
-    displayName: "Development VM (small)",
-    description: "2 vCPU / 4 GiB, Git, Docker, common toolchains, envd.",
-    publicIngress: true,
-    deprecated: false,
-    powerStates: DEMO_POWER_STATES,
-    metadata: { cpu: "2", memory: "4GiB", disk: "40GiB" },
-  },
-  {
-    templateId: "dev-large-v1",
-    displayName: "Development VM (large)",
-    description: "8 vCPU / 16 GiB, same image as small.",
-    publicIngress: true,
-    deprecated: false,
-    powerStates: DEMO_POWER_STATES,
-    metadata: { cpu: "8", memory: "16GiB", disk: "120GiB" },
-  },
-];
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
@@ -49,34 +20,13 @@ function derivedDataRouteBase(controllerEndpoint: string): string | null {
   return match ? `${match[1]}/routes` : null;
 }
 
-/// The admin page addresses universes by their engine id; the platform id
-/// resolves too so either spelling works.
-function universeByAnyId(store: DemoStore, id: string): UniverseState | null {
-  const byPlatformId = store.universe(id);
-  if (byPlatformId) return byPlatformId;
-  for (const state of store.universes.values()) {
-    if (state.universe.lightspeedUniverseId === id) return state;
-  }
-  return null;
-}
-
-/// The engine asks the provider for templates per binding; the demo copies
-/// what the provider offers elsewhere (or the default set) so a newly bound
-/// universe can provision right away.
-function seedTemplates(store: DemoStore, universe: UniverseState, binding: EnvironmentProviderBinding): void {
-  let source: Array<Omit<EnvironmentTemplate, "providerId">> = [];
-  for (const other of store.universes.values()) {
-    source = other.environmentTemplates.filter((template) => template.providerId === binding.providerId);
-    if (source.length > 0) break;
-  }
-  for (const template of source.length > 0 ? source : DEFAULT_TEMPLATES) {
-    universe.environmentTemplates.push({ ...template, providerId: binding.providerId });
-  }
-}
-
 export function adminRoutes(store: DemoStore): Hono {
   const app = new Hono();
 
+  app.use("/admin/environment-providers/*", async (c, next) => {
+    if (!demoDeploymentAllows(store, "configureDeployment")) return c.json({ error: "deployment permission required: configureDeployment" }, 403);
+    await next();
+  });
   app.get("/admin/environment-providers", (c) => c.json([...store.environmentProviders.values()]));
 
   app.get("/admin/model-catalog", (c) => {
@@ -93,7 +43,6 @@ export function adminRoutes(store: DemoStore): Hono {
       dataRouteBase?: unknown;
       credential?: unknown;
       clearCredential?: unknown;
-      availableToAllUniverses?: unknown;
     }>(c);
     const controllerEndpoint = optionalString(body.controllerEndpoint);
     if (!controllerEndpoint || !CONTROLLER_ENDPOINT.test(controllerEndpoint)) {
@@ -120,9 +69,6 @@ export function adminRoutes(store: DemoStore): Hono {
       ...(dataRouteBase ? { dataRouteBase } : {}),
       ...(effectiveDataRouteBase ? { effectiveDataRouteBase } : {}),
       hasCredential: credential ? true : body.clearCredential === true ? false : existing?.hasCredential ?? false,
-      availableToAllUniverses: typeof body.availableToAllUniverses === "boolean"
-        ? body.availableToAllUniverses
-        : existing?.availableToAllUniverses ?? true,
       createdAtMs: existing?.createdAtMs ?? now,
       updatedAtMs: now,
     };
@@ -134,74 +80,18 @@ export function adminRoutes(store: DemoStore): Hono {
     const providerId = c.req.param("providerId");
     const provider = store.environmentProviders.get(providerId);
     if (!provider) return notFound(c);
-    for (const universe of store.universes.values()) {
-      if (universe.providerBindings.some((binding) => binding.providerId === providerId)) {
-        return conflict(c, "environment provider is referenced by a universe binding");
+    if (store.providerRules.some((rule) => rule.providerId === providerId)) {
+      return conflict(c, "remove the provider’s distribution rules before deleting it");
+    }
+    for (const state of store.universes.values()) {
+      if ([...state.environments.values()].some((env) =>
+        env.state !== "closed" && env.source.type === "provisioned" && env.source.providerId === providerId)) {
+        return conflict(c, "close the provider’s open environments before deleting it");
       }
     }
     store.environmentProviders.delete(providerId);
     return c.json(provider);
   });
-
-  /// Every platform universe with the bindings the engine reports for it.
-  app.get("/admin/environment-provider-bindings", (c) =>
-    c.json(
-      [...store.universes.values()].map((state) => ({
-        universeId: state.universe.id,
-        lightspeedUniverseId: state.universe.lightspeedUniverseId,
-        name: state.universe.name,
-        status: state.universe.status,
-        bindings: state.providerBindings,
-        error: null,
-      })),
-    ),
-  );
-
-  app.put("/admin/universes/:universeId/environment-provider-bindings/:providerId", async (c) => {
-    const universe = universeByAnyId(store, c.req.param("universeId"));
-    if (!universe) return notFound(c);
-    const providerId = c.req.param("providerId");
-    if (!store.environmentProviders.has(providerId)) {
-      return notFound(c, `environment provider not found: ${providerId}`);
-    }
-    const index = universe.providerBindings.findIndex((binding) => binding.providerId === providerId);
-    const existing = universe.providerBindings[index];
-    const now = Date.now();
-    const binding: EnvironmentProviderBinding = {
-      providerId,
-      createdAtMs: existing?.createdAtMs ?? now,
-      updatedAtMs: now,
-    };
-    if (existing) {
-      universe.providerBindings[index] = binding;
-    } else {
-      universe.providerBindings.push(binding);
-      seedTemplates(store, universe, binding);
-    }
-    return c.json(binding);
-  });
-
-  app.delete("/admin/universes/:universeId/environment-provider-bindings/:providerId", (c) => {
-    const universe = universeByAnyId(store, c.req.param("universeId"));
-    if (!universe) return notFound(c);
-    const providerId = c.req.param("providerId");
-    const index = universe.providerBindings.findIndex((binding) => binding.providerId === providerId);
-    if (index < 0) return notFound(c);
-    const open = [...universe.environments.values()].some((environment) =>
-      environment.source.type === "provisioned"
-      && environment.source.providerId === providerId
-      && environment.state !== "closed");
-    if (open) return conflict(c, "the universe still has open environments of this provider");
-    const [binding] = universe.providerBindings.splice(index, 1);
-    universe.environmentTemplates = universe.environmentTemplates.filter(
-      (template) => template.providerId !== providerId,
-    );
-    return c.json(binding);
-  });
-
-  /// Deployment-wide listing from the core's deployment scope: every account
-  /// across universes, each row carrying its universe id. The demo uses the
-  /// platform universe id as the core `universeId`.
 
   return app;
 }

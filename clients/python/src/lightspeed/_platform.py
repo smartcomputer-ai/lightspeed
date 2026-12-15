@@ -62,6 +62,24 @@ PLATFORM_OPERATIONS: dict[str, Any] = {'platform/session/read': {'method': 'GET'
  'platform/organizations/apps/delete': {'method': 'DELETE',
                                         'path': '/api/v1/platform/organizations/{organizationId}/apps/{clientId}',
                                         'helper': {'name': 'deleteOrganizationApp'}},
+ 'platform/users/list': {'method': 'GET',
+                         'path': '/api/v1/platform/users',
+                         'helper': {'name': 'listPlatformUsers'}},
+ 'platform/users/get': {'method': 'GET',
+                        'path': '/api/v1/platform/users/lookup',
+                        'helper': {'name': 'getPlatformUser'}},
+ 'platform/users/put': {'method': 'PUT',
+                        'path': '/api/v1/platform/users',
+                        'helper': {'name': 'putPlatformUser'}},
+ 'platform/users/reset-identity': {'method': 'POST',
+                                   'path': '/api/v1/platform/users/{userId}/reset-identity',
+                                   'helper': {'name': 'resetPlatformUserIdentity'}},
+ 'platform/users/suspend': {'method': 'POST',
+                            'path': '/api/v1/platform/users/{userId}/suspend',
+                            'helper': {'name': 'suspendPlatformUser'}},
+ 'platform/users/restore': {'method': 'POST',
+                            'path': '/api/v1/platform/users/{userId}/restore',
+                            'helper': {'name': 'restorePlatformUser'}},
  'platform/settings/list': {'method': 'GET',
                             'path': '/api/v1/platform/settings',
                             'helper': {'name': 'listPlatformSettings'}},
@@ -137,6 +155,21 @@ PLATFORM_OPERATIONS: dict[str, Any] = {'platform/session/read': {'method': 'GET'
  'platform/universes/access-policy/put': {'method': 'PUT',
                                           'path': '/api/v1/platform/universes/{universe}/access-policy',
                                           'helper': {'name': 'putUniverseAccessPolicy'}},
+ 'platform/environment-providers/rules/list': {'method': 'GET',
+                                               'path': '/api/v1/platform/environment-provider-rules',
+                                               'helper': {'name': 'listEnvironmentProviderRules'}},
+ 'platform/environment-providers/rules/read': {'method': 'GET',
+                                               'path': '/api/v1/platform/environment-providers/{providerId}/rules',
+                                               'helper': {'name': 'readEnvironmentProviderRules'}},
+ 'platform/environment-providers/rules/put': {'method': 'PUT',
+                                              'path': '/api/v1/platform/environment-providers/{providerId}/rules',
+                                              'helper': {'name': 'putEnvironmentProviderRules'}},
+ 'platform/universes/environment-providers/read': {'method': 'GET',
+                                                   'path': '/api/v1/platform/universes/{universe}/environment-providers',
+                                                   'helper': {'name': 'readUniverseEnvironmentProviderChoices'}},
+ 'platform/universes/environment-providers/put': {'method': 'PUT',
+                                                  'path': '/api/v1/platform/universes/{universe}/environment-providers',
+                                                  'helper': {'name': 'putUniverseEnvironmentProviderChoices'}},
  'platform/vaults/rules/list': {'method': 'GET',
                                 'path': '/api/v1/platform/vault-rules',
                                 'helper': {'name': 'listVaultRules'}},
@@ -251,6 +284,24 @@ class PlatformApi:
     async def delete_organization_app(self, params: Api.PlatformOrganizationsAppsDeleteParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsAppsDeleteResult:
         return cast(Api.PlatformOrganizationsAppsDeleteResult, await self._invoke('platform/organizations/apps/delete', dict(params or {}), headers))
 
+    async def list_platform_users(self, params: Api.PlatformUsersListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformUsersListResult:
+        return cast(Api.PlatformUsersListResult, await self._invoke('platform/users/list', dict(params or {}), headers))
+
+    async def get_platform_user(self, params: Api.PlatformUsersGetParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformUsersGetResult:
+        return cast(Api.PlatformUsersGetResult, await self._invoke('platform/users/get', dict(params or {}), headers))
+
+    async def put_platform_user(self, params: Api.PlatformUsersPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUsersPutResult:
+        return cast(Api.PlatformUsersPutResult, await self._invoke('platform/users/put', dict(params or {}), headers))
+
+    async def reset_platform_user_identity(self, params: Api.PlatformUsersResetIdentityParams, *, headers: HeadersInput | None = None) -> Api.PlatformUsersResetIdentityResult:
+        return cast(Api.PlatformUsersResetIdentityResult, await self._invoke('platform/users/reset-identity', dict(params or {}), headers))
+
+    async def suspend_platform_user(self, params: Api.PlatformUsersSuspendParams, *, headers: HeadersInput | None = None) -> Api.PlatformUsersSuspendResult:
+        return cast(Api.PlatformUsersSuspendResult, await self._invoke('platform/users/suspend', dict(params or {}), headers))
+
+    async def restore_platform_user(self, params: Api.PlatformUsersRestoreParams, *, headers: HeadersInput | None = None) -> Api.PlatformUsersRestoreResult:
+        return cast(Api.PlatformUsersRestoreResult, await self._invoke('platform/users/restore', dict(params or {}), headers))
+
     async def list_platform_settings(self, params: Api.PlatformSettingsListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformSettingsListResult:
         return cast(Api.PlatformSettingsListResult, await self._invoke('platform/settings/list', dict(params or {}), headers))
 
@@ -325,6 +376,21 @@ class PlatformApi:
 
     async def put_universe_access_policy(self, params: Api.PlatformUniversesAccessPolicyPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesAccessPolicyPutResult:
         return cast(Api.PlatformUniversesAccessPolicyPutResult, await self._invoke('platform/universes/access-policy/put', dict(params or {}), headers))
+
+    async def list_environment_provider_rules(self, params: Api.PlatformEnvironmentProvidersRulesListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformEnvironmentProvidersRulesListResult:
+        return cast(Api.PlatformEnvironmentProvidersRulesListResult, await self._invoke('platform/environment-providers/rules/list', dict(params or {}), headers))
+
+    async def read_environment_provider_rules(self, params: Api.PlatformEnvironmentProvidersRulesReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformEnvironmentProvidersRulesReadResult:
+        return cast(Api.PlatformEnvironmentProvidersRulesReadResult, await self._invoke('platform/environment-providers/rules/read', dict(params or {}), headers))
+
+    async def put_environment_provider_rules(self, params: Api.PlatformEnvironmentProvidersRulesPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformEnvironmentProvidersRulesPutResult:
+        return cast(Api.PlatformEnvironmentProvidersRulesPutResult, await self._invoke('platform/environment-providers/rules/put', dict(params or {}), headers))
+
+    async def read_universe_environment_provider_choices(self, params: Api.PlatformUniversesEnvironmentProvidersReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesEnvironmentProvidersReadResult:
+        return cast(Api.PlatformUniversesEnvironmentProvidersReadResult, await self._invoke('platform/universes/environment-providers/read', dict(params or {}), headers))
+
+    async def put_universe_environment_provider_choices(self, params: Api.PlatformUniversesEnvironmentProvidersPutParams, *, headers: HeadersInput | None = None) -> Api.PlatformUniversesEnvironmentProvidersPutResult:
+        return cast(Api.PlatformUniversesEnvironmentProvidersPutResult, await self._invoke('platform/universes/environment-providers/put', dict(params or {}), headers))
 
     async def list_vault_rules(self, params: Api.PlatformVaultsRulesListParams | None = None, *, headers: HeadersInput | None = None) -> Api.PlatformVaultsRulesListResult:
         return cast(Api.PlatformVaultsRulesListResult, await self._invoke('platform/vaults/rules/list', dict(params or {}), headers))

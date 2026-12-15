@@ -1,6 +1,6 @@
 import { Navigate, useParams } from "react-router-dom";
 
-/// Sends an old admin URL for a universe to the same page inside the universe.
+/// Redirects an old universe URL while keeping the universe handle.
 export function UniverseRedirect({ to }: { to: string }) {
   const { handle = "" } = useParams();
   return <Navigate to={`/u/${encodeURIComponent(handle)}/${to}`} replace />;

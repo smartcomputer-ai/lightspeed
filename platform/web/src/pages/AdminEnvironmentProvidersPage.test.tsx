@@ -8,7 +8,7 @@ import { waitForUi } from "@/test/wait-for-ui";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
-// JSDOM has no popup layout; a native select stands in for the universe picker.
+// JSDOM has no popup layout; a native select stands in for the distribution fields.
 vi.mock("@/components/ui/select", async () => {
   const React = await import("react");
   function SelectTrigger(_props: { children?: ReactNode }) {
@@ -23,7 +23,7 @@ vi.mock("@/components/ui/select", async () => {
       else if (props.children) visit(props.children);
     });
     visit(children);
-    return <select aria-label="Universe" value={value} onChange={(event) => onValueChange(event.target.value)}>
+    return <select value={value} onChange={(event) => onValueChange(event.target.value)}>
       {options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
     </select>;
   }
@@ -31,16 +31,19 @@ vi.mock("@/components/ui/select", async () => {
   return { Select, SelectTrigger, SelectContent: ({ children }: { children?: ReactNode }) => <>{children}</>, SelectItem: Part, SelectValue: Part };
 });
 
-type Binding = { providerId: string };
 const provider = (providerId: string, overrides: Record<string, unknown> = {}) => ({
   providerId, controllerEndpoint: `wss://${providerId}.internal/control`, hasCredential: false,
   effectiveDataRouteBase: `wss://${providerId}.internal/routes`, ...overrides,
 });
-const universe = (name: string, bindings: Binding[], overrides: Record<string, unknown> = {}) => ({
-  universeId: `platform-${name}`, lightspeedUniverseId: `core-${name}`, name, status: "active", bindings, error: null, ...overrides,
-});
 let providers: unknown[];
-let bindings: unknown[];
+const rulesPath = "/api/v1/platform/environment-providers/incus-a/rules";
+const distribution = {
+  rules: [{ providerId: "incus-a", scope: "deployment", mode: "required", organizationId: null, organizationHandle: null }],
+  universes: [
+    { universeId: "a", handle: "alpha", providerIds: ["incus-a"], sync: { status: "pending", error: null } },
+    { universeId: "b", handle: "beta", providerIds: [], sync: { status: "failed", error: "engine timeout" } },
+  ],
+};
 let root: Root;
 let container: HTMLDivElement;
 let client: QueryClient;
@@ -48,19 +51,14 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("PointerEvent", MouseEvent);
   providers = [
-    provider("incus-b", { displayName: "Incus B", hasCredential: true, dataRouteBase: "wss://routes.internal", effectiveDataRouteBase: "wss://routes.internal", availableToAllUniverses: true }),
-    provider("incus-a", { availableToAllUniverses: false }),
-  ];
-  bindings = [
-    universe("Zeta", [{ providerId: "incus-a" }]),
-    universe("Alpha", [{ providerId: "incus-a" }]),
-    universe("Beta", []),
-    universe("Archived", [], { status: "archived" }),
-    universe("Broken", [], { error: "engine timeout" }),
+    provider("incus-b", { displayName: "Incus B", hasCredential: true, dataRouteBase: "wss://routes.internal", effectiveDataRouteBase: "wss://routes.internal" }),
+    provider("incus-a"),
   ];
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
     if (method === "GET" && path === "/api/ui/admin/environment-providers") return providers;
-    if (method === "GET" && path === "/api/ui/admin/environment-provider-bindings") return bindings;
+    if (path === "/api/v1/platform/environment-provider-rules") return distribution;
+    if (path === "/api/v1/platform/organizations") return { organizations: [{ id: "org-1", name: "Acme", personal: false }] };
+    if (path === rulesPath) return { changes: [] };
     if (method !== "GET") return {};
     throw new Error(`Unexpected request: ${method} ${path}`);
   });
@@ -95,20 +93,19 @@ async function type(selector: string, value: string) {
 }
 const submit = () => act(async () => dialog()!.querySelector("form")!.requestSubmit());
 
-it("lists providers by id with their routes, credential, availability, and bound universes", async () => {
+it("lists providers by id with their routes, credential, distribution, usage and sync status", async () => {
   await show();
   expect(sections().map((node) => node.querySelector("h2")?.textContent)).toEqual(["incus-a", "Incus B"]);
   expect(section("incus-a").textContent).toContain("no credential");
   expect(section("incus-a").textContent).toContain("Data routes wss://incus-a.internal/routes (derived)");
   expect(section("incus-b").textContent).toContain("credential");
   expect(section("incus-b").textContent).not.toContain("(derived)");
-  expect(section("incus-b").textContent).toContain("All universes");
-  expect(section("incus-b").textContent).toContain("Every universe may use this provider.");
-  expect(buttonIn(section("incus-b"), "Bind universe")).toBeUndefined();
-  expect(section("incus-a").textContent).toContain("Selected universes");
-  const bound = [...section("incus-a").querySelectorAll("tbody tr")].map((row) => row.querySelector("td")?.textContent);
-  expect(bound).toEqual(["Alphacore-Alpha", "Zetacore-Zeta"]);
-  expect(container.textContent).toContain("Bindings could not be read for: Broken (engine timeout)");
+  expect(section("incus-a").textContent).toContain("Required");
+  expect(section("incus-a").textContent).toContain("1 universe · alpha");
+  expect(section("incus-b").textContent).toContain("No universes attached");
+  expect(container.textContent).toContain("Sync pending");
+  expect(container.textContent).toContain("Sync failed. engine timeout");
+  expect(container.textContent).not.toContain("Bind universe");
 });
 
 it("says when no provider is registered", async () => {
@@ -169,52 +166,60 @@ it("edits a provider under its fixed id and can drop the stored credential", asy
   });
 });
 
-it("limits a provider to bound universes when its availability is switched off", async () => {
+async function select(index: number, value: string) {
+  const node = section("incus-a").querySelectorAll("select")[index]!;
+  await act(async () => {
+    node.value = value;
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+}
+
+it.each(["personalOrganizations", "organization"])("adds a %s rule without losing the deployment rule", async (scope) => {
   await show();
-  await act(async () => buttonIn(section("incus-b"), "Edit")!.click());
-  await waitForUi(() => expect(dialog()?.textContent).toContain("Available to every universe"));
-  await act(async () => dialog()!.querySelector<HTMLElement>('[data-slot="switch"]')!.click());
-  await act(async () => buttonIn(dialog()!, "Save")!.click());
-  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("PUT", "/api/ui/admin/environment-providers/incus-b", expect.objectContaining({ availableToAllUniverses: false })));
+  await select(0, scope);
+  const add = buttonIn(section("incus-a"), "Add rule")!;
+  if (scope === "organization") {
+    expect(add.disabled).toBe(true);
+    await select(1, "org-1");
+  }
+  await act(async () => add.click());
+  const rules = [{ scope: "deployment", mode: "required" },
+    { scope, mode: "offered", ...(scope === "organization" ? { organization: "org-1" } : {}) }];
+  await waitForUi(() => expect(writes()).toEqual([
+    ["PUT", rulesPath, { rules, dryRun: true }],
+    ["PUT", rulesPath, { rules, dryRun: false }],
+  ]));
 });
 
-it("unbinds a universe only after confirmation", async () => {
+it("warns before revocation even when the environment inventory is unavailable", async () => {
+  const original = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation((method, path) => path === rulesPath ? { changes: [
+    { universeId: "a", handle: "alpha", before: ["incus-a"], after: [], affectedEnvironments: null },
+  ] } : original(method, path));
   await show();
-  const zeta = [...section("incus-a").querySelectorAll("tbody tr")].find((row) => row.textContent?.includes("Zeta"))!;
-  await act(async () => buttonIn(zeta, "Unbind")!.click());
-  await waitForUi(() => expect(alertDialog()?.textContent).toContain("Unbind Zeta?"));
-  expect(alertDialog()!.textContent).toContain("lose access until it is bound again");
-  expect(mocks.api.mock.calls.some(([method]) => method === "DELETE")).toBe(false);
-  await act(async () => buttonIn(alertDialog()!, "Unbind")!.click());
-  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("DELETE", "/api/ui/admin/universes/core-Zeta/environment-provider-bindings/incus-a"));
+  await act(async () => section("incus-a").querySelector<HTMLButtonElement>('[aria-label="Remove the rule for All universes"]')!.click());
+  await waitForUi(() => expect(alertDialog()?.textContent).toContain("Usage unknown"));
+  expect(writes()).toEqual([["PUT", rulesPath, { rules: [], dryRun: true }]]);
+  await act(async () => buttonIn(alertDialog()!, "Remove access")!.click());
+  await waitForUi(() => expect(writes()[1]).toEqual(["PUT", rulesPath, { rules: [], dryRun: false }]));
 });
 
-it("binds only active, readable universes that are not bound yet", async () => {
+it("does not commit when the preview fails", async () => {
+  const original = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation((method, path) => {
+    if (path === rulesPath) throw new Error("Cannot preview changes");
+    return original(method, path);
+  });
   await show();
-  await act(async () => buttonIn(section("incus-a"), "Bind universe")!.click());
-  await waitForUi(() => expect(dialog()?.textContent).toContain("Bind a universe to incus-a"));
-  const picker = dialog()!.querySelector<HTMLSelectElement>('select[aria-label="Universe"]')!;
-  expect([...picker.options].map((option) => option.textContent)).toEqual(["Select a universe", "Beta"]);
-  await submit();
-  expect(dialog()!.textContent).toContain("choose a universe");
-  await act(async () => { picker.value = "core-Beta"; picker.dispatchEvent(new Event("change", { bubbles: true })); });
-  await submit();
-  await waitForUi(() => expect(dialog()).toBeNull());
-  expect(mocks.api).toHaveBeenCalledWith("PUT", "/api/ui/admin/universes/core-Beta/environment-provider-bindings/incus-a", {});
-});
-
-it("holds the bind action when every active universe is already bound", async () => {
-  bindings = [universe("Zeta", [{ providerId: "incus-a" }])];
-  await show();
-  await act(async () => buttonIn(section("incus-a"), "Bind universe")!.click());
-  await waitForUi(() => expect(dialog()?.textContent).toContain("Every active universe on this deployment is already bound"));
-  expect(buttonIn(dialog()!, "Bind")!.disabled).toBe(true);
+  await act(async () => buttonIn(section("incus-a"), "Update rule")!.click());
+  await waitForUi(() => expect(container.textContent).toContain("Cannot preview changes"));
+  expect(writes()).toEqual([["PUT", rulesPath, { rules: [{ scope: "deployment", mode: "offered" }], dryRun: true }]]);
 });
 
 it("deletes a provider after confirmation and shows why the engine refused", async () => {
   mocks.api.mockImplementation(async (method: string, path: string) => {
     if (method === "DELETE") throw new Error("provider still has bindings");
-    return path.endsWith("/environment-providers") ? providers : bindings;
+    return path.endsWith("/environment-providers") ? providers : distribution;
   });
   await show();
   await act(async () => buttonIn(section("incus-a"), "Delete")!.click());

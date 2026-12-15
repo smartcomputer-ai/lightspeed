@@ -4,7 +4,9 @@ members = [
     "crates/acp",
     "crates/environment-client",
     "crates/environment-daemon",
+    "crates/environment-provider",
     "crates/environment-provider-incus",
+    "crates/environment-provider-kubernetes",
     "crates/environment-protocol",
     "crates/llm-clients",
     "crates/llm-catalog",
@@ -31,4 +33,4 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.14.0"
+version = "0.15.0"

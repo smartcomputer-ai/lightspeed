@@ -6,12 +6,13 @@ import { UNIVERSE_ROLES, ORGANIZATION_ROLES, organizationRoleSchema, highestRole
 import { z } from "zod";
 import type { AppContext, ApiVariables } from "../context.js";
 import { deploymentAllows, enforceRestrictions, getAuth, principalRef, type AuthContext } from "../auth-context.js";
-import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, declaredUniverseRole, resourceScopeAllowed, type OrganizationAccess } from "../organization-access.js";
+import { administersMemberships, organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, declaredUniverseRole, resourceScopeAllowed, type OrganizationAccess } from "../organization-access.js";
 import { auditAsSubject } from "../identity-audit.js";
 import { effectiveUniverseQuota, platformSettings, registrationKeysAdminOnly } from "../platform-settings.js";
 import { deploymentClient, GateRefusal, type UniverseCaller } from "../runtime-client.js";
 import { requireAvailableCachedHandle, UniverseHandleCacheConflict } from "../universe-handles.js";
 import { adoptSharedVaults, applySharedVaults, initialSharedVaults, managedUniverse } from "../vault-attachments.js";
+import { reconcileUniverseProviders } from "../environment-provider-attachments.js";
 import { applyNewUniverseTemplates, deleteTemplatesLeftByDeletedUniverses, linkAdoptedUniverse, reapplyRepairedUniverse } from "../templates.js";
 import { parseBody, withApiErrors } from "../http.js";
 import { PEOPLE_LOOKUP_LIMIT, universePeople } from "../universe-people.js";
@@ -75,6 +76,24 @@ export async function universeForPrincipal(ctx: AppContext, auth: AuthContext, r
     registrationKeysAdminOnly(ctx.db, ctx.env),
   ]);
   return universeAccess(auth, universe, organization, grant?.role, adminOnly);
+}
+
+/** A universe and its organization, as the grant operations need them. */
+export interface GrantScope {
+  universe: UniverseRow;
+  organization: typeof schema.organization.$inferSelect;
+}
+
+/** The universe a deployment workload holding `manageMemberships` manages
+ * the grants of: an active or archived universe of a shared organization.
+ * It carries no universe actions: the workload reads and runs nothing there.
+ * Null for any other caller, and for a universe the authority does not reach. */
+export async function membershipUniverse(ctx: AppContext, auth: AuthContext, reference: UniverseReference): Promise<GrantScope | null> {
+  if (auth.principal.kind !== "deploymentWorkload" || !auth.principal.actions.has("manageMemberships")) return null;
+  const [universe, ambiguous] = await ctx.db.select().from(schema.universes).where(universeLookup(reference)).limit(2);
+  if (!universe || ambiguous || (universe.status !== "active" && universe.status !== "archived")) return null;
+  const [organization] = await ctx.db.select().from(schema.organization).where(eq(schema.organization.id, universe.organizationId)).limit(1);
+  return organization && administersMemberships(auth, organization) ? { universe, organization } : null;
 }
 
 /** The grants a principal holds, as a condition on `universe_grants`; none
@@ -230,6 +249,7 @@ export async function createManagedUniverse(ctx: AppContext, auth: AuthContext, 
     if (refusal instanceof LightspeedApiError && refusal.kind === "conflict" && /handle/i.test(refusal.message)) throw new UniverseHandleCacheConflict(row.handle);
     throw refusal;
   }
+  await reconcileUniverseProviders(ctx, row.id);
   // The templates its rules require arrive with the universe, within a time
   // limit; creation succeeds whatever they do.
   await applyNewUniverseTemplates(ctx, row.id);
@@ -315,6 +335,7 @@ export async function adoptManagedUniverse(ctx: AppContext, auth: AuthContext, o
     await auditAsSubject(tx, auth, { action: "universe.adopt", targetId: runtime.universeId, universeId: created!.id, details: { organizationId } });
     return created!;
   });
+  await reconcileUniverseProviders(ctx, row.id);
   // The rules link its templates; it has content, so each rule's takeover
   // decides what an id already taken does. The background loop applies them.
   await linkAdoptedUniverse(ctx, row.id);
@@ -429,9 +450,12 @@ export function universeRoutes(ctx: AppContext) {
       if (created.created) await client.call("deployment/universes/configuration/put", { universe: current.universe.lightspeedUniverseId, displayName: current.universe.name }, options);
       else await applySharedVaults(ctx, target, vaults, auth.actorId);
       await tx.update(schema.universes).set({ handle: created.universe.handle, status: "active", runtimeConfiguration: { ...created.universe } }).where(eq(schema.universes.id, current.universe.id));
+      // A missing sync record queues a retry even if this process stops after commit.
+      await tx.delete(schema.universeProviderSync).where(eq(schema.universeProviderSync.universeId, current.universe.id));
       await auditAsSubject(tx, auth, { action: "universe.repair", targetId: current.universe.lightspeedUniverseId, universeId: current.universe.id });
       return { created: created.created };
     });
+    await reconcileUniverseProviders(ctx, access.universe.id);
     // Its ownership rows stay; applying every link again recreates what the
     // templates wrote.
     await reapplyRepairedUniverse(ctx, access.universe.id);

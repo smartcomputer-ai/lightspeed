@@ -2,8 +2,17 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 
 export function classifyPaths(paths) {
-  const checks = { rust: false, consumers: false, docs: false };
+  const checks = { rust: false, consumers: false, docs: false, operator: false };
   for (const path of paths) {
+    // The cluster test runs inside the Rust job, using its existing build cache.
+    if (/^crates\/(environment-(provider|provider-kubernetes|daemon|protocol|client)|release-info)\//.test(path)
+      || path.startsWith('charts/lightspeed-kubernetes-operator/')
+      || /^(Cargo\.(toml|lock)|rust-toolchain\.toml|release\/(metadata\.env|kubernetes-operator\.Dockerfile))$/.test(path)
+      || /^scripts\/(ci|release)\/.*(helm|kubernetes)/.test(path)
+      || /^scripts\/release\/(build-dist|build-images|smoke(-images)?|prepare-version|create-manifest|verify-manifest|publish-aliases|publish-archives)\./.test(path)
+      || /^\.github\/workflows\/(ci|snapshot-main|release-tag)\.yml$/.test(path)) {
+      checks.operator = checks.rust = true;
+    }
     if (/^(docs\/(documentation\/|images\/|site\/)|crates\/api\/contract\/api-reference\.md$|crates\/temporal-workflow\/contract\/workflow-contract\.md$|package(?:-lock)?\.json$)/.test(path)
       && path !== 'docs/site/README.md') {
       checks.docs = true;
@@ -29,7 +38,7 @@ export function classifyPaths(paths) {
 
 export function classifyChanges({ eventName, baseSha, headSha, cwd = process.cwd() }) {
   if (eventName === 'workflow_dispatch' || /^0{40}$/.test(baseSha ?? '')) {
-    return { rust: true, consumers: true, docs: true };
+    return { rust: true, consumers: true, docs: true, operator: true };
   }
   if (!/^[0-9a-f]{40}$/.test(baseSha ?? '') || !/^[0-9a-f]{40}$/.test(headSha ?? '')) {
     throw new Error('CI classification requires full base and head commit SHAs');

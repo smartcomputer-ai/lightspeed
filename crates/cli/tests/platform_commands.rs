@@ -468,6 +468,17 @@ impl State {
 
 /// Organizations, service users, and the universes, policies and grants that
 /// documents declare. `None` leaves the request to the fixed routes.
+/// What `platform/universes/environment-providers/read` reports of the
+/// existing universe when it chose `chosen`.
+fn provider_entries(chosen: &[&str]) -> Value {
+    let offered = |id: &str| json!({"providerId": id, "displayName": null, "scope": "deployment", "mode": "offered", "chosen": chosen.contains(&id), "attached": chosen.contains(&id)});
+    json!([
+        offered("incus"),
+        offered("gpu"),
+        {"providerId": "pods", "displayName": "Pods", "scope": "organization", "mode": "required", "chosen": false, "attached": true},
+    ])
+}
+
 fn stateful(state: &mut State, method: &str, path: &str, body: &Value) -> Option<(u16, Value)> {
     let not_found = || {
         (
@@ -1112,6 +1123,60 @@ fn stateful(state: &mut State, method: &str, path: &str, body: &Value) -> Option
                 .collect();
             Some((200, json!({"grants": listed})))
         }
+        // The existing universe chose incus; gpu is offered to it and pods
+        // required. A choice of anything else is refused.
+        ("GET", ["platform", "universes", _, "environment-providers"]) => Some((
+            200,
+            json!({"providers": provider_entries(&["incus"]), "sync": {"status":"synced","error":null}}),
+        )),
+        ("PUT", ["platform", "universes", id, "environment-providers"]) => {
+            let chosen: Vec<&str> = body["providerIds"]
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            if chosen.iter().any(|id| !["incus", "gpu"].contains(id)) {
+                return Some((
+                    409,
+                    json!({"type":"about:blank","title":"Conflict","detail":"not offered","status":409,"kind":"conflict"}),
+                ));
+            }
+            let mut after: Vec<&str> = chosen.clone();
+            after.push("pods");
+            Some((
+                200,
+                json!({
+                    "providers": provider_entries(&chosen),
+                    "sync": {"status":"pending","error":null},
+                    "changes": [{"universeId": id, "handle": "existing-work", "organizationId": EXISTING_ORGANIZATION, "before": ["incus", "pods"], "after": after, "affectedEnvironments": 2}],
+                }),
+            ))
+        }
+        // The runtime's providers, through the Platform's deployment proxy:
+        // gpu is registered without a credential.
+        ("GET", ["environment-providers", "gpu"]) => Some((
+            200,
+            json!({"provider": {"providerId":"gpu","displayName":"GPU","controllerEndpoint":"wss://gpu.example.com/controller","effectiveDataRouteBase":"wss://gpu.example.com/routes","hasCredential":false,"createdAtMs":1,"updatedAtMs":1}}),
+        )),
+        ("GET", ["environment-providers", _]) => Some(not_found()),
+        ("PUT", ["environment-providers", id]) => {
+            let mut provider = body.clone();
+            provider["providerId"] = json!(id);
+            provider.as_object_mut()?.remove("credential");
+            Some((200, json!({"provider": provider})))
+        }
+        ("GET", ["platform", "environment-providers", id, "rules"]) => Some((
+            200,
+            json!({"providerId": id, "rules": [{"providerId": id, "scope":"deployment","organizationId":null,"organizationHandle":null,"mode":"offered"}]}),
+        )),
+        ("PUT", ["platform", "environment-providers", id, "rules"]) => Some((
+            200,
+            json!({
+                "providerId": id,
+                "rules": [],
+                "changes": [{"universeId": EXISTING, "handle": "existing-work", "organizationId": EXISTING_ORGANIZATION, "before": [id], "after": [], "affectedEnvironments": 1}],
+            }),
+        )),
         ("PUT", ["platform", "universes", id, "grants"]) => {
             state.grants.retain(|grant| {
                 !(grant["universeId"] == *id && grant["principal"] == body["principal"])
@@ -1119,6 +1184,22 @@ fn stateful(state: &mut State, method: &str, path: &str, body: &Value) -> Option
             let grant = json!({"id": "grant", "universeId": id, "principal": body["principal"], "role": body["role"]});
             state.grants.push(grant.clone());
             Some((200, json!({"grant": grant})))
+        }
+        // Two pages of users: a request's cursor selects the second.
+        ("GET", ["platform", users]) if users.starts_with("users?") || *users == "users" => {
+            let (users, cursor) = if users.contains("cursor=page-2") {
+                (json!([{"id":"user-b"}]), Value::Null)
+            } else {
+                (json!([{"id":"user-a"}]), json!("page-2"))
+            };
+            Some((200, json!({"users": users, "nextCursor": cursor})))
+        }
+        ("PUT", ["platform", "users"]) => Some((
+            200,
+            json!({"user": {"id":"user-a","externalId":body["externalId"],"revision":0}, "created": true}),
+        )),
+        ("POST", ["platform", "users", id, _]) => {
+            Some((200, json!({"user": {"id": id, "revision": 1}})))
         }
         _ => None,
     }
@@ -1261,19 +1342,14 @@ impl Platform {
                             200,
                             json!({"universe":{"universeId":"00000000-0000-0000-0000-000000000002","handle":"existing-work","protected":false}}),
                         ),
+                        // The providers the universe is bound to, as the
+                        // runtime reports them.
                         (
                             "GET",
                             "/api/v1/universes/00000000-0000-0000-0000-000000000002/environment-providers",
                         ) => (
                             200,
-                            json!({"providers":[{"providerId":"incus","availableToAllUniverses":false}]}),
-                        ),
-                        (
-                            "PUT",
-                            "/api/v1/universes/00000000-0000-0000-0000-000000000002/deployment-provider-bindings/gpu",
-                        ) => (
-                            200,
-                            json!({"binding":{"providerId":"gpu","createdAtMs":1,"updatedAtMs":1}}),
+                            json!({"providers":[{"providerId":"incus"},{"providerId":"pods"}]}),
                         ),
                         (
                             "PUT",
@@ -1419,6 +1495,75 @@ fn organization_members_use_native_routes_and_path_owned_identifiers() {
         "/api/v1/platform/organizations/organization-a/members/user-b"
     );
     assert_eq!(request.2, json!({"role":"creator"}));
+}
+#[test]
+fn a_deployment_workload_provisions_lists_and_suspends_users_without_an_organization() {
+    let platform = Platform::deployment_workload(&["provisionCompanyUsers"]);
+    platform.success(&[
+        "platform",
+        "user",
+        "put",
+        "--external-id",
+        "directory/42",
+        "--name",
+        "Ada",
+        "--email",
+        "ada@example.com",
+        "--issuer",
+        "https://id.example.com",
+        "--subject",
+        "s-42",
+    ]);
+    let listed: Value = serde_json::from_str(&platform.success(&[
+        "platform", "user", "list", "--all", "--status", "active", "--limit", "1",
+    ]))
+    .unwrap();
+    assert_eq!(
+        listed,
+        json!({"users":[{"id":"user-a"},{"id":"user-b"}],"nextCursor":null})
+    );
+    platform.success(&[
+        "platform",
+        "user",
+        "suspend",
+        "user/a",
+        "--reason",
+        "Left the company",
+        "--expected-revision",
+        "0",
+    ]);
+    let requests = platform.requests.lock().unwrap();
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|(_, path, _)| path.starts_with("/api/v1/platform/users"))
+        .map(|(method, path, body)| (method.as_str(), path.as_str(), body.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                "PUT",
+                "/api/v1/platform/users",
+                json!({"externalId":"directory/42","name":"Ada","email":"ada@example.com",
+                       "identity":{"issuer":"https://id.example.com","subject":"s-42"}}),
+            ),
+            (
+                "GET",
+                "/api/v1/platform/users?limit=1&status=active",
+                json!({})
+            ),
+            (
+                "GET",
+                "/api/v1/platform/users?cursor=page-2&limit=1&status=active",
+                json!({})
+            ),
+            (
+                "POST",
+                "/api/v1/platform/users/user%2Fa/suspend",
+                json!({"reason":"Left the company","expectedRevision":0}),
+            ),
+        ]
+    );
 }
 #[test]
 fn service_user_creation_uses_the_selected_organization() {
@@ -1582,79 +1727,100 @@ fn configuration_retry_keeps_an_explicit_provisioning_uuid() {
     );
 }
 
-#[test]
-fn configuration_binding_changes_fail_before_any_document_is_written() {
-    let platform = Platform::start();
-    for (file, document) in [
-        (
-            "first.json",
-            json!({"schemaVersion":1,"kind":"universe","handle":"new-work"}),
-        ),
-        (
-            "second.json",
-            json!({"schemaVersion":1,"kind":"universe","handle":"existing-work","environmentProviders":[{"providerId":"gpu"}]}),
-        ),
-    ] {
-        std::fs::write(platform.directory.path().join(file), document.to_string()).unwrap();
-    }
-    let result = platform.run(&[
-        "--organization",
-        "organization-a",
-        "config",
-        "apply",
-        "-f",
-        "first.json",
-        "second.json",
-    ]);
-    assert!(!result.status.success());
-    let report = String::from_utf8_lossy(&result.stdout);
-    assert!(
-        report.contains("changing deployment provider admission requires Platform Admin"),
-        "{report}"
-    );
-    assert!(
-        platform
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(method, _, _)| method == "GET")
-    );
+/// The writes a run sent, by method and path.
+fn writes(platform: &Platform) -> Vec<(String, String, Value)> {
+    platform
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _, body)| method != "GET" && body["dryRun"] != true)
+        .cloned()
+        .collect()
 }
 
 #[test]
-fn configuration_creation_with_bindings_is_refused_before_provisioning() {
+fn a_universe_owner_chooses_offered_providers_through_platform() {
     let platform = Platform::start();
     std::fs::write(
         platform.directory.path().join("universe.json"),
-        json!({"schemaVersion":1,"kind":"universe","handle":"new-work","environmentProviders":[{"providerId":"gpu"}]}).to_string(),
-    ).unwrap();
-    let result = platform.run(&[
-        "--organization",
-        "organization-a",
-        "config",
-        "apply",
-        "-f",
-        "universe.json",
-    ]);
-    assert!(!result.status.success());
+        json!({"schemaVersion":1,"kind":"universe","handle":"existing-work","environmentProviders":[{"providerId":"gpu"},{"providerId":"pods"}]}).to_string(),
+    )
+    .unwrap();
+    let diff = platform.run(&["config", "diff", "--json", "-f", "universe.json"]);
+    assert_eq!(
+        diff.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let steps: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let steps: Vec<&Value> = steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["section"] == "environmentProviders")
+        .collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    // pods is required: attached anyway, and never sent as a choice.
+    assert_eq!(steps[0]["action"], "skipped", "{steps:?}");
+    assert!(
+        steps[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pods is required")
+    );
+    assert_eq!(steps[1]["action"], "update", "{steps:?}");
+    assert_eq!(
+        steps[1]["message"],
+        "chooses gpu; stops using incus (2 environments affected)"
+    );
+    assert!(writes(&platform).is_empty());
+
+    platform.success(&["config", "apply", "-f", "universe.json"]);
+    let writes = writes(&platform);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0].1,
+        format!("/api/v1/platform/universes/{EXISTING}/environment-providers")
+    );
+    assert_eq!(writes[0].2, json!({"providerIds":["gpu"]}));
+    // Binding writes go through the Platform's choices, never the runtime.
     assert!(
         platform
             .requests
             .lock()
             .unwrap()
             .iter()
-            .all(|(method, _, _)| method == "GET")
+            .all(|(_, path, _)| !path.contains("deployment-provider-bindings"))
     );
 }
 
 #[test]
-fn unchanged_or_unmanaged_bindings_do_not_require_platform_admin() {
-    for bindings in [None, Some(json!([])), Some(json!([{"providerId":"incus"}]))] {
+fn a_provider_not_offered_to_the_universe_is_a_conflict_not_a_dropped_choice() {
+    let platform = Platform::start();
+    std::fs::write(
+        platform.directory.path().join("universe.json"),
+        json!({"schemaVersion":1,"kind":"universe","handle":"existing-work","environmentProviders":[{"providerId":"incus"},{"providerId":"gpuu"}]}).to_string(),
+    )
+    .unwrap();
+    let result = platform.run(&["config", "apply", "-f", "universe.json"]);
+    assert!(!result.status.success());
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        report.contains("gpuu is not offered to existing-work"),
+        "{report}"
+    );
+    assert!(writes(&platform).is_empty());
+}
+
+#[test]
+fn unchanged_or_unmanaged_provider_choices_write_nothing() {
+    for choices in [None, Some(json!([{"providerId":"incus"}]))] {
         let platform = Platform::start();
         let mut document = json!({"schemaVersion":1,"kind":"universe","handle":"existing-work"});
-        if let Some(bindings) = bindings {
-            document["environmentProviders"] = bindings;
+        if let Some(choices) = choices {
+            document["environmentProviders"] = choices;
         }
         std::fs::write(
             platform.directory.path().join("universe.json"),
@@ -1671,6 +1837,233 @@ fn unchanged_or_unmanaged_bindings_do_not_require_platform_admin() {
                 .all(|(method, _, _)| method == "GET")
         );
     }
+}
+
+#[test]
+fn a_created_universe_puts_its_choices_once_it_exists() {
+    let platform = Platform::start();
+    std::fs::write(
+        platform.directory.path().join("universe.json"),
+        json!({"schemaVersion":1,"kind":"universe","handle":"new-work","environmentProviders":[{"providerId":"gpu"}]}).to_string(),
+    )
+    .unwrap();
+    platform.success(&[
+        "--organization",
+        "organization-a",
+        "config",
+        "apply",
+        "-f",
+        "universe.json",
+    ]);
+    let writes = writes(&platform);
+    let creation = writes
+        .iter()
+        .position(|(method, _, _)| method == "POST")
+        .expect("the universe is created");
+    let (_, path, body) = writes
+        .iter()
+        .skip(creation)
+        .find(|(_, path, _)| path.ends_with("/environment-providers"))
+        .expect("the choices are put");
+    let id = writes[creation].2["universeId"].as_str().unwrap();
+    assert_eq!(
+        path,
+        &format!("/api/v1/platform/universes/{id}/environment-providers")
+    );
+    assert_eq!(body, &json!({"providerIds":["gpu"]}));
+}
+
+fn provider_document(platform: &Platform, document: Value) {
+    std::fs::write(
+        platform.directory.path().join("provider.json"),
+        document.to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_environment_provider_document_needs_configure_deployment() {
+    let platform = Platform::start();
+    provider_document(
+        &platform,
+        json!({"schemaVersion":1,"kind":"environmentProvider","providerId":"gpu","appliesTo":[]}),
+    );
+    let result = platform.run(&["config", "apply", "-f", "provider.json"]);
+    assert!(!result.status.success());
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("managed by a Platform Admin"), "{report}");
+    assert!(writes(&platform).is_empty());
+
+    let workload = Platform::deployment_workload(&["manageVaults"]);
+    provider_document(
+        &workload,
+        json!({"schemaVersion":1,"kind":"environmentProvider","providerId":"gpu","appliesTo":[]}),
+    );
+    let result = workload.run(&["config", "apply", "-f", "provider.json"]);
+    assert!(!result.status.success());
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("environment provider"), "{report}");
+    assert!(writes(&workload).is_empty());
+}
+
+#[test]
+fn an_environment_provider_document_registers_the_provider_and_puts_its_rules() {
+    let platform = Platform::with_platform_admin(true);
+    std::fs::write(
+        platform.directory.path().join("gpu-token"),
+        "provider-secret\n",
+    )
+    .unwrap();
+    provider_document(
+        &platform,
+        json!({
+            "schemaVersion": 1, "kind": "environmentProvider", "providerId": "gpu",
+            "controllerEndpoint": "wss://gpu.example.com/v2/controller",
+            "credentialFrom": {"file": "gpu-token"},
+            "appliesTo": [{"scope":"personalOrganizations","mode":"required"}],
+        }),
+    );
+    let diff = platform.run(&["config", "diff", "--json", "-f", "provider.json"]);
+    assert_eq!(
+        diff.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let steps: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    let steps = steps.as_array().unwrap();
+    assert_eq!(steps[0]["section"], "environmentProvider", "{steps:?}");
+    assert_eq!(steps[0]["action"], "update", "{steps:?}");
+    assert_eq!(steps[1]["section"], "appliesTo", "{steps:?}");
+    assert_eq!(steps[1]["action"], "update", "{steps:?}");
+    assert_eq!(
+        steps[1]["message"],
+        "detaches from existing-work (1 environment affected)"
+    );
+    assert!(!String::from_utf8_lossy(&diff.stdout).contains("provider-secret"));
+    assert!(writes(&platform).is_empty());
+
+    platform.success(&["config", "apply", "-f", "provider.json"]);
+    let writes = writes(&platform);
+    assert_eq!(writes.len(), 2, "{writes:?}");
+    // The registration keeps what the document leaves out, and sends the
+    // credential the stored provider lacks.
+    assert_eq!(writes[0].1, "/api/v1/environment-providers/gpu");
+    assert_eq!(
+        writes[0].2,
+        json!({"displayName":"GPU","controllerEndpoint":"wss://gpu.example.com/v2/controller","credential":"provider-secret"})
+    );
+    assert_eq!(
+        writes[1].1,
+        "/api/v1/platform/environment-providers/gpu/rules"
+    );
+    assert_eq!(
+        writes[1].2,
+        json!({"rules":[{"scope":"personalOrganizations","mode":"required"}]})
+    );
+}
+
+#[test]
+fn distributing_an_existing_provider_does_not_rewrite_registration_or_credentials() {
+    let platform = Platform::with_platform_admin(true);
+    let rules = json!([{"scope":"deployment","mode":"required"}]);
+    provider_document(
+        &platform,
+        json!({
+            "schemaVersion": 1, "kind": "environmentProvider", "providerId": "gpu", "appliesTo": rules,
+        }),
+    );
+    platform.success(&["config", "apply", "-f", "provider.json"]);
+    let writes = writes(&platform);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        writes[0].1,
+        "/api/v1/platform/environment-providers/gpu/rules"
+    );
+    assert_eq!(writes[0].2, json!({"rules": rules}));
+}
+
+#[test]
+fn a_provider_document_that_matches_writes_nothing() {
+    let platform = Platform::with_platform_admin(true);
+    provider_document(
+        &platform,
+        json!({
+            "schemaVersion": 1, "kind": "environmentProvider", "providerId": "gpu",
+            "displayName": "GPU", "controllerEndpoint": "wss://gpu.example.com/controller",
+            "appliesTo": [{"scope":"deployment","mode":"offered"}],
+        }),
+    );
+    let output = platform.success(&["config", "diff", "--json", "-f", "provider.json"]);
+    let steps: Value = serde_json::from_str(&output).unwrap();
+    assert!(
+        steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["action"] == "unchanged"),
+        "{steps}"
+    );
+    assert!(writes(&platform).is_empty());
+}
+
+#[test]
+fn an_unregistered_provider_needs_its_controller_endpoint() {
+    let platform = Platform::with_platform_admin(true);
+    provider_document(
+        &platform,
+        json!({"schemaVersion":1,"kind":"environmentProvider","providerId":"new-pods","displayName":"Pods"}),
+    );
+    let result = platform.run(&["config", "apply", "-f", "provider.json"]);
+    assert!(!result.status.success());
+    let report = String::from_utf8_lossy(&result.stdout);
+    assert!(report.contains("give its controllerEndpoint"), "{report}");
+
+    provider_document(
+        &platform,
+        json!({"schemaVersion":1,"kind":"environmentProvider","providerId":"new-pods","controllerEndpoint":"unix:///run/pods.sock","dataRouteBase":"ws://127.0.0.1:9000/routes"}),
+    );
+    platform.success(&["config", "apply", "-f", "provider.json"]);
+    let writes = writes(&platform);
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(writes[0].1, "/api/v1/environment-providers/new-pods");
+    assert_eq!(
+        writes[0].2,
+        json!({"controllerEndpoint":"unix:///run/pods.sock","dataRouteBase":"ws://127.0.0.1:9000/routes"})
+    );
+}
+
+#[test]
+fn export_writes_an_environment_provider_document_and_a_universes_choices() {
+    let platform = Platform::with_platform_admin(true);
+    let output = platform.success(&[
+        "config",
+        "export",
+        "--kind",
+        "environment-provider",
+        "--provider",
+        "gpu",
+        "--format",
+        "json",
+    ]);
+    let document: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        document,
+        json!({
+            "schemaVersion": 1, "kind": "environmentProvider", "providerId": "gpu",
+            "displayName": "GPU", "controllerEndpoint": "wss://gpu.example.com/controller",
+            "appliesTo": [{"scope":"deployment","mode":"offered"}],
+        })
+    );
+    // A universe declares the offered providers it chose, not the required
+    // ones it is bound to.
+    let read = platform.success(&["--universe", "existing-work", "config", "export"]);
+    let exported: Value = serde_yaml::from_str(&read).unwrap();
+    assert_eq!(
+        exported["environmentProviders"],
+        json!([{"providerId":"incus"}]),
+        "{read}"
+    );
 }
 
 #[test]
@@ -1757,27 +2150,6 @@ fn a_reference_to_a_shared_vault_is_resolved_through_the_universes_attached_vaul
             && message.contains("direct runtime connection"),
         "{message}"
     );
-}
-
-#[test]
-fn platform_admin_can_reconcile_binding_on_the_resolved_universe_uuid() {
-    let platform = Platform::with_platform_admin(true);
-    std::fs::write(
-        platform.directory.path().join("universe.json"),
-        json!({"schemaVersion":1,"kind":"universe","handle":"existing-work","environmentProviders":[{"providerId":"gpu"}]}).to_string(),
-    ).unwrap();
-    platform.success(&["config", "apply", "-f", "universe.json"]);
-    let requests = platform.requests.lock().unwrap();
-    let writes: Vec<_> = requests
-        .iter()
-        .filter(|(method, _, _)| method != "GET")
-        .collect();
-    assert_eq!(writes.len(), 1);
-    assert_eq!(
-        writes[0].1,
-        "/api/v1/universes/00000000-0000-0000-0000-000000000002/deployment-provider-bindings/gpu"
-    );
-    assert_eq!(writes[0].2, json!({}));
 }
 
 #[test]

@@ -82,7 +82,7 @@ describe("EnvironmentApplication", () => {
     await click(button("Publish application…")!);
     expect(form()!.querySelector("input")!.value).toBe("Box");
     expect(button("Private", form()!)!.getAttribute("aria-pressed")).toBe("true");
-    expect(form()!.textContent).toContain("Only signed-in members who can use this universe's resources can open it.");
+    expect(form()!.textContent).toContain("Lightspeed authenticates visitors: only members who can use this universe's resources can open it.");
     await type(form()!.querySelector("input")!, "  Box dashboard  ");
     await act(async () => form()!.requestSubmit());
     await waitForUi(() => expect(form()).toBeNull());
@@ -95,7 +95,7 @@ describe("EnvironmentApplication", () => {
     await show();
     await click(button("Publish application…")!);
     await click(button("Public", form()!)!);
-    expect(form()!.textContent).toContain("Anyone with the address can open it, without signing in.");
+    expect(form()!.textContent).toContain("Anyone with the address can open it. Lightspeed does not authenticate visitors.");
     await act(async () => form()!.requestSubmit());
     await waitForUi(() => expect(writes()[0]?.body).toMatchObject({ access: "public" }));
 
@@ -121,13 +121,14 @@ describe("EnvironmentApplication", () => {
     await waitForUi(() => expect(form()!.textContent).toContain("this environment is already published"));
   });
 
-  it("shows the published address, who can open it and where the app learns its visitor", async () => {
+  it("shows the published address and who can open it, without integration hints", async () => {
     list = { ...list, applications: [published] };
     await show();
     expect(container.textContent).toContain("Box dashboard");
     expect(container.querySelector("a[href='https://5f1c.apps.example.test']")).not.toBeNull();
     expect(container.textContent).toContain("Private");
-    expect(container.textContent).toContain("GET /.lightspeed/me");
+    expect(container.textContent).toContain("Lightspeed authenticates visitors");
+    expect(container.textContent).not.toContain("/.lightspeed/me");
     expect(container.querySelector("a[href='/u/test/applications']")?.textContent).toBe("Applications");
     expect(button("Publish application…")).toBeUndefined();
   });
@@ -143,11 +144,14 @@ describe("EnvironmentApplication", () => {
     await waitForUi(() => expect(writes()).toEqual([{ method: "DELETE", path: `${LIST}/app-box/publication`, body: undefined }]));
   });
 
-  it("says sign-in survives unpublishing an application people sign in to", async () => {
+  it("keeps OAuth out of unpublishing an application with an OAuth integration", async () => {
     list = { ...list, applications: [{ ...published, clientId: "lsa_box" }] };
     await show();
+    expect(container.textContent).not.toContain("lsa_box");
     await click(button("Unpublish")!);
-    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain("People can still sign in to it with Lightspeed.");
+    const confirm = document.querySelector<HTMLElement>('[role="alertdialog"]')!.textContent!;
+    expect(confirm).toContain("Its address stops working. Publishing again gives it a new address.");
+    expect(confirm).not.toMatch(/OAuth|sign in/i);
   });
 
   it("offers nothing to change to those who cannot manage it", async () => {

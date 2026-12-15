@@ -43,7 +43,9 @@ compute. The sidebar contains the guides for each capability.
 sign-in to the universe where the work happens. See
 [Organizations, members, and roles](access-and-security/people-and-roles.md)
 to grant access, [Company sign-in](access-and-security/single-sign-on.md)
-to connect your identity provider, and
+to connect your identity provider, [Pre-provision company
+users](access-and-security/company-user-provisioning.md) to prepare accounts
+from your directory, and
 [API keys and runtime tokens](access-and-security/api-keys-and-service-access.md)
 to give a program its own credentials. For deployment boundaries, see
 [Tenant isolation and data protection](access-and-security/tenant-isolation-and-data-protection.md).

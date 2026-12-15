@@ -132,6 +132,7 @@ const discovery = {
 };
 fs.writeFileSync("dist/envd.json", `${JSON.stringify(discovery, null, 2)}\n`);
 
+const chartFile = `lightspeed-kubernetes-operator-${version}.tgz`;
 const manifest = {
   manifestVersion: 1,
   version,
@@ -152,14 +153,23 @@ const manifest = {
   platformUpgradeFrom: metadata.LIGHTSPEED_PLATFORM_UPGRADE_FROM,
   images: {
     runtime: process.env.LIGHTSPEED_RUNTIME_IMAGE ?? null,
+    providerKubernetes: process.env.LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE ?? null,
     configuratorMcp: process.env.LIGHTSPEED_CONFIGURATOR_MCP_IMAGE ?? null,
     platform: process.env.LIGHTSPEED_PLATFORM_IMAGE ?? null,
   },
   binaries: {
     runtime: archive("RUNTIME", "-runtime-"),
     providerIncus: archive("PROVIDER_INCUS", "-provider-incus-"),
+    providerKubernetes: archive("PROVIDER_KUBERNETES", "-provider-kubernetes-"),
     envd: envdBinaries[envdTarget],
     cli: archive("CLI", "-cli-"),
+  },
+  charts: partial ? undefined : {
+    kubernetesOperator: {
+      file: chartFile,
+      sha256: sha256(path.join("dist/charts", chartFile)),
+      url: process.env.LIGHTSPEED_KUBERNETES_CHART_URL ?? null,
+    },
   },
   artifacts: {
     demo: {

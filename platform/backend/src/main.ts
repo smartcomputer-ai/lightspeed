@@ -1,3 +1,4 @@
+import { startProviderSync } from "./environment-provider-attachments.js";
 import { startDeclaredUniverseSync } from "./declared-universes.js";
 import { platformServer } from "./application-gateway.js";
 import { createDb, migrateDb } from "@lightspeed-ai/platform-db";
@@ -22,6 +23,7 @@ await reportShadowedBindings(db, env.federation);
 const auth = createAuth(db, env);
 const context = { db, pool, auth, env };
 const app = buildApp(context);
+const stopProviderSync = startProviderSync(context);
 const stopUniverseSync = startDeclaredUniverseSync(context);
 // Applies universe templates to the universes they are linked to: new and
 // out-of-date links, and retries after a transient failure.
@@ -39,6 +41,7 @@ const server = platformServer(context, app.fetch).listen(env.port, () => {
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     console.log(`[main] ${signal} — shutting down`);
+    stopProviderSync();
     stopUniverseSync();
     stopTemplateSync();
     server.close(() => {

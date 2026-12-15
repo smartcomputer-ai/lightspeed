@@ -119,8 +119,8 @@ fn list_of(section: &str) -> Value {
 /// scope so that the organization is named by, and only by, the organization
 /// scope. That each scope and organization is listed once only the commands
 /// check.
-fn applies_to(platform: &Value) -> Value {
-    let rules = &platform["definitions"]["PlatformVaultsRulesPutParams"]["properties"]["rules"];
+fn applies_to(platform: &Value, definition: &str, description: &str) -> Value {
+    let rules = &platform["definitions"][definition]["properties"]["rules"];
     let rule = &rules["items"];
     let mut organization = rule.clone();
     organization["properties"]["scope"] = json!({ "const": "organization" });
@@ -137,7 +137,7 @@ fn applies_to(platform: &Value) -> Value {
         .remove("organization");
     other["properties"]["scope"] = json!({ "enum": ["deployment", "personalOrganizations"] });
     json!({
-        "description": "Platform only. Where the vault applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required vault is attached to the universes a rule reaches; an offered one is attached where a universe chooses it under `vaults`. Left out, the vault's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+        "description": description,
         "type": "array",
         "maxItems": rules["maxItems"],
         "items": { "oneOf": [organization, other] },
@@ -586,6 +586,16 @@ pub(crate) fn document_schema() -> Value {
                 }),
             );
         }
+        if kind == "environmentProvider" {
+            properties.insert(
+                "providerId".to_owned(),
+                json!({
+                    "description": "The provider's deployment-unique id. apply finds the provider by it and registers it when none has it.",
+                    "type": "string",
+                    "minLength": 1,
+                }),
+            );
+        }
         if kind == "organization" {
             properties.insert(
                 "handle".to_owned(),
@@ -689,7 +699,42 @@ pub(crate) fn document_schema() -> Value {
         "../../../../platform/shared/contract/platform.schema.json"
     ))
     .expect("generated Platform schema");
-    vault_sections.insert("appliesTo".to_owned(), applies_to(&platform));
+    vault_sections.insert(
+        "appliesTo".to_owned(),
+        applies_to(
+            &platform,
+            "PlatformVaultsRulesPutParams",
+            "Platform only. Where the vault applies: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required vault is attached to the universes a rule reaches; an offered one is attached where a universe chooses it under `vaults`. Left out, the vault's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+        ),
+    );
+    let text =
+        |description: &str| json!({ "description": description, "type": "string", "minLength": 1 });
+    let mut provider_sections = Map::new();
+    provider_sections.insert(
+        "displayName".to_owned(),
+        text("The name people see. Left out, the stored name is kept."),
+    );
+    provider_sections.insert(
+        "controllerEndpoint".to_owned(),
+        text("`ws://`, `wss://` or `unix://` URL of the provider controller. Required to register a provider that does not exist yet; left out, the stored endpoint is kept."),
+    );
+    provider_sections.insert(
+        "dataRouteBase".to_owned(),
+        text("`ws://` or `wss://` base of the provider's data routes. Left out of a new provider, it is derived from the controller endpoint; left out of an existing one, the stored base is kept."),
+    );
+    let mut credential_from = reference("SecretSource");
+    credential_from["description"] = json!(
+        "Where the bearer credential the provider expects comes from. It is never read back: it is sent when the provider is registered, has no credential yet, or another of its settings changes. Left out, the stored credential is kept."
+    );
+    provider_sections.insert("credentialFrom".to_owned(), credential_from);
+    provider_sections.insert(
+        "appliesTo".to_owned(),
+        applies_to(
+            &platform,
+            "PlatformEnvironmentProvidersRulesPutParams",
+            "Platform only. Which universes may use the provider: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required provider is attached to the universes a rule reaches; an offered one where a universe chooses it under `environmentProviders`. Left out, the provider's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+        ),
+    );
     template_sections.insert("appliesTo".to_owned(), template_applies_to(&platform));
     let mut binding =
         platform["definitions"]["PlatformServiceUsersFederatedCredentialsPutParams"].clone();
@@ -785,17 +830,27 @@ pub(crate) fn document_schema() -> Value {
             template_sections,
         ),
     );
+    definitions.insert(
+        "EnvironmentProviderDocument".to_owned(),
+        envelope(
+            "environmentProvider",
+            "A deployment environment provider: its registration with the runtime and, through Platform, which universes may use it. A field left out is not managed by the document. Through Platform it needs `configureDeployment`.",
+            &["schemaVersion", "kind", "providerId"],
+            provider_sections,
+        ),
+    );
     let mut definitions = Value::Object(definitions);
     close(&mut definitions);
     json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "Lightspeed configuration document",
-        "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization or a Platform template match. Generated from the API's input types; do not edit.",
+        "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization, a Platform template or an environment provider match. Generated from the API's input types; do not edit.",
         "oneOf": [
             reference("UniverseDocument"),
             reference("VaultDocument"),
             reference("OrganizationDocument"),
             reference("TemplateDocument"),
+            reference("EnvironmentProviderDocument"),
         ],
         "definitions": definitions,
     })
@@ -926,6 +981,14 @@ profiles:
                 .map_err(anyhow::Error::from)
                 .and_then(|document| crate::config::templates::check_template(&document))
                 .is_ok();
+        }
+        if document["kind"] == "environmentProvider" {
+            return serde_json::from_value::<crate::config::document::EnvironmentProviderDocument>(
+                document,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|document| crate::config::document::check_environment_provider(&document))
+            .is_ok();
         }
         if document["kind"] == "vault" {
             return serde_json::from_value::<crate::config::document::VaultDocument>(document)

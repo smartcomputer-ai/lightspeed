@@ -80,7 +80,7 @@ it("lists the universe's applications and the organization's that members may op
   for (const part of ["Preview", "https://9a2f.apps.example.test", "Public", "Environment env-preview"]) expect(rows()[0]!.textContent).toContain(part);
   const shared = container.querySelector('section[aria-label="Organization applications"]')!;
   expect(shared.textContent).toContain("Team wiki");
-  expect(shared.textContent).toContain("Only signed-in members of this organization can open it.");
+  expect(shared.textContent).toContain("Lightspeed authenticates visitors: only members of this organization can open it.");
   expect(button("Publish service")).toBeUndefined();
 });
 
@@ -103,17 +103,39 @@ it("lets Operators publish an approved service of the universe", async () => {
   expect([...form.querySelectorAll("button")].find((node) => node.textContent === "Public")!.disabled).toBe(false);
 });
 
-it("offers sign-in settings only to organization administrators", async () => {
-  await show();
-  await act(async () => (rows()[0]!.querySelector("td") as HTMLElement).click());
-  expect(document.querySelector('section[aria-label="Sign in with Lightspeed"]')).toBeNull();
-  await act(async () => root.unmount());
-  root = createRoot(container);
+it("keeps OAuth out of the universe, even for organization administrators", async () => {
   mocks.organizationRole = "admin";
+  const oauthOnly: ApplicationView = { ...preview, id: "app-oauth", name: "Reports", clientId: "lsa_reports", endpoint: null };
+  universeList = { ...universeList, applications: [{ ...preview, clientId: "lsa_preview" }, oauthOnly] };
   await show();
+  expect(rows()).toHaveLength(1);
+  expect(container.textContent).not.toContain("Reports");
   await act(async () => (rows()[0]!.querySelector("td") as HTMLElement).click());
-  expect(document.querySelector('section[aria-label="Sign in with Lightspeed"]')).not.toBeNull();
-  expect(button("Enable sign-in…")).toBeDefined();
+  const details = document.querySelector<HTMLElement>('[role="dialog"]')!.textContent!;
+  expect(details).toContain("Lightspeed does not authenticate visitors.");
+  for (const hidden of ["lsa_preview", "OAuth", "Sign in with Lightspeed", "/.lightspeed/me"]) expect(details).not.toContain(hidden);
+  expect(document.querySelector('section[aria-label="OAuth integration"]')).toBeNull();
+});
+
+it("offers an existing application for republishing without its client ID", async () => {
+  mocks.role = "operator";
+  const existing: ApplicationView = { ...preview, id: "app-reports", name: "Reports", clientId: "lsa_reports", endpoint: null, canManage: true };
+  universeList = { ...universeList, applications: [existing], canPublish: true, services: [{ id: "notebook", name: "Notebook", allowPublic: true }] };
+  await show();
+  expect(rows()).toHaveLength(0);
+  await act(async () => button("Publish service")!.click());
+  const form = document.querySelector<HTMLFormElement>('form[aria-label="Publish application"]')!;
+  const chooser = form.querySelector<HTMLElement>('[aria-label="Application"]')!;
+  await act(async () => { chooser.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+  const option = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((node) => node.textContent?.includes("Reports"));
+  await waitForUi(() => expect(option()).toBeDefined());
+  expect(option()!.textContent).toBe("Reports · existing application");
+  await act(async () => option()!.click());
+  expect(form.textContent).not.toMatch(/lsa_reports|OAuth|client ID/);
+  await act(async () => form.requestSubmit());
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith("POST", "/api/ui/universes/p1/applications", {
+    applicationId: "app-reports", name: "Reports", access: "private", target: { kind: "service", serviceId: "notebook" },
+  }));
 });
 
 it("refuses callers who cannot read the universe", async () => {

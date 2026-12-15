@@ -23,6 +23,9 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", vi.fn(async (url: string | Request | URL, init?: RequestInit) => {
     const request = decodeHttpRequest(url, init); requests.push(request);
     if (request.operation === "initialize") return Response.json({ runtime: "runtime", contractRevision: "1", caller: { single: false }, serverInfo: { name: "Runtime", version: "1" } });
+    if (request.operation === "deployment/environment-providers/bindings/replace") {
+      return Response.json({ bindings: request.params.providerIds.map((providerId: string) => ({ providerId })) });
+    }
     if (request.operation === "deployment/vaults/list") return Response.json({ vaults: Object.entries(listedVaults).map(([handle, vaultId]) => ({ vaultId, handle, universes: 0, createdAtMs: 1, updatedAtMs: 1 })) });
     if (request.operation === "vaults/list") {
       return Response.json({ vaults: [{ vaultId: request.universe, own: true, position: 0 }, ...(sharedVaults.get(request.universe!) ?? []).map((vaultId, index) => ({ vaultId, own: false, position: index + 1 }))] });
@@ -67,6 +70,10 @@ it("creates into an explicit organization, reserves its quota and grants the cur
  * deployment and one of their own, and offering another; organization B's
  * required vault does not reach them. */
 async function seedRules() {
+  await fixture.db.insert(schema.environmentProviderRules).values([
+    { providerId: "required", scope: "organization", organizationId: "organization-a", mode: "required" },
+    { providerId: "optional", scope: "deployment", mode: "offered" },
+  ]);
   await fixture.db.insert(schema.vaultRules).values([
     { vaultId: vaultIds.deployment, scope: "deployment", mode: "required" },
     { vaultId: vaultIds.organization, scope: "organization", organizationId: "organization-a", mode: "required" },
@@ -80,6 +87,8 @@ it("creates a universe with the shared vaults its rules require, most specific f
   expect((await fixture.request("/organizations/organization-a/universes", "POST", { universeId: newId, name: "New" })).status).toBe(200);
   expect(requests.find(request => request.operation === "deployment/universes/create")?.params.vaults).toEqual([vaultIds.organization, vaultIds.deployment]);
   expect(requests.some(request => request.operation === "deployment/universes/vaults/put")).toBe(false);
+  expect(requests.find(request => request.operation === "deployment/environment-providers/bindings/replace")?.params)
+    .toEqual({ universe: newId, providerIds: ["required"] });
 });
 it("writes the list of a universe the runtime already created when its creation is retried", async () => {
   await fixture.asUser("creator"); failConfiguration = true;
@@ -122,6 +131,8 @@ it("repairs a universe with its computed shared vaults, and rewrites those of on
   requests = [];
   expect(await (await fixture.request(`/api/ui/universes/${fixture.universe.id}/engine`, "POST")).json()).toEqual({ created: false });
   expect(sharedVaults.get(fixture.universe.lightspeedUniverseId)).toEqual([vaultIds.organization, vaultIds.deployment]);
+  expect(requests.find(request => request.operation === "deployment/environment-providers/bindings/replace")?.params)
+    .toEqual({ universe: fixture.universe.lightspeedUniverseId, providerIds: ["required"] });
 });
 it("gives an adopted universe the shared vaults its rules give it", async () => {
   await seedRules();
@@ -131,6 +142,8 @@ it("gives an adopted universe the shared vaults its rules give it", async () => 
   const response = await fixture.request("/organizations/organization-a/universes/adopt", "POST", { lightspeedUniverseId: newId, name: "Adopted", initialOwner: { kind: "user", id: "creator" } });
   expect(response.status).toBe(200);
   expect(sharedVaults.get(newId)).toEqual([vaultIds.organization, vaultIds.deployment]);
+  expect(requests.find(request => request.operation === "deployment/environment-providers/bindings/replace")?.params)
+    .toEqual({ universe: newId, providerIds: ["required"] });
 });
 it("keeps an offered vault an adopted universe uses, recorded as chosen", async () => {
   await seedRules();

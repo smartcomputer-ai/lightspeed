@@ -36,6 +36,9 @@ class Principal(TypedDict):
                 'managePersonalUniverses',
                 'manageUnclaimedUniverses',
                 'purgeSessions',
+                'provisionCompanyUsers',
+                'resetCompanyIdentities',
+                'manageMemberships',
             ]
         ]
     ]
@@ -923,6 +926,274 @@ class PlatformOrganizationsAppsDeleteResult(TypedDict):
     deleted: Literal[True]
 
 
+class PlatformUsersListParams(TypedDict):
+    cursor: NotRequired[str]
+    limit: NotRequired[int]
+    identitySource: NotRequired[Literal['local', 'company']]
+    bindingState: NotRequired[Literal['local', 'unbound', 'bound']]
+    status: NotRequired[Literal['active', 'suspended']]
+    """
+    Active means not suspended; it does not imply SSO admission.
+    """
+    email: NotRequired[str]
+    externalId: NotRequired[str]
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    search: NotRequired[str]
+    """
+    Substring of the name, email or external ID.
+    """
+
+
+class Identity(TypedDict):
+    issuer: str
+    subject: str
+
+
+class User(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersListResult(TypedDict):
+    users: list[User]
+    nextCursor: str | None
+
+
+class PlatformUsersGetParams(TypedDict):
+    userId: NotRequired[str]
+    externalId: NotRequired[str]
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+
+
+class User1(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersGetResult(TypedDict):
+    user: User1
+
+
+class Identity2(TypedDict):
+    """
+    Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+    """
+
+    issuer: str
+    subject: str
+
+
+class PlatformUsersPutParams(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    name: str
+    email: str
+    identity: NotRequired[Identity2]
+    """
+    Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+    """
+    adoptUserId: NotRequired[str]
+    """
+    Explicitly associate an existing company user with this external ID. Requires expectedRevision.
+    """
+    expectedRevision: NotRequired[int]
+
+
+class Identity3(TypedDict):
+    issuer: str
+    subject: str
+
+
+class User2(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity3 | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersPutResult(TypedDict):
+    user: User2
+    created: bool
+
+
+class Identity4(TypedDict):
+    """
+    Exact replacement identity; omit to await a new binding from the configured issuer.
+    """
+
+    issuer: str
+    subject: str
+
+
+class PlatformUsersResetIdentityParams(TypedDict):
+    userId: str
+    expectedRevision: int
+    reason: str
+    """
+    Administrative reason for the audit log.
+    """
+    identity: NotRequired[Identity4]
+    """
+    Exact replacement identity; omit to await a new binding from the configured issuer.
+    """
+
+
+class Identity5(TypedDict):
+    issuer: str
+    subject: str
+
+
+class User3(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity5 | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersResetIdentityResult(TypedDict):
+    user: User3
+
+
+class PlatformUsersSuspendParams(TypedDict):
+    userId: str
+    expectedRevision: NotRequired[int]
+    reason: str
+    """
+    Administrative reason for the audit log.
+    """
+
+
+class User4(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity5 | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersSuspendResult(TypedDict):
+    user: User4
+
+
+class PlatformUsersRestoreParams(TypedDict):
+    userId: str
+    expectedRevision: NotRequired[int]
+    reason: str
+    """
+    Administrative reason for the audit log.
+    """
+
+
+class User5(TypedDict):
+    id: str
+    name: str
+    email: str
+    emailVerified: bool
+    role: str
+    emergencyAdmin: bool
+    identitySource: Literal['local', 'company']
+    externalId: str | None
+    bindingState: Literal['local', 'unbound', 'bound']
+    suspended: bool
+    identity: Identity5 | None
+    expectedIssuer: str | None
+    """
+    The only issuer allowed to claim a pending binding.
+    """
+    revision: int
+    createdAt: str
+    provisionedAt: str | None
+    providerCheckedAt: str | None
+
+
+class PlatformUsersRestoreResult(TypedDict):
+    user: User5
+
+
 class PlatformSettingsListParams(TypedDict):
     pass
 
@@ -1070,7 +1341,7 @@ class Organizations1(TypedDict):
 class PlatformOrganizationsListResult(TypedDict):
     organizations: list[Organizations | Organizations1]
     """
-    The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only.
+    The organizations the caller holds a role in, or administers. A deployment workload that manages providers, vaults, templates or memberships gets every shared organization as its id, handle and name only.
     """
     canCreate: bool
 
@@ -1816,11 +2087,129 @@ class PlatformUniversesAccessPolicyPutResult(TypedDict):
     policy: Policy2
 
 
-class PlatformVaultsRulesListParams(TypedDict):
+class PlatformEnvironmentProvidersRulesListParams(TypedDict):
     pass
 
 
 class Rule(TypedDict):
+    providerId: str
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    mode: Literal['required', 'offered']
+    organizationId: str | None
+    organizationHandle: str | None
+
+
+class Sync(TypedDict):
+    status: Literal['pending', 'synced', 'failed']
+    error: str | None
+
+
+class Universe4(TypedDict):
+    universeId: str
+    handle: str
+    providerIds: list[str]
+    sync: Sync
+
+
+class PlatformEnvironmentProvidersRulesListResult(TypedDict):
+    rules: list[Rule]
+    universes: list[Universe4]
+
+
+class PlatformEnvironmentProvidersRulesReadParams(TypedDict):
+    providerId: str
+
+
+class PlatformEnvironmentProvidersRulesReadResult(TypedDict):
+    providerId: str
+    rules: list[Rule]
+
+
+class Rule2(TypedDict):
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    organization: NotRequired[str]
+    """
+    Organization id or handle; required for, and only for, the organization scope.
+    """
+    mode: Literal['required', 'offered']
+
+
+class PlatformEnvironmentProvidersRulesPutParams(TypedDict):
+    providerId: str
+    rules: list[Rule2]
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class Rule3(TypedDict):
+    providerId: str
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    mode: Literal['required', 'offered']
+    organizationId: str | None
+    organizationHandle: str | None
+
+
+class Change(TypedDict):
+    universeId: str
+    handle: str
+    organizationId: str
+    before: list[str]
+    after: list[str]
+    affectedEnvironments: int | None
+    """
+    Existing environments affected by revocation, or null if the inventory is unavailable.
+    """
+
+
+class PlatformEnvironmentProvidersRulesPutResult(TypedDict):
+    providerId: str
+    rules: list[Rule3]
+    changes: list[Change]
+
+
+class PlatformUniversesEnvironmentProvidersReadParams(TypedDict):
+    universe: str
+
+
+class Provider(TypedDict):
+    providerId: str
+    displayName: str | None
+    scope: Literal['deployment', 'organization', 'personalOrganizations']
+    mode: Literal['required', 'offered']
+    chosen: bool
+    attached: bool
+
+
+class PlatformUniversesEnvironmentProvidersReadResult(TypedDict):
+    providers: list[Provider]
+    sync: Sync
+
+
+class PlatformUniversesEnvironmentProvidersPutParams(TypedDict):
+    universe: str
+    providerIds: list[str]
+    """
+    The offered providers chosen by this universe's Owner.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Compute the result and the universes it would change without writing anything.
+    """
+
+
+class PlatformUniversesEnvironmentProvidersPutResult(TypedDict):
+    providers: list[Provider]
+    sync: Sync
+    changes: list[Change]
+
+
+class PlatformVaultsRulesListParams(TypedDict):
+    pass
+
+
+class Rule4(TypedDict):
     vaultId: str
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organizationId: str | None
@@ -1830,7 +2219,7 @@ class Rule(TypedDict):
 
 
 class PlatformVaultsRulesListResult(TypedDict):
-    rules: list[Rule]
+    rules: list[Rule4]
 
 
 class PlatformVaultsRulesReadParams(TypedDict):
@@ -1842,10 +2231,10 @@ class PlatformVaultsRulesReadParams(TypedDict):
 
 class PlatformVaultsRulesReadResult(TypedDict):
     vaultId: str
-    rules: list[Rule]
+    rules: list[Rule4]
 
 
-class Rule2(TypedDict):
+class Rule6(TypedDict):
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organization: NotRequired[str]
     """
@@ -1863,7 +2252,7 @@ class PlatformVaultsRulesPutParams(TypedDict):
     """
     Shared vault id or handle
     """
-    rules: list[Rule2]
+    rules: list[Rule6]
     """
     Every rule of the vault; an empty list removes them all.
     """
@@ -1873,7 +2262,7 @@ class PlatformVaultsRulesPutParams(TypedDict):
     """
 
 
-class Rule3(TypedDict):
+class Rule7(TypedDict):
     vaultId: str
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organizationId: str | None
@@ -1882,7 +2271,7 @@ class Rule3(TypedDict):
     position: int
 
 
-class Change(TypedDict):
+class Change2(TypedDict):
     universeId: str
     """
     Platform universe id
@@ -1901,8 +2290,8 @@ class Change(TypedDict):
 
 class PlatformVaultsRulesPutResult(TypedDict):
     vaultId: str
-    rules: list[Rule3]
-    changes: list[Change]
+    rules: list[Rule7]
+    changes: list[Change2]
     """
     The universes whose shared vaults change.
     """
@@ -1990,7 +2379,7 @@ class Vault2(TypedDict):
 
 class PlatformUniversesVaultsPutResult(TypedDict):
     vaults: list[Vault2]
-    changes: list[Change]
+    changes: list[Change2]
     """
     The universes whose shared vaults change.
     """
@@ -2003,7 +2392,7 @@ class PlatformTemplatesListParams(TypedDict):
     """
 
 
-class Rule4(TypedDict):
+class Rule8(TypedDict):
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organizationId: str | None
     organizationHandle: str | None
@@ -2024,7 +2413,7 @@ class Template2(TypedDict):
     """
     Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
     """
-    rules: list[Rule4]
+    rules: list[Rule8]
     linkCount: int
     pendingCount: int
     incompleteCount: int
@@ -2202,7 +2591,7 @@ class Template3(TypedDict):
     """
     Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
     """
-    rules: list[Rule4]
+    rules: list[Rule8]
     linkCount: int
     pendingCount: int
     incompleteCount: int
@@ -2423,7 +2812,7 @@ class Content1(TypedDict):
     """
 
 
-class Rule6(TypedDict):
+class Rule10(TypedDict):
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organization: NotRequired[str]
     """
@@ -2449,7 +2838,7 @@ class PlatformTemplatesPutParams(TypedDict):
     """
     The complete document; replaces the stored one. Required to create a template.
     """
-    rules: NotRequired[list[Rule6]]
+    rules: NotRequired[list[Rule10]]
     """
     Every rule of the template; an empty list removes them all. Left out, the rules are kept. A rule switched to starter unlinks the installs it reaches; one switched from starter installs over the earlier copies.
     """
@@ -2463,7 +2852,7 @@ class PlatformTemplatesPutParams(TypedDict):
     """
 
 
-class Rule7(TypedDict):
+class Rule11(TypedDict):
     scope: Literal['deployment', 'organization', 'personalOrganizations']
     organizationId: str | None
     organizationHandle: str | None
@@ -2610,7 +2999,7 @@ class Template4(TypedDict):
     """
     Entries across all sections: each model default slot and each workspace counts as one; vaults do not.
     """
-    rules: list[Rule7]
+    rules: list[Rule11]
     linkCount: int
     pendingCount: int
     incompleteCount: int
@@ -2659,7 +3048,7 @@ class Dependent(TypedDict):
     dependsOn: DependsOn
 
 
-class Change2(TypedDict):
+class Change4(TypedDict):
     universeId: str
     """
     Platform universe id
@@ -2696,7 +3085,7 @@ class PlatformTemplatesPutResult(TypedDict):
     The template as stored; for a dry run that creates, null.
     """
     created: bool
-    changes: list[Change2]
+    changes: list[Change4]
     """
     The universes the change reaches: links added, kept, copied, uninstalled or unlinked, and for a dry run what each entry would do, removals included, and what depends on them.
     """
@@ -2728,7 +3117,7 @@ class Dependent1(TypedDict):
     dependsOn: DependsOn
 
 
-class Change3(TypedDict):
+class Change5(TypedDict):
     universeId: str
     """
     Platform universe id
@@ -2760,7 +3149,7 @@ class Change3(TypedDict):
 
 
 class PlatformTemplatesDeleteResult(TypedDict):
-    changes: list[Change3]
+    changes: list[Change5]
     """
     The links that end. Each install is uninstalled: what the template manages is removed in the background, and the template's handle is free at once. With `unlink`, the resources stay as local copies instead. Starter copies are local already and stay.
     """
@@ -3081,7 +3470,7 @@ class Dependent2(TypedDict):
     dependsOn: DependsOn
 
 
-class Change4(TypedDict):
+class Change6(TypedDict):
     universeId: str
     """
     Platform universe id
@@ -3114,7 +3503,7 @@ class Change4(TypedDict):
 
 class PlatformUniversesTemplatesPutResult(TypedDict):
     templates: list[Template7]
-    changes: list[Change4]
+    changes: list[Change6]
 
 
 class PlatformUniversesTemplatesApplyParams(TypedDict):

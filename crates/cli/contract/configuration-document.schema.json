@@ -573,6 +573,107 @@
       },
       "type": "object"
     },
+    "EnvironmentProviderDocument": {
+      "additionalProperties": false,
+      "description": "A deployment environment provider: its registration with the runtime and, through Platform, which universes may use it. A field left out is not managed by the document. Through Platform it needs `configureDeployment`.",
+      "properties": {
+        "appliesTo": {
+          "description": "Platform only. Which universes may use the provider: every rule it has. A rule reaches every Platform universe (`deployment`), the universes of one organization (`organization`, by handle or id), or those of every personal organization (`personalOrganizations`). A required provider is attached to the universes a rule reaches; an offered one where a universe chooses it under `environmentProviders`. Left out, the provider's rules are kept; an empty list removes them all. Each scope and organization is listed once.",
+          "items": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "required",
+                      "offered"
+                    ],
+                    "type": "string"
+                  },
+                  "organization": {
+                    "description": "Organization id or handle; required for, and only for, the organization scope.",
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "scope": {
+                    "const": "organization"
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode",
+                  "organization"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "required",
+                      "offered"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "enum": [
+                      "deployment",
+                      "personalOrganizations"
+                    ]
+                  }
+                },
+                "required": [
+                  "scope",
+                  "mode"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "maxItems": 50,
+          "type": "array"
+        },
+        "controllerEndpoint": {
+          "description": "`ws://`, `wss://` or `unix://` URL of the provider controller. Required to register a provider that does not exist yet; left out, the stored endpoint is kept.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "credentialFrom": {
+          "$ref": "#/definitions/SecretSource",
+          "description": "Where the bearer credential the provider expects comes from. It is never read back: it is sent when the provider is registered, has no credential yet, or another of its settings changes. Left out, the stored credential is kept."
+        },
+        "dataRouteBase": {
+          "description": "`ws://` or `wss://` base of the provider's data routes. Left out of a new provider, it is derived from the controller endpoint; left out of an existing one, the stored base is kept.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "displayName": {
+          "description": "The name people see. Left out, the stored name is kept.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "kind": {
+          "const": "environmentProvider"
+        },
+        "providerId": {
+          "description": "The provider's deployment-unique id. apply finds the provider by it and registers it when none has it.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "schemaVersion": {
+          "const": 1,
+          "description": "The layout of this file. It is not a revision of the configuration."
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "providerId"
+      ],
+      "type": "object"
+    },
     "EnvironmentProvidersEntry": {
       "additionalProperties": false,
       "properties": {
@@ -3582,7 +3683,7 @@
       "type": "object"
     }
   },
-  "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization or a Platform template match. Generated from the API's input types; do not edit.",
+  "description": "A document that `lightspeed config apply` makes a universe, a shared vault, a Platform organization, a Platform template or an environment provider match. Generated from the API's input types; do not edit.",
   "oneOf": [
     {
       "$ref": "#/definitions/UniverseDocument"
@@ -3595,6 +3696,9 @@
     },
     {
       "$ref": "#/definitions/TemplateDocument"
+    },
+    {
+      "$ref": "#/definitions/EnvironmentProviderDocument"
     }
   ],
   "title": "Lightspeed configuration document"

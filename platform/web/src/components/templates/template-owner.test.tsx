@@ -87,7 +87,7 @@ it("shows a managed MCP server read-only, linked to its template, and keeps sign
   await show(<McpServersPage />);
   const rows = [...container.querySelectorAll("tbody tr")];
   expect(rows.map((row) => [...row.querySelectorAll("[data-slot=badge]")].some((node) => node.textContent === "Managed by template Starter kit"))).toEqual([true, false]);
-  // The universe's templates settings admit only its administrators: an
+  // Only universe administrators can open the Library. An
   // operator who cannot manage templates is told the template's name, not
   // sent to a page they cannot open.
   expect(badges()[0]?.getAttribute("href")).toBeNull();
@@ -125,14 +125,14 @@ it("keeps edit and delete for an MCP server no template manages", async () => {
   expect(buttons(details)).toEqual(expect.arrayContaining(["Edit server", "Delete server"]));
 });
 
-it("links the universe's templates settings for its owner, who can open them", async () => {
+it("links to the universe's Library for its owner", async () => {
   mocks.role = "owner";
   await show(<McpServersPage />);
   await waitForUi(() => expect(badges()).toHaveLength(1));
-  expect(badges()[0]!.getAttribute("href")).toBe("/u/test/settings/templates");
+  expect(badges()[0]!.getAttribute("href")).toBe("/u/test/settings/library");
   await click([...container.querySelectorAll("tbody tr")][0]!.querySelector<HTMLElement>("td"));
   const note = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-  expect([...note.querySelectorAll("a")].find((link) => link.textContent === "Starter kit")?.getAttribute("href")).toBe("/u/test/settings/templates");
+  expect([...note.querySelectorAll("a")].find((link) => link.textContent === "Starter kit")?.getAttribute("href")).toBe("/u/test/settings/library");
 });
 
 it("names the template without a link in the note for someone who cannot open its page", async () => {

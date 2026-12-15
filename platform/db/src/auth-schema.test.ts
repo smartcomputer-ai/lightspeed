@@ -25,3 +25,10 @@ it("declares Lightspeed's columns only on tables Better Auth knows", () => {
     expect(Object.keys(tables[key]?.fields ?? {})).toEqual(expect.arrayContaining(Object.keys(fields)));
   }
 });
+
+it("keeps directory provisioning state out of Better Auth's input and responses", () => {
+  const fields = tables.user!.fields;
+  for (const name of ["externalId", "provisionedAt", "provisioningRevision", "expectedIssuer"]) {
+    expect(fields[name], name).toMatchObject({ input: false, returned: false });
+  }
+});

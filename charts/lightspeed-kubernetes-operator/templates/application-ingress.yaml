@@ -1,0 +1,29 @@
+{{- $ports := dict }}
+{{- range .Values.templates }}
+{{- with .applicationPort }}
+{{- if not $.Values.applicationBaseUrl }}
+{{- fail "applicationPort requires applicationBaseUrl" }}
+{{- end }}
+{{- $_ := set $ports (toString .) true }}
+{{- end }}
+{{- end }}
+{{- range $port, $_ := $ports }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "operator.name" $ }}-app-{{ $port }}
+  namespace: {{ $.Values.workloadNamespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: lightspeed-provider-kubernetes
+      environments.lightspeed.ai/application-port: {{ $port | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        {{- include "operator.peer" $ | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ $port }}
+{{- end }}

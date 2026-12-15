@@ -176,6 +176,35 @@ export const universeVaultChoices = pgTable("universe_vault_choices", {
   index("universe_vault_choices_vault_idx").on(table.vaultId),
 ]);
 
+/// Runtime registrations are identified by provider id. Only Platform rules
+/// and owner choices determine a managed universe's bindings.
+export const environmentProviderRules = pgTable("environment_provider_rules", {
+  id: uuid("id").primaryKey().defaultRandom(),
+  providerId: text("provider_id").notNull(),
+  scope: text("scope", { enum: ["deployment", "organization", "personalOrganizations"] }).notNull(),
+  organizationId: text("organization_id").references(() => organization.id, { onDelete: "cascade" }),
+  mode: text("mode", { enum: ["required", "offered"] }).notNull(),
+}, (table) => [
+  check("environment_provider_rules_organization_scope", sql`(${table.organizationId} IS NOT NULL) = (${table.scope} = 'organization')`),
+  uniqueIndex("environment_provider_rules_scope_uidx").on(table.providerId, table.scope, sql`coalesce(${table.organizationId}, '')`),
+]);
+
+export const universeProviderChoices = pgTable("universe_provider_choices", {
+  universeId: uuid("universe_id").notNull().references(() => universes.id, { onDelete: "cascade" }),
+  providerId: text("provider_id").notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.universeId, table.providerId] }),
+  index("universe_provider_choices_provider_idx").on(table.providerId),
+]);
+
+/// A missing row is pending, including after a crash during universe creation.
+export const universeProviderSync = pgTable("universe_provider_sync", {
+  universeId: uuid("universe_id").primaryKey().references(() => universes.id, { onDelete: "cascade" }),
+  status: text("status", { enum: ["pending", "synced", "failed"] }).notNull(),
+  error: text("error"),
+  updatedAt: updatedAt(),
+});
+
 /// A universe template: a stored document of universe resources (credentials
 /// without values, model defaults, MCP servers, workspaces with files,
 /// profiles) and the shared vaults they need, that the Platform installs in

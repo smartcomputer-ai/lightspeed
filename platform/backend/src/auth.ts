@@ -4,6 +4,7 @@ import { apiKeyConfigurations } from "./api-key-config.js";
 import { organizationKeyAuthority } from "./organization-key-authority.js";
 import { ensurePersonalOrganization } from "./personal-organizations.js";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { APIError } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { admin } from "better-auth/plugins/admin";
 import { bearer } from "better-auth/plugins/bearer";
@@ -14,7 +15,7 @@ import { organization } from "better-auth/plugins/organization";
 import { and, eq, sql } from "drizzle-orm";
 import { schema, identityUserFields, identitySessionFields, organizationFields, type Db } from "@lightspeed-ai/platform-db";
 import type { ServerEnv } from "./env.js";
-import { admitCompanyIdentity, companyClaimsReader, companyProviderId, type LoginIdentity } from "./company-identity.js";
+import { admitCompanyIdentity, companyClaimsReader, companyProviderId, revokeCompanyCredentials, type LoginIdentity } from "./company-identity.js";
 import { canUsePassword, passwordMode, principalAllowed, sessionAllowed } from "./auth-access.js";
 import { auditIdentity } from "./identity-audit.js";
 import { hasPlatformAdminRole } from "./context.js";
@@ -54,6 +55,11 @@ export function createAuth(db: Db, env: ServerEnv) {
   const oidc = env.oidc;
   const providerId = oidc ? companyProviderId(oidc) : undefined;
   const readClaims = oidc ? companyClaimsReader(oidc) : undefined;
+  function bindingCurrent(user: typeof schema.user.$inferSelect | undefined, identity: LoginIdentity) {
+    return user && !user.banned && user.id === identity.userId && user.accessVersion === identity.accessVersion &&
+      user.identitySource === "company" && user.companyAdmitted && user.oidcIssuer === oidc?.issuer &&
+      user.oidcSubject === identity.binding?.subject && user.provisioningRevision === identity.binding.revision;
+  }
   const auth = betterAuth({
     baseURL: env.baseUrl,
     secret: env.authSecret,
@@ -83,7 +89,12 @@ export function createAuth(db: Db, env: ServerEnv) {
     },
     account: { accountLinking: { enabled: false }, storeAccountCookie: false },
     databaseHooks: {
-      user: { create: { before: async (user) => ({ data: { ...user, emergencyAdmin: requests.getStore()?.createEmergency === true } }) } },
+      user: {
+        create: { before: async (user) => ({ data: { ...user, emergencyAdmin: requests.getStore()?.createEmergency === true } }) },
+        // Admission already wrote the profile. A delayed OAuth callback must
+        // not restore email verification after an administrative change.
+        update: { before: async () => requests.getStore()?.identity?.binding ? false : undefined },
+      },
       account: {
         create: { before: async (account) => ({ data: account.providerId.startsWith("company-") ? { ...account, accessToken: null, refreshToken: null, idToken: null, accessTokenExpiresAt: null, refreshTokenExpiresAt: null } : account }) },
         update: { before: async (account) => ({ data: requests.getStore()?.identity?.source === "company" ? { ...account, accessToken: null, refreshToken: null, idToken: null, accessTokenExpiresAt: null, refreshTokenExpiresAt: null } : account }) },
@@ -93,6 +104,7 @@ export function createAuth(db: Db, env: ServerEnv) {
           const [user] = await db.select().from(schema.user).where(eq(schema.user.id, session.userId));
           const identity = requests.getStore()?.identity;
           if (!user || user.banned || (identity && (identity.userId !== user.id || identity.accessVersion !== user.accessVersion))) return false;
+          if (identity?.binding && !bindingCurrent(user, identity)) return false;
           if (user.identitySource === "company" && (!oidc || identity?.source !== "company" || !user.companyAdmitted || user.oidcIssuer !== oidc.issuer)) return false;
           if (oidc && user.identitySource !== "company" && (!canUsePassword(user, env) || identity?.source !== "password")) return false;
           const expiresAt = oidc ? new Date(Math.min(session.expiresAt.getTime(), (identity?.checkedAt.getTime() ?? Date.now()) + oidc.sessionMaxAgeSeconds * 1000)) : session.expiresAt;
@@ -105,7 +117,13 @@ export function createAuth(db: Db, env: ServerEnv) {
             return;
           }
           const [user] = await db.select().from(schema.user).where(eq(schema.user.id, session.userId));
-          if (user && requests.getStore()?.identity?.source === "password") {
+          const identity = requests.getStore()?.identity;
+          // A reset may commit after the before hook but before the insert.
+          if (identity?.binding && !bindingCurrent(user, identity)) {
+            await db.delete(schema.session).where(eq(schema.session.id, session.id));
+            throw new APIError("FORBIDDEN", { message: "Company identity changed during sign-in" });
+          }
+          if (user && identity?.source === "password") {
             await auditIdentity(db, { actorId: user.id, action: oidc && user.emergencyAdmin ? "emergency.sign_in" : "password.sign_in", targetId: user.id });
           }
         },
@@ -130,7 +148,9 @@ export function createAuth(db: Db, env: ServerEnv) {
         providerId: providerId!, discoveryUrl: oidc.discoveryUrl,
         clientId: oidc.clientId, clientSecret: oidc.clientSecret,
         scopes: oidc.scopes, pkce: true, requireIdTokenVerification: true,
-        disableProviderLogout: true,
+        // Admission owns both signup and binding. A reset during callback
+        // processing must never let Better Auth create a replacement user.
+        disableSignUp: true, disableProviderLogout: true,
         authorizationUrlParams: oidc.resource ? { resource: oidc.resource } : undefined,
         getUserInfo: async (tokens) => {
           const state = requests.getStore();
@@ -262,13 +282,19 @@ export function createAuth(db: Db, env: ServerEnv) {
       if (["/admin/ban-user", "/admin/unban-user", "/admin/revoke-user-sessions"].includes(path)) {
         if (path === "/admin/ban-user" && target.id === current?.user.id) return errorResponse("Cannot suspend yourself");
         const action = path === "/admin/ban-user" ? "user.suspend" : path === "/admin/unban-user" ? "user.reinstate" : "session.revoke_all";
+        const companyChange = target.identitySource === "company" && action !== "session.revoke_all";
         const updated = await db.transaction(async (tx) => {
           const [row] = await tx.update(schema.user).set({
             accessVersion: sql`${schema.user.accessVersion} + 1`,
+            ...(companyChange ? {
+              provisioningRevision: sql`${schema.user.provisioningRevision} + 1`,
+              companyAdmitted: false, role: "user", directoryGroups: [], providerCheckedAt: null,
+            } : {}),
             ...(action === "user.suspend" ? { banned: true, banReason: "Suspended by a platform administrator", banExpires: null } : {}),
             ...(action === "user.reinstate" ? { banned: false, banReason: null, banExpires: null } : {}),
           }).where(eq(schema.user.id, target.id)).returning();
-          await tx.delete(schema.session).where(eq(schema.session.userId, target.id));
+          if (companyChange) await revokeCompanyCredentials(tx, target.id);
+          else await tx.delete(schema.session).where(eq(schema.session.userId, target.id));
           await auditIdentity(tx, { actorId: current!.user.id, action, targetId: target.id });
           return row;
         });

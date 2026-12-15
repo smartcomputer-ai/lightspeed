@@ -6495,7 +6495,7 @@ export const HTTP_OPERATIONS = {
       "action": "read",
       "kind": "universe"
     },
-    "description": "Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.",
+    "description": "Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.",
     "events": null,
     "group": "environments",
     "method": "GET",
@@ -15853,7 +15853,7 @@ export const HTTP_OPERATIONS = {
     "access": {
       "kind": "deployment"
     },
-    "description": "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
+    "description": "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
     "events": null,
     "group": "deployment/environment-providers",
     "method": "PUT",
@@ -16311,7 +16311,7 @@ export const HTTP_OPERATIONS = {
     "access": {
       "kind": "deployment"
     },
-    "description": "Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.",
+    "description": "Allows one universe to use a deployment provider. Repeating it changes nothing.",
     "events": null,
     "group": "deployment/environment-providers",
     "method": "PUT",
@@ -16438,11 +16438,130 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
+  "deployment/environment-providers/bindings/replace": {
+    "access": {
+      "kind": "deployment"
+    },
+    "description": "Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.",
+    "events": null,
+    "group": "deployment/environment-providers",
+    "method": "PUT",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "The universe's UUID or handle.",
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/DeploymentProviderBindingsReplaceParams"
+      },
+      "type": "DeploymentProviderBindingsReplaceParams"
+    },
+    "path": "/api/v1/universes/{universe}/deployment-provider-bindings",
+    "pathFields": [
+      {
+        "field": "universe",
+        "parameter": "universe"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentProviderBindingListResponse"
+      },
+      "type": "EnvironmentProviderBindingListResponse"
+    },
+    "role": null,
+    "scope": "deployment",
+    "success": "ok",
+    "summary": "Replace a universe's environment provider bindings",
+    "target": null,
+    "transfer": "json",
+    "operationId": "deployment/environment-providers/bindings/replace",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
   "deployment/environment-providers/bindings/delete": {
     "access": {
       "kind": "deployment"
     },
-    "description": "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.",
+    "description": "Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.",
     "events": null,
     "group": "deployment/environment-providers",
     "method": "DELETE",

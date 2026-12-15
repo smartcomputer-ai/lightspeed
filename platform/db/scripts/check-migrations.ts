@@ -75,6 +75,7 @@ async function checkEmptyInstall(connectionString: string): Promise<void> {
   try {
     await migrateDb(handle);
     await requirePlatformShape(handle.pool);
+    await requireCompanyIdentityConstraints(handle.pool);
     await migrateDb(handle);
     await requireLedgerLength(handle.pool, schemaRevision);
   } finally {
@@ -123,6 +124,9 @@ async function requirePlatformShape(pool: pg.Pool): Promise<void> {
   }
   await requireColumn(pool, "user", "oidc_subject");
   await requireColumn(pool, "user", "directory_groups");
+  for (const column of ["external_id", "provisioned_at", "provisioning_revision", "expected_issuer"]) {
+    await requireColumn(pool, "user", column);
+  }
   await requireColumn(pool, "universes", "runtime_configuration");
   await requireColumn(pool, "session", "access_version");
   await requireColumn(pool, "session", "session_kind");
@@ -206,13 +210,65 @@ async function checkUpgrade(
     await publish("one", "env", null);
     await assert.rejects(publish("two", "env", null), { constraint: "application_endpoints_environment_idx" });
     await publish("two", null, "service");
-    const retained = await handle.pool.query(`SELECT identity_source, company_admitted, emergency_admin, access_version, directory_groups FROM "user" WHERE id = 'retained-user'`);
+    const retained = await handle.pool.query(`SELECT identity_source, company_admitted, emergency_admin, access_version, directory_groups, external_id, provisioned_at, provisioning_revision, expected_issuer FROM "user" WHERE id = 'retained-user'`);
     const user = retained.rows[0];
     if (!user || user.identity_source !== "local" || user.company_admitted !== false || user.emergency_admin !== false || user.access_version !== 0 || JSON.stringify(user.directory_groups) !== "[]") {
       throw new Error("identity migration must retain local users without granting company or emergency access");
     }
+    if (user.external_id !== null || user.provisioned_at !== null || user.provisioning_revision !== 0 || user.expected_issuer !== null) {
+      throw new Error("provisioning migration must leave retained users unprovisioned");
+    }
+    await requireCompanyIdentityConstraints(handle.pool);
   } finally {
     await handle.pool.end();
+  }
+}
+
+/// Company identities are whole issuer/subject pairs, directory ids and
+/// company accounts are unique, and other providers keep Better Auth's
+/// unconstrained account keys. Leaves no rows behind.
+async function requireCompanyIdentityConstraints(pool: pg.Pool): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const insertUser = (id: string, columns: Record<string, string | null> = {}) => client.query(
+      `INSERT INTO "user" (id, name, email, oidc_issuer, oidc_subject, external_id, expected_issuer)
+       VALUES ($1, $1, $1 || '@provisioning.test', $2, $3, $4, $5)`,
+      [id, columns.issuer ?? null, columns.subject ?? null, columns.externalId ?? null, columns.expectedIssuer ?? null],
+    );
+    const insertAccount = (id: string, userId: string, providerId: string, accountId: string) => client.query(
+      `INSERT INTO account (id, user_id, provider_id, account_id, updated_at) VALUES ($1, $2, $3, $4, now())`,
+      [id, userId, providerId, accountId],
+    );
+    const rejects = async (constraint: string, statement: () => Promise<unknown>) => {
+      await client.query("SAVEPOINT attempt");
+      await assert.rejects(statement(), { constraint });
+      await client.query("ROLLBACK TO SAVEPOINT attempt");
+    };
+
+    // A provisioned person who has not signed in: directory id and pinned
+    // issuer, no subject yet.
+    await insertUser("provisioned-pending", { externalId: "directory-1", expectedIssuer: "https://issuer.test" });
+    const pending = await client.query(`SELECT provisioned_at, provisioning_revision FROM "user" WHERE id = 'provisioned-pending'`);
+    assert.deepEqual(pending.rows, [{ provisioned_at: null, provisioning_revision: 0 }]);
+    await rejects("user_external_id_unique", () => insertUser("provisioned-duplicate", { externalId: "directory-1" }));
+    await rejects("user_oidc_identity_complete", () => insertUser("issuer-only", { issuer: "https://issuer.test" }));
+    await rejects("user_oidc_identity_complete", () => insertUser("subject-only", { subject: "subject-1" }));
+    await rejects("user_oidc_identity_complete", () => client.query(`UPDATE "user" SET oidc_issuer = 'https://issuer.test' WHERE id = 'provisioned-pending'`));
+    await client.query(`UPDATE "user" SET oidc_issuer = 'https://issuer.test', oidc_subject = 'subject-1' WHERE id = 'provisioned-pending'`);
+
+    await insertUser("company-other");
+    await insertAccount("company-account", "provisioned-pending", "company-abc", "subject-1");
+    await rejects("account_company_identity_idx", () => insertAccount("company-duplicate", "company-other", "company-abc", "subject-1"));
+    await insertAccount("company-other-issuer", "company-other", "company-def", "subject-1");
+    await insertAccount("local-account", "provisioned-pending", "credential", "shared");
+    await insertAccount("local-duplicate", "company-other", "credential", "shared");
+    await client.query("ROLLBACK");
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
   }
 }
 

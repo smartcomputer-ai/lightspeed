@@ -6,6 +6,7 @@ import { PLATFORM_OPERATIONS, type PlatformOperationId, type PlatformOperationPa
 import { applySessionFollowUpdate, readSessionFollowStream, sessionFollowState, type SessionFollowFrame } from "./session-follow.js";
 import { readEventStream } from "./event-stream.js";
 import type { AgentNotification, UniverseWatchParams } from "./generated/types.js";
+import type { PlatformUsersListParams, PlatformUsersListResult } from "./generated/platform-types.js";
 import type {
   EventCursor,
   InputItem,
@@ -195,6 +196,26 @@ export class LightspeedClient extends LightspeedHelpers {
     }
     if (!response.body) throw new LightspeedTransportError("Event stream response has no body");
     return response;
+  }
+
+  /**
+   * Every deployment user the filter matches, fetching `platform/users/list` pages as the
+   * caller consumes them. Each page keeps the filter and `limit`; a repeated cursor fails
+   * rather than looping.
+   */
+  async *iteratePlatformUsers(
+    params: Omit<PlatformUsersListParams, "cursor"> = {},
+    options: CallOptions = {},
+  ): AsyncGenerator<PlatformUsersListResult["users"][number]> {
+    let cursor: string | undefined;
+    do {
+      const page: PlatformUsersListResult = await this.call("platform/users/list", cursor === undefined ? { ...params } : { ...params, cursor }, options);
+      yield* page.users;
+      if (page.nextCursor !== null && page.nextCursor === cursor) {
+        throw new LightspeedTransportError("Platform returned the same user list cursor twice");
+      }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor !== undefined);
   }
 
   /** Watch list rows. Refetch on watch/reset and periodically; there is no resume cursor. */

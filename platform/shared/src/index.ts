@@ -130,6 +130,12 @@ export const FEATURES = defineFeatures({
     default: false,
     requires: [],
   },
+  applications: {
+    label: "Applications",
+    description: "Show the universe's Applications page and the option to publish an environment's web app. Apps already published keep working.",
+    default: false,
+    requires: [],
+  },
 });
 export type FeatureKey = keyof typeof FEATURES;
 export const FEATURE_KEYS = Object.keys(FEATURES) as FeatureKey[];
@@ -180,6 +186,9 @@ export function mergeFeatureOverrides(stored: unknown, changes: FeatureOverrides
 export const FEATURE_METHOD_PREFIXES: Record<FeatureKey, readonly string[]> = {
   bots: ["bots/"],
   externalSessions: [],
+  // Soft: hides the universe's controls only. Publishing stays authorized by
+  // role, and the organization's Applications page is unaffected.
+  applications: [],
 };
 
 /// The feature a runtime method belongs to, if any.
@@ -216,7 +225,9 @@ export {
 } from "./messages.js";
 
 export * from "./platform-api.js";
+export * from "./user-api.js";
 export * from "./credential-api.js";
 export * from "./oauth-app-api.js";
 export * from "./session-api.js";
 export * from "./audit-log.js";
+export * from "./distribution.js";

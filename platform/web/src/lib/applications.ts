@@ -15,9 +15,6 @@ export type ApplicationScope =
   | { kind: "universe"; universeId: string }
   | { kind: "organization"; organizationId: string };
 
-/// The path an app behind private access reads its visitor's identity from.
-export const APPLICATION_IDENTITY_PATH = "/.lightspeed/me";
-
 export const ACCESS_LABELS: Record<ApplicationAccess, string> = { private: "Private", public: "Public" };
 
 function scopePath(scope: ApplicationScope): string {
@@ -44,15 +41,15 @@ export function publishApplication(scope: ApplicationScope, publication: Applica
   return api<{ application: ApplicationView }>("POST", scopePath(scope), publication);
 }
 
-/// Removes the application's address. An application that people also sign
-/// in to keeps its sign-in; any other one is removed.
+/// Removes the application's address. An application with an OAuth
+/// integration keeps it; any other one is removed.
 export function unpublishApplication(scope: ApplicationScope, applicationId: string) {
   return api<{ unpublished: true }>("DELETE", `${scopePath(scope)}/${encodeURIComponent(applicationId)}/publication`);
 }
 
-/// Adds "Sign in with Lightspeed" to an existing application. The client
-/// secret is returned once.
-export function enableApplicationSignIn(organizationId: string, applicationId: string, input: OAuthAppCreate) {
+/// Adds an OAuth integration to an existing application. The client secret
+/// is returned once.
+export function addApplicationOAuth(organizationId: string, applicationId: string, input: OAuthAppCreate) {
   return api<PlatformOperationResult<"platform/organizations/apps/create">>(
     "POST",
     `/api/ui/organizations/${encodeURIComponent(organizationId)}/applications/${encodeURIComponent(applicationId)}/oauth`,
@@ -68,14 +65,16 @@ export function environmentApplication(list: ApplicationList | undefined, enviro
 
 export function applicationStatus(application: ApplicationView): ResourceStatusInfo {
   if (!application.enabled) return { label: "Disabled", tone: "neutral" };
-  if (!application.endpoint) return { label: "Sign-in only", tone: "neutral" };
+  if (!application.endpoint) return { label: "OAuth only", tone: "neutral" };
   return { label: "Published", tone: "positive" };
 }
 
+/// Who can open an application. Lightspeed checks private access itself;
+/// the application needs no sign-in of its own for it.
 export function accessDescription(access: ApplicationAccess, scope: "universe" | "organization"): string {
   return access === "public"
-    ? "Anyone with the address can open it, without signing in."
+    ? "Anyone with the address can open it. Lightspeed does not authenticate visitors."
     : scope === "universe"
-      ? "Only signed-in members who can use this universe's resources can open it."
-      : "Only signed-in members of this organization can open it.";
+      ? "Lightspeed authenticates visitors: only members who can use this universe's resources can open it."
+      : "Lightspeed authenticates visitors: only members of this organization can open it.";
 }

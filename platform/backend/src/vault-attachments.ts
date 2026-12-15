@@ -7,7 +7,7 @@ import type { AuthContext } from "./auth-context.js";
 import { auditAsSubject } from "./identity-audit.js";
 import { deploymentClient, GateRefusal } from "./runtime-client.js";
 import { linkOrder, templateReach, type TemplateReach } from "./template-plan.js";
-import { managedUniverse, ruleReaches, SCOPE_RANK, TEMPLATE_LINK_LOCK, VAULT_ATTACHMENT_LOCK, type ManagedUniverse } from "./universe-reach.js";
+import { managedUniverse, resolveDistribution, ruleReaches, SCOPE_RANK, TEMPLATE_LINK_LOCK, VAULT_ATTACHMENT_LOCK, type ManagedUniverse } from "./universe-reach.js";
 
 export { managedUniverse, ruleReaches, SCOPE_RANK, TEMPLATE_LINK_LOCK, VAULT_ATTACHMENT_LOCK, type ManagedUniverse };
 
@@ -114,18 +114,15 @@ export function computeSharedVaults(
   vaults: ReadonlyMap<string, Pick<VaultName, "handle">>,
   templates: readonly TemplateVaults[] = [],
 ): SharedVaults {
-  const reached = new Map<string, Pick<VaultRule, "mode" | "scope" | "position">>();
-  for (const rule of rules) {
-    if (!vaults.has(rule.vaultId) || !ruleReaches(rule, universe)) continue;
-    const current = reached.get(rule.vaultId);
-    const wins = !current || (rule.mode !== current.mode ? rule.mode === "required" : SCOPE_RANK[rule.scope] < SCOPE_RANK[current.scope]);
-    if (wins) reached.set(rule.vaultId, { mode: rule.mode, scope: rule.scope, position: rule.position });
-  }
+  const distribution = resolveDistribution(
+    rules.filter(rule => vaults.has(rule.vaultId)), universe, rule => rule.vaultId, new Set(choices.map(choice => choice.vaultId)),
+  );
+  const reached = new Map([...distribution].map(([id, { rule }]) => [id, rule]));
   const handle = (vaultId: string) => vaults.get(vaultId)!.handle;
   const chosen = [...choices]
     .sort((a, b) => a.position - b.position || compare(a.vaultId, b.vaultId))
     .map(choice => choice.vaultId)
-    .filter(vaultId => reached.get(vaultId)?.mode === "offered");
+    .filter(vaultId => distribution.get(vaultId)?.chosen);
   const required = [...reached]
     .filter(([, rule]) => rule.mode === "required")
     .sort(([a, ruleA], [b, ruleB]) => SCOPE_RANK[ruleA.scope] - SCOPE_RANK[ruleB.scope] || ruleA.position - ruleB.position || compare(handle(a), handle(b)) || compare(a, b))

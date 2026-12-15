@@ -20,11 +20,9 @@ pub(crate) async fn read_available_provider(
     provider_id: &EnvironmentProviderId,
 ) -> Result<EnvironmentProviderRecord, EnvironmentRegistryError> {
     let provider = store.read_provider(provider_id).await?;
-    if !provider.available_to_all_universes {
-        store
-            .read_provider_binding(universe_id, provider_id)
-            .await?;
-    }
+    store
+        .read_provider_binding(universe_id, provider_id)
+        .await?;
     Ok(provider)
 }
 
@@ -48,12 +46,7 @@ impl EnvironmentService {
                 .await
                 .map_err(map_environments_error)?
                 .into_iter()
-                .filter(|provider| {
-                    ::environments::provider_available(
-                        provider,
-                        bound.contains(&provider.provider_id),
-                    )
-                })
+                .filter(|provider| bound.contains(&provider.provider_id))
                 .collect(),
         )
     }
@@ -186,7 +179,6 @@ pub(crate) fn available_environment_provider_view(
     AvailableEnvironmentProviderView {
         provider_id: record.provider_id.to_string(),
         display_name: record.display_name.clone(),
-        available_to_all_universes: record.available_to_all_universes,
     }
 }
 
@@ -439,7 +431,6 @@ pub(crate) fn environment_provider_view(
             .ok()
             .map(|base| base.as_str().to_owned()),
         has_credential: record.has_credential,
-        available_to_all_universes: record.available_to_all_universes,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
     }
@@ -490,7 +481,6 @@ mod tests {
             has_credential: false,
             created_at_ms: 1,
             updated_at_ms: 1,
-            available_to_all_universes: false,
         };
         let view = environment_provider_view(&record);
         assert_eq!(view.data_route_base, None);
@@ -555,7 +545,6 @@ mod tests {
                 data_route_base: None,
                 credential: ::environments::ProviderCredentialChange::Keep,
                 updated_at_ms: 1,
-                available_to_all_universes: Some(false),
             })
             .await
             .unwrap();

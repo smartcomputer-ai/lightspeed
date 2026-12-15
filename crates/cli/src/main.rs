@@ -12,6 +12,7 @@ mod model_defaults_cli;
 mod output;
 mod platform_api;
 mod platform_cli;
+mod platform_user_cli;
 mod profile_cli;
 mod request_headers;
 mod session_cli;
@@ -250,6 +251,7 @@ mod tests {
             vec!["platform", "organization", "show"],
             vec!["platform", "service-user", "create"],
             vec!["platform", "api-key", "create"],
+            vec!["platform", "user", "put"],
             vec!["universe", "access", "put"],
             vec!["universe", "vaults", "read"],
             vec!["universe", "vaults", "set"],

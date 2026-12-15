@@ -60,7 +60,7 @@ const SEARCH_FROM = 7;
 /// The universe document's picture: it is written, not chosen from a shelf.
 const DOCUMENT_ILLUSTRATION = "writing";
 
-/// The templates of a universe, as a page of their own: what it has
+/// The templates of a universe: what it has
 /// installed or copied, and the universe document, as a list whose rows
 /// open their details; then the offered templates it can install or add,
 /// as cards. A required template is installed by a Platform Admin's rule;
@@ -152,7 +152,7 @@ export function UniverseTemplates({ universe }: { universe: Universe }) {
       )}
       {(installed.length > 0 || document) && (
         <section aria-labelledby="installed-templates-heading">
-          <h2 id="installed-templates-heading" className="mb-3 text-sm font-semibold">Installed</h2>
+          <h3 id="installed-templates-heading" className="mb-3 text-sm font-medium">Installed</h3>
           <ResourceTable label="Installed templates" columns={["Template", "Comes in as", "Last applied", "Status"]}>
             {document && (
               <ResourceRow name="Universe document" onOpen={(trigger) => open(DOCUMENT, trigger)}>
@@ -315,7 +315,7 @@ function AvailableTemplates({ entries, editable, busy, onChoose }: {
   return (
     <section aria-labelledby="available-templates-heading">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
-        <h2 id="available-templates-heading" className="text-sm font-semibold">Available</h2>
+        <h3 id="available-templates-heading" className="text-sm font-medium">Available</h3>
         {entries.length >= SEARCH_FROM && (
           <div className="relative w-full sm:w-56">
             <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -349,7 +349,7 @@ function AvailableTemplates({ entries, editable, busy, onChoose }: {
                   <Badge variant="outline" className="font-normal text-muted-foreground">{comesInAs(entry)}</Badge>
                 </div>
                 <div className="mt-4 grid gap-0.5">
-                  <h3 data-template-name className="truncate font-medium">{templateName(entry)}</h3>
+                  <h4 data-template-name className="truncate font-medium">{templateName(entry)}</h4>
                   <span className="truncate font-mono text-xs text-muted-foreground">{entry.handle}</span>
                 </div>
                 {entry.description && <p className="mt-2 line-clamp-3 text-sm text-muted-foreground">{entry.description}</p>}

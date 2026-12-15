@@ -1,9 +1,10 @@
-import { relations } from "drizzle-orm";
+import { relations, sql } from "drizzle-orm";
 import {
   pgTable,
   text,
   timestamp,
   boolean,
+  check,
   index,
   integer,
   jsonb,
@@ -34,7 +35,18 @@ export const user = pgTable("user", {
   providerCheckedAt: timestamp("provider_checked_at", { withTimezone: true }),
   emergencyAdmin: boolean("emergency_admin").default(false).notNull(),
   accessVersion: integer("access_version").default(0).notNull(),
-}, (table) => [uniqueIndex("user_oidc_identity_idx").on(table.oidcIssuer, table.oidcSubject)]);
+  // Directory provisioning: the directory's stable id for the person, when
+  // the record was provisioned ahead of sign-in, a counter bumped on every
+  // provisioning write, and the issuer a pending identity must come from.
+  externalId: text("external_id").unique(),
+  provisionedAt: timestamp("provisioned_at", { withTimezone: true }),
+  provisioningRevision: integer("provisioning_revision").default(0).notNull(),
+  expectedIssuer: text("expected_issuer"),
+}, (table) => [
+  uniqueIndex("user_oidc_identity_idx").on(table.oidcIssuer, table.oidcSubject),
+  // A company identity is an issuer and subject pair; never half of one.
+  check("user_oidc_identity_complete", sql`(${table.oidcIssuer} IS NULL) = (${table.oidcSubject} IS NULL)`),
+]);
 
 export const session = pgTable(
   "session",
@@ -97,7 +109,13 @@ export const account = pgTable(
       .$onUpdate(() => /* @__PURE__ */ new Date())
       .notNull(),
   },
-  (table) => [index("account_userId_idx").on(table.userId)],
+  (table) => [
+    index("account_userId_idx").on(table.userId),
+    // Company sign-in resolves accounts by issuer-pinned provider and subject.
+    uniqueIndex("account_company_identity_idx")
+      .on(table.providerId, table.accountId)
+      .where(sql`${table.providerId} LIKE 'company-%'`),
+  ],
 );
 
 export const verification = pgTable(

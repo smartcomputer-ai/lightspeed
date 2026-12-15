@@ -28,8 +28,9 @@ enum EnvCommand {
     /// connection, so that a machine with a new identity can bind. The
     /// environment keeps its id and everything that references it.
     Release(EnvironmentResourceArgs),
-    /// Bind the current universe to a provider that is not available to
-    /// every universe, or unbind it (deployment key).
+    /// Bind the current universe to a provider, or unbind it (deployment
+    /// key). Through Platform, provider rules and the universe's choices
+    /// decide this instead.
     #[command(visible_alias = "bindings")]
     Binding(BindingArgs),
     /// Browse templates offered by the providers available to the universe.
@@ -758,15 +759,13 @@ struct BindingArgs {
 }
 #[derive(Subcommand, Debug, Clone)]
 enum BindingCommand {
-    /// Let the selected universe use a provider that is not available to
-    /// every universe (deployment key).
+    /// Let the selected universe use a provider (deployment key).
     Put {
         provider_id: String,
         #[arg(long)]
         json: bool,
     },
-    /// Stop the selected universe from using a provider that is not
-    /// available to every universe (deployment key).
+    /// Stop the selected universe from using a provider (deployment key).
     Delete {
         provider_id: String,
         #[arg(long)]
@@ -1028,13 +1027,6 @@ struct ProviderPutArgs {
     /// Remove the stored credential.
     #[arg(long)]
     clear_credential: bool,
-    /// Limit use to universes bound to the provider (`environment binding put`).
-    #[arg(long, group = "availability")]
-    selected_universes: bool,
-    /// Allow every universe. Omitting both availability flags keeps the current
-    /// setting and defaults new providers to every universe.
-    #[arg(long, group = "availability")]
-    all_universes: bool,
     #[arg(long)]
     json: bool,
 }
@@ -1060,9 +1052,8 @@ struct ProviderArgs {
 }
 #[derive(Subcommand, Debug, Clone)]
 enum ProviderCommand {
-    /// The providers the selected universe may use: those available to
-    /// every universe, and those it is bound to. With a provider ID, only
-    /// that one.
+    /// The providers the selected universe may use: those it is bound to.
+    /// With a provider ID, only that one.
     Available {
         provider_id: Option<String>,
         #[arg(long)]
@@ -1105,10 +1096,7 @@ async fn provider(args: ProviderArgs) -> Result<()> {
                 } else {
                     crate::output::table(
                         &response.providers,
-                        &[
-                            ("providerId", "PROVIDER"),
-                            ("availableToAllUniverses", "ALL UNIVERSES"),
-                        ],
+                        &[("providerId", "PROVIDER"), ("displayName", "NAME")],
                         "No environment providers are available to this universe.",
                     )
                 }
@@ -1180,8 +1168,6 @@ async fn provider(args: ProviderArgs) -> Result<()> {
                         data_route_base: args.data_route_base,
                         credential,
                         clear_credential: args.clear_credential,
-                        available_to_all_universes: (args.all_universes || args.selected_universes)
-                            .then_some(args.all_universes),
                     },
                 )
                 .await?;

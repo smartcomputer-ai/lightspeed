@@ -22,25 +22,19 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
-    extract::{
-        Path, State, WebSocketUpgrade,
-        ws::{Message, WebSocket, rejection::WebSocketUpgradeRejection},
-    },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    extract::State,
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::get,
 };
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION,
     control::{
-        handshake::{
-            ControllerCapabilities, ControllerInitializeParams, ControllerInitializeResponse,
-        },
+        handshake::ControllerCapabilities,
         ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, IngressObservation, PowerState,
@@ -49,23 +43,20 @@ use environment_protocol::{
         },
         template::{EnvironmentTemplate, ListTemplatesParams, ListTemplatesResponse},
     },
-    error::{BusyReason, Capability, PreconditionReason, ProtocolError},
-    handshake::{ImplementationInfo, Plane},
+    error::{PreconditionReason, ProtocolError},
+    handshake::ImplementationInfo,
     idle::IdleAction,
-    ids::{EnvironmentId, ProviderTargetId, TemplateId, UniverseId},
-    jsonrpc::{self, Request, Response as RpcResponse},
-    limits::{MAX_DATA_ROUTE_HOLD_MS, MAX_MESSAGE_BYTES, RETRY_AFTER_MAX_SECS},
-    manifest::{
-        self, ControllerInitialize, IngressEnsure, IngressRemove, MessageKind, TargetClose,
-        TargetCreate, TargetGet, TargetSetPower, TemplateList,
-    },
+    ids::{ProviderTargetId, TemplateId, UniverseId},
     metadata::{DescriptiveText, Metadata, validate_metadata_entry},
     routes::DataRouteRefusal,
 };
-use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::BoxFuture};
-use serde::Serialize;
-use serde_json::Value;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use environment_provider::{
+    Auth,
+    controller::{self, Controller},
+    data::{self, Connection, DIAL_ATTEMPT, DialRefusal, Dialer, HOLD_POLL},
+};
+use futures_util::{FutureExt as _, future::BoxFuture};
+use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use crate::{
     Config, IncusBackend, idle,
@@ -78,25 +69,6 @@ use crate::{
 /// the current observation.
 const PROMPT_WAIT: Duration = Duration::from_secs(5);
 
-/// Requests one controller connection may have in flight before `busy`.
-const MAX_CONCURRENT_REQUESTS: usize = 32;
-
-const _: () = assert!(
-    MAX_CONCURRENT_REQUESTS >= environment_protocol::limits::MIN_CONCURRENT_REQUESTS as usize
-);
-
-/// `Retry-After` of a data route's 503 refusal: about one guest boot step.
-const RETRY_AFTER_SECS: u64 = 2;
-
-const _: () = assert!(RETRY_AFTER_SECS >= 1 && RETRY_AFTER_SECS <= RETRY_AFTER_MAX_SECS);
-
-/// Bound on one guest dial attempt while a data route dial waits, so the
-/// wait re-reads the instance between attempts.
-const DIAL_ATTEMPT: Duration = Duration::from_secs(1);
-
-/// Pause between two looks at the instance while a data route dial waits.
-const HOLD_POLL: Duration = Duration::from_millis(250);
-
 #[derive(Clone)]
 pub(crate) struct App<B> {
     pub(crate) config: Config,
@@ -105,22 +77,12 @@ pub(crate) struct App<B> {
     pub(crate) relays: Relays,
     /// When data route dials last woke instances.
     pub(crate) wakes: idle::Wakes,
-    initialize: Arc<ControllerInitializeResponse>,
     /// How long a data route dial may wait for its target before it refuses.
     data_route_hold: Duration,
 }
 
 impl<B: IncusBackend> App<B> {
     pub(crate) fn new(config: Config, backend: B) -> Self {
-        let initialize = ControllerInitializeResponse {
-            protocol_version: CONTROLLER_PROTOCOL_VERSION,
-            plane: Plane::Controller,
-            server_info: server_info(),
-            capabilities: ControllerCapabilities {
-                power: true,
-                ingress: config.ingress.is_some(),
-            },
-        };
         let wakes = idle::Wakes::new(idle::wake_grace(config.idle_check_seconds));
         Self {
             config,
@@ -128,8 +90,7 @@ impl<B: IncusBackend> App<B> {
             work: Arc::default(),
             relays: Relays::default(),
             wakes,
-            initialize: Arc::new(initialize),
-            data_route_hold: Duration::from_millis(MAX_DATA_ROUTE_HOLD_MS),
+            data_route_hold: data::MAX_HOLD,
         }
     }
 }
@@ -171,18 +132,21 @@ pub async fn serve_on<B: IncusBackend>(
 }
 
 fn router<B: IncusBackend>(app: App<B>) -> Router {
+    let auth = app
+        .config
+        .credential
+        .as_ref()
+        .map_or_else(Auth::unauthenticated, |token| Auth::bearer(token.expose()));
+    let idle = Duration::from_secs(app.config.relay_idle_seconds);
     Router::new()
         .route("/health", get(health::<B>))
         .route(
             "/application",
             axum::routing::any(crate::edge::application::<B>),
         )
-        .route("/control", get(control_upgrade::<B>))
-        .route(
-            "/routes/{universe}/{environment}/{target}",
-            get(data_upgrade::<B>),
-        )
-        .with_state(app)
+        .with_state(app.clone())
+        .merge(controller::router(auth, server_info(), app.clone()))
+        .merge(data::router(auth, idle, app))
 }
 
 async fn health<B: IncusBackend>(State(app): State<App<B>>) -> Response {
@@ -192,127 +156,46 @@ async fn health<B: IncusBackend>(State(app): State<App<B>>) -> Response {
     }
 }
 
-/// True when no credential is configured, or when the request carries it as
-/// a bearer token.
-fn authorized(config: &Config, headers: &HeaderMap) -> bool {
-    let Some(credential) = &config.credential else {
-        return true;
-    };
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| credential.matches(token))
-}
+#[async_trait::async_trait]
+impl<B: IncusBackend> Dialer for App<B> {
+    type Hold = relay::RelayHold;
 
-fn unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        [(header::WWW_AUTHENTICATE, "Bearer")],
-    )
-        .into_response()
-}
-
-fn with_limits(upgrade: WebSocketUpgrade) -> WebSocketUpgrade {
-    upgrade
-        .max_message_size(MAX_MESSAGE_BYTES as usize)
-        .max_frame_size(MAX_MESSAGE_BYTES as usize)
-}
-
-async fn control_upgrade<B: IncusBackend>(
-    State(app): State<App<B>>,
-    headers: HeaderMap,
-    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Response {
-    if !authorized(&app.config, &headers) {
-        return unauthorized();
-    }
-    match upgrade {
-        Ok(upgrade) => with_limits(upgrade)
-            .on_upgrade(move |socket| connection(app, socket))
-            .into_response(),
-        Err(rejection) => rejection.into_response(),
-    }
-}
-
-/// A target's data route. A powered-down target is woken first; the dial
-/// then waits, at most the protocol's hold bound, until envd answers, and
-/// otherwise refuses with a typed [`DataRouteRefusal`]. The whole dial and
-/// the relay after it hold the instance's [`RelayHold`](relay::RelayHold),
-/// so the idle loop leaves it alone.
-async fn data_upgrade<B: IncusBackend>(
-    State(app): State<App<B>>,
-    Path((universe, environment, target_id)): Path<(String, String, String)>,
-    headers: HeaderMap,
-    upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Response {
-    if !authorized(&app.config, &headers) {
-        return unauthorized();
-    }
-    let owner = match (UniverseId::new(universe), EnvironmentId::new(environment)) {
-        (Ok(universe_id), Ok(environment_id)) => TargetOwner {
-            universe_id,
-            environment_id,
-        },
-        _ => return StatusCode::NOT_FOUND.into_response(),
-    };
-    let upgrade = match upgrade {
-        Ok(upgrade) => upgrade,
-        Err(rejection) => return rejection.into_response(),
-    };
-    // Any other id names no target this owner can hold.
-    if target_id != policy::instance_name(&owner) {
-        return refuse(DataRouteRefusal::Gone {});
-    }
-    let hold = app.relays.hold(&target_id);
-    let mut woke = false;
-    let dialed = tokio::time::timeout(
-        app.data_route_hold,
-        wake_and_dial(&app, &owner, &target_id, &mut woke),
-    )
-    .await;
-    // A woken instance gets the wake grace once this connection ends, so
-    // the caller's next dial, or its first `use`, arrives before the idle
-    // loop looks again.
-    if woke && !matches!(dialed, Ok(Ok(_))) {
-        app.wakes.record(&target_id, Instant::now());
-    }
-    match dialed {
-        Ok(Ok(guest)) => {
-            let config = app.config.clone();
-            let wakes = woke.then(|| app.wakes.clone());
-            with_limits(upgrade)
-                .on_upgrade(move |socket| async move {
-                    let _hold = hold;
-                    relay::proxy(config, socket, guest).await;
-                    if let Some(wakes) = wakes {
-                        wakes.record(&target_id, Instant::now());
-                    }
-                })
-                .into_response()
+    async fn dial(
+        &self,
+        owner: TargetOwner,
+        id: ProviderTargetId,
+    ) -> Result<Connection<Self::Hold>, DialRefusal> {
+        let name = id.as_str();
+        if name != policy::instance_name(&owner) {
+            return Err(DataRouteRefusal::Gone {}.into());
         }
-        Ok(Err(DialRefusal::Refused(refusal))) => refuse(refusal),
-        Ok(Err(DialRefusal::Backend)) => StatusCode::BAD_GATEWAY.into_response(),
-        Err(_) if woke => refuse(DataRouteRefusal::Waking {}),
-        Err(_) => refuse(DataRouteRefusal::Booting {}),
+        // Hold across the wake, dial, upgrade and entire relay. Dropping the
+        // hold also starts wake grace on refusal or a failed upgrade.
+        let mut hold = self.relays.hold(name);
+        let result = tokio::time::timeout(
+            self.data_route_hold,
+            wake_and_dial(self, &owner, name, &mut hold),
+        )
+        .await;
+        match result {
+            Ok(guest) => Ok(Connection {
+                guest: guest?,
+                hold,
+            }),
+            Err(_) if hold.wake_grace.is_some() => Err(DataRouteRefusal::Waking {}.into()),
+            Err(_) => Err(DataRouteRefusal::Booting {}.into()),
+        }
     }
-}
-
-/// Why a data route dial does not upgrade.
-enum DialRefusal {
-    Refused(DataRouteRefusal),
-    /// Incus could not be read; answered 502 without a body.
-    Backend,
 }
 
 /// Wake the owner's instance when it is powered down, then dial its envd
 /// until it answers. Runs until it succeeds or meets a terminal state; the
-/// caller bounds it. `woke` records that this dial started a wake.
+/// caller bounds it. Record wakes on the hold so cancellation also grants grace.
 async fn wake_and_dial<B: IncusBackend>(
     app: &App<B>,
     owner: &TargetOwner,
     name: &str,
-    woke: &mut bool,
+    hold: &mut relay::RelayHold,
 ) -> Result<GuestSocket, DialRefusal> {
     loop {
         let job = app
@@ -327,7 +210,7 @@ async fn wake_and_dial<B: IncusBackend>(
         // slot no longer shows: until the wake finished, the instance may
         // still read running while it is about to freeze or stop.
         if job == Some(WorkKind::Power(PowerState::Running)) {
-            *woke = true;
+            hold.wake_grace = Some(app.wakes.clone());
             tokio::time::sleep(HOLD_POLL).await;
             continue;
         }
@@ -351,11 +234,11 @@ async fn wake_and_dial<B: IncusBackend>(
                 }
                 InstanceStatus::Frozen | InstanceStatus::Stopped | InstanceStatus::Stopping => {
                     wake(app, owner, name);
-                    *woke = true;
+                    hold.wake_grace = Some(app.wakes.clone());
                 }
                 InstanceStatus::Running | InstanceStatus::Starting if powering_down => {
                     wake(app, owner, name);
-                    *woke = true;
+                    hold.wake_grace = Some(app.wakes.clone());
                 }
                 InstanceStatus::Running | InstanceStatus::Starting => {
                     if target.ipv4_address.is_some() {
@@ -386,172 +269,60 @@ fn wake<B: IncusBackend>(app: &App<B>, owner: &TargetOwner, name: &str) {
     );
 }
 
-/// A data route refusal: its status, its JSON body and, for a 503,
-/// `Retry-After`.
-fn refuse(refusal: DataRouteRefusal) -> Response {
-    let status = StatusCode::from_u16(refusal.status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-    let retryable = refusal.is_retryable();
-    let mut response = (status, Json(refusal)).into_response();
-    if retryable {
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from(RETRY_AFTER_SECS));
-    }
-    response
-}
-
-/// One controller connection: the JSON-RPC envelope, the `initialize`-first
-/// handshake, and pipelined requests answered in any order by one writer.
-async fn connection<B: IncusBackend>(app: App<B>, socket: WebSocket) {
-    let (mut sink, mut stream) = socket.split();
-    let (outgoing, mut queue) = mpsc::channel::<Message>(MAX_CONCURRENT_REQUESTS * 2);
-    let writer = tokio::spawn(async move {
-        while let Some(message) = queue.recv().await {
-            if sink.send(message).await.is_err() {
-                break;
-            }
-        }
-        let _ = sink.close().await;
-    });
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
-    let mut initialized = false;
-    while let Some(Ok(frame)) = stream.next().await {
-        let reply = match frame {
-            Message::Text(text) => match jsonrpc::parse(text.as_str()) {
-                Err(rejection) => rejection.into_response(),
-                Ok(jsonrpc::Message::Request(request)) => {
-                    if request.method == ControllerInitialize::NAME {
-                        Some(initialize(&app, &mut initialized, &request))
-                    } else if !initialized {
-                        Some(RpcResponse::failure(
-                            Some(request.id),
-                            ProtocolError::not_initialized(),
-                        ))
-                    } else {
-                        match permits.clone().try_acquire_owned() {
-                            Ok(permit) => {
-                                let app = app.clone();
-                                let outgoing = outgoing.clone();
-                                tokio::spawn(async move {
-                                    let response = handle(&app, request).await;
-                                    let _ = outgoing
-                                        .send(Message::Text(response.to_text().into()))
-                                        .await;
-                                    drop(permit);
-                                });
-                                None
-                            }
-                            Err(_) => Some(RpcResponse::failure(
-                                Some(request.id),
-                                ProtocolError::busy(
-                                    Some(BusyReason::RequestLimit),
-                                    None,
-                                    format!(
-                                        "more than {MAX_CONCURRENT_REQUESTS} requests in flight"
-                                    ),
-                                ),
-                            )),
-                        }
-                    }
-                }
-                // The controller plane defines no notifications, and this
-                // server sends no requests, so no response answers anything.
-                Ok(jsonrpc::Message::Notification(_) | jsonrpc::Message::Response(_)) => None,
-            },
-            Message::Binary(_) => Some(RpcResponse::failure(
-                None,
-                ProtocolError::invalid_request("binary frames are not part of any plane"),
-            )),
-            Message::Ping(payload) => {
-                if outgoing.send(Message::Pong(payload)).await.is_err() {
-                    break;
-                }
-                None
-            }
-            Message::Pong(_) => None,
-            Message::Close(_) => break,
-        };
-        if let Some(reply) = reply
-            && outgoing
-                .send(Message::Text(reply.to_text().into()))
-                .await
-                .is_err()
-        {
-            break;
+#[async_trait::async_trait]
+impl<B: IncusBackend> Controller for App<B> {
+    fn capabilities(&self) -> ControllerCapabilities {
+        ControllerCapabilities {
+            power: true,
+            ingress: self.config.ingress.is_some(),
         }
     }
-    drop(outgoing);
-    let _ = writer.await;
-}
 
-fn initialize<B>(app: &App<B>, initialized: &mut bool, request: &Request) -> RpcResponse {
-    let id = Some(request.id.clone());
-    if *initialized {
-        return RpcResponse::failure(
-            id,
-            ProtocolError::invalid_request("initialize was already called on this connection"),
-        );
+    async fn list_templates(
+        &self,
+        params: ListTemplatesParams,
+    ) -> Result<ListTemplatesResponse, ProtocolError> {
+        Ok(list_templates(self, params))
     }
-    // The version decides before the rest of the params: a peer of another
-    // version may send another shape.
-    if let Some(version) = request
-        .params
-        .get("protocolVersion")
-        .and_then(Value::as_u64)
-        && version != u64::from(CONTROLLER_PROTOCOL_VERSION)
-    {
-        return RpcResponse::failure(
-            id,
-            ProtocolError::version_mismatch(
-                CONTROLLER_PROTOCOL_VERSION,
-                u32::try_from(version).unwrap_or(u32::MAX),
-            ),
-        );
-    }
-    match request.params::<ControllerInitializeParams>() {
-        Ok(_) => {
-            *initialized = true;
-            RpcResponse::success(request.id.clone(), app.initialize.as_ref())
-        }
-        Err(error) => RpcResponse::failure(id, error),
-    }
-}
 
-async fn handle<B: IncusBackend>(app: &App<B>, request: Request) -> RpcResponse {
-    let result = route(app, &request).await;
-    RpcResponse {
-        id: Some(request.id),
-        result,
+    async fn create_target(
+        &self,
+        params: CreateTargetParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        create_target(self, params).await
     }
-}
 
-async fn route<B: IncusBackend>(app: &App<B>, request: &Request) -> Result<Value, ProtocolError> {
-    let Some(spec) = manifest::find(Plane::Controller, &request.method)
-        .filter(|spec| spec.kind == MessageKind::Request)
-    else {
-        return Err(ProtocolError::method_not_found(&request.method));
-    };
-    if spec.capability == Some(Capability::Ingress) && !app.initialize.capabilities.ingress {
-        return Err(ProtocolError::capability_unavailable(
-            Capability::Ingress,
-            "this provider has no public ingress configured",
-        ));
+    async fn get_target(&self, params: GetTargetParams) -> Result<TargetResponse, ProtocolError> {
+        get_target(self, params).await
     }
-    match request.method.as_str() {
-        TemplateList::NAME => encode(list_templates(app, request.params()?)),
-        TargetCreate::NAME => encode(create_target(app, request.params()?).await?),
-        TargetGet::NAME => encode(get_target(app, request.params()?).await?),
-        TargetSetPower::NAME => encode(set_target_power(app, request.params()?).await?),
-        TargetClose::NAME => encode(close_target(app, request.params()?).await?),
-        IngressEnsure::NAME => encode(ensure_ingress(app, request.params()?).await?),
-        IngressRemove::NAME => encode(remove_ingress(app, request.params()?).await?),
-        _ => Err(ProtocolError::method_not_found(&request.method)),
-    }
-}
 
-fn encode<T: Serialize>(value: T) -> Result<Value, ProtocolError> {
-    serde_json::to_value(value)
-        .map_err(|error| ProtocolError::internal(format!("encode result: {error}")))
+    async fn close_target(
+        &self,
+        params: CloseTargetParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        close_target(self, params).await
+    }
+
+    async fn set_target_power(
+        &self,
+        params: SetTargetPowerParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        set_target_power(self, params).await
+    }
+
+    async fn ensure_ingress(
+        &self,
+        params: EnsureIngressParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        ensure_ingress(self, params).await
+    }
+
+    async fn remove_ingress(
+        &self,
+        params: RemoveIngressParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        remove_ingress(self, params).await
+    }
 }
 
 /// Every universe gets the same provider-wide templates.
@@ -1289,14 +1060,21 @@ impl Work {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use axum::http::header;
+    use futures_util::StreamExt as _;
+    use serde::Serialize;
+    use std::{sync::atomic::AtomicUsize, time::Instant};
 
     use async_trait::async_trait;
     use environment_client::{ConnectOptions, DataClient, conformance::data_route::check_refusal};
     use environment_protocol::{
-        error::{ErrorData, ProtocolErrorKind},
+        error::{Capability, ErrorData, ProtocolErrorKind},
         idle::IdlePolicy,
-        jsonrpc::Id,
+        jsonrpc::{Id, Request},
+        manifest::{
+            IngressEnsure, IngressRemove, TargetClose, TargetCreate, TargetGet, TargetSetPower,
+            TemplateList,
+        },
     };
 
     use super::*;
@@ -1513,7 +1291,7 @@ pub(crate) mod tests {
         params: &P,
     ) -> Result<TargetObservation, ProtocolError> {
         let request = Request::new(Id::Number(1), method, params).unwrap();
-        let value = route(app, &request).await?;
+        let value = controller::dispatch(app, &app.capabilities(), &request).await?;
         Ok(serde_json::from_value::<TargetResponse>(value)
             .unwrap()
             .target)
@@ -1540,45 +1318,6 @@ pub(crate) mod tests {
             ErrorData::FailedPrecondition { reason } => Some(reason),
             _ => None,
         }
-    }
-
-    #[test]
-    fn initialize_enforces_version_and_runs_once() {
-        let (app, _) = app();
-        let mut initialized = false;
-        let params = |version: u32| serde_json::json!({"protocolVersion": version, "clientInfo": {"name": "test"}});
-        let other = CONTROLLER_PROTOCOL_VERSION + 1;
-        let request = Request::new(Id::Number(1), "initialize", &params(other)).unwrap();
-        let mismatch = initialize(&app, &mut initialized, &request)
-            .result
-            .unwrap_err();
-        assert_eq!(
-            mismatch.data,
-            ErrorData::VersionMismatch {
-                expected: CONTROLLER_PROTOCOL_VERSION,
-                received: other
-            }
-        );
-        assert!(!initialized);
-
-        let request = Request::new(
-            Id::Number(2),
-            "initialize",
-            &params(CONTROLLER_PROTOCOL_VERSION),
-        )
-        .unwrap();
-        let response: ControllerInitializeResponse = initialize(&app, &mut initialized, &request)
-            .decode()
-            .unwrap();
-        assert!(initialized);
-        assert_eq!(response.plane, Plane::Controller);
-        assert!(response.capabilities.power);
-        assert!(!response.capabilities.ingress);
-
-        let repeat = initialize(&app, &mut initialized, &request)
-            .result
-            .unwrap_err();
-        assert_eq!(repeat.kind(), ProtocolErrorKind::InvalidRequest);
     }
 
     #[tokio::test]
@@ -1655,8 +1394,12 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        let listed: ListTemplatesResponse =
-            serde_json::from_value(route(&app, &request).await.unwrap()).unwrap();
+        let listed: ListTemplatesResponse = serde_json::from_value(
+            controller::dispatch(&app, &app.capabilities(), &request)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let idling = listed
             .templates
             .iter()
@@ -2032,31 +1775,6 @@ pub(crate) mod tests {
         assert!(app.work.view(&name).is_none());
     }
 
-    #[test]
-    fn only_the_exact_bearer_credential_is_authorized() {
-        let config = config();
-        let mut headers = HeaderMap::new();
-        assert!(!authorized(&config, &headers));
-        headers.insert(header::AUTHORIZATION, "Bearer wrong".parse().unwrap());
-        assert!(!authorized(&config, &headers));
-        headers.insert(header::AUTHORIZATION, CREDENTIAL.parse().unwrap());
-        assert!(!authorized(&config, &headers));
-        headers.insert(
-            header::AUTHORIZATION,
-            format!("Bearer {CREDENTIAL}").parse().unwrap(),
-        );
-        assert!(authorized(&config, &headers));
-    }
-
-    #[test]
-    fn without_a_credential_every_request_is_authorized() {
-        let config = config_with(19091, None);
-        let mut headers = HeaderMap::new();
-        assert!(authorized(&config, &headers));
-        headers.insert(header::AUTHORIZATION, "Bearer anything".parse().unwrap());
-        assert!(authorized(&config, &headers));
-    }
-
     /// A guest envd stand-in on loopback that accepts WebSocket upgrades
     /// and answers nothing. Returns its port.
     pub(crate) async fn silent_envd() -> u16 {
@@ -2175,6 +1893,7 @@ pub(crate) mod tests {
         // The relay holds the instance while it runs.
         let name = policy::instance_name(&owner);
         assert!(relays.active(&name));
+        assert!(!wakes.within_grace(&name, Instant::now()));
         drop(socket);
         tokio::time::timeout(Duration::from_secs(2), async {
             while relays.active(&name) {

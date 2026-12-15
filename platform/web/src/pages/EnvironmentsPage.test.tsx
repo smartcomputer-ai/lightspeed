@@ -9,10 +9,11 @@ import { PermissionIdentityProvider } from "@/lib/permissions";
 import { EnvironmentsPage } from "./EnvironmentsPage";
 import { settleQueries } from "@/test/settle-queries";
 
-const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer", canMintRegistrationKeys: undefined as boolean | undefined }));
+const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer", canMintRegistrationKeys: undefined as boolean | undefined, applications: true }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
 vi.mock("@/lib/universes", () => ({
   useActiveUniverse: () => ({ universe: { id: "universe", role: mocks.role, actions: [...universeActions([mocks.role as never])], canMintRegistrationKeys: mocks.canMintRegistrationKeys }, handle: "test", isLoading: false }),
+  useFeature: (key: string) => key === "applications" && mocks.applications,
 }));
 
 function environment(
@@ -74,6 +75,7 @@ beforeEach(() => {
   window.localStorage.clear();
   mocks.role = "viewer";
   mocks.canMintRegistrationKeys = undefined;
+  mocks.applications = true;
   rows = [registered, external, provisioned];
   keys = [];
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
@@ -280,6 +282,18 @@ it.each(["viewer", "operator"])("preserves source-specific controls for %s", asy
     expect(dialog().textContent).not.toContain("Application");
     await closeDetails();
   }
+});
+
+it("hides publishing while the universe's Applications feature is off", async () => {
+  mocks.role = "operator";
+  mocks.applications = false;
+  await show();
+  await details("Build box");
+  expect(buttonLabels()).not.toContain("Publish application…");
+  expect(dialog().textContent).not.toContain("Application");
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/applications"))).toBe(false);
+  // The rest of an Operator's controls stay.
+  expect(buttonLabels()).toContain("Rename…");
 });
 
 it("keeps open details current as the environment changes", async () => {
@@ -559,12 +573,12 @@ it("declares an environment under a persistent key", async () => {
   expect(listReads().length).toBeGreaterThan(1);
 });
 
-it("lists the providers this universe may use, and how", async () => {
+it("lists the providers this universe may use", async () => {
   const implementation = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method, path) => path.endsWith("/environment-providers")
     ? [
-      { providerId: "incus-eu", displayName: "Incus EU", availableToAllUniverses: true },
-      { providerId: "gpu", availableToAllUniverses: false },
+      { providerId: "incus-eu", displayName: "Incus EU" },
+      { providerId: "gpu" },
     ]
     : implementation(method, path));
   await show();
@@ -574,6 +588,5 @@ it("lists the providers this universe may use, and how", async () => {
   await act(async () => trigger.click());
   const table = container.querySelector('table[aria-label="Providers"]')!;
   expect(table.textContent).toContain("Incus EU");
-  expect(table.textContent).toContain("All universes");
-  expect(table.textContent).toContain("This universe");
+  expect(table.textContent).not.toContain("All universes");
 });

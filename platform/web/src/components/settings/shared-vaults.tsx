@@ -55,8 +55,8 @@ export function SharedVaults({ universe }: { universe: Universe }) {
   const full = used.filter((entry) => entry.chosen || entry.mode === "required").length >= MAX_SHARED_UNIVERSE_VAULTS;
   const href = (entry: UniverseVaultEntry) => managesVaults ? adminVaultPath(entry.handle) : undefined;
   return (
-    <section aria-labelledby="shared-vaults-heading">
-      <h2 id="shared-vaults-heading" className="mb-3 text-sm font-semibold">Shared vaults</h2>
+    <section id="shared-vaults" aria-labelledby="shared-vaults-heading" className="scroll-mt-6">
+      <h2 id="shared-vaults-heading" className="mb-3 text-base font-semibold">Shared vaults</h2>
       {entries.isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
       {entries.error && <p role="alert" className="text-sm text-destructive">{entries.error.message}</p>}
       {entries.data && used.length === 0 && (

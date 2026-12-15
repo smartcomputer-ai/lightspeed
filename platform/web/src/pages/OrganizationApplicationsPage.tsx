@@ -10,7 +10,7 @@ import { ApplicationsSection } from "@/components/applications/applications-sect
 import { AppSecretDialog, NewAppDialog, type AppSecret } from "@/components/admin/organization-apps";
 
 /// Every application of the organization in one list: organization-wide
-/// services, its universes' published apps, and apps people only sign in to.
+/// services, its universes' published apps, and OAuth integrations.
 export function OrganizationApplicationsPage() {
   const organizations = useOrganizations();
   const { organizationId = "" } = useParams();
@@ -20,20 +20,20 @@ export function OrganizationApplicationsPage() {
   const organization = organizations.data?.organizations.find((candidate) => candidate.id === organizationId);
   if (organizations.isLoading) return <LoadingNote />;
   if (organizations.error) return <ReadError error={organizations.error} loading={false} prefix="Organizations unavailable" />;
-  const canManageSignIn = organizationAllows(organization, "manageServiceUsers");
+  const canManageOAuth = organizationAllows(organization, "manageServiceUsers");
   return (
     <>
       <PageHeader title="Applications" description={organization?.name} />
       {!organization && <p role="alert">This organization is unavailable or you do not have permission to administer it.</p>}
       {organization && (
-        <ApplicationsSection key={organizationId} scope={{ kind: "organization", organizationId }} canManageSignIn={canManageSignIn}
-          actions={canManageSignIn && (
+        <ApplicationsSection key={organizationId} scope={{ kind: "organization", organizationId }} canManageOAuth={canManageOAuth}
+          actions={canManageOAuth && (
             <Button size="sm" variant="outline" onClick={() => setCreating(true)}>
               <AddIcon data-icon="inline-start" />
-              New sign-in app
+              New OAuth integration
             </Button>
           )}
-          emptyHint="Publish an approved service, or register an app people sign in to with their Lightspeed account." />
+          emptyHint="Publish an approved service, or add an OAuth integration for an app that calls Lightspeed APIs." />
       )}
       {creating && <NewAppDialog organizationId={organizationId} close={() => setCreating(false)}
         created={(result) => { setCreating(false); setSecret(result); }} />}

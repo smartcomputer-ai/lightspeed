@@ -750,7 +750,7 @@ Synchronously moves an open provisioned environment's target to running, paused,
 
 **List available environment providers**
 
-Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.
+Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.
 
 - HTTP: `GET /api/v1/universes/{universe}/environment-providers`
 - Success: `200`
@@ -1931,14 +1931,14 @@ Refuses protected universes. Immediately fences an unprotected universe and rele
 
 **Put an environment provider**
 
-Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.
+Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.
 
 - HTTP: `PUT /api/v1/environment-providers/{providerId}`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `providerId` → `providerId`
-- Request body: JSON object: `availableToAllUniverses`, `clearCredential`, `controllerEndpoint`, `credential`, `dataRouteBase`, `displayName`
+- Request body: JSON object: `clearCredential`, `controllerEndpoint`, `credential`, `dataRouteBase`, `displayName`
 - Access: `{"kind":"deployment"}`
 - Group: `deployment/environment-providers`
 - Role: `none`
@@ -1994,7 +1994,7 @@ Deletes a deployment provider only when no universe binding and no non-closed en
 
 **Put an environment provider binding**
 
-Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.
+Allows one universe to use a deployment provider. Repeating it changes nothing.
 
 - HTTP: `PUT /api/v1/universes/{universe}/deployment-provider-bindings/{providerId}`
 - Success: `200`
@@ -2006,11 +2006,27 @@ Allows one universe to use a deployment provider that is not available to all un
 - Group: `deployment/environment-providers`
 - Role: `none`
 
+### `deployment/environment-providers/bindings/replace`
+
+**Replace a universe's environment provider bindings**
+
+Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.
+
+- HTTP: `PUT /api/v1/universes/{universe}/deployment-provider-bindings`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `universe` → `universe`
+- Request body: JSON object: `providerIds`
+- Access: `{"kind":"deployment"}`
+- Group: `deployment/environment-providers`
+- Role: `none`
+
 ### `deployment/environment-providers/bindings/delete`
 
 **Delete an environment provider binding**
 
-Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.
+Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.
 
 - HTTP: `DELETE /api/v1/universes/{universe}/deployment-provider-bindings/{providerId}`
 - Success: `200`

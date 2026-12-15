@@ -191,6 +191,66 @@
       "result": "PlatformOrganizationsAppsDeleteResult"
     },
     {
+      "operationId": "platform/users/list",
+      "helper": {
+        "name": "listPlatformUsers"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/users",
+      "params": "PlatformUsersListParams",
+      "result": "PlatformUsersListResult"
+    },
+    {
+      "operationId": "platform/users/get",
+      "helper": {
+        "name": "getPlatformUser"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/users/lookup",
+      "params": "PlatformUsersGetParams",
+      "result": "PlatformUsersGetResult"
+    },
+    {
+      "operationId": "platform/users/put",
+      "helper": {
+        "name": "putPlatformUser"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/users",
+      "params": "PlatformUsersPutParams",
+      "result": "PlatformUsersPutResult"
+    },
+    {
+      "operationId": "platform/users/reset-identity",
+      "helper": {
+        "name": "resetPlatformUserIdentity"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/users/{userId}/reset-identity",
+      "params": "PlatformUsersResetIdentityParams",
+      "result": "PlatformUsersResetIdentityResult"
+    },
+    {
+      "operationId": "platform/users/suspend",
+      "helper": {
+        "name": "suspendPlatformUser"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/users/{userId}/suspend",
+      "params": "PlatformUsersSuspendParams",
+      "result": "PlatformUsersSuspendResult"
+    },
+    {
+      "operationId": "platform/users/restore",
+      "helper": {
+        "name": "restorePlatformUser"
+      },
+      "method": "POST",
+      "path": "/api/v1/platform/users/{userId}/restore",
+      "params": "PlatformUsersRestoreParams",
+      "result": "PlatformUsersRestoreResult"
+    },
+    {
       "operationId": "platform/settings/list",
       "helper": {
         "name": "listPlatformSettings"
@@ -439,6 +499,56 @@
       "path": "/api/v1/platform/universes/{universe}/access-policy",
       "params": "PlatformUniversesAccessPolicyPutParams",
       "result": "PlatformUniversesAccessPolicyPutResult"
+    },
+    {
+      "operationId": "platform/environment-providers/rules/list",
+      "helper": {
+        "name": "listEnvironmentProviderRules"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/environment-provider-rules",
+      "params": "PlatformEnvironmentProvidersRulesListParams",
+      "result": "PlatformEnvironmentProvidersRulesListResult"
+    },
+    {
+      "operationId": "platform/environment-providers/rules/read",
+      "helper": {
+        "name": "readEnvironmentProviderRules"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/environment-providers/{providerId}/rules",
+      "params": "PlatformEnvironmentProvidersRulesReadParams",
+      "result": "PlatformEnvironmentProvidersRulesReadResult"
+    },
+    {
+      "operationId": "platform/environment-providers/rules/put",
+      "helper": {
+        "name": "putEnvironmentProviderRules"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/environment-providers/{providerId}/rules",
+      "params": "PlatformEnvironmentProvidersRulesPutParams",
+      "result": "PlatformEnvironmentProvidersRulesPutResult"
+    },
+    {
+      "operationId": "platform/universes/environment-providers/read",
+      "helper": {
+        "name": "readUniverseEnvironmentProviderChoices"
+      },
+      "method": "GET",
+      "path": "/api/v1/platform/universes/{universe}/environment-providers",
+      "params": "PlatformUniversesEnvironmentProvidersReadParams",
+      "result": "PlatformUniversesEnvironmentProvidersReadResult"
+    },
+    {
+      "operationId": "platform/universes/environment-providers/put",
+      "helper": {
+        "name": "putUniverseEnvironmentProviderChoices"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/universes/{universe}/environment-providers",
+      "params": "PlatformUniversesEnvironmentProvidersPutParams",
+      "result": "PlatformUniversesEnvironmentProvidersPutResult"
     },
     {
       "operationId": "platform/vaults/rules/list",

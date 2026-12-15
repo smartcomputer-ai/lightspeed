@@ -78,3 +78,45 @@ it("types Platform discovery without adding identity fields to runtime metadata"
   expect(connection.platform.principal.platformAdmin).toBe(false);
   expect(connection.platform.credential.kind).toBe("personalKey");
 });
+describe("deployment user provisioning", () => {
+  const user = (id: string) => ({ id, name: id, email: `${id}@example.com`, emailVerified: true, role: "user", emergencyAdmin: false, identitySource: "company", externalId: id, bindingState: "unbound", suspended: false, identity: null, expectedIssuer: null, revision: 0, createdAt: "2026-12-14T00:00:00.000Z", provisionedAt: null });
+  it("puts by external ID, looks users up in the query string, and keeps the user ID in the path of changes", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ user: user("a"), created: true }));
+    const client = new LightspeedClient({ endpoint: "https://host/base", token: "workload", fetch });
+    await client.platform.putPlatformUser({ externalId: "dir/42", name: "Ada", email: "ada@example.com", identity: { issuer: "https://id.example.com", subject: "s" } });
+    await client.platform.getPlatformUser({ externalId: "dir/42" });
+    await client.platform.resetPlatformUserIdentity({ userId: "user/a", expectedRevision: 2, reason: "Lost device" });
+    await client.platform.suspendPlatformUser({ userId: "user/a", reason: "Left" });
+    await client.platform.restorePlatformUser({ userId: "user/a", reason: "Back", expectedRevision: 3 });
+    const sent = fetch.mock.calls.map(([url, init]) => [init?.method, String(url), init?.body === undefined ? undefined : JSON.parse(String(init.body))]);
+    expect(sent).toEqual([
+      ["PUT", "https://host/base/api/v1/platform/users", { externalId: "dir/42", name: "Ada", email: "ada@example.com", identity: { issuer: "https://id.example.com", subject: "s" } }],
+      ["GET", "https://host/base/api/v1/platform/users/lookup?externalId=dir%2F42", undefined],
+      ["POST", "https://host/base/api/v1/platform/users/user%2Fa/reset-identity", { expectedRevision: 2, reason: "Lost device" }],
+      ["POST", "https://host/base/api/v1/platform/users/user%2Fa/suspend", { reason: "Left" }],
+      ["POST", "https://host/base/api/v1/platform/users/user%2Fa/restore", { reason: "Back", expectedRevision: 3 }],
+    ]);
+  });
+  it("iterates every page with the same filter and limit", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url) => new URL(String(url)).searchParams.get("cursor") === "c1"
+      ? Response.json({ users: [user("b")], nextCursor: null })
+      : Response.json({ users: [user("a")], nextCursor: "c1" }));
+    const client = new LightspeedClient({ endpoint: "https://host", fetch });
+    const ids: string[] = [];
+    for await (const listed of client.iteratePlatformUsers({ status: "active", limit: 1 })) ids.push(listed.id);
+    expect(ids).toEqual(["a", "b"]);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      "https://host/api/v1/platform/users?status=active&limit=1",
+      "https://host/api/v1/platform/users?status=active&limit=1&cursor=c1",
+    ]);
+  });
+  it("stops pulling pages when the caller stops and refuses a repeated cursor", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ users: [user("a"), user("b")], nextCursor: "same" }));
+    const client = new LightspeedClient({ endpoint: "https://host", fetch });
+    for await (const _ of client.iteratePlatformUsers()) break;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const consume = async () => { for await (const _ of client.iteratePlatformUsers()) { /* drain */ } };
+    await expect(consume()).rejects.toThrow("same user list cursor");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+});

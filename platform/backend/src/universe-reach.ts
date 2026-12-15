@@ -1,7 +1,7 @@
 import type { schema } from "@lightspeed-ai/platform-db";
-import type { VaultRuleScope } from "@lightspeed-ai/platform-shared";
+export { resolveDistribution, ruleReaches, SCOPE_RANK } from "@lightspeed-ai/platform-shared";
 
-/// Which managed universes a vault or template rule reaches, and the locks
+/// Which managed universes a distribution rule reaches, and the locks
 /// that serialize changes to what reaches them. A leaf module: shared vault
 /// attachments and templates both need it, and each needs the other, so
 /// nothing here imports either.
@@ -31,15 +31,4 @@ export interface ManagedUniverse {
 
 export function managedUniverse(universe: Pick<typeof schema.universes.$inferSelect, "id" | "lightspeedUniverseId" | "handle" | "organizationId">, personalUserId: string | null): ManagedUniverse {
   return { id: universe.id, lightspeedUniverseId: universe.lightspeedUniverseId, handle: universe.handle, organizationId: universe.organizationId, personal: personalUserId !== null };
-}
-
-/// The more specific a scope, the earlier its required vaults are looked
-/// through, and the more a rule of that scope wins over one of another.
-export const SCOPE_RANK: Readonly<Record<VaultRuleScope, number>> = { organization: 0, personalOrganizations: 1, deployment: 2 };
-
-/// Whether a rule of a vault or a template reaches a universe.
-export function ruleReaches(rule: { scope: VaultRuleScope; organizationId: string | null }, universe: Pick<ManagedUniverse, "organizationId" | "personal">): boolean {
-  if (rule.scope === "deployment") return true;
-  if (rule.scope === "personalOrganizations") return universe.personal;
-  return rule.organizationId === universe.organizationId;
 }

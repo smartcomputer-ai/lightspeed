@@ -20,6 +20,12 @@ export interface PlatformOperationMap {
   "platform/organizations/apps/update": { params: T.PlatformOrganizationsAppsUpdateParams; result: T.PlatformOrganizationsAppsUpdateResult };
   "platform/organizations/apps/rotate-secret": { params: T.PlatformOrganizationsAppsRotateSecretParams; result: T.PlatformOrganizationsAppsRotateSecretResult };
   "platform/organizations/apps/delete": { params: T.PlatformOrganizationsAppsDeleteParams; result: T.PlatformOrganizationsAppsDeleteResult };
+  "platform/users/list": { params: T.PlatformUsersListParams; result: T.PlatformUsersListResult };
+  "platform/users/get": { params: T.PlatformUsersGetParams; result: T.PlatformUsersGetResult };
+  "platform/users/put": { params: T.PlatformUsersPutParams; result: T.PlatformUsersPutResult };
+  "platform/users/reset-identity": { params: T.PlatformUsersResetIdentityParams; result: T.PlatformUsersResetIdentityResult };
+  "platform/users/suspend": { params: T.PlatformUsersSuspendParams; result: T.PlatformUsersSuspendResult };
+  "platform/users/restore": { params: T.PlatformUsersRestoreParams; result: T.PlatformUsersRestoreResult };
   "platform/settings/list": { params: T.PlatformSettingsListParams; result: T.PlatformSettingsListResult };
   "platform/settings/put": { params: T.PlatformSettingsPutParams; result: T.PlatformSettingsPutResult };
   "platform/organizations/list": { params: T.PlatformOrganizationsListParams; result: T.PlatformOrganizationsListResult };
@@ -45,6 +51,11 @@ export interface PlatformOperationMap {
   "platform/universes/read": { params: T.PlatformUniversesReadParams; result: T.PlatformUniversesReadResult };
   "platform/universes/access-policy/read": { params: T.PlatformUniversesAccessPolicyReadParams; result: T.PlatformUniversesAccessPolicyReadResult };
   "platform/universes/access-policy/put": { params: T.PlatformUniversesAccessPolicyPutParams; result: T.PlatformUniversesAccessPolicyPutResult };
+  "platform/environment-providers/rules/list": { params: T.PlatformEnvironmentProvidersRulesListParams; result: T.PlatformEnvironmentProvidersRulesListResult };
+  "platform/environment-providers/rules/read": { params: T.PlatformEnvironmentProvidersRulesReadParams; result: T.PlatformEnvironmentProvidersRulesReadResult };
+  "platform/environment-providers/rules/put": { params: T.PlatformEnvironmentProvidersRulesPutParams; result: T.PlatformEnvironmentProvidersRulesPutResult };
+  "platform/universes/environment-providers/read": { params: T.PlatformUniversesEnvironmentProvidersReadParams; result: T.PlatformUniversesEnvironmentProvidersReadResult };
+  "platform/universes/environment-providers/put": { params: T.PlatformUniversesEnvironmentProvidersPutParams; result: T.PlatformUniversesEnvironmentProvidersPutResult };
   "platform/vaults/rules/list": { params: T.PlatformVaultsRulesListParams; result: T.PlatformVaultsRulesListResult };
   "platform/vaults/rules/read": { params: T.PlatformVaultsRulesReadParams; result: T.PlatformVaultsRulesReadResult };
   "platform/vaults/rules/put": { params: T.PlatformVaultsRulesPutParams; result: T.PlatformVaultsRulesPutResult };
@@ -141,6 +152,30 @@ export const PLATFORM_OPERATIONS = {
   "platform/organizations/apps/delete": {
     "method": "DELETE",
     "path": "/api/v1/platform/organizations/{organizationId}/apps/{clientId}"
+  },
+  "platform/users/list": {
+    "method": "GET",
+    "path": "/api/v1/platform/users"
+  },
+  "platform/users/get": {
+    "method": "GET",
+    "path": "/api/v1/platform/users/lookup"
+  },
+  "platform/users/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/users"
+  },
+  "platform/users/reset-identity": {
+    "method": "POST",
+    "path": "/api/v1/platform/users/{userId}/reset-identity"
+  },
+  "platform/users/suspend": {
+    "method": "POST",
+    "path": "/api/v1/platform/users/{userId}/suspend"
+  },
+  "platform/users/restore": {
+    "method": "POST",
+    "path": "/api/v1/platform/users/{userId}/restore"
   },
   "platform/settings/list": {
     "method": "GET",
@@ -241,6 +276,26 @@ export const PLATFORM_OPERATIONS = {
   "platform/universes/access-policy/put": {
     "method": "PUT",
     "path": "/api/v1/platform/universes/{universe}/access-policy"
+  },
+  "platform/environment-providers/rules/list": {
+    "method": "GET",
+    "path": "/api/v1/platform/environment-provider-rules"
+  },
+  "platform/environment-providers/rules/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/environment-providers/{providerId}/rules"
+  },
+  "platform/environment-providers/rules/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/environment-providers/{providerId}/rules"
+  },
+  "platform/universes/environment-providers/read": {
+    "method": "GET",
+    "path": "/api/v1/platform/universes/{universe}/environment-providers"
+  },
+  "platform/universes/environment-providers/put": {
+    "method": "PUT",
+    "path": "/api/v1/platform/universes/{universe}/environment-providers"
   },
   "platform/vaults/rules/list": {
     "method": "GET",

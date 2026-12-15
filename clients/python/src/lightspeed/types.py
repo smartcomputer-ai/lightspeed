@@ -141,11 +141,6 @@ class AvailableEnvironmentProviderView(TypedDict):
     A provider this universe may create environments from.
     """
 
-    availableToAllUniverses: bool
-    """
-    Available to every universe; otherwise to this one through its
-    binding.
-    """
     displayName: NotRequired[str | None]
     providerId: str
 
@@ -1131,11 +1126,6 @@ class DeploymentEnvironmentProviderPutParams(TypedDict):
     redacts it; request logging must never echo these params.
     """
 
-    availableToAllUniverses: NotRequired[bool | None]
-    """
-    Allow every universe to use the provider. Set to `false` to require a binding.
-    Omit to keep the current setting. New providers default to `true`.
-    """
     clearCredential: NotRequired[bool]
     """
     Remove the stored credential. Excludes `credential`.
@@ -1164,11 +1154,6 @@ class DeploymentEnvironmentProviderReadParams(TypedDict):
 
 
 class DeploymentEnvironmentProviderView(TypedDict):
-    availableToAllUniverses: bool
-    """
-    Every universe may use the provider. Otherwise only the universes it
-    is bound to may.
-    """
     controllerEndpoint: str
     """
     `ws://`, `wss://` or `unix://` URL of the provider controller.
@@ -1209,12 +1194,21 @@ class DeploymentProviderBindingDeleteParams(TypedDict):
 
 class DeploymentProviderBindingPutParams(TypedDict):
     """
-    Allow a universe to use a provider that is not available to all
-    universes. Repeating it changes nothing; for a provider available to all
-    universes it has no effect.
+    Allow one universe to use one provider.
     """
 
     providerId: str
+    universe: str
+    """
+    The universe's UUID or handle.
+    """
+
+
+class DeploymentProviderBindingsReplaceParams(TypedDict):
+    providerIds: list[str]
+    """
+    Complete set of provider IDs. An empty set revokes all access.
+    """
     universe: str
     """
     The universe's UUID or handle.
@@ -1690,8 +1684,7 @@ class EnvironmentPromptsConfig(TypedDict):
 
 class EnvironmentProviderBindingView(TypedDict):
     """
-    A universe allowed to use a provider that is not available to all
-    universes.
+    An explicit grant allowing one universe to use a deployment provider.
     """
 
     createdAtMs: int

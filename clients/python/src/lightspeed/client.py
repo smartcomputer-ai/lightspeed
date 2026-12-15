@@ -17,6 +17,7 @@ from uuid import uuid4
 import httpx
 
 from ._file_transfer import upload_file
+from . import platform_types
 from ._platform import PlatformApi, PLATFORM_OPERATIONS
 from ._endpoint import normalize_endpoint
 from ._generated import OPERATION_INFO, GeneratedClient
@@ -432,6 +433,33 @@ class AsyncLightspeedClient(GeneratedClient):
     async def upload_blob(self, blob_ref: str, body: bytes | AsyncIterator[bytes], *, content_length: int | None = None, headers: HeadersInput | None = None) -> BlobPutResult:
         """Upload bytes or a stream with a declared length to the expected digest."""
         return await self.call("blobs/upload", {"blobRef": blob_ref}, body=body, content_length=content_length, headers=headers)
+
+    async def iterate_platform_users(
+        self, params: platform_types.PlatformUsersListParams | None = None, *,
+        headers: HeadersInput | None = None,
+    ) -> AsyncIterator[platform_types.User]:
+        """Every deployment user the filter matches, fetching pages as they are consumed.
+
+        Each page keeps the filter and ``limit``; pass no ``cursor``. A repeated
+        cursor raises rather than looping.
+        """
+        base = dict(params or {})
+        if "cursor" in base:
+            raise ValueError("iterate_platform_users follows cursors itself; omit cursor")
+        cursor: str | None = None
+        while True:
+            page = await self.platform.list_platform_users(
+                cast(platform_types.PlatformUsersListParams, base if cursor is None else {**base, "cursor": cursor}),
+                headers=headers,
+            )
+            for user in page["users"]:
+                yield user
+            next_cursor = page["nextCursor"]
+            if next_cursor is None:
+                return
+            if next_cursor == cursor:
+                raise LightspeedTransportError("Platform returned the same user list cursor twice")
+            cursor = next_cursor
 
     async def watch(
         self, params: UniverseWatchParams | None = None, *,

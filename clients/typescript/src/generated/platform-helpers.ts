@@ -22,6 +22,12 @@ export const PLATFORM_CLIENT_HELPERS = {
   "updateOrganizationApp": "platform/organizations/apps/update",
   "rotateOrganizationAppSecret": "platform/organizations/apps/rotate-secret",
   "deleteOrganizationApp": "platform/organizations/apps/delete",
+  "listPlatformUsers": "platform/users/list",
+  "getPlatformUser": "platform/users/get",
+  "putPlatformUser": "platform/users/put",
+  "resetPlatformUserIdentity": "platform/users/reset-identity",
+  "suspendPlatformUser": "platform/users/suspend",
+  "restorePlatformUser": "platform/users/restore",
   "listPlatformSettings": "platform/settings/list",
   "putPlatformSetting": "platform/settings/put",
   "listOrganizations": "platform/organizations/list",
@@ -47,6 +53,11 @@ export const PLATFORM_CLIENT_HELPERS = {
   "readPlatformUniverse": "platform/universes/read",
   "readUniverseAccessPolicy": "platform/universes/access-policy/read",
   "putUniverseAccessPolicy": "platform/universes/access-policy/put",
+  "listEnvironmentProviderRules": "platform/environment-providers/rules/list",
+  "readEnvironmentProviderRules": "platform/environment-providers/rules/read",
+  "putEnvironmentProviderRules": "platform/environment-providers/rules/put",
+  "readUniverseEnvironmentProviderChoices": "platform/universes/environment-providers/read",
+  "putUniverseEnvironmentProviderChoices": "platform/universes/environment-providers/put",
   "listVaultRules": "platform/vaults/rules/list",
   "readVaultRules": "platform/vaults/rules/read",
   "putVaultRules": "platform/vaults/rules/put",
@@ -123,6 +134,24 @@ export class PlatformHelpers {
   deleteOrganizationApp(params: PlatformOperationParams<"platform/organizations/apps/delete">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/apps/delete">> {
     return this.client.call("platform/organizations/apps/delete", params, options);
   }
+  listPlatformUsers(params: PlatformOperationParams<"platform/users/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/list">> {
+    return this.client.call("platform/users/list", params, options);
+  }
+  getPlatformUser(params: PlatformOperationParams<"platform/users/get"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/get">> {
+    return this.client.call("platform/users/get", params, options);
+  }
+  putPlatformUser(params: PlatformOperationParams<"platform/users/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/put">> {
+    return this.client.call("platform/users/put", params, options);
+  }
+  resetPlatformUserIdentity(params: PlatformOperationParams<"platform/users/reset-identity">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/reset-identity">> {
+    return this.client.call("platform/users/reset-identity", params, options);
+  }
+  suspendPlatformUser(params: PlatformOperationParams<"platform/users/suspend">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/suspend">> {
+    return this.client.call("platform/users/suspend", params, options);
+  }
+  restorePlatformUser(params: PlatformOperationParams<"platform/users/restore">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/users/restore">> {
+    return this.client.call("platform/users/restore", params, options);
+  }
   listPlatformSettings(params: PlatformOperationParams<"platform/settings/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/settings/list">> {
     return this.client.call("platform/settings/list", params, options);
   }
@@ -197,6 +226,21 @@ export class PlatformHelpers {
   }
   putUniverseAccessPolicy(params: PlatformOperationParams<"platform/universes/access-policy/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/access-policy/put">> {
     return this.client.call("platform/universes/access-policy/put", params, options);
+  }
+  listEnvironmentProviderRules(params: PlatformOperationParams<"platform/environment-providers/rules/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/environment-providers/rules/list">> {
+    return this.client.call("platform/environment-providers/rules/list", params, options);
+  }
+  readEnvironmentProviderRules(params: PlatformOperationParams<"platform/environment-providers/rules/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/environment-providers/rules/read">> {
+    return this.client.call("platform/environment-providers/rules/read", params, options);
+  }
+  putEnvironmentProviderRules(params: PlatformOperationParams<"platform/environment-providers/rules/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/environment-providers/rules/put">> {
+    return this.client.call("platform/environment-providers/rules/put", params, options);
+  }
+  readUniverseEnvironmentProviderChoices(params: PlatformOperationParams<"platform/universes/environment-providers/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/environment-providers/read">> {
+    return this.client.call("platform/universes/environment-providers/read", params, options);
+  }
+  putUniverseEnvironmentProviderChoices(params: PlatformOperationParams<"platform/universes/environment-providers/put">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/universes/environment-providers/put">> {
+    return this.client.call("platform/universes/environment-providers/put", params, options);
   }
   listVaultRules(params: PlatformOperationParams<"platform/vaults/rules/list"> = {}, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/vaults/rules/list">> {
     return this.client.call("platform/vaults/rules/list", params, options);

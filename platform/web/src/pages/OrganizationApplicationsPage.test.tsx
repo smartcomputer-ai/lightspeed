@@ -99,30 +99,30 @@ const open = (name: string) => act(async () =>
 const platformCalls = (operation: string) => mocks.platformApi.mock.calls.filter(([candidate]) => candidate === operation);
 const writes = () => mocks.api.mock.calls.filter(([method]) => method !== "GET").map(([method, path, body]) => ({ method, path, body }));
 
-it("lists published and sign-in-only applications with their address, universe and status", async () => {
+it("lists published and OAuth-only applications with their address, universe and status", async () => {
   await show();
   expect(mocks.api).toHaveBeenCalledWith("GET", "/api/ui/organizations/team/applications", undefined, expect.anything());
   const [ci, sign] = rows().map((row) => row.textContent);
   for (const part of ["CI dashboard", "Research", "https://0b6e.apps.example.test", "Private", "Environment env-ci", "Published"]) expect(ci).toContain(part);
-  for (const part of ["Dashboard", "Organization-wide", "Not published", "Sign-in only"]) expect(sign).toContain(part);
+  for (const part of ["Dashboard", "Organization-wide", "Not published", "OAuth only"]) expect(sign).toContain(part);
   expect(button("Publish service")).toBeUndefined();
 });
 
-it("shows members the list without sign-in controls", async () => {
+it("shows members the list without OAuth controls", async () => {
   mocks.role = "member";
   list = { ...list, applications: [{ ...ciDashboard, canManage: false }], canPublish: false };
   await show();
-  expect(button("New sign-in app")).toBeUndefined();
+  expect(button("New OAuth integration")).toBeUndefined();
   await open("CI dashboard");
-  expect(dialog().querySelector('section[aria-label="Sign in with Lightspeed"]')).toBeNull();
-  expect(button("Enable sign-in…", dialog())).toBeUndefined();
+  expect(dialog().querySelector('section[aria-label="OAuth integration"]')).toBeNull();
+  expect(button("Add OAuth integration…", dialog())).toBeUndefined();
   expect(button("Unpublish", dialog())).toBeUndefined();
 });
 
 it("unpublishes a universe's application in that universe after confirming", async () => {
   await show();
   await open("CI dashboard");
-  expect(dialog().textContent).toContain("GET /.lightspeed/me");
+  expect(dialog().textContent).not.toContain("/.lightspeed/me");
   await click("Unpublish", dialog());
   expect(alertDialog()!.textContent).toContain("the application is removed");
   expect(writes()).toEqual([]);
@@ -132,15 +132,18 @@ it("unpublishes a universe's application in that universe after confirming", asy
   ]));
 });
 
-it("enables sign-in for a universe's application in that universe only and shows the secret once", async () => {
+it("adds an OAuth integration to a universe's application in that universe only and shows the secret once", async () => {
   await show();
   await open("CI dashboard");
-  expect(dialog().textContent).toContain("Off");
-  await click("Enable sign-in…", dialog());
-  const form = document.querySelector<HTMLFormElement>('form[aria-label="Sign-in settings"]')!;
+  const section = dialog().querySelector<HTMLElement>('section[aria-label="OAuth integration"]')!;
+  expect(section.textContent).toContain("Private access does not need it");
+  expect(section.textContent).not.toMatch(/agree|consent/i);
+  expect(dialog().textContent).not.toContain("Sign in with Lightspeed");
+  await click("Add OAuth integration…", dialog());
+  const form = document.querySelector<HTMLFormElement>('form[aria-label="OAuth integration"]')!;
   expect(form.querySelector<HTMLInputElement>("input")!.value).toBe("CI dashboard");
   expect(form.textContent).not.toContain("Selected universes");
-  expect(form.textContent).toContain("this application's universe only");
+  expect(form.textContent).toContain("only in this application's universe");
   await type(form.querySelector("textarea")!, "https://ci.example.test/callback");
   await act(async () => form.requestSubmit());
   await waitForUi(() => expect(document.body.textContent).toContain("lss_ci_secret"));
@@ -169,9 +172,10 @@ it("publishes an approved service privately unless the service allows public acc
   await waitForUi(() => expect(document.querySelector('form[aria-label="Publish application"]')).toBeNull());
 });
 
-it("registers a sign-in app in selected universes and shows its secret once with the connection details", async () => {
+it("creates an OAuth integration in selected universes and shows its secret once with the connection details", async () => {
   await show();
-  await click("New sign-in app");
+  await click("New OAuth integration");
+  expect(dialog().querySelector('form[aria-label="New OAuth integration"]')).not.toBeNull();
   await type(dialog().querySelector("input")!, "Reports");
   await type(dialog().querySelector("textarea")!, "https://reports.example.test/callback\n\nhttp://localhost:8501/callback\n");
   expect(dialog().textContent).not.toContain("Elsewhere");
@@ -196,7 +200,7 @@ it("registers a sign-in app in selected universes and shows its secret once with
 
 it("rejects a redirect URI the Platform would refuse", async () => {
   await show();
-  await click("New sign-in app");
+  await click("New OAuth integration");
   await type(dialog().querySelector("input")!, "Reports");
   await type(dialog().querySelector("textarea")!, "http://reports.example.test/callback");
   await act(async () => dialog().querySelector<HTMLFormElement>("form")!.requestSubmit());
@@ -204,7 +208,7 @@ it("rejects a redirect URI the Platform would refuse", async () => {
   expect(platformCalls("platform/organizations/apps/create")).toHaveLength(0);
 });
 
-it("edits an application's sign-in, confirming a new redirect URI, which signs everyone out", async () => {
+it("edits an application's OAuth integration, confirming a new redirect URI, which signs everyone out", async () => {
   await show();
   await open("Dashboard");
   const name = await waitForUi(() => {
@@ -231,7 +235,7 @@ it("edits an application's sign-in, confirming a new redirect URI, which signs e
   expect(platformCalls("platform/organizations/apps/update")[1]![1]).toMatchObject({ redirectUris: ["https://dash.example.test/callback", "https://dash.example.test/other"] });
 });
 
-it("publishes an existing sign-in app without creating a second identity", async () => {
+it("publishes an existing OAuth-only application without creating a second identity", async () => {
   list = { ...list, services: [{ id: "grafana", name: "Grafana", allowPublic: false }] };
   await show();
   await click("Publish service");
@@ -241,7 +245,7 @@ it("publishes an existing sign-in app without creating a second identity", async
   const option = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')].find(node => node.textContent?.includes("lsa_dashboard"));
   await waitForUi(() => expect(option()).toBeDefined());
   await act(async () => option()!.click());
-  expect(form.textContent).toContain("keeps its client ID");
+  expect(form.textContent).toContain("keeps its OAuth integration");
   await act(async () => form.requestSubmit());
   await waitForUi(() => expect(writes()).toEqual([{ method: "POST", path: "/api/ui/organizations/team/applications", body: {
     applicationId: "app-dashboard", name: "Dashboard", access: "private", target: { kind: "service", serviceId: "grafana" },

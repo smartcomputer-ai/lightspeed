@@ -1,0 +1,34 @@
+{{- if eq .Values.workloadNamespace .Release.Namespace }}
+{{- fail "workloadNamespace must be separate from the operator namespace" }}
+{{- end }}
+{{- $ids := list }}
+{{- range .Values.templates }}
+{{- $ids = append $ids .templateId }}
+{{- end }}
+{{- if ne (len $ids) (len (uniq $ids)) }}
+{{- fail "templates must have unique templateId values" }}
+{{- end }}
+{{- $config := dict "listen" (printf "0.0.0.0:%d" (int .Values.port))
+                    "namespace" .Values.workloadNamespace
+                    "credentialFile" "/etc/lightspeed/secret/credential"
+                    "workloadImagePullSecrets" .Values.workloadImagePullSecrets
+                    "templates" .Values.templates }}
+{{- with .Values.applicationBaseUrl }}
+{{- $authority := splitList ":" (trimSuffix "/" (trimPrefix "https://" .)) }}
+{{- $host := first $authority }}
+{{- if or (gt (len $host) 230) (regexMatch "(^|[.])([0-9]+|0[xX][a-fA-F0-9]*)$" $host) }}
+{{- fail "applicationBaseUrl requires a DNS name of at most 230 characters" }}
+{{- end }}
+{{- if and (eq (len $authority) 2) (gt (atoi (last $authority)) 65535) }}
+{{- fail "applicationBaseUrl port must be in the range 1-65535" }}
+{{- end }}
+{{- $_ := set $config "applicationBaseUrl" . }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "operator.name" . }}
+  namespace: {{ .Release.Namespace | quote }}
+data:
+  config.json: |-
+    {{- $config | mustToPrettyJson | nindent 4 }}

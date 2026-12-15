@@ -299,6 +299,40 @@ impl EnvironmentProviderBindingStore for InMemoryEnvironmentRegistryStore {
         Ok(record)
     }
 
+    async fn replace_provider_bindings(
+        &self,
+        universe_id: Uuid,
+        provider_ids: BTreeSet<EnvironmentProviderId>,
+        updated_at_ms: i64,
+    ) -> Result<Vec<EnvironmentProviderBindingRecord>, EnvironmentRegistryError> {
+        validate_nonnegative_i64(updated_at_ms, "updated_at_ms")?;
+        let mut state = self.write_state()?;
+        let mut records = Vec::with_capacity(provider_ids.len());
+        for provider_id in provider_ids {
+            if !state.providers.contains_key(&provider_id) {
+                return Err(not_found("environment_provider", &provider_id));
+            }
+            records.push(
+                match state.bindings.get(&(universe_id, provider_id.clone())) {
+                    Some(record) => record.clone(),
+                    None => PutEnvironmentProviderBinding {
+                        universe_id,
+                        provider_id,
+                        updated_at_ms,
+                    }
+                    .into_record(None)?,
+                },
+            );
+        }
+        state.bindings.retain(|(id, _), _| *id != universe_id);
+        for record in &records {
+            state
+                .bindings
+                .insert((universe_id, record.provider_id.clone()), record.clone());
+        }
+        Ok(records)
+    }
+
     async fn read_provider_binding(
         &self,
         universe_id: Uuid,
@@ -357,14 +391,13 @@ impl EnvironmentStore for InMemoryEnvironmentRegistryStore {
                 })
             };
         }
-        let provider = state
-            .providers
-            .get(&request.provider_id)
-            .ok_or_else(|| not_found("environment_provider", &request.provider_id))?;
+        if !state.providers.contains_key(&request.provider_id) {
+            return Err(not_found("environment_provider", &request.provider_id));
+        }
         let bound = state
             .bindings
             .contains_key(&(self.universe_id, request.provider_id.clone()));
-        if !crate::provider_available(provider, bound) {
+        if !bound {
             return invalid("environment provider is not available to this universe");
         }
         let record = request.record()?;

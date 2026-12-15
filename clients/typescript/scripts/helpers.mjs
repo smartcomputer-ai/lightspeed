@@ -159,6 +159,7 @@ export const HELPERS = [
   ["deployment/environment-providers/read", "readEnvironmentProvider", "providerId"],
   ["deployment/environment-providers/delete", "deleteEnvironmentProvider", "providerId"],
   ["deployment/environment-providers/bindings/put", "putUniverseEnvironmentProviderBinding", "universe", "providerId"],
+  ["deployment/environment-providers/bindings/replace", "replaceUniverseEnvironmentProviderBindings", "universe", "providerIds"],
   ["deployment/environment-providers/bindings/delete", "deleteUniverseEnvironmentProviderBinding", "universe", "providerId"],
   ["deployment/model-catalog/read", "readModelCatalog"],
 ];

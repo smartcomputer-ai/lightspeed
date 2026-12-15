@@ -171,6 +171,7 @@ export const UNMEMBERED_OPERATIONS: ReadonlySet<string> = new Set([
   "deployment/environment-provider-bindings/list",
   "deployment/environment-providers/bindings/delete",
   "deployment/environment-providers/bindings/put",
+  "deployment/environment-providers/bindings/replace",
   "deployment/environment-providers/delete",
   "deployment/environment-providers/list",
   "deployment/environment-providers/put",

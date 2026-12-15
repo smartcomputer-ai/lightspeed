@@ -1,5 +1,5 @@
 /// Universe environments: provisioned, external and registered records, the
-/// provider bindings and templates they come from, credential bindings, and a
+/// providers and templates they come from, credential bindings, and a
 /// simulated provider lifecycle (provisioning → open, closing → closed) so
 /// the Environments page has state to watch. Power is a synchronous
 /// provider call, as in the core; addresses come from publishing an
@@ -17,8 +17,10 @@ import type {
   EnvironmentCredential,
   EnvironmentCredentialSource,
   EnvironmentRegistrationKey,
+  EnvironmentTemplate,
 } from "@/api";
-import { displayStatus } from "../fixtures/builders";
+import { availableProviderIds } from "./provider-distribution";
+import { DEMO_POWER_STATES, displayStatus } from "../fixtures/builders";
 import { demoUniverseActions } from "../access";
 import type { DemoStore, UniverseState } from "../store";
 import { badRequest, conflict, notFound, readBody, universeFor } from "./common";
@@ -146,7 +148,7 @@ export function provisionEnvironment(
   if (!availableProviderIds(store, universe).has(params.providerId)) {
     return { error: `environment provider ${params.providerId} is not available to this universe` };
   }
-  const template = universe.environmentTemplates.find(
+  const template = providerTemplates(universe, params.providerId).find(
     (candidate) => candidate.providerId === params.providerId && candidate.templateId === params.templateId,
   );
   const environmentId = store.nextId("env");
@@ -330,13 +332,31 @@ function mintSecret(): string {
   return `lsrk_${crypto.randomUUID().replace(/-/g, "")}${crypto.randomUUID().replace(/-/g, "").slice(0, 11)}`;
 }
 
-/// A universe may use a provider available to every universe, or one it is
-/// bound to.
-function availableProviderIds(store: DemoStore, universe: UniverseState): Set<string> {
-  const bound = new Set(universe.providerBindings.map((binding) => binding.providerId));
-  return new Set([...store.environmentProviders.values()]
-    .filter((provider) => provider.availableToAllUniverses || bound.has(provider.providerId))
-    .map((provider) => provider.providerId));
+const DEFAULT_TEMPLATES: Array<Omit<EnvironmentTemplate, "providerId">> = [
+  {
+    templateId: "dev-small-v1",
+    displayName: "Development VM (small)",
+    description: "2 vCPU / 4 GiB, Git, Docker, common toolchains, envd.",
+    publicIngress: true,
+    deprecated: false,
+    powerStates: DEMO_POWER_STATES,
+    metadata: { cpu: "2", memory: "4GiB", disk: "40GiB" },
+  },
+  {
+    templateId: "dev-large-v1",
+    displayName: "Development VM (large)",
+    description: "8 vCPU / 16 GiB, same image as small.",
+    publicIngress: true,
+    deprecated: false,
+    powerStates: DEMO_POWER_STATES,
+    metadata: { cpu: "8", memory: "16GiB", disk: "120GiB" },
+  },
+];
+
+// Newly attached providers have a demo catalog even in a new universe.
+export function providerTemplates(universe: UniverseState, providerId: string): EnvironmentTemplate[] {
+  const templates = universe.environmentTemplates.filter((entry) => entry.providerId === providerId);
+  return templates.length ? templates : DEFAULT_TEMPLATES.map((template) => ({ ...template, providerId }));
 }
 
 export function environmentRoutes(store: DemoStore): Hono {
@@ -351,7 +371,6 @@ export function environmentRoutes(store: DemoStore): Hono {
       .map((provider) => ({
         providerId: provider.providerId,
         ...(provider.displayName ? { displayName: provider.displayName } : {}),
-        availableToAllUniverses: provider.availableToAllUniverses,
       })));
   });
 
@@ -362,11 +381,7 @@ export function environmentRoutes(store: DemoStore): Hono {
     if (!universe) return notFound(c);
     const providerId = c.req.query("providerId");
     const enabled = availableProviderIds(store, universe);
-    return c.json(
-      universe.environmentTemplates.filter(
-        (template) => enabled.has(template.providerId) && (!providerId || template.providerId === providerId),
-      ),
-    );
+    return c.json([...enabled].filter((id) => !providerId || id === providerId).flatMap((id) => providerTemplates(universe, id)));
   });
 
   /// One page of `environments/list`, in environment id order; closed rows
@@ -696,7 +711,8 @@ export function environmentRoutes(store: DemoStore): Hono {
       return badRequest(c, "only provisioned environments have provider power control");
     }
     if (environment.state !== "open") return badRequest(c, `environment is ${environment.state}`);
-    const template = universe.environmentTemplates.find(
+    if (!availableProviderIds(store, universe).has(source.providerId)) return badRequest(c, "environment provider access revoked");
+    const template = providerTemplates(universe, source.providerId).find(
       (candidate) => candidate.providerId === source.providerId && candidate.templateId === source.templateId,
     );
     if (!template?.powerStates.includes(power)) {

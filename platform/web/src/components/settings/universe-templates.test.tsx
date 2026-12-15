@@ -7,7 +7,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type Universe } from "@/api";
 import { PermissionIdentityProvider } from "@/lib/permissions";
-import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
+import { UniverseLibraryPage } from "@/pages/UniverseLibraryPage";
 import { waitForUi } from "@/test/wait-for-ui";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
@@ -95,6 +95,7 @@ beforeEach(() => {
   universeDocument = null;
   mocks.api.mockReset().mockImplementation(async (method: string, path: string, body?: Put) => {
     if (method === "GET" && path === "/api/ui/universes") return [universe];
+    if (method === "GET" && path === "/api/v1/platform/universes/platform-id/environment-providers") return { providers: [], sync: { status: "synced", error: null } };
     if (method === "GET" && path === "/api/v1/platform/universes/platform-id/vaults") return { vaults: [] };
     if (method === "GET" && path === TEMPLATES) return { templates: entries(), resources: [] };
     if (method === "PUT" && path === TEMPLATES) {
@@ -131,8 +132,8 @@ afterEach(async () => {
 async function show(platformAdmin = false) {
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={platformAdmin}>
-      <MemoryRouter initialEntries={["/u/factory/settings/templates"]}>
-        <Routes><Route path="/u/:handle/settings/templates" element={<UniverseTemplatesPage />} /></Routes>
+      <MemoryRouter initialEntries={["/u/factory/settings/library"]}>
+        <Routes><Route path="/u/:handle/settings/library" element={<UniverseLibraryPage />} /></Routes>
       </MemoryRouter>
     </PermissionIdentityProvider></QueryClientProvider>,
   ));
@@ -183,7 +184,7 @@ it("lists what the universe has, required ones first, and the offered templates 
   // Updates are automatic: there is no button to apply everything.
   expect(button("Apply now", container)).toBeUndefined();
   // Only Platform Admins are sent to the template pages.
-  expect(container.querySelector("a")).toBeNull();
+  expect(container.querySelector('a[href^="/admin/"]')).toBeNull();
 });
 
 it("draws a template with the illustration and tint its metadata names, else the default", async () => {
@@ -338,7 +339,8 @@ it("filters the offered templates by tag, and searches them once there are many"
 it("links each template to its page for a Platform Admin", async () => {
   await show(true);
   expect((await details("Starter kit")).querySelector("a")?.getAttribute("href")).toBe("/admin/platform/templates/starter");
-  expect(container.querySelector("a[href='/admin/platform/templates']")?.textContent).toBe("Admin → Platform → Templates");
+  expect(container.querySelector("a[href='/admin/platform/templates']")?.textContent).toBe("Templates");
+  expect(container.querySelector("a[href='/admin/platform/environment-providers']")?.textContent).toBe("Environment providers");
 });
 
 it("lists no universe document when the universe has none", async () => {
@@ -397,6 +399,7 @@ it("offers nothing to stop for a starter document, which is the universe's own",
 it("explains where templates come from when none reaches the universe", async () => {
   mocks.api.mockImplementation(async (method: string, path: string) => {
     if (method === "GET" && path === "/api/ui/universes") return [universe];
+    if (method === "GET" && path === "/api/v1/platform/universes/platform-id/environment-providers") return { providers: [], sync: { status: "synced", error: null } };
     if (method === "GET" && path === TEMPLATES) return { templates: [], resources: [] };
     if (method === "GET" && path === DOCUMENT) return { document: null, link: null };
     if (method === "GET" && path === "/api/v1/platform/universes/platform-id/vaults") return { vaults: [] };
@@ -404,8 +407,8 @@ it("explains where templates come from when none reaches the universe", async ()
   });
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}>
-      <MemoryRouter initialEntries={["/u/factory/settings/templates"]}>
-        <Routes><Route path="/u/:handle/settings/templates" element={<UniverseTemplatesPage />} /></Routes>
+      <MemoryRouter initialEntries={["/u/factory/settings/library"]}>
+        <Routes><Route path="/u/:handle/settings/library" element={<UniverseLibraryPage />} /></Routes>
       </MemoryRouter>
     </PermissionIdentityProvider></QueryClientProvider>,
   ));

@@ -19,6 +19,13 @@ docker build --file release/platform.Dockerfile \
   --build-arg "LIGHTSPEED_GIT_SHA=$git_sha" \
   --tag "${tag}-platform" .
 
+docker build --file release/kubernetes-operator.Dockerfile \
+  --build-arg "LIGHTSPEED_RELEASE_VERSION=$version" \
+  --build-arg "LIGHTSPEED_GIT_SHA=$git_sha" \
+  --tag "${tag}-provider-kubernetes" .
+LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE="${tag}-provider-kubernetes" EXPECTED_SHA="$git_sha" \
+  scripts/release/smoke-images.sh --operator-only
+
 container_id="$(docker create "${tag}-runtime" --version)"
 trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
 tmp_dir="$(mktemp -d)"

@@ -173,6 +173,12 @@ Follow [Company sign-in (SSO)](../access-and-security/single-sign-on.md) to
 configure your provider. Verify a regular login, a Platform Admin login,
 a denied login, and emergency access before opening the deployment to members.
 Review existing organization memberships and grants as part of that change.
+To prepare accounts ahead of the first sign-in, see [Pre-provision company
+users](../access-and-security/company-user-provisioning.md).
+
+To move an existing deployment to a different provider or issuer, reset each
+company user's identity rather than creating new accounts. See [Migrate to
+another provider](../access-and-security/company-user-provisioning.md#migrate-to-another-provider).
 
 ## Preserve a complete recovery set
 

@@ -136,7 +136,19 @@ describe("company sign-in configuration", () => {
   };
   test("selects SSO with bounded sessions and emergency-only passwords", () => {
     configure();
-    expect(loadEnv()).toMatchObject({ passwordSignIn: "break-glass", oidc: { claimsToken: "id", sessionMaxAgeSeconds: 28800, scopes: ["openid", "profile", "email"], autoSignIn: true } });
+    expect(loadEnv()).toMatchObject({ passwordSignIn: "break-glass", oidc: { claimsToken: "id", sessionMaxAgeSeconds: 28800, scopes: ["openid", "profile", "email"], autoSignIn: true, autoCreate: true, bindingMode: "exact" } });
+  });
+  test.each(["exact", "email", "claim"])("loads %s binding independently of automatic creation", (mode) => {
+    configure();
+    vi.stubEnv("LIGHTSPEED_PLATFORM_OIDC_AUTO_CREATE", "false");
+    vi.stubEnv("LIGHTSPEED_PLATFORM_OIDC_BINDING_MODE", mode);
+    if (mode === "claim") {
+      vi.stubEnv("LIGHTSPEED_PLATFORM_OIDC_BINDING_CLAIM", "  ");
+      expect(() => loadEnv()).toThrow(/OIDC_BINDING_CLAIM/);
+      vi.stubEnv("LIGHTSPEED_PLATFORM_OIDC_BINDING_CLAIM", "employee_id");
+      expect(loadEnv().oidc?.bindingClaim).toBe("employee_id");
+    }
+    expect(loadEnv().oidc).toMatchObject({ autoCreate: false, bindingMode: mode });
   });
   test.each([true, false])("loads automatic sign-in as %s", (enabled) => {
     configure();
@@ -153,6 +165,7 @@ describe("company sign-in configuration", () => {
     expect(() => loadEnv()).toThrow(/OIDC_ISSUER/);
   });
   test.each([
+    ["AUTO_CREATE", "yes"], ["BINDING_MODE", "anything"], ["BINDING_MODE", "claim"],
     ["USER_GROUP", "lightspeed-admins"], ["CLAIMS_TOKEN", "anything"], ["SESSION_MAX_AGE_SECONDS", "0"],
     ["SCOPES", "openid offline_access"], ["SCOPES", "email"], ["DISCOVERY_URL", "http://identity.example.test/config"],
   ])("rejects unsafe %s configuration", (name, value) => {

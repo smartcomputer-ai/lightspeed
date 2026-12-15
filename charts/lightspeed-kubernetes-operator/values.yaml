@@ -1,0 +1,14 @@
+imagePullSecrets: []
+credentialSecret:
+  name: ""
+  key: credential
+workloadNamespace: ""
+workloadImagePullSecrets: []
+workloadEgress: []
+clientNamespace: ""
+port: 8080
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+templates: []

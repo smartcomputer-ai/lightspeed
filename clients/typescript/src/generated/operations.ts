@@ -130,6 +130,7 @@ export const OPERATIONS = [
   "deployment/environment-providers/read",
   "deployment/environment-providers/delete",
   "deployment/environment-providers/bindings/put",
+  "deployment/environment-providers/bindings/replace",
   "deployment/environment-providers/bindings/delete",
   "deployment/vaults/create",
   "deployment/vaults/list",
@@ -528,7 +529,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "List available environment providers",
-    description: "Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.",
+    description: "Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.",
   },
   "environments/providers/read": {
     scope: "universe",
@@ -1120,7 +1121,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"kind":"deployment"},
     summary: "Put an environment provider",
-    description: "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
+    description: "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
   },
   "deployment/environment-providers/list": {
     scope: "deployment",
@@ -1152,7 +1153,15 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"kind":"deployment"},
     summary: "Put an environment provider binding",
-    description: "Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.",
+    description: "Allows one universe to use a deployment provider. Repeating it changes nothing.",
+  },
+  "deployment/environment-providers/bindings/replace": {
+    scope: "deployment",
+    streaming: false,
+    notifications: [],
+    access: {"kind":"deployment"},
+    summary: "Replace a universe's environment provider bindings",
+    description: "Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.",
   },
   "deployment/environment-providers/bindings/delete": {
     scope: "deployment",
@@ -1160,7 +1169,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"kind":"deployment"},
     summary: "Delete an environment provider binding",
-    description: "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.",
+    description: "Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.",
   },
   "deployment/vaults/create": {
     scope: "deployment",
@@ -1759,7 +1768,7 @@ export interface OperationMap {
   /**
    * List available environment providers
    *
-   * Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.
+   * Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.
    */
   "environments/providers/list": {
     params: Api.AvailableEnvironmentProviderListParams;
@@ -2425,7 +2434,7 @@ export interface OperationMap {
   /**
    * Put an environment provider
    *
-   * Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.
+   * Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.
    */
   "deployment/environment-providers/put": {
     params: Api.DeploymentEnvironmentProviderPutParams;
@@ -2461,16 +2470,25 @@ export interface OperationMap {
   /**
    * Put an environment provider binding
    *
-   * Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.
+   * Allows one universe to use a deployment provider. Repeating it changes nothing.
    */
   "deployment/environment-providers/bindings/put": {
     params: Api.DeploymentProviderBindingPutParams;
     result: Api.DeploymentProviderBindingPutResponse;
   };
   /**
+   * Replace a universe's environment provider bindings
+   *
+   * Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.
+   */
+  "deployment/environment-providers/bindings/replace": {
+    params: Api.DeploymentProviderBindingsReplaceParams;
+    result: Api.EnvironmentProviderBindingListResponse;
+  };
+  /**
    * Delete an environment provider binding
    *
-   * Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.
+   * Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.
    */
   "deployment/environment-providers/bindings/delete": {
     params: Api.DeploymentProviderBindingDeleteParams;

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 const { effectiveFeatures, organizationActions, universeActions } = await vi.hoisted(() => import("@lightspeed-ai/platform-shared"));
 import type { UniverseAction } from "@lightspeed-ai/platform-shared";
 import { PermissionIdentityProvider } from "@/lib/permissions";
-import { SettingsIndexRedirect, settingsIndexPath } from "./universe-nav";
+import { SettingsIndexRedirect, UNIVERSE_NAV, navItemVisible, settingsIndexPath } from "./universe-nav";
 import { settleQueries } from "@/test/settle-queries";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "viewer" }));
@@ -49,6 +49,13 @@ it("lands on the universe home when no settings page is on, sessions when bots a
   const viewer = (action: UniverseAction) => ROLE_ACTIONS.viewer!.includes(action);
   expect(settingsIndexPath({ handle: "test", features: effectiveFeatures({}) }, viewer))
     .toBe("/u/test/sessions");
+});
+
+it("lists the universe's Applications only while the feature is on", () => {
+  const item = UNIVERSE_NAV.flatMap((group) => group.items).find((candidate) => candidate.path === "applications")!;
+  const viewer = (action: UniverseAction) => ROLE_ACTIONS.viewer!.includes(action);
+  expect(navItemVisible(item, viewer, effectiveFeatures({}))).toBe(false);
+  expect(navItemVisible(item, viewer, effectiveFeatures({ applications: true }))).toBe(true);
 });
 
 let root: Root;

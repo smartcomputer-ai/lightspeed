@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
+import { LightspeedClient } from "@lightspeed-ai/sdk";
+import { workloadIssuer } from "../test/workload-issuer.js";
+import { federationConfig } from "./federation-config.js";
+import { WorkloadFederation } from "./federation.js";
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT, type JWTPayload } from "jose";
 import { eq } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
-import { identityFixture, identityEnv, responseCookies } from "../test/identity-fixture.js";
-import { companyProviderId } from "./company-identity.js";
+import { identityFixture, identityEnv, identityTestApp, responseCookies } from "../test/identity-fixture.js";
+import type { OidcConfig } from "./env.js";
+import * as companyIdentity from "./company-identity.js";
 import { createAuth } from "./auth.js";
 
 const issuer = identityEnv.oidc!.issuer;
@@ -58,9 +63,9 @@ beforeEach(async () => {
   fetchMock.mockImplementation(providerFetch);
 });
 
-async function login(claims: JWTPayload = {}, options: { missingToken?: boolean; wrongSignature?: boolean; state?: string; accessClaims?: JWTPayload; wrongAccessSignature?: boolean } = {}, target = fixture) {
+async function login(claims: JWTPayload = {}, options: { missingToken?: boolean; wrongSignature?: boolean; state?: string; accessClaims?: JWTPayload; wrongAccessSignature?: boolean } = {}, target: Pick<typeof fixture, "env" | "request"> = fixture) {
   const start = await target.request("/api/auth/sign-in/social", {
-    provider: companyProviderId(target.env.oidc!), callbackURL: `${target.env.baseUrl}/app/`, errorCallbackURL: `${target.env.baseUrl}/app/login`,
+    provider: companyIdentity.companyProviderId(target.env.oidc!), callbackURL: `${target.env.baseUrl}/app/`, errorCallbackURL: `${target.env.baseUrl}/app/login`,
     additionalParams: { resource: "attacker-resource" }, scopes: ["offline_access"],
   });
   expect(start.status).toBe(200);
@@ -146,6 +151,160 @@ it("preserves identity across email changes, refuses collisions and never links 
   expect((await fixture.request("/api/ui/me", undefined, localCollision.cookie)).status).toBe(401);
 });
 
+async function bindingApp(config: Partial<OidcConfig>) {
+  return identityTestApp(fixture.db, { ...identityEnv, oidc: { ...identityEnv.oidc!, ...config } });
+}
+
+async function provision(overrides: Partial<typeof schema.user.$inferInsert> = {}) {
+  const [row] = await fixture.db.insert(schema.user).values({
+    id: crypto.randomUUID(), identitySource: "company", externalId: "Employee-1", provisionedAt: new Date(),
+    provisioningRevision: 1, expectedIssuer: issuer, name: "Company User", email: "user@example.test",
+    ...overrides,
+  }).returning();
+  return row!;
+}
+
+async function loginStatus(target: Pick<typeof fixture, "env" | "request">, claims: JWTPayload = {}) {
+  const { cookie } = await login(claims, {}, target);
+  return (await target.request("/api/ui/me", undefined, cookie)).status;
+}
+
+it("defaults to exact binding and allows prebound accounts with creation disabled", async () => {
+  const target = await bindingApp({ autoCreate: false });
+  expect(await loginStatus(target)).toBe(401);
+  expect(await companyUser()).toBeUndefined();
+  const pending = await provision();
+  expect(await loginStatus(fixture)).toBe(401);
+  expect(await companyUser()).toMatchObject({ oidcSubject: null, provisioningRevision: 1 });
+  await fixture.db.update(schema.user).set({ oidcIssuer: issuer, oidcSubject: "subject-1", expectedIssuer: null })
+    .where(eq(schema.user.id, pending.id));
+  expect(await loginStatus(target)).toBe(401);
+  await fixture.db.insert(schema.account).values({
+    id: crypto.randomUUID(), userId: pending.id, providerId: companyIdentity.companyProviderId(target.env.oidc!), accountId: "subject-1",
+  });
+  expect(await loginStatus(target)).toBe(200);
+  expect(await companyUser()).toMatchObject({ id: pending.id, companyAdmitted: true });
+});
+
+it.each([true, undefined])("binds by trusted email with email_verified=%s and follows subsequent renames", async verified => {
+  const target = await bindingApp({ bindingMode: "email", autoCreate: false });
+  const pending = await provision();
+  const claims = { email: "USER@example.test", email_verified: verified };
+  expect(await loginStatus(target, claims)).toBe(200);
+  expect(await companyUser()).toMatchObject({
+    id: pending.id, oidcIssuer: issuer, oidcSubject: "subject-1", expectedIssuer: null,
+    emailVerified: verified === true, provisioningRevision: 2,
+  });
+  expect(await loginStatus(target, claims)).toBe(200);
+  expect((await companyUser()).provisioningRevision).toBe(2);
+  expect(await loginStatus(target, { ...claims, email: "renamed@example.test" })).toBe(200);
+  expect(await companyUser()).toMatchObject({ id: pending.id, email: "renamed@example.test", provisioningRevision: 3 });
+  expect(await fixture.db.select().from(schema.account).where(eq(schema.account.userId, pending.id))).toEqual([
+    expect.objectContaining({ providerId: companyIdentity.companyProviderId(target.env.oidc!), accountId: "subject-1", idToken: null }),
+  ]);
+});
+
+it.each([
+  { provisionedAt: null }, { expectedIssuer: "https://another.example.test" }, { banned: true }, { emergencyAdmin: true },
+])("rejects ineligible email targets %j without falling back to signup", async overrides => {
+  const target = await bindingApp({ bindingMode: "email" });
+  const pending = await provision(overrides);
+  expect(await loginStatus(target, { email_verified: true })).toBe(401);
+  expect(await companyUser()).toEqual(pending);
+});
+
+it("requires admission and refuses unverified email, local accounts and already bound subjects", async () => {
+  const target = await bindingApp({ bindingMode: "email" });
+  const pending = await provision({ expectedIssuer: null });
+  expect(await loginStatus(target, { groups: [] })).toBe(401);
+  expect(await loginStatus(target, { email_verified: false })).toBe(401);
+  expect(await loginStatus(target, { email: identityEnv.adminEmail, email_verified: true })).toBe(401);
+  expect(await companyUser()).toEqual(pending);
+  expect(await emergency()).toBeTruthy();
+  expect(await loginStatus(target)).toBe(200);
+  expect(await loginStatus(target, { sub: "second" })).toBe(401);
+  expect((await companyUser()).oidcSubject).toBe("subject-1");
+});
+
+const claimBinding = { bindingMode: "claim", bindingClaim: "employee_id" } as const;
+
+it("matches an exact ID-token claim independently of email and pins it on subsequent logins", async () => {
+  const target = await bindingApp({ ...claimBinding, autoCreate: false });
+  const pending = await provision();
+  for (const employee_id of [undefined, ["Employee-1"], "employee-1", "Employee-1 "]) {
+    expect(await loginStatus(target, { employee_id })).toBe(401);
+  }
+  expect(await companyUser()).toEqual(pending);
+  const claims = { employee_id: pending.externalId, email: "other@example.test" };
+  const first = await login(claims, {}, target);
+  expect((await target.request("/api/ui/me", undefined, first.cookie)).status).toBe(200);
+  expect(await companyUser()).toMatchObject({ id: pending.id, email: claims.email, provisioningRevision: 2 });
+  expect(await loginStatus(target, { ...claims, employee_id: "Employee-2" })).toBe(401);
+  expect((await target.request("/api/ui/me", undefined, first.cookie)).status).toBe(401);
+  expect(await loginStatus(target)).toBe(401);
+  expect(await loginStatus(target, claims)).toBe(200);
+});
+
+it("never falls through to automatic creation when claim, subject or email conflict", async () => {
+  const target = await bindingApp(claimBinding);
+  const pending = await provision();
+  const other = await provision({ externalId: "Employee-2", email: "other@example.test" });
+  expect(await loginStatus(target, { employee_id: other.externalId })).toBe(401);
+  expect(await loginStatus(target, { employee_id: "unknown" })).toBe(401);
+  expect(await loginStatus(target, { employee_id: pending.externalId, email: identityEnv.adminEmail })).toBe(401);
+  expect(await loginStatus(target, { employee_id: pending.externalId })).toBe(200);
+  expect(await loginStatus(target, { employee_id: pending.externalId, sub: "second", email: "new@example.test" })).toBe(401);
+  expect(await fixture.db.select().from(schema.user).where(eq(schema.user.identitySource, "company"))).toHaveLength(2);
+});
+
+it("binds only one competing subject to a pending user", async () => {
+  const target = await bindingApp({ bindingMode: "email" });
+  const pending = await provision();
+  const results = await Promise.all(["left", "right"].map(sub => loginStatus(target, { sub })));
+  expect(results.sort()).toEqual([200, 401]);
+  const user = await companyUser();
+  expect(user.provisioningRevision).toBe(2);
+  expect(await fixture.db.select().from(schema.account).where(eq(schema.account.userId, pending.id))).toEqual([
+    expect.objectContaining({ accountId: user.oidcSubject }),
+  ]);
+});
+
+it("rejects a callback if provisioning changes between admission and session creation", async () => {
+  const target = await bindingApp({ bindingMode: "email" });
+  const pending = await provision();
+  const admit = companyIdentity.admitCompanyIdentity;
+  const spy = vi.spyOn(companyIdentity, "admitCompanyIdentity").mockImplementationOnce(async (...args) => {
+    const identity = await admit(...args);
+    await fixture.db.update(schema.user).set({ provisioningRevision: 3, emailVerified: false }).where(eq(schema.user.id, pending.id));
+    return identity;
+  });
+  try {
+    expect(await loginStatus(target, { email_verified: true })).toBe(401);
+    expect(await companyUser()).toMatchObject({ provisioningRevision: 3, emailVerified: false });
+    expect(await fixture.db.select().from(schema.session)).toHaveLength(0);
+  } finally { spy.mockRestore(); }
+});
+
+it("discards a session if a provisioning write races the insert itself", async () => {
+  const target = await bindingApp({ bindingMode: "email" });
+  await provision();
+  await fixture.postgres.exec(`
+    CREATE FUNCTION simulate_revision_change() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      UPDATE "user" SET provisioning_revision = provisioning_revision + 1 WHERE id = NEW.user_id;
+      RETURN NEW;
+    END $$;
+    CREATE TRIGGER race_session BEFORE INSERT ON "session" FOR EACH ROW EXECUTE FUNCTION simulate_revision_change();
+  `);
+  try {
+    expect(await loginStatus(target)).toBe(401);
+    expect((await companyUser()).provisioningRevision).toBe(3);
+    expect(await fixture.db.select().from(schema.session)).toHaveLength(0);
+  } finally {
+    await fixture.postgres.exec('DROP TRIGGER race_session ON "session"; DROP FUNCTION simulate_revision_change();');
+  }
+});
+
 it("demotes existing sessions and revokes all of them when company admission disappears", async () => {
   const first = await login({ groups: ["lightspeed-admins"] });
   const second = await login({ groups: ["lightspeed-users"] });
@@ -202,7 +361,7 @@ it("blocks password, profile/role injection, linking and alternate login paths f
   for (const path of ["/link-social", "/set-password", "/reset-password", "/admin/impersonate-user", "/organization/add-member"]) {
     expect((await fixture.request(`/api/auth${path}`, {}, cookie)).status).toBe(404);
   }
-  expect((await fixture.request("/api/auth/sign-in/social", { provider: companyProviderId(identityEnv.oidc!), idToken: { token: "anything" } })).status).toBe(403);
+  expect((await fixture.request("/api/auth/sign-in/social", { provider: companyIdentity.companyProviderId(identityEnv.oidc!), idToken: { token: "anything" } })).status).toBe(403);
   expect((await fixture.request("/api/auth/sign-in/social", { provider: "github" })).status).toBe(403);
 });
 
@@ -285,6 +444,51 @@ it("keeps emergency access working during provider failure and can turn password
   expect(response.status).toBe(401);
 });
 
+it("shows the bridge's explicit grant on the very first browser login and preserves it across a rebind", async () => {
+  const workload = await workloadIssuer();
+  const federation = new WorkloadFederation(federationConfig.parse({
+    issuers: [workload.trusted],
+    deploymentWorkloads: [{
+      name: "directory", issuer: "cluster", subject: workload.subject,
+      actions: ["provisionCompanyUsers", "manageMemberships", "resetCompanyIdentities"],
+    }],
+  }));
+  const target = await identityFixture({ ...identityEnv, federation, oidc: { ...identityEnv.oidc!, bindingMode: "email" } });
+  try {
+    const organizationId = crypto.randomUUID();
+    const universe = crypto.randomUUID();
+    await target.db.insert(schema.organization).values({ id: organizationId, name: "Research", slug: "research", createdAt: new Date() });
+    await target.db.insert(schema.universes).values({ organizationId, lightspeedUniverseId: universe, name: "Lab", handle: "lab" });
+    const bridge = new LightspeedClient({
+      endpoint: identityEnv.baseUrl, token: await workload.mint(),
+      fetch: async (url, init) => target.app.request(new Request(url, init)),
+    }).platform;
+    // An email-only bridge can persist an opaque correlation key of its own.
+    const input = { name: "Company User", email: "user@example.test", externalId: "bridge:1" };
+    const { user } = await bridge.putPlatformUser(input);
+    expect(user.bindingState).toBe("unbound");
+    expect(await bridge.listPlatformUsers({ bindingState: "unbound", limit: 1 })).toEqual({ users: [user], nextCursor: null });
+    await bridge.putOrganizationMember({ organizationId, userId: user.id, role: "member" });
+    await bridge.putUniverseGrant({ universe, principal: { kind: "user", id: user.id }, role: "contributor" });
+    const visible = async (cookie: string) => (await target.request("/api/ui/universes", undefined, cookie)).json();
+    const first = await login({}, {}, target);
+    expect(await visible(first.cookie)).toContainEqual(expect.objectContaining({ handle: "lab", role: "contributor" }));
+    const { user: bound } = await bridge.getPlatformUser({ externalId: input.externalId });
+    expect(bound).toMatchObject({ id: user.id, bindingState: "bound", identity: { issuer, subject: "subject-1" } });
+    const replacement = { sub: "replacement" };
+    const denied = await login(replacement, {}, target);
+    expect((await target.request("/api/ui/me", undefined, denied.cookie)).status).toBe(401);
+    await bridge.resetPlatformUserIdentity({ userId: user.id, expectedRevision: bound.revision, reason: "Provider cutover" });
+    expect((await target.request("/api/ui/me", undefined, first.cookie)).status).toBe(401);
+    const second = await login(replacement, {}, target);
+    expect(await visible(second.cookie)).toContainEqual(expect.objectContaining({ handle: "lab", role: "contributor" }));
+    expect(await bridge.getPlatformUser({ userId: user.id })).toMatchObject({ user: { identity: { issuer, subject: replacement.sub } } });
+  } finally {
+    await target.postgres.close();
+    await workload.close();
+  }
+}, 30000);
+
 it("applies scoped directory roles from verified claims and removes them on the next login", async () => {
   const orgId = crypto.randomUUID();
   await fixture.db.insert(schema.organization).values({ id: orgId, name: "Declared", slug: "declared-access", createdAt: new Date(), membershipPolicy: {
@@ -345,7 +549,7 @@ it("resumes an app authorization through company sign-in, for members of the app
   expect(login.pathname).toBe("/app/login");
 
   const signIn = async (groups: string[]) => {
-    const start = await fixture.request("/api/auth/sign-in/social", { provider: companyProviderId(fixture.env.oidc!), callbackURL: `${identityEnv.baseUrl}/app/`, oauth_query: login.search.slice(1) });
+    const start = await fixture.request("/api/auth/sign-in/social", { provider: companyIdentity.companyProviderId(fixture.env.oidc!), callbackURL: `${identityEnv.baseUrl}/app/`, oauth_query: login.search.slice(1) });
     expect(start.status).toBe(200);
     const url = new URL(((await start.json()) as { url: string }).url);
     const code = crypto.randomUUID();

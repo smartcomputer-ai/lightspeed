@@ -4989,7 +4989,6 @@ async fn bound_test_provider(store: &PgStore, name: &str) -> EnvironmentProvider
                 .expect("endpoint"),
             data_route_base: None,
             credential: ProviderCredentialChange::Keep,
-            available_to_all_universes: Some(false),
             updated_at_ms: 1,
         })
         .await
@@ -5061,17 +5060,13 @@ async fn pg_live_environment_provider_credentials_are_optional_and_sealed() {
         controller_endpoint: endpoint.clone(),
         data_route_base,
         credential,
-        available_to_all_universes: None,
         updated_at_ms,
     };
 
     // A new provider needs no credential, and its data route base derives
     // from the controller endpoint.
     let bare = store
-        .put_provider(PutEnvironmentProvider {
-            available_to_all_universes: Some(false),
-            ..put(None, None, ProviderCredentialChange::Keep, 1)
-        })
+        .put_provider(put(None, None, ProviderCredentialChange::Keep, 1))
         .await
         .expect("register provider without a credential");
     assert!(!bare.has_credential);
@@ -5101,7 +5096,6 @@ async fn pg_live_environment_provider_credentials_are_optional_and_sealed() {
         .await
         .expect("set credential");
     assert!(sealed.has_credential);
-    assert!(!sealed.available_to_all_universes);
     assert_eq!(sealed.data_route_base, Some(base.clone()));
     assert_eq!((sealed.created_at_ms, sealed.updated_at_ms), (1, 2));
     let ciphertext: Vec<u8> = sqlx::query_scalar(
@@ -5208,8 +5202,7 @@ async fn pg_live_environment_provider_credentials_are_optional_and_sealed() {
         })
     ));
 
-    // Without a binding a provider limited to bound universes refuses
-    // creates; deletes are guarded.
+    // Removing a binding prevents new creates.
     store
         .delete_provider_binding(universe_id, &provider_id)
         .await
@@ -5271,20 +5264,22 @@ async fn pg_live_environment_provider_credentials_are_optional_and_sealed() {
         .await
         .expect("closed environments do not hold a provider");
 
-    // A provider available to every universe needs no binding.
+    // Re-registering the provider grants no access.
     store
         .put_provider(put(None, None, ProviderCredentialChange::Keep, 20))
         .await
-        .expect("register for all universes");
-    store
-        .create_environment(create_environment(
-            &provider_id,
-            "open-request",
-            "open-env",
-            21,
-        ))
-        .await
-        .expect("create without a binding");
+        .expect("register again");
+    assert!(matches!(
+        store
+            .create_environment(create_environment(
+                &provider_id,
+                "open-request",
+                "open-env",
+                21,
+            ))
+            .await,
+        Err(EnvironmentRegistryError::InvalidInput { .. })
+    ));
 
     // The all-or-none credential CHECK names its NULL case explicitly.
     let orphan_id = format!("check-{}", Uuid::new_v4().simple());
@@ -7016,6 +7011,33 @@ async fn pg_live_registration_keys_rotate_update_and_resolve_live_secrets() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_concurrent_provider_replacements_never_merge_disjoint_sets() {
+    let store = live_store("concurrent-provider-bindings", 1024).await;
+    let universe = store.config().universe_id;
+    let a = bound_test_provider(&store, "first").await;
+    let b = bound_test_provider(&store, "second").await;
+    store
+        .replace_provider_bindings(universe, Default::default(), 3)
+        .await
+        .unwrap();
+    let (left, right) = tokio::join!(
+        store.replace_provider_bindings(universe, [a.clone()].into(), 4),
+        store.replace_provider_bindings(universe, [b.clone()].into(), 5)
+    );
+    let (left, right) = (left.unwrap(), right.unwrap());
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].provider_id, a);
+    assert_eq!(right.len(), 1);
+    assert_eq!(right[0].provider_id, b);
+    let final_set = store.list_provider_bindings(universe).await.unwrap();
+    assert!(final_set == left || final_set == right);
+    delete_fixture_universe(&store).await;
+    store.delete_provider(&a).await.unwrap();
+    store.delete_provider(&b).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_application_routes_require_one_open_target_and_a_bound_credential() {
     use environments::{
         IngressAccess, ObservedTarget, OpenEnvironment, RecordTargetObservation, TargetPhase,
@@ -7066,7 +7088,6 @@ async fn pg_live_application_routes_require_one_open_target_and_a_bound_credenti
                 .unwrap(),
             data_route_base: None,
             credential: ProviderCredentialChange::Set(SecretValue::new("application-secret")),
-            available_to_all_universes: None,
             updated_at_ms: 103,
         })
         .await
@@ -7099,6 +7120,48 @@ async fn pg_live_application_routes_require_one_open_target_and_a_bound_credenti
         })
         .await
         .unwrap();
+    assert!(lookup().await.is_some());
+    let original = store.list_provider_bindings(universe_id).await.unwrap();
+    let ids = std::collections::BTreeSet::from([provider_id.clone()]);
+    assert_eq!(
+        store
+            .replace_provider_bindings(universe_id, ids.clone(), 105)
+            .await
+            .unwrap(),
+        original
+    );
+    assert!(matches!(
+        store
+            .replace_provider_bindings(
+                universe_id,
+                [EnvironmentProviderId::new("missing")].into(),
+                106
+            )
+            .await,
+        Err(EnvironmentRegistryError::NotFound { .. })
+    ));
+    assert!(lookup().await.is_some());
+    assert!(
+        store
+            .replace_provider_bindings(universe_id, Default::default(), 107)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(lookup().await.is_none());
+    assert_eq!(
+        store
+            .read_environment(&first.environment_id)
+            .await
+            .unwrap()
+            .state,
+        EnvironmentState::Open
+    );
+    let restored = store
+        .replace_provider_bindings(universe_id, ids, 108)
+        .await
+        .unwrap();
+    assert_eq!(restored[0].created_at_ms, 108);
     assert!(lookup().await.is_some());
     store
         .delete_provider_binding(universe_id, &provider_id)

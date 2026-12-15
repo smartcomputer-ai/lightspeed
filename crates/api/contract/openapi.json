@@ -673,10 +673,6 @@
         "additionalProperties": false,
         "description": "A provider this universe may create environments from.",
         "properties": {
-          "availableToAllUniverses": {
-            "description": "Available to every universe; otherwise to this one through its\nbinding.",
-            "type": "boolean"
-          },
           "displayName": {
             "type": [
               "string",
@@ -688,8 +684,7 @@
           }
         },
         "required": [
-          "providerId",
-          "availableToAllUniverses"
+          "providerId"
         ],
         "type": "object"
       },
@@ -5748,13 +5743,6 @@
         "additionalProperties": false,
         "description": "Register or replace a provider. `credential` is the optional bearer\ntoken Lightspeed presents to the provider's controller and data routes:\nit is sealed on receipt and never returned by any method. `Debug` output\nredacts it; request logging must never echo these params.",
         "properties": {
-          "availableToAllUniverses": {
-            "description": "Allow every universe to use the provider. Set to `false` to require a binding.\nOmit to keep the current setting. New providers default to `true`.",
-            "type": [
-              "boolean",
-              "null"
-            ]
-          },
           "clearCredential": {
             "description": "Remove the stored credential. Excludes `credential`.",
             "type": "boolean"
@@ -5832,10 +5820,6 @@
       "DeploymentEnvironmentProviderView": {
         "additionalProperties": false,
         "properties": {
-          "availableToAllUniverses": {
-            "description": "Every universe may use the provider. Otherwise only the universes it\nis bound to may.",
-            "type": "boolean"
-          },
           "controllerEndpoint": {
             "description": "`ws://`, `wss://` or `unix://` URL of the provider controller.",
             "type": "string"
@@ -5880,7 +5864,6 @@
           "providerId",
           "controllerEndpoint",
           "hasCredential",
-          "availableToAllUniverses",
           "createdAtMs",
           "updatedAtMs"
         ],
@@ -5954,7 +5937,7 @@
       },
       "DeploymentProviderBindingPutParams": {
         "additionalProperties": false,
-        "description": "Allow a universe to use a provider that is not available to all\nuniverses. Repeating it changes nothing; for a provider available to all\nuniverses it has no effect.",
+        "description": "Allow one universe to use one provider.",
         "properties": {
           "providerId": {
             "type": "string"
@@ -5979,6 +5962,27 @@
         },
         "required": [
           "binding"
+        ],
+        "type": "object"
+      },
+      "DeploymentProviderBindingsReplaceParams": {
+        "additionalProperties": false,
+        "properties": {
+          "providerIds": {
+            "description": "Complete set of provider IDs. An empty set revokes all access.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "universe": {
+            "description": "The universe's UUID or handle.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "universe",
+          "providerIds"
         ],
         "type": "object"
       },
@@ -7553,7 +7557,7 @@
       },
       "EnvironmentProviderBindingView": {
         "additionalProperties": false,
-        "description": "A universe allowed to use a provider that is not available to all\nuniverses.",
+        "description": "An explicit grant allowing one universe to use a deployment provider.",
         "properties": {
           "createdAtMs": {
             "format": "int64",
@@ -20532,7 +20536,7 @@
         "x-lightspeed-transfer": "json"
       },
       "put": {
-        "description": "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
+        "description": "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.",
         "operationId": "deployment/environment-providers/put",
         "parameters": [
           {
@@ -20551,13 +20555,6 @@
                 "additionalProperties": false,
                 "description": "Register or replace a provider. `credential` is the optional bearer\ntoken Lightspeed presents to the provider's controller and data routes:\nit is sealed on receipt and never returned by any method. `Debug` output\nredacts it; request logging must never echo these params.",
                 "properties": {
-                  "availableToAllUniverses": {
-                    "description": "Allow every universe to use the provider. Set to `false` to require a binding.\nOmit to keep the current setting. New providers default to `true`.",
-                    "type": [
-                      "boolean",
-                      "null"
-                    ]
-                  },
                   "clearCredential": {
                     "description": "Remove the stored credential. Excludes `credential`.",
                     "type": "boolean"
@@ -27412,11 +27409,206 @@
           "status": 200
         },
         "x-lightspeed-transfer": "json"
+      },
+      "put": {
+        "description": "Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.",
+        "operationId": "deployment/environment-providers/bindings/replace",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "universe",
+            "required": true,
+            "schema": {
+              "description": "The universe's UUID or handle.",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "providerIds": {
+                    "description": "Complete set of provider IDs. An empty set revokes all access.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "providerIds"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnvironmentProviderBindingListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "405": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "410": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          },
+          "504": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HttpProblem"
+                }
+              }
+            },
+            "description": "Request or service failure"
+          }
+        },
+        "security": [
+          {
+            "runtimeToken": []
+          }
+        ],
+        "summary": "Replace a universe's environment provider bindings",
+        "x-lightspeed-access": {
+          "kind": "deployment"
+        },
+        "x-lightspeed-scope": "deployment",
+        "x-lightspeed-success": {
+          "kind": "fixed",
+          "status": 200
+        },
+        "x-lightspeed-transfer": "json"
       }
     },
     "/api/v1/universes/{universe}/deployment-provider-bindings/{providerId}": {
       "delete": {
-        "description": "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.",
+        "description": "Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.",
         "operationId": "deployment/environment-providers/bindings/delete",
         "parameters": [
           {
@@ -27596,7 +27788,7 @@
         "x-lightspeed-transfer": "json"
       },
       "put": {
-        "description": "Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.",
+        "description": "Allows one universe to use a deployment provider. Repeating it changes nothing.",
         "operationId": "deployment/environment-providers/bindings/put",
         "parameters": [
           {
@@ -27622,7 +27814,7 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
-                "description": "Allow a universe to use a provider that is not available to all\nuniverses. Repeating it changes nothing; for a provider available to all\nuniverses it has no effect.",
+                "description": "Allow one universe to use one provider.",
                 "properties": {},
                 "required": [],
                 "type": "object"
@@ -28237,7 +28429,7 @@
     },
     "/api/v1/universes/{universe}/environment-providers": {
       "get": {
-        "description": "Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.",
+        "description": "Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.",
         "operationId": "environments/providers/list",
         "parameters": [
           {

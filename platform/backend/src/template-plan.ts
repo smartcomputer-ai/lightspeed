@@ -4,7 +4,7 @@ import {
   type TemplateContent, type TemplateEntryOutcome, type TemplateFile, type TemplateManifest, type TemplatePlan, type TemplateResourceKind,
   type TemplateWorkspaceContents, type VaultRuleMode, type VaultRuleScope,
 } from "@lightspeed-ai/platform-shared";
-import { ruleReaches, SCOPE_RANK, type ManagedUniverse } from "./universe-reach.js";
+import { resolveDistribution, SCOPE_RANK, type ManagedUniverse } from "./universe-reach.js";
 
 /// The deterministic part of universe templates: hashing, where a template
 /// applies, and what an apply does with each entry. No database or runtime
@@ -228,19 +228,13 @@ export function documentReach(templateId: string, starter: boolean): TemplateRea
 /// specific scope wins, and that rule decides whether the template is
 /// installed or copied. A choice of a template not offered is ignored.
 export function templateReach(rules: readonly TemplateRule[], choices: readonly Pick<TemplateChoice, "templateId" | "takeOver">[], universe: Pick<ManagedUniverse, "organizationId" | "personal">): Map<string, TemplateReach> {
-  const winners = new Map<string, TemplateRule>();
-  for (const rule of rules) {
-    if (!ruleReaches(rule, universe)) continue;
-    const current = winners.get(rule.templateId);
-    if (!current || (rule.mode !== current.mode ? rule.mode === "required" : SCOPE_RANK[rule.scope] < SCOPE_RANK[current.scope])) winners.set(rule.templateId, rule);
-  }
+  const selected = new Map(choices.map(choice => [choice.templateId, choice.takeOver]));
+  const winners = resolveDistribution(rules, universe, rule => rule.templateId, new Set(selected.keys()));
   const reach = new Map<string, TemplateReach>();
-  for (const [templateId, rule] of winners) {
-    const choice = choices.find(candidate => candidate.templateId === templateId);
-    const starter = rule.starter;
-    reach.set(templateId, rule.mode === "required"
-      ? { templateId, mode: "required", scope: rule.scope, linked: true, takeOver: rule.takeOver && !starter, starter }
-      : { templateId, mode: "offered", scope: rule.scope, linked: choice !== undefined, takeOver: !starter && (choice?.takeOver ?? false), starter });
+  for (const [templateId, { rule, attached }] of winners) {
+    const { mode, scope, starter } = rule;
+    const takeOver = !starter && (mode === "required" ? rule.takeOver : selected.get(templateId) ?? false);
+    reach.set(templateId, { templateId, mode, scope, linked: attached, takeOver, starter });
   }
   return reach;
 }

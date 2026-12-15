@@ -59,7 +59,7 @@ it("declares deployment workloads by exact subject and refuses ambiguous or over
 
   const refusals: Array<[object, string]> = [
     [{ ...pipeline, issuer: "elsewhere" }, "Deployment workload config-pipeline names issuer elsewhere, which is not a trusted issuer"],
-    [{ ...pipeline, actions: ["configureDeployment"] }, "Deployment workload config-pipeline: actions must be a non-empty list of manageVaults, manageTemplates, managePersonalUniverses; configureDeployment cannot be given to a deployment workload"],
+    [{ ...pipeline, actions: ["configureDeployment"] }, "Deployment workload config-pipeline: actions must be a non-empty list of manageVaults, manageTemplates, managePersonalUniverses, provisionCompanyUsers, resetCompanyIdentities, manageMemberships; configureDeployment cannot be given to a deployment workload"],
     [{ ...pipeline, actions: ["invented"] }, "invented cannot be given to a deployment workload"],
     [{ ...pipeline, actions: [] }, "Deployment workload config-pipeline: actions must be a non-empty list"],
     [{ ...pipeline, subject: "system:serviceaccount:team-research:apply" }, "Deployment workload config-pipeline: enrollment rule system:serviceaccount:team-*:apply also matches its subject"],

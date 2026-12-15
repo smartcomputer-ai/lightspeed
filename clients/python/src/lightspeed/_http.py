@@ -2393,9 +2393,8 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                  'description': 'Lists the deployment '
                                                 'providers this universe may '
                                                 'create environments from: '
-                                                'those available to every '
-                                                'universe, and those this '
-                                                'universe is bound to.',
+                                                'those explicitly bound to '
+                                                'this universe.',
                                  'events': None,
                                  'group': 'environments',
                                  'method': 'GET',
@@ -5256,12 +5255,9 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                                          '(kept when omitted, '
                                                          'removed by '
                                                          'clearCredential). '
-                                                         'Availability '
-                                                         'defaults to all '
-                                                         'universes on '
-                                                         'creation and is '
-                                                         'preserved when '
-                                                         'omitted on update. '
+                                                         'Universes need '
+                                                         'explicit bindings to '
+                                                         'use the provider. '
                                                          'The controller is '
                                                          'probed: a definitive '
                                                          'refusal is '
@@ -5390,11 +5386,7 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                                                   'universe to '
                                                                   'use a '
                                                                   'deployment '
-                                                                  'provider '
-                                                                  'that is not '
-                                                                  'available '
-                                                                  'to all '
-                                                                  'universes. '
+                                                                  'provider. '
                                                                   'Repeating '
                                                                   'it changes '
                                                                   'nothing.',
@@ -5434,17 +5426,83 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                                               'binding',
                                                    'target': None,
                                                    'transfer': 'json'},
+ 'deployment/environment-providers/bindings/replace': {'access': {'kind': 'deployment'},
+                                                       'description': 'Atomically '
+                                                                      'sets '
+                                                                      'the '
+                                                                      'complete '
+                                                                      'set of '
+                                                                      'providers '
+                                                                      'this '
+                                                                      'universe '
+                                                                      'may '
+                                                                      'use. '
+                                                                      'All '
+                                                                      'providers '
+                                                                      'must '
+                                                                      'exist. '
+                                                                      'Duplicates '
+                                                                      'are '
+                                                                      'ignored '
+                                                                      'and '
+                                                                      'retained '
+                                                                      'bindings '
+                                                                      'keep '
+                                                                      'their '
+                                                                      'timestamps. '
+                                                                      'The '
+                                                                      'universe '
+                                                                      'loses '
+                                                                      'access '
+                                                                      'to '
+                                                                      'routes '
+                                                                      'on '
+                                                                      'removed '
+                                                                      'providers. '
+                                                                      'Existing '
+                                                                      'environments '
+                                                                      'remain '
+                                                                      'listed '
+                                                                      'and can '
+                                                                      'be '
+                                                                      'closed.',
+                                                       'events': None,
+                                                       'group': 'deployment/environment-providers',
+                                                       'method': 'PUT',
+                                                       'operationId': 'deployment/environment-providers/bindings/replace',
+                                                       'parameters': [{'in': 'path',
+                                                                       'name': 'universe',
+                                                                       'required': True,
+                                                                       'schema': {'description': 'The '
+                                                                                                 "universe's "
+                                                                                                 'UUID '
+                                                                                                 'or '
+                                                                                                 'handle.',
+                                                                                  'type': 'string'}}],
+                                                       'params': {'schema': {'$ref': 'api.schema.json#/definitions/DeploymentProviderBindingsReplaceParams'},
+                                                                  'type': 'DeploymentProviderBindingsReplaceParams'},
+                                                       'path': '/api/v1/universes/{universe}/deployment-provider-bindings',
+                                                       'pathFields': [{'field': 'universe',
+                                                                       'parameter': 'universe'}],
+                                                       'queryFields': [],
+                                                       'result': {'schema': {'$ref': 'api.schema.json#/definitions/EnvironmentProviderBindingListResponse'},
+                                                                  'type': 'EnvironmentProviderBindingListResponse'},
+                                                       'role': None,
+                                                       'scope': 'deployment',
+                                                       'success': 'ok',
+                                                       'summary': 'Replace a '
+                                                                  "universe's "
+                                                                  'environment '
+                                                                  'provider '
+                                                                  'bindings',
+                                                       'target': None,
+                                                       'transfer': 'json'},
  'deployment/environment-providers/bindings/delete': {'access': {'kind': 'deployment'},
                                                       'description': 'Stops a '
                                                                      'universe '
                                                                      'from '
                                                                      'using a '
-                                                                     'provider '
-                                                                     'that is '
-                                                                     'not '
-                                                                     'available '
-                                                                     'to all '
-                                                                     'universes. '
+                                                                     'provider. '
                                                                      'Its open '
                                                                      'environments '
                                                                      'on the '

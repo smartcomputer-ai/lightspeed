@@ -31,7 +31,7 @@ import { CredentialsPage } from "@/pages/CredentialsPage";
 import { EnvironmentsPage } from "@/pages/EnvironmentsPage";
 import { UniverseApplicationsPage } from "@/pages/UniverseApplicationsPage";
 import { UniverseGeneralSettingsPage } from "@/pages/UniverseGeneralSettingsPage";
-import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
+import { UniverseLibraryPage } from "@/pages/UniverseLibraryPage";
 import { HomeRedirect } from "@/pages/HomeRedirect";
 import { LoginPage } from "@/pages/LoginPage";
 import { DevicePage } from "@/pages/DevicePage";
@@ -169,13 +169,16 @@ export function App() {
         />
         <Route path="u/:handle/models" element={<ModelsPage />} />
         <Route path="u/:handle/environments" element={<EnvironmentsPage />} />
-        <Route path="u/:handle/applications" element={<UniverseApplicationsPage />} />
+        <Route path="u/:handle/applications" element={<FeatureGate feature="applications"><UniverseApplicationsPage /></FeatureGate>} />
         <Route path="u/:handle/mcp-servers" element={<McpServersPage />} />
         <Route path="u/:handle/credentials" element={<CredentialsPage />} />
         <Route path="u/:handle/settings" element={<SettingsIndexRedirect />} />
         <Route path="u/:handle/settings/general" element={<UniverseGeneralSettingsPage />} />
+        <Route path="u/:handle/settings/library" element={<UniverseLibraryPage />} />
         <Route path="u/:handle/settings/members" element={<UniverseMembersPage />} />
-        <Route path="u/:handle/settings/templates" element={<UniverseTemplatesPage />} />
+        {["templates", "environment-providers", "shared-resources"].map((path) => (
+          <Route key={path} path={`u/:handle/settings/${path}`} element={<UniverseRedirect to="settings/library" />} />
+        ))}
         <Route element={<AdminGate />}>
           <Route path="admin" element={<AdminIndexRedirect />} />
           <Route element={<AdminGate universes />}>

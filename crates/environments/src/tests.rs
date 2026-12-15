@@ -26,7 +26,6 @@ fn provider() -> PutEnvironmentProvider {
         data_route_base: None,
         credential: ProviderCredentialChange::Set(SecretValue::new("provider-secret")),
         // Bindings decide, so the tests exercise them.
-        available_to_all_universes: Some(false),
         updated_at_ms: 1_000,
     }
 }
@@ -199,24 +198,65 @@ async fn provider_credentials_are_optional_and_follow_the_change() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn provider_put_preserves_availability_unless_explicitly_changed() {
-    let store = InMemoryEnvironmentRegistryStore::new();
-    for (availability, expected) in [
-        (None, true),
-        (Some(false), false),
-        (None, false),
-        (Some(true), true),
-        (None, true),
-    ] {
-        let record = store
-            .put_provider(PutEnvironmentProvider {
-                available_to_all_universes: availability,
-                ..provider()
-            })
+async fn replacing_bindings_is_atomic_idempotent_and_scoped_to_one_universe() {
+    let (universe, store) = store().await;
+    let other = Uuid::new_v4();
+    let original = store
+        .put_provider_binding(binding(other, 1000))
+        .await
+        .unwrap();
+    let first = EnvironmentProviderId::new(PROVIDER);
+    let next = EnvironmentProviderId::new("other");
+    store
+        .put_provider(PutEnvironmentProvider {
+            provider_id: next.clone(),
+            ..provider()
+        })
+        .await
+        .unwrap();
+    let ids = BTreeSet::from([first.clone(), next.clone()]);
+    let both = store
+        .replace_provider_bindings(universe, ids.clone(), 2000)
+        .await
+        .unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].created_at_ms, 1000);
+    assert_eq!(
+        store
+            .replace_provider_bindings(universe, ids, 3000)
             .await
-            .expect("put provider");
-        assert_eq!(record.available_to_all_universes, expected);
-    }
+            .unwrap(),
+        both
+    );
+    assert!(matches!(
+        store
+            .replace_provider_bindings(
+                universe,
+                BTreeSet::from([next.clone(), EnvironmentProviderId::new("unknown")]),
+                4000
+            )
+            .await,
+        Err(EnvironmentRegistryError::NotFound { .. })
+    ));
+    assert_eq!(store.list_provider_bindings(universe).await.unwrap(), both);
+    assert_eq!(
+        store
+            .replace_provider_bindings(universe, BTreeSet::from([next]), 5000)
+            .await
+            .unwrap(),
+        both[1..]
+    );
+    assert!(
+        store
+            .replace_provider_bindings(universe, BTreeSet::new(), 6000)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.list_provider_bindings(other).await.unwrap(),
+        vec![original]
+    );
 }
 
 #[test]
@@ -283,8 +323,7 @@ async fn bindings_are_one_per_provider_and_guard_deletes() {
         Err(EnvironmentRegistryError::NotFound { .. })
     ));
 
-    // Without a binding a provider not available to all universes refuses
-    // creates.
+    // Unbinding prevents new creates.
     store
         .delete_provider_binding(universe_id, &provider_id)
         .await
@@ -2785,16 +2824,10 @@ fn deletion_close_preserves_newer_timestamps_and_never_changes_closed_rows() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_provider_available_to_all_universes_needs_no_binding() {
+async fn registering_a_provider_grants_no_implicit_access() {
     let universe_id = Uuid::new_v4();
     let store = InMemoryEnvironmentRegistryStore::for_universe(universe_id);
-    store
-        .put_provider(PutEnvironmentProvider {
-            available_to_all_universes: Some(true),
-            ..provider()
-        })
-        .await
-        .expect("provider");
+    store.put_provider(provider()).await.expect("provider");
     assert!(
         store
             .list_provider_bindings(universe_id)
@@ -2802,10 +2835,12 @@ async fn a_provider_available_to_all_universes_needs_no_binding() {
             .unwrap()
             .is_empty()
     );
-    store
-        .create_environment(create("r-1", "env-1", 2_000))
-        .await
-        .expect("create without a binding");
+    assert!(matches!(
+        store
+            .create_environment(create("r-1", "env-1", 2_000))
+            .await,
+        Err(EnvironmentRegistryError::InvalidInput { .. })
+    ));
     assert!(matches!(
         store
             .create_environment(CreateEnvironment {

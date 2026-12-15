@@ -561,14 +561,13 @@ fn github_commands_filter_providers_and_refuse_to_delete_model_connections() {
 }
 
 #[test]
-fn environment_provider_put_only_changes_availability_when_requested() {
+fn environment_provider_put_sends_no_availability() {
     let runtime = Runtime::start(|method, params| {
         assert_eq!(method, "deployment/environment-providers/put");
         json!({"provider": {
             "providerId": params["providerId"],
             "controllerEndpoint": params["controllerEndpoint"],
             "hasCredential": false,
-            "availableToAllUniverses": false,
             "createdAtMs": 1,
             "updatedAtMs": 2
         }})
@@ -582,21 +581,24 @@ fn environment_provider_put_only_changes_availability_when_requested() {
         "wss://provider.example/control",
         "--json",
     ];
-    for (flag, expected) in [
-        (None, None),
-        (Some("--selected-universes"), Some(json!(false))),
-        (Some("--all-universes"), Some(json!(true))),
-    ] {
-        let mut args = base.to_vec();
-        args.extend(flag);
-        runtime.success(&args);
+    runtime.success(&base);
+    {
         let requests = runtime.requests.lock().unwrap();
         let params = &requests.last().unwrap()["params"];
-        assert_eq!(params.get("availableToAllUniverses"), expected.as_ref());
+        assert_eq!(params.get("availableToAllUniverses"), None);
+        assert_eq!(
+            params["controllerEndpoint"],
+            "wss://provider.example/control"
+        );
     }
-    let mut conflicting = base.to_vec();
-    conflicting.extend(["--selected-universes", "--all-universes"]);
-    assert!(!runtime.run(&conflicting).status.success());
+    for removed in ["--selected-universes", "--all-universes"] {
+        let mut args = base.to_vec();
+        args.push(removed);
+        assert!(
+            !runtime.run(&args).status.success(),
+            "{removed} is accepted"
+        );
+    }
 }
 
 #[test]

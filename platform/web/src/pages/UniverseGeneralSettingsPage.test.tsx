@@ -80,6 +80,18 @@ it("lets an Owner enable external sessions under Features", async () => {
   ));
 });
 
+it("lets an Owner enable Applications under Features, off by default", async () => {
+  await show();
+  const label = container.querySelector<HTMLLabelElement>('label[for="feature-applications"]')!;
+  expect(label.textContent).toContain("Applications");
+  expect((label.control as HTMLInputElement).checked).toBe(false);
+  expect(container.textContent).toContain("Apps already published keep working.");
+  await act(async () => label.click());
+  await waitForUi(() => expect(mocks.api).toHaveBeenCalledWith(
+    "PATCH", "/api/ui/universes/platform-id", { features: { applications: true } },
+  ));
+});
+
 it("hides settings from a member who cannot manage access", async () => {
   universe.role = "operator";
   universe.actions = [...universeActions(["operator"])];

@@ -6,10 +6,12 @@ import { watchRoutes } from "./routes/watch";
 /// shim hands every same-origin `/api/*` request to.
 import { Hono } from "hono";
 import type { DemoStore } from "./store";
+import { providerRoutes } from "./routes/provider-distribution";
 import { adminRoutes } from "./routes/admin";
 import { universeVaultRoutes, vaultAdminRoutes, vaultRuleRoutes } from "./routes/vaults";
 import { templateRoutes } from "./routes/templates";
 import { authRoutes } from "./routes/auth";
+import { userRoutes } from "./routes/users";
 import { botRoutes, hookRoutes } from "./routes/bots";
 import { environmentRoutes } from "./routes/environments";
 import { applicationRoutes } from "./routes/applications";
@@ -101,7 +103,9 @@ export function createDemoRouter(store: DemoStore): Hono {
     api.route("/universes", routes(store));
   }
   app.route("/api/ui", api);
+  app.route("/api/v1/platform/users", userRoutes(store));
   app.route("/api/v1/platform", organizationRoutes(store));
+  app.route("/api/v1/platform", providerRoutes(store));
   app.route("/api/v1/platform", vaultRuleRoutes(store));
   app.route("/api/v1/platform", templateRoutes(store));
   app.route("/api/v1/universes", watchRoutes(store));

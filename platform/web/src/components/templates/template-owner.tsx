@@ -10,7 +10,7 @@ import { useActiveUniverse } from "@/lib/universes";
 import { cn } from "@/lib/utils";
 
 /// Where a managed resource's template is shown: its admin page to those
-/// who manage templates, otherwise the universe's templates settings to
+/// who manage templates, otherwise the universe's Library to
 /// those who administer the universe, the only members that page admits.
 /// Undefined for anyone else and outside a universe: the template is then
 /// named without a link. The universe document has no page here: it lives
@@ -21,7 +21,7 @@ export function useTemplatePagePath(owner: Pick<TemplateOwnedResource, "owner" |
   const administers = useActionPermissions(universe?.id).can("administer");
   if (!owner || owner.owner === "document") return undefined;
   if (managesTemplates) return adminTemplatePath(owner.templateHandle);
-  return handle && administers ? `/u/${encodeURIComponent(handle)}/settings/templates` : undefined;
+  return handle && administers ? `/u/${encodeURIComponent(handle)}/settings/library` : undefined;
 }
 
 /// A link inside a clickable row opens the template, not the row.

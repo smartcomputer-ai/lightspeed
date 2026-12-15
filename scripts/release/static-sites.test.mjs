@@ -16,6 +16,8 @@ const contractFixture = (name) => name === 'http.json' ? JSON.stringify({ contra
 const gitSha = 'a'.repeat(40);
 const digest = `sha256:${'b'.repeat(64)}`;
 const registry = 'ghcr.io/example/lightspeed';
+const providerFile = `lightspeed-provider-kubernetes-${version}-${metadata.LIGHTSPEED_RELEASE_TARGET}.tar.gz`;
+const chartFile = `lightspeed-kubernetes-operator-${version}.tgz`;
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const cleanEnv = Object.fromEntries(Object.entries(process.env)
   .filter(([key]) => !key.startsWith('LIGHTSPEED_') && key !== 'SOURCE_DATE_EPOCH'));
@@ -50,18 +52,21 @@ function fixture(t) {
   }));
   write(`dist/archives/lightspeed-docs-${version}.tar.gz`, 'fixture documentation archive');
   write('dist/npm/sdk.tgz', 'fixture client');
+  write(`dist/archives/${providerFile}`, 'fixture provider');
+  write(`dist/charts/${chartFile}`, 'fixture chart');
   const env = {
     ...cleanEnv, LIGHTSPEED_RELEASE_BUILD_IMAGE: `${registry}/build-env@${digest}`,
+    LIGHTSPEED_KUBERNETES_CHART_URL: `oci://${registry}/charts/lightspeed-kubernetes-operator@${digest}`,
     SOURCE_DATE_EPOCH: '1700000000',
   };
-  for (const name of ['RUNTIME', 'PROVIDER_INCUS', 'ENVD', 'CLI']) {
+  for (const name of ['RUNTIME', 'PROVIDER_INCUS', 'PROVIDER_KUBERNETES', 'ENVD', 'CLI']) {
     env[`LIGHTSPEED_BINARY_URL_${name}`] = `oci://${registry}/${name.toLowerCase().replaceAll('_', '-')}-bundle@${digest}`;
   }
   for (const name of ['DEMO', 'DOCS']) {
     env[`LIGHTSPEED_ARTIFACT_URL_${name}`] = `oci://${registry}/${name.toLowerCase()}-bundle@${digest}`;
   }
   env.LIGHTSPEED_BINARY_URL_ENVD_X86_64_PC_WINDOWS_MSVC = `oci://${registry}/envd-x86_64-pc-windows-msvc-bundle@${digest}`;
-  for (const name of ['RUNTIME', 'CONFIGURATOR_MCP', 'PLATFORM']) {
+  for (const name of ['RUNTIME', 'CONFIGURATOR_MCP', 'PROVIDER_KUBERNETES', 'PLATFORM']) {
     env[`LIGHTSPEED_${name}_IMAGE`] = `${registry}/${name.toLowerCase().replaceAll('_', '-')}@${digest}`;
   }
   const create = () => execFileSync(process.execPath,
@@ -73,7 +78,7 @@ function fixture(t) {
 }
 
 for (const channel of ['main', 'release']) {
-  test(`${channel} manifests identify the docs archive, checksum, base path, and immutable URL`, (t) => {
+  test(`${channel} manifests identify the Kubernetes artifacts and documentation`, (t) => {
     const f = fixture(t);
     f.env.LIGHTSPEED_RELEASE_CHANNEL = channel;
     if (channel === 'release') f.env.LIGHTSPEED_ENVD_PUBLIC_URL_BASE = 'https://example.test/releases/v1';
@@ -82,9 +87,16 @@ for (const channel of ['main', 'release']) {
     assert.equal(manifest.typescriptClient.name, "@lightspeed-ai/sdk");
     assert.equal(manifest.httpContractRevision, metadata.LIGHTSPEED_HTTP_CONTRACT_REVISION);
     assert.equal(Object.hasOwn(manifest, 'protocolVersion'), false);
-    assert.deepEqual(Object.keys(manifest.binaries).sort(), ['cli', 'envd', 'providerIncus', 'runtime']);
+    assert.deepEqual(Object.keys(manifest.binaries).sort(), ['cli', 'envd', 'providerIncus', 'providerKubernetes', 'runtime']);
     assert.equal(manifest.binaries.runtime.file, `lightspeed-runtime-${version}.tar.gz`);
     assert.equal(manifest.binaries.runtime.url, `oci://${registry}/runtime-bundle@${digest}`);
+    assert.deepEqual(manifest.binaries.providerKubernetes, {
+      file: providerFile, sha256: hash('fixture provider'), url: `oci://${registry}/provider-kubernetes-bundle@${digest}`,
+    });
+    assert.equal(manifest.images.providerKubernetes, `${registry}/provider-kubernetes@${digest}`);
+    assert.deepEqual(manifest.charts.kubernetesOperator, {
+      file: chartFile, sha256: hash('fixture chart'), url: f.env.LIGHTSPEED_KUBERNETES_CHART_URL,
+    });
     const docs = manifest.artifacts.docs;
     assert.equal(docs.file, `lightspeed-docs-${version}.tar.gz`);
     assert.equal(docs.sha256, hash(readFileSync(join(f.cwd, 'dist/archives', docs.file))));
@@ -169,7 +181,7 @@ test('static packaging preserves complete site roots without source files or an 
   assert.throws(stage, 'missing documentation output must fail the release');
 });
 
-test('release aliases include the docs digest; snapshots retain one aggregate identity', (t) => {
+test('release aliases include Kubernetes and docs digests; snapshots retain one aggregate identity', (t) => {
   const f = fixture(t);
   f.create();
   mkdirSync(join(f.cwd, 'scripts/release'), { recursive: true });
@@ -215,6 +227,10 @@ if (operation === 'resolve' || operation === 'digest') {
   assert.ok(releaseCopies.some(({ source, target }) =>
     source === `${registry}/docs-bundle@${digest}` && target === `${registry}/docs-bundle:${version}`));
   assert.ok(releaseCopies.some(({ target }) => target === `${registry}/envd-x86_64-pc-windows-msvc-bundle:${version}`));
+  for (const repo of ['provider-kubernetes', 'provider-kubernetes-bundle', 'charts/lightspeed-kubernetes-operator']) {
+    assert.ok(releaseCopies.some(({ source, target }) =>
+      source === `${registry}/${repo}@${digest}` && target === `${registry}/${repo}:${version}`));
+  }
   assert.equal(releaseCopies.at(-1).target, `${registry}/release-bundle:${version}`);
   publish(version);
   assert.deepEqual(copies(), releaseCopies, 'repeated publication preserves existing aliases');
@@ -249,8 +265,11 @@ test('complete assembly requires both targets and matching Windows identity, loc
   rmSync(join(f.cwd, 'dist/archives', original.file));
   assert.throws(f.create);
   assert.notEqual(f.verify('--published').status, 0);
+  rmSync(join(f.cwd, 'dist/charts'), { recursive: true });
   execFileSync(process.execPath, [join(repository, 'scripts/release/create-manifest.mjs'), version, gitSha, '--partial'], { cwd: f.cwd, env: f.env });
   assert.equal(f.verify('--partial').status, 0);
+  assert.equal(f.manifest().charts, undefined);
+  assert.equal(f.manifest().binaries.providerKubernetes.file, providerFile);
   assert.notEqual(f.verify().status, 0);
   assert.notEqual(f.verify('--partial', '--published').status, 0);
 });
@@ -316,4 +335,83 @@ test('release identity matches the packaged HTTP catalog', (t) => {
   f.write('dist/contracts/http.json', JSON.stringify({ contractRevision: 'different', operations: [] }));
   assert.throws(f.create, /packaged HTTP contract revision/);
   assert.match(f.verify().stderr, /packaged HTTP contract revision/);
+});
+
+test('published Kubernetes artifacts require matching repositories, versions and bytes', (t) => {
+  const f = fixture(t);
+  f.create();
+  const original = f.manifest();
+  for (const change of [
+    (m) => { delete m.binaries.providerKubernetes; },
+    (m) => { m.binaries.providerKubernetes.file = m.binaries.providerIncus.file; },
+    (m) => { m.binaries.providerKubernetes.url = m.binaries.providerIncus.url; },
+    (m) => { m.images.providerKubernetes = null; },
+    (m) => { m.images.providerKubernetes = m.images.runtime; },
+    (m) => { m.images.providerKubernetes = `${registry}/provider-kubernetes:staging-1-1`; },
+    (m) => { delete m.charts; },
+    (m) => { m.charts.kubernetesOperator.file = '../wrong.tgz'; },
+    (m) => { m.charts.kubernetesOperator.url = null; },
+    (m) => { m.charts.kubernetesOperator.url = m.binaries.providerKubernetes.url; },
+    (m) => { m.charts.kubernetesOperator.url = `oci://${registry}/charts/lightspeed-kubernetes-operator:latest`; },
+  ]) {
+    const manifest = structuredClone(original);
+    change(manifest);
+    f.write('dist/release-manifest.json', JSON.stringify(manifest));
+    assert.notEqual(f.verify('--published').status, 0, String(change));
+  }
+  f.write('dist/release-manifest.json', JSON.stringify(original));
+  for (const file of [`dist/archives/${providerFile}`, `dist/charts/${chartFile}`]) {
+    const bytes = readFileSync(join(f.cwd, file));
+    f.write(file, 'changed bytes');
+    assert.match(f.verify('--published').stderr, /checksum mismatch/);
+    rmSync(join(f.cwd, file));
+    assert.throws(f.create);
+    f.write(file, bytes);
+  }
+  assert.equal(f.verify('--published').status, 0);
+});
+
+test('checksums include the provider archive and add the chart during final assembly', (t) => {
+  const f = fixture(t);
+  f.create();
+  f.write('dist/bin/lightspeed-provider-kubernetes', 'binary');
+  f.write('dist/sbom.spdx.json', '{}');
+  f.write('scripts/release/checksums.sh', readFileSync(join(repository, 'scripts/release/checksums.sh')));
+  const checksums = () => {
+    execFileSync('bash', ['scripts/release/checksums.sh'], { cwd: f.cwd });
+    return readFileSync(join(f.cwd, 'dist/checksums.txt'), 'utf8').trim().split('\n');
+  };
+  const full = checksums();
+  const chart = `${hash('fixture chart')}  charts/${chartFile}`;
+  assert.ok(full.includes(chart));
+  assert.ok(full.includes(`${hash('fixture provider')}  archives/${providerFile}`));
+  rmSync(join(f.cwd, 'dist/charts'), { recursive: true });
+  assert.deepEqual(checksums(), full.filter((line) => line !== chart));
+});
+
+test('archive staging exports the provider digest without assigning a release alias', (t) => {
+  const f = fixture(t);
+  f.write('bin/oras', `#!/usr/bin/env bash
+set -eu
+case "$1" in
+  push) echo "$2 $3" >> pushes ;;
+  resolve) echo "${digest}" ;;
+  *) exit 1 ;;
+esac
+`);
+  chmodSync(join(f.cwd, 'bin/oras'), 0o755);
+  const env = {
+    ...f.env, PATH: `${join(f.cwd, 'bin')}${delimiter}${cleanEnv.PATH}`,
+    GHCR_ROOT: registry, GITHUB_ENV: join(f.cwd, 'env'), STAGING_TAG: 'staging-123-4',
+  };
+  const stage = () => execFileSync(process.execPath, [join(repository, 'scripts/release/publish-archives.mjs')],
+    { cwd: f.cwd, env, stdio: 'pipe' });
+  stage();
+  const pushes = readFileSync(join(f.cwd, 'pushes'), 'utf8').trim().split('\n');
+  assert.ok(pushes.every((line) => line.includes(':staging-123-4 ')));
+  assert.ok(pushes.includes(`${registry}/provider-kubernetes-bundle:staging-123-4 dist/archives/${providerFile}:application/gzip`));
+  assert.ok(readFileSync(env.GITHUB_ENV, 'utf8').split('\n').includes(
+    `LIGHTSPEED_BINARY_URL_PROVIDER_KUBERNETES=oci://${registry}/provider-kubernetes-bundle@${digest}`));
+  env.STAGING_TAG = version;
+  assert.throws(stage, /STAGING_TAG/);
 });

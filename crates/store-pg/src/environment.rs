@@ -8,7 +8,7 @@
 //! conditional statements with the same rules.
 
 // Formatted SQL uses internal schema fragments; request values use bind parameters.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use credentials::{CredentialId, CredentialProviderId, SecretValue};
@@ -42,7 +42,7 @@ use crate::{
 
 const PROVIDER_COLUMNS: &str = r#"
     provider_id, display_name, controller_endpoint, data_route_base,
-    credential_key_id IS NOT NULL AS has_credential, available_to_all_universes,
+    credential_key_id IS NOT NULL AS has_credential,
     created_at_ms, updated_at_ms
 "#;
 
@@ -101,7 +101,6 @@ impl EnvironmentProviderStore for PgStore {
             .await
             .map_err(|error| sql_error("lock environment provider", error))?
             .and_then(|row| decoded_or_logged(provider_from_row(&row), "environment provider"));
-        let availability = request.available_to_all_universes;
         let credential = request.credential.clone();
         let record = request.into_record(existing.as_ref())?;
         let (keep, key_id, nonce, ciphertext) = match credential {
@@ -118,11 +117,10 @@ impl EnvironmentProviderStore for PgStore {
             INSERT INTO environment_providers (
                 provider_id, display_name, controller_endpoint, data_route_base,
                 credential_key_id, credential_nonce, credential_ciphertext,
-                created_at_ms, updated_at_ms, available_to_all_universes
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,COALESCE($11, true))
+                created_at_ms, updated_at_ms
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
             ON CONFLICT (provider_id) DO UPDATE SET
                 display_name = EXCLUDED.display_name,
-                available_to_all_universes = COALESCE($11, environment_providers.available_to_all_universes),
                 controller_endpoint = EXCLUDED.controller_endpoint,
                 data_route_base = EXCLUDED.data_route_base,
                 credential_key_id = CASE WHEN $10::boolean
@@ -148,7 +146,6 @@ impl EnvironmentProviderStore for PgStore {
             .bind(record.created_at_ms)
             .bind(record.updated_at_ms)
             .bind(keep)
-            .bind(availability)
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| sql_error("put environment provider", error))?;
@@ -287,11 +284,10 @@ impl PgStore {
             FROM candidates e
             JOIN universes u ON u.universe_id = e.universe_id AND u.deleting_at_ms IS NULL
             JOIN environment_providers p ON p.provider_id = e.provider_id
-            LEFT JOIN environment_provider_bindings b
+            JOIN environment_provider_bindings b
               ON b.provider_id = e.provider_id AND b.universe_id = e.universe_id
             WHERE (SELECT count(*) FROM candidates) = 1
               AND e.provider_target_id IS NOT NULL AND e.ingress_access IS NOT NULL
-              AND (p.available_to_all_universes OR b.provider_id IS NOT NULL)
               AND p.credential_key_id IS NOT NULL
             "#,
         )
@@ -376,6 +372,41 @@ fn provider_credential_aad(provider_id: &EnvironmentProviderId) -> Vec<u8> {
     format!("environment-provider/{}/credential", provider_id.as_str()).into_bytes()
 }
 
+// A binding row cannot serialize writers when the set is empty. Lock the
+// parent for every binding mutation, including standalone puts and deletes.
+async fn lock_binding_universe(
+    tx: &mut Transaction<'_, Postgres>,
+    universe_id: Uuid,
+) -> Result<(), EnvironmentRegistryError> {
+    sqlx::query("SELECT 1 FROM universes WHERE universe_id = $1 AND deleting_at_ms IS NULL FOR NO KEY UPDATE")
+        .bind(universe_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|error| sql_error("lock binding universe", error))?
+        .ok_or_else(|| not_found("universe", &universe_id))?;
+    Ok(())
+}
+
+async fn lock_binding_providers(
+    tx: &mut Transaction<'_, Postgres>,
+    provider_ids: &[&str],
+) -> Result<(), EnvironmentRegistryError> {
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_id FROM environment_providers WHERE provider_id = ANY($1) ORDER BY provider_id FOR SHARE",
+    )
+    .bind(provider_ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| sql_error("lock binding providers", error))?;
+    if found.len() != provider_ids.len() {
+        let found: BTreeSet<_> = found.iter().map(String::as_str).collect();
+        if let Some(id) = provider_ids.iter().find(|id| !found.contains(**id)) {
+            return Err(not_found("environment_provider", id));
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl EnvironmentProviderBindingStore for PgStore {
     async fn put_provider_binding(
@@ -387,16 +418,8 @@ impl EnvironmentProviderBindingStore for PgStore {
             .begin()
             .await
             .map_err(|error| sql_error("begin provider binding put", error))?;
-        let provider: Option<String> = sqlx::query_scalar(
-            "SELECT provider_id FROM environment_providers WHERE provider_id = $1 FOR SHARE",
-        )
-        .bind(request.provider_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|error| sql_error("lock binding provider", error))?;
-        if provider.is_none() {
-            return Err(not_found("environment_provider", &request.provider_id));
-        }
+        lock_binding_universe(&mut tx, request.universe_id).await?;
+        lock_binding_providers(&mut tx, &[request.provider_id.as_str()]).await?;
         let query = format!(
             "SELECT {BINDING_COLUMNS} FROM environment_provider_bindings WHERE universe_id = $1 AND provider_id = $2 FOR UPDATE"
         );
@@ -431,6 +454,61 @@ impl EnvironmentProviderBindingStore for PgStore {
             .await
             .map_err(|error| sql_error("commit provider binding", error))?;
         binding_from_row(&row)
+    }
+
+    async fn replace_provider_bindings(
+        &self,
+        universe_id: Uuid,
+        provider_ids: BTreeSet<EnvironmentProviderId>,
+        updated_at_ms: i64,
+    ) -> Result<Vec<EnvironmentProviderBindingRecord>, EnvironmentRegistryError> {
+        if updated_at_ms < 0 {
+            return invalid("updated_at_ms must be nonnegative");
+        }
+        let ids: Vec<_> = provider_ids
+            .iter()
+            .map(EnvironmentProviderId::as_str)
+            .collect();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|error| sql_error("begin provider binding replacement", error))?;
+        lock_binding_universe(&mut tx, universe_id).await?;
+        lock_binding_providers(&mut tx, &ids).await?;
+        sqlx::query("DELETE FROM environment_provider_bindings WHERE universe_id = $1 AND NOT (provider_id = ANY($2))")
+            .bind(universe_id)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| sql_error("remove obsolete provider bindings", error))?;
+        sqlx::query(
+            "INSERT INTO environment_provider_bindings (universe_id, provider_id, created_at_ms, updated_at_ms)
+             SELECT $1, id, $3, $3 FROM unnest($2::text[]) AS ids(id)
+             ON CONFLICT (universe_id, provider_id) DO NOTHING",
+        )
+            .bind(universe_id)
+            .bind(&ids)
+            .bind(updated_at_ms)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| sql_error("insert provider bindings", error))?;
+        let query = format!(
+            "SELECT {BINDING_COLUMNS} FROM environment_provider_bindings WHERE universe_id = $1 ORDER BY provider_id"
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(universe_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| sql_error("read replaced provider bindings", error))?;
+        let bindings = rows
+            .iter()
+            .map(binding_from_row)
+            .collect::<Result<_, _>>()?;
+        tx.commit()
+            .await
+            .map_err(|error| sql_error("commit provider binding replacement", error))?;
+        Ok(bindings)
     }
 
     async fn read_provider_binding(
@@ -480,16 +558,7 @@ impl EnvironmentProviderBindingStore for PgStore {
             .begin()
             .await
             .map_err(|error| sql_error("begin provider binding delete", error))?;
-        let query = format!(
-            "SELECT {BINDING_COLUMNS} FROM environment_provider_bindings WHERE universe_id = $1 AND provider_id = $2 FOR UPDATE"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(universe_id)
-            .bind(provider_id.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|error| sql_error("lock provider binding", error))?
-            .ok_or_else(|| not_found("environment_provider_binding", provider_id))?;
+        lock_binding_universe(&mut tx, universe_id).await?;
         // Unbinding is how a universe is cut off: its open environments on
         // the provider lose their routes until it is bound again.
         let query = format!(
@@ -498,9 +567,10 @@ impl EnvironmentProviderBindingStore for PgStore {
         let row = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(universe_id)
             .bind(provider_id.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_optional(&mut *tx)
             .await
-            .map_err(|error| sql_error("delete provider binding", error))?;
+            .map_err(|error| sql_error("delete provider binding", error))?
+            .ok_or_else(|| not_found("environment_provider_binding", provider_id))?;
         tx.commit()
             .await
             .map_err(|error| sql_error("commit provider binding delete", error))?;
@@ -634,19 +704,8 @@ impl EnvironmentStore for PgStore {
             .begin()
             .await
             .map_err(|error| sql_error("begin environment create", error))?;
-        // Share-lock the provider and the universe's binding, so neither the
-        // provider's availability nor the binding can change while the row
-        // that uses them is inserted.
-        let all_universes: Option<bool> = sqlx::query_scalar(
-            "SELECT available_to_all_universes FROM environment_providers WHERE provider_id = $1 FOR SHARE",
-        )
-        .bind(request.provider_id.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(|error| sql_error("lock environment provider", error))?;
-        let Some(all_universes) = all_universes else {
-            return Err(not_found("environment_provider", &request.provider_id));
-        };
+        // Keep both the provider and binding stable until the insert commits.
+        lock_binding_providers(&mut tx, &[request.provider_id.as_str()]).await?;
         let bound: Option<i32> = sqlx::query_scalar(
             "SELECT 1 FROM environment_provider_bindings WHERE universe_id = $1 AND provider_id = $2 FOR SHARE",
         )
@@ -655,7 +714,7 @@ impl EnvironmentStore for PgStore {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| sql_error("lock provider binding", error))?;
-        if !(all_universes || bound.is_some()) {
+        if bound.is_none() {
             return invalid("environment provider is not available to this universe");
         }
         self.insert_requested_environment(tx, record, |existing| request.matches(existing))
@@ -1476,14 +1535,12 @@ pub async fn list_revoked_environment_routes(
         FROM unnest($1::uuid[], $2::text[]) AS route (universe_id, environment_id)
         LEFT JOIN environments e
           ON e.universe_id = route.universe_id AND e.environment_id = route.environment_id
-        LEFT JOIN environment_providers p ON p.provider_id = e.provider_id
         LEFT JOIN environment_provider_bindings b
           ON b.universe_id = e.universe_id AND b.provider_id = e.provider_id
         WHERE e.environment_id IS NULL
            OR e.state <> 'open'
            -- A provider no longer available to the universe.
-           OR (e.source_kind = 'provisioned'
-               AND NOT (coalesce(p.available_to_all_universes, false) OR b.provider_id IS NOT NULL))
+           OR (e.source_kind = 'provisioned' AND b.provider_id IS NULL)
            -- Released: the environment is open, but no daemon serves it.
            OR (e.source_kind = 'registered' AND e.daemon_public_key IS NULL)
         ORDER BY route.universe_id, route.environment_id
@@ -1858,9 +1915,6 @@ fn provider_from_row(row: &PgRow) -> Result<EnvironmentProviderRecord, Environme
         has_credential: row
             .try_get("has_credential")
             .map_err(|e| sql_error("decode provider credential presence", e))?,
-        available_to_all_universes: row
-            .try_get("available_to_all_universes")
-            .map_err(|e| sql_error("decode provider availability", e))?,
         created_at_ms: scalar(row, "created_at_ms")?,
         updated_at_ms: scalar(row, "updated_at_ms")?,
     };

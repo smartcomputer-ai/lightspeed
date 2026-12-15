@@ -1,0 +1,75 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "operator.name" . }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "operator.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "operator.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "operator.name" . }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: operator
+          image: {{ default (printf "ghcr.io/smartcomputer-ai/lightspeed/provider-kubernetes:%s" .Chart.AppVersion) .Values.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: ["serve", "--config", "/etc/lightspeed/config/config.json"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: {{ .Values.port }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            timeoutSeconds: 3
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/lightspeed/config
+              readOnly: true
+            - name: credential
+              mountPath: /etc/lightspeed/secret
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "operator.name" . }}
+        - name: credential
+          secret:
+            secretName: {{ required "credentialSecret.name is required" .Values.credentialSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ required "credentialSecret.key is required" .Values.credentialSecret.key | quote }}
+                path: credential

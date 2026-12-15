@@ -5,10 +5,13 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 source release/metadata.env
 expected_sha="${LIGHTSPEED_GIT_SHA:-$(git rev-parse HEAD)}"
 for binary in dist/bin/lightspeed-runtime dist/bin/lightspeed-provider-incus \
-  dist/bin/lightspeed-envd dist/bin/lightspeed; do
+  dist/bin/lightspeed-provider-kubernetes dist/bin/lightspeed-envd dist/bin/lightspeed; do
   version_output="$($binary --version)"
   grep -F "$expected_sha" <<<"$version_output" >/dev/null
 done
+
+dist/bin/lightspeed-provider-kubernetes export-crd \
+  | cmp - charts/lightspeed-kubernetes-operator/crds/lightspeedenvironments.yaml
 
 # The packaged daemon reports the build facts an orchestrator compares with
 # the discovery document: this commit, the static target, and the protocol

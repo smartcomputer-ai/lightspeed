@@ -1,0 +1,113 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "required": ["workloadNamespace", "credentialSecret", "templates", "port",
+               "workloadImagePullSecrets", "workloadEgress"],
+  "properties": {
+    "image": { "type": "string", "pattern": "^[^\\s]+$" },
+    "imagePullSecrets": { "$ref": "#/definitions/imagePullSecrets" },
+    "workloadImagePullSecrets": { "$ref": "#/definitions/imagePullSecrets" },
+    "workloadEgress": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "namespaceSelector": { "type": "object" },
+                "podSelector": { "type": "object" },
+                "ipBlock": { "type": "object", "required": ["cidr"] }
+              }
+            }
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "protocol": { "enum": ["TCP", "UDP", "SCTP"] },
+                "port": { "type": ["integer", "string"], "minimum": 1, "maximum": 65535 },
+                "endPort": { "type": "integer", "minimum": 1, "maximum": 65535 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "applicationBaseUrl": {
+      "type": "string",
+      "pattern": "^https://([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?[.])*[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(:[1-9][0-9]{0,4})?/?$"
+    },
+    "workloadNamespace": { "$ref": "#/definitions/namespace" },
+    "clientNamespace": { "anyOf": [{ "const": "" }, { "$ref": "#/definitions/namespace" }] },
+    "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+    "credentialSecret": {
+      "type": "object",
+      "required": ["name", "key"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "key": { "type": "string", "pattern": "^[a-zA-Z0-9._-]+$" }
+      }
+    },
+    "templates": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["templateId", "displayName", "image", "cpu", "memory", "ephemeralStorage"],
+        "properties": {
+          "templateId": { "type": "string", "minLength": 1 },
+          "displayName": { "type": "string", "minLength": 1 },
+          "image": { "type": "string", "pattern": "^[a-zA-Z0-9._/:-]+@sha256:[a-f0-9]{64}$" },
+          "cpu": { "type": "string", "pattern": "^[1-9][0-9]*m?$" },
+          "memory": { "$ref": "#/definitions/size" },
+          "ephemeralStorage": { "$ref": "#/definitions/size" },
+          "applicationPort": {
+            "type": "integer",
+            "minimum": 1024,
+            "maximum": 65535,
+            "not": { "const": 19091 }
+          },
+          "workspace": {
+            "type": "object",
+            "required": ["size"],
+            "additionalProperties": false,
+            "properties": {
+              "size": { "$ref": "#/definitions/size" },
+              "storageClassName": {
+                "type": "string",
+                "maxLength": 253,
+                "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "imagePullSecrets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": { "name": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "namespace": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "size": { "type": "string", "pattern": "^[1-9][0-9]*([KMGT]i)?$" }
+  }
+}

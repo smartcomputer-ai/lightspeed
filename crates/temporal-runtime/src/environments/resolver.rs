@@ -307,7 +307,6 @@ mod tests {
                 data_route_base: None,
                 credential: ProviderCredentialChange::Keep,
                 updated_at_ms: 10,
-                available_to_all_universes: Some(false),
             })
             .await
             .expect("provider");

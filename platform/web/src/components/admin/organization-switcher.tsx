@@ -17,11 +17,17 @@ import {
   SidebarMenuItem,
   SidebarMenuButton,
   SidebarGroupLabel,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { AddIcon, BackIcon, SwitcherIcon, UserIcon } from "@/icons";
 
 export function OrganizationSwitcher() {
   const access = useAdminAccess();
+  const { state, isMobile } = useSidebar();
+  const compact = !isMobile && state === "collapsed";
+  const label = access.selected
+    ? organizationLabel(access.selected, access.deployment("administerOrganizations"))
+    : "Select organization";
   const navigate = useNavigate();
   const { pathname } = useLocation();
   const client = useQueryClient();
@@ -36,7 +42,8 @@ export function OrganizationSwitcher() {
           </SidebarMenuButton>
         </SidebarMenuItem>
       </SidebarMenu>
-      <SidebarGroupLabel render={<h2 />}>Organizations</SidebarGroupLabel>
+      {/* A collapsed group label normally slides up, which would cover Back here. */}
+      {!compact && <SidebarGroupLabel render={<h2 />}>Organizations</SidebarGroupLabel>}
       <SidebarMenu>
         <SidebarMenuItem>
           <DropdownMenu>
@@ -44,20 +51,18 @@ export function OrganizationSwitcher() {
               render={
                 <SidebarMenuButton
                   size="lg"
-                  className="h-(--sidebar-header-button-height)"
-                  tooltip="Organizations"
+                  variant="outline"
+                  className="h-(--sidebar-header-button-height) group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:[&_svg]:size-5"
+                  aria-label={`Switch organization: ${label}`}
+                  tooltip={label}
                 />
               }
             >
               <UserIcon />
-              <div className="grid flex-1 text-left leading-tight">
-                <span className="truncate text-sm font-medium">
-                  {access.selected
-                      ? organizationLabel(access.selected, access.deployment("administerOrganizations"))
-                      : "Select organization"}
-                </span>
-              </div>
-              <SwitcherIcon />
+              {!compact && <>
+                <span className="flex-1 truncate text-sm font-medium">{label}</span>
+                <SwitcherIcon />
+              </>}
             </DropdownMenuTrigger>
             <DropdownMenuContent
               align="start"

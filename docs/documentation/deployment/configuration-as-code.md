@@ -29,6 +29,9 @@ secret store.
 | Create or change a shared vault | Platform Admin, or a deployment workload with `manageVaults` |
 | Create or change a template | Platform Admin, or a deployment workload with `manageTemplates` |
 | Create or configure a personal organization's universes | Its person, a Platform Admin, or a deployment workload with `managePersonalUniverses` |
+| Create company users or suspend and restore them | Platform Admin, or a deployment workload with `provisionCompanyUsers` |
+| Reset a company user's identity | Platform Admin, or a deployment workload with `resetCompanyIdentities` |
+| Set shared organization members or universe grants | Organization Admin, universe Owner for grants, Platform Admin, or a deployment workload with `manageMemberships` |
 | Write ordinary universe resources such as profiles, credentials, or MCP servers | Universe Operator or Owner |
 | Bind a deployment provider limited to selected universes | Platform Admin |
 

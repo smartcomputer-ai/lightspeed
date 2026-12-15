@@ -3,10 +3,11 @@ import { Hono, type Context } from "hono";
 import { HTTPException } from "hono/http-exception";
 import { and, count, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
-import { oauthAppCreateSchema, ORGANIZATION_ROLES, PLATFORM_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef, type UniverseAction, type UniverseDocumentContent } from "@lightspeed-ai/platform-shared";
+import { oauthAppCreateSchema, ORGANIZATION_ROLES, PLATFORM_OPERATIONS, USER_OPERATIONS, type OrganizationRole, type PlatformSettings, type PlatformOperationId, type PlatformOperationParams, type PrincipalRef, type UniverseAction, type UniverseDocumentContent } from "@lightspeed-ai/platform-shared";
 import type { AppContext, ApiVariables } from "../context.js";
 import { administersDeployment, deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
-import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireOrganizationAction, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
+import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireMembershipAuthority, requireOrganizationAction, usableAdminRemains, usableIdentity, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
+import { handleUserOperation } from "../user-provisioning.js";
 import { listDirectoryServiceUsers, listFederatedCredentials, putFederatedCredential, deleteFederatedCredential } from "../federated-credentials.js";
 import { auditAsSubject } from "../identity-audit.js";
 import { createOAuthApp, deleteOAuthApp, listOAuthApps, putOAuthApp, readOAuthApp, rotateOAuthAppSecret, updateOAuthApp } from "../oauth-apps.js";
@@ -15,9 +16,10 @@ import { deploymentClient, GateRefusal } from "../runtime-client.js";
 import { isUniverseHandleViolation, universeHandleTakenMessage } from "../universe-handles.js";
 import { LightspeedApiError } from "@lightspeed-ai/sdk";
 import { policyBody, problem } from "../runtime-http.js";
+import { listProviderRules, putProviderRules, readProviderRules, readUniverseProviders, putUniverseProviders } from "../environment-provider-attachments.js";
 import { listVaultRules, managedUniverse, putUniverseVaultChoices, putVaultRules, readUniverseVaultChoices, readVaultRules } from "../vault-attachments.js";
 import { applyTemplate, applyUniverseTemplates, deleteTemplate, deleteUniverseDocument, listTemplates, putTemplate, putUniverseDocument, putUniverseTemplates, readTemplate, readUniverseDocument, readUniverseTemplates } from "../templates.js";
-import { activeGrantIds, universeView, adoptManagedUniverse, createManagedUniverse, requireOrganizationPrincipal, listUniverseAccesses, universeForPrincipal, updateUniverseLifecycle, type UniverseAccess, type UniverseReference } from "./universes.js";
+import { activeGrantIds, universeView, adoptManagedUniverse, createManagedUniverse, membershipUniverse, requireOrganizationPrincipal, listUniverseAccesses, universeForPrincipal, updateUniverseLifecycle, type GrantScope, type UniverseAccess, type UniverseReference } from "./universes.js";
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
 /** Usage and policy are administration details: only a caller who may manage the organization's policy sees them. */
@@ -108,7 +110,7 @@ export function platformRoutes(ctx: AppContext) {
       // its organizations, not read how they are managed.
       if (auth.credential.kind === "oauthApp" && !spec.path.includes("{universe}") && operation !== "platform/organizations/list") throw new GateRefusal(403, "app tokens reach universes only");
       if (auth.credential.restrictions.universeIds && operation.startsWith("platform/organizations/") && spec.method !== "GET") throw new GateRefusal(403, "universe-restricted credential cannot mutate organization-wide resources");
-      enforceRestrictions(auth, { operation, ...(typeof parameters.organizationId === "string" ? { organizationId: parameters.organizationId } : {}), write: spec.method !== "GET" && typeof parameters.universe !== "string" });
+      enforceRestrictions(auth, { operation, ...(typeof parameters.organizationId === "string" ? { organizationId: parameters.organizationId } : {}), write: spec.method !== "GET" && typeof parameters.universe !== "string", membership: MEMBERSHIP_OPERATIONS.has(operation) });
       return c.json(await dispatch(ctx, auth, operation as PlatformOperationId, parsed.data as Record<string, unknown>));
     });
   }
@@ -123,14 +125,23 @@ function requireDeploymentAuthority(auth: AuthContext, action: "configureDeploym
   if (auth.credential.restrictions.organizationIds || auth.credential.restrictions.universeIds) throw new GateRefusal(403, "credential is limited to some organizations or universes");
 }
 
+function isUserOperation(operation: PlatformOperationId): operation is keyof typeof USER_OPERATIONS { return Object.hasOwn(USER_OPERATIONS, operation); }
+
+/** The operations `manageMemberships` reaches inside shared organizations. */
+const MEMBERSHIP_OPERATIONS: ReadonlySet<string> = new Set([
+  "platform/organizations/members/list", "platform/organizations/members/put", "platform/organizations/members/delete",
+  "platform/universes/grants/list", "platform/universes/grants/put", "platform/universes/grants/delete",
+] satisfies PlatformOperationId[]);
+
 /** Every shared organization's id, handle and name, and nothing else of them:
- * what a deployment workload that manages vaults or templates needs to name
- * the organizations its rules reach. Personal organizations, named after
+ * what a deployment workload that manages providers, vaults or templates needs to name
+ * the organizations its rules reach, and one that manages memberships needs
+ * to name the organizations it synchronizes. Personal organizations, named after
  * their owners, are left out: a rule reaches them by the personalOrganizations
  * scope, not by name, and a workload that manages personal universes gets
  * them from organization access. Any other deployment workload sees none. */
 async function organizationDirectory(ctx: AppContext, auth: AuthContext) {
-  if (!administersDeployment(auth, "manageVaults") && !administersDeployment(auth, "manageTemplates")) return { organizations: [], canCreate: false };
+  if (!administersDeployment(auth, "configureDeployment") && !administersDeployment(auth, "manageVaults") && !administersDeployment(auth, "manageTemplates") && !administersDeployment(auth, "manageMemberships")) return { organizations: [], canCreate: false };
   const organizations = await ctx.db.select({ id: schema.organization.id, handle: schema.organization.slug, name: schema.organization.name }).from(schema.organization)
     .where(isNull(schema.organization.personalUserId)).orderBy(schema.organization.slug);
   return { organizations, canCreate: false };
@@ -138,6 +149,9 @@ async function organizationDirectory(ctx: AppContext, auth: AuthContext) {
 
 async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformOperationId, params: Record<string, unknown>): Promise<unknown> {
   const organizationId = params.organizationId as string;
+  // Users belong to the deployment; their operations check their own
+  // deployment permissions (provisionCompanyUsers, resetCompanyIdentities).
+  if (isUserOperation(operation)) return handleUserOperation(ctx, auth, operation, params);
   switch (operation) {
     case "platform/service-users/federated-credentials/list": return listFederatedCredentials(ctx, auth, params as PlatformOperationParams<typeof operation>);
     case "platform/service-users/federated-credentials/put": return putFederatedCredential(ctx, auth, params as PlatformOperationParams<typeof operation>);
@@ -230,7 +244,7 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       return { organization: organizationView(named!, access, await universeCount(ctx.db, organizationId), await platformSettings(ctx.db, ctx.env)) };
     }
     case "platform/organizations/members/list": {
-      const organization = await requireOrganizationDirectory(ctx, auth, organizationId);
+      const organization = await requireMemberDirectory(ctx, auth, organizationId, operation);
       const rows = await ctx.db.select({ user: schema.user, membership: schema.member }).from(schema.user).leftJoin(schema.member, and(eq(schema.member.userId, schema.user.id), eq(schema.member.organizationId, organizationId)));
       const members = rows.flatMap(({ user, membership }) => {
         const manual = ["member", "creator", "admin"].includes(membership?.role ?? "") ? membership!.role as OrganizationRole : undefined;
@@ -241,35 +255,38 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       return { members };
     }
     case "platform/organizations/members/put": {
-      const access = await requireOrganizationAction(ctx, auth, organizationId, "manageMembers");
+      const authority = await requireMembershipAuthority(ctx, auth, organizationId, operation);
       await refusePersonalOrganization(ctx.db, organizationId, "members");
       const input = params as PlatformOperationParams<"platform/organizations/members/put">;
       const [user] = await ctx.db.select().from(schema.user).where(eq(schema.user.id, input.userId)).limit(1);
       if (!user || user.banned) throw new GateRefusal(404, "active user not found");
       const member = await ctx.db.transaction(async tx => {
         await tx.execute(sql`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`);
-        await requireOrganizationAction({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, organizationId, "manageMembers");
+        await requireMembershipAuthority({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, organizationId, operation);
         const [current] = await tx.select().from(schema.member).where(and(eq(schema.member.organizationId, organizationId), eq(schema.member.userId, input.userId))).limit(1);
-        if (current?.role === "admin" && input.role !== "admin") {
-          const [other] = await tx.select({ id: schema.member.id }).from(schema.member).where(and(eq(schema.member.organizationId, organizationId), eq(schema.member.role, "admin"), ne(schema.member.userId, input.userId))).limit(1);
-          if (!other) throw new GateRefusal(409, "organization must retain an explicit admin");
+        // Only an Admin who can act keeps the organization administered: an
+        // unbound or suspended one added in the same run does not replace them.
+        if (current?.role === "admin" && input.role !== "admin" && usableIdentity(user) && !(await usableAdminRemains(tx, organizationId, input.userId))) {
+          throw new GateRefusal(409, "organization must retain an explicit admin who is active and bound to a sign-in identity");
         }
         const [updated] = current ? await tx.update(schema.member).set({ role: input.role }).where(eq(schema.member.id, current.id)).returning() : await tx.insert(schema.member).values({ id: crypto.randomUUID(), organizationId: organizationId, userId: input.userId, role: input.role, createdAt: new Date() }).returning();
         await auditAsSubject(tx, auth, { action: "organization.member.put", targetId: input.userId, details: { organizationId, role: input.role ?? "member" } });
         return updated!;
       });
-      return { member: { id: member.id, userId: member.userId, role: member.role, added: true, declared: declaredPrincipalRole(access.organization.membershipPolicy, user, ["member", "creator", "admin"] as const) !== undefined, createdAt: member.createdAt, name: user.name, email: user.email } };
+      return { member: { id: member.id, userId: member.userId, role: member.role, added: true, declared: declaredPrincipalRole(authority.organization.membershipPolicy, user, ["member", "creator", "admin"] as const) !== undefined, createdAt: member.createdAt, name: user.name, email: user.email } };
     }
     case "platform/organizations/members/delete": {
-      await requireOrganizationAction(ctx, auth, organizationId, "manageMembers");
+      await requireMembershipAuthority(ctx, auth, organizationId, operation);
       await refusePersonalOrganization(ctx.db, organizationId, "members");
       await ctx.db.transaction(async tx => {
         await tx.execute(sql`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`);
-        await requireOrganizationAction({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, organizationId, "manageMembers");
+        await requireMembershipAuthority({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, organizationId, operation);
         const [current] = await tx.select().from(schema.member).where(and(eq(schema.member.organizationId, organizationId), eq(schema.member.userId, params.userId as string))).limit(1);
         if (current?.role === "admin") {
-          const [other] = await tx.select({ id: schema.member.id }).from(schema.member).where(and(eq(schema.member.organizationId, organizationId), eq(schema.member.role, "admin"), ne(schema.member.id, current.id))).limit(1);
-          if (!other) throw new GateRefusal(409, "organization must retain an explicit admin");
+          const [removed] = await tx.select().from(schema.user).where(eq(schema.user.id, current.userId)).limit(1);
+          if ((!removed || usableIdentity(removed)) && !(await usableAdminRemains(tx, organizationId, current.userId))) {
+            throw new GateRefusal(409, "organization must retain an explicit admin who is active and bound to a sign-in identity");
+          }
         }
         if (current) await tx.delete(schema.member).where(eq(schema.member.id, current.id));
         // Roles given in this organization's universes go with the membership,
@@ -325,17 +342,17 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       return { universe: await updateUniverseLifecycle(ctx, access, params as PlatformOperationParams<"platform/universes/update">) };
     }
     case "platform/universes/grants/list": {
-      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const access = await grantScope(ctx, auth, params.universe as string, operation);
       return { grants: await listGrants(ctx, access) };
     }
     case "platform/universes/grants/put": {
-      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const access = await grantScope(ctx, auth, params.universe as string, operation);
       const input = params as PlatformOperationParams<"platform/universes/grants/put">;
       const target = await requireOrganizationPrincipal(ctx, access.organization.id, input.principal);
       const grant = await ctx.db.transaction(async tx => {
         await tx.execute(sql`SELECT id FROM organization WHERE id = ${access.organization.id} FOR UPDATE`);
         await tx.execute(sql`SELECT id FROM universes WHERE id = ${access.universe.id} FOR UPDATE`);
-        await ownerAccess({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, { platformId: access.universe.id }, operation);
+        await grantScope({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, { platformId: access.universe.id }, operation);
         await requireOrganizationPrincipal({ ...ctx, db: tx as unknown as AppContext["db"] }, access.organization.id, input.principal);
         const where = and(eq(schema.universeGrants.universeId, access.universe.id), input.principal.kind === "user" ? eq(schema.universeGrants.userId, input.principal.id) : eq(schema.universeGrants.serviceUserId, input.principal.id));
         const [current] = await tx.select().from(schema.universeGrants).where(where).limit(1);
@@ -347,11 +364,11 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       return { grant: { id: grant.id, universeId: grant.universeId, principal: input.principal, role: grant.role, name: target.name, createdAt: grant.createdAt } };
     }
     case "platform/universes/grants/delete": {
-      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const access = await grantScope(ctx, auth, params.universe as string, operation);
       await ctx.db.transaction(async tx => {
         await tx.execute(sql`SELECT id FROM organization WHERE id = ${access.organization.id} FOR UPDATE`);
         await tx.execute(sql`SELECT id FROM universes WHERE id = ${access.universe.id} FOR UPDATE`);
-        await ownerAccess({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, { platformId: access.universe.id }, operation);
+        await grantScope({ ...ctx, db: tx as unknown as AppContext["db"] }, auth, { platformId: access.universe.id }, operation);
         const [grant] = await tx.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, access.universe.id), eq(schema.universeGrants.id, params.grantId as string))).limit(1);
         if (grant?.role === "owner") await requireOtherOwner(tx, access, grant.id);
         if (grant) await tx.delete(schema.universeGrants).where(eq(schema.universeGrants.id, grant.id));
@@ -365,6 +382,28 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
       await ctx.db.update(schema.universes).set({ accessPolicy: policy }).where(eq(schema.universes.id, access.universe.id));
       await auditAsSubject(ctx.db, auth, { action: "universe.access-policy.put", universeId: access.universe.id, targetId: access.universe.lightspeedUniverseId });
       return { policy };
+    }
+    case "platform/environment-providers/rules/list":
+      requireDeploymentAuthority(auth, "configureDeployment");
+      return listProviderRules(ctx);
+    case "platform/environment-providers/rules/read":
+      requireDeploymentAuthority(auth, "configureDeployment");
+      return readProviderRules(ctx, params.providerId as string);
+    case "platform/environment-providers/rules/put": {
+      requireDeploymentAuthority(auth, "configureDeployment");
+      const { providerId, rules, dryRun } = params as PlatformOperationParams<typeof operation>;
+      return putProviderRules(ctx, auth, providerId, rules, dryRun);
+    }
+    case "platform/universes/environment-providers/read": {
+      const access = await universeForPrincipal(ctx, auth, params.universe as string);
+      if (!access) throw new GateRefusal(404, "universe not found");
+      enforceRestrictions(auth, { operation, organizationId: access.organization.id, universeId: access.universe.lightspeedUniverseId, write: false });
+      return readUniverseProviders(ctx, access.universe.id);
+    }
+    case "platform/universes/environment-providers/put": {
+      const access = await ownerAccess(ctx, auth, params.universe as string, operation);
+      const { providerIds, dryRun } = params as PlatformOperationParams<typeof operation>;
+      return putUniverseProviders(ctx, auth, access.universe.id, providerIds, dryRun);
     }
     case "platform/vaults/rules/list": {
       requireDeploymentAuthority(auth, "manageVaults");
@@ -498,19 +537,50 @@ async function ownerAccess(ctx: AppContext, auth: AuthContext, reference: Univer
   if (!access.actions.has("administer")) throw new GateRefusal(403, "universe permission required: administer");
   return access;
 }
-async function requireOrganizationDirectory(ctx: AppContext, auth: AuthContext, organizationId: string) {
+/** The universe whose explicit grants the caller manages: as its Owner
+ * (`administer`), or, for a deployment workload holding `manageMemberships`,
+ * as a universe of a shared organization, with no universe action. */
+async function grantScope(ctx: AppContext, auth: AuthContext, reference: UniverseReference, operation: string): Promise<GrantScope> {
+  const deployment = await membershipUniverse(ctx, auth, reference);
+  if (!deployment) return ownerAccess(ctx, auth, reference, operation);
+  enforceRestrictions(auth, { operation, organizationId: deployment.organization.id, universeId: deployment.universe.lightspeedUniverseId, write: !/\/(list|read)$/.test(operation), membership: true });
+  return deployment;
+}
+/** The organization whose members the caller may list, with the membership
+ * policy that declares some of them: through `manageMemberships` at the
+ * deployment, or as for any other principal browse. */
+async function requireMemberDirectory(ctx: AppContext, auth: AuthContext, organizationId: string, operation: string): Promise<Pick<OrganizationAccess, "organization">> {
+  if (auth.principal.kind === "deploymentWorkload" && auth.principal.actions.has("manageMemberships")) {
+    const authority = await requireMembershipAuthority(ctx, auth, organizationId, operation, "browse");
+    if (authority.deployment) return authority;
+  }
+  return requireOrganizationDirectory(ctx, auth, organizationId);
+}
+/** The organization whose principals the caller may browse. */
+async function requireOrganizationDirectory(ctx: AppContext, auth: AuthContext, organizationId: string): Promise<OrganizationAccess> {
   const organization = await organizationForPrincipal(ctx, auth, organizationId); if (!organization) throw new GateRefusal(404, "organization not found");
   if (organization.actions.has("manageMembers")) return organization;
   // Choosing whom to grant a universe needs the organization's principals.
   if ((await listUniverseAccesses(ctx, auth)).some(access => access.organization.id === organizationId && access.actions.has("administer"))) return organization;
   throw new GateRefusal(403, "browsing organization principals requires manageMembers, or administer on one of its universes");
 }
-/** Only an Owner who is still in the organization keeps a universe owned. */
-async function requireOtherOwner(db: Pick<AppContext["db"], "select">, access: UniverseAccess, grantId: string) {
+/** Only an Owner who is still in the organization, and can act, keeps a
+ * universe owned: an enabled service user, or a person who is not suspended
+ * and is bound to a sign-in identity. An unbound Owner granted in the same
+ * run does not replace the last usable one. */
+async function requireOtherOwner(db: Pick<AppContext["db"], "select">, access: GrantScope, grantId: string) {
+  // Removing an Owner who cannot act takes no authority away.
+  const [leaving] = await db.select({ user: schema.user }).from(schema.universeGrants).innerJoin(schema.user, eq(schema.user.id, schema.universeGrants.userId)).where(eq(schema.universeGrants.id, grantId)).limit(1);
+  if (leaving && !usableIdentity(leaving.user)) return;
   const others = await db.select().from(schema.universeGrants).where(and(eq(schema.universeGrants.universeId, access.universe.id), eq(schema.universeGrants.role, "owner"), ne(schema.universeGrants.id, grantId)));
-  if (!(await activeGrantIds(db, access.organization, others)).size) throw new GateRefusal(409, "universe must retain at least one explicit Owner who is an organization member");
+  const active = await activeGrantIds(db, access.organization, others);
+  const userIds = others.flatMap(grant => grant.userId && active.has(grant.id) ? [grant.userId] : []);
+  const usable = new Set((userIds.length ? await db.select().from(schema.user).where(inArray(schema.user.id, userIds)) : []).filter(usableIdentity).map(user => user.id));
+  if (!others.some(grant => active.has(grant.id) && (grant.serviceUserId !== null || usable.has(grant.userId!)))) {
+    throw new GateRefusal(409, "universe must retain at least one explicit Owner who is an organization member, active and bound to a sign-in identity");
+  }
 }
-async function listGrants(ctx: AppContext, access: UniverseAccess) {
+async function listGrants(ctx: AppContext, access: GrantScope) {
   const rows = await ctx.db.select({ grant: schema.universeGrants, userName: schema.user.name, serviceUserName: schema.serviceUsers.name }).from(schema.universeGrants)
     .leftJoin(schema.user, eq(schema.user.id, schema.universeGrants.userId)).leftJoin(schema.serviceUsers, eq(schema.serviceUsers.id, schema.universeGrants.serviceUserId)).where(eq(schema.universeGrants.universeId, access.universe.id));
   const active = await activeGrantIds(ctx.db, access.organization, rows.map(row => row.grant));

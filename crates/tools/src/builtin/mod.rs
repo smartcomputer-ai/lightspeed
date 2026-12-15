@@ -980,6 +980,20 @@ mod tests {
     }
 
     #[test]
+    fn materialize_explains_how_commands_can_reuse_large_files() {
+        for surface in [
+            BuiltinToolSurface::Canonical,
+            BuiltinToolSurface::CodexLike,
+            BuiltinToolSurface::ClaudeCodeLike,
+        ] {
+            let tool = BuiltinTool::vfs(BuiltinToolOperation::Materialize, surface);
+            let description = tool.description(false).unwrap();
+            assert!(description.contains("reuse the destination path across commands"));
+            assert!(description.contains("transfers only missing file content"));
+        }
+    }
+
+    #[test]
     fn every_read_file_description_carries_the_shared_media_sentence() {
         for surface in [
             BuiltinToolSurface::Canonical,

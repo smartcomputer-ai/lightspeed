@@ -32,6 +32,8 @@ export function PublishApplicationDialog({ scope, list, environment, close, publ
   const candidates = list.applications.filter(app => app.enabled && app.canManage && app.clientId && !app.endpoint &&
     (scope.kind === "universe" ? app.universeId !== null : app.universeId === null));
   const existing = candidates.find(app => app.id === applicationId);
+  // OAuth details belong to the organization's page only.
+  const showOAuth = scope.kind === "organization";
   const [serviceId, setServiceId] = useState(list.services[0]?.id ?? "");
   const [chosen, setChosen] = useState<ApplicationAccess>("private");
   const service = list.services.find((candidate) => candidate.id === serviceId);
@@ -75,10 +77,20 @@ export function PublishApplicationDialog({ scope, list, environment, close, publ
                 <SelectTrigger id={`${id}-application`} aria-label="Application"><SelectValue>{existing?.name ?? "New application"}</SelectValue></SelectTrigger>
                 <SelectContent>
                   <SelectItem value="new">New application</SelectItem>
-                  {candidates.map(app => <SelectItem key={app.id} value={app.id}>{app.name} ({app.clientId})</SelectItem>)}
+                  {candidates.map(app => (
+                    <SelectItem key={app.id} value={app.id}>
+                      {showOAuth ? `${app.name} (${app.clientId})` : `${app.name} · existing application`}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
-              {existing && <FieldDescription>Hosting this sign-in app keeps its client ID and redirect URIs. Only publish code you trust.</FieldDescription>}
+              {existing && (
+                <FieldDescription>
+                  {showOAuth
+                    ? "Publishing gives this application an address and keeps its OAuth integration. Only publish code you trust."
+                    : "Publishing gives this existing application an address. Only publish code you trust."}
+                </FieldDescription>
+              )}
             </Field>
           )}
           {applicationId === "new" && <Field>

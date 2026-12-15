@@ -45,7 +45,10 @@
                   "manageTemplates",
                   "managePersonalUniverses",
                   "manageUnclaimedUniverses",
-                  "purgeSessions"
+                  "purgeSessions",
+                  "provisionCompanyUsers",
+                  "resetCompanyIdentities",
+                  "manageMemberships"
                 ]
               }
             }
@@ -2612,6 +2615,1173 @@
       ],
       "additionalProperties": false
     },
+    "PlatformUsersListParams": {
+      "type": "object",
+      "properties": {
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 500
+        },
+        "identitySource": {
+          "type": "string",
+          "enum": [
+            "local",
+            "company"
+          ]
+        },
+        "bindingState": {
+          "type": "string",
+          "enum": [
+            "local",
+            "unbound",
+            "bound"
+          ]
+        },
+        "status": {
+          "description": "Active means not suspended; it does not imply SSO admission.",
+          "type": "string",
+          "enum": [
+            "active",
+            "suspended"
+          ]
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$",
+          "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+        },
+        "search": {
+          "description": "Substring of the name, email or external ID.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlatformUsersListResult": {
+      "type": "object",
+      "properties": {
+        "users": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "email": {
+                "type": "string"
+              },
+              "emailVerified": {
+                "type": "boolean"
+              },
+              "role": {
+                "type": "string"
+              },
+              "emergencyAdmin": {
+                "type": "boolean"
+              },
+              "identitySource": {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "company"
+                ]
+              },
+              "externalId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "pattern": "^[^\\0]+$",
+                    "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "bindingState": {
+                "type": "string",
+                "enum": [
+                  "local",
+                  "unbound",
+                  "bound"
+                ]
+              },
+              "suspended": {
+                "type": "boolean"
+              },
+              "identity": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "properties": {
+                      "issuer": {
+                        "type": "string",
+                        "format": "uri"
+                      },
+                      "subject": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
+                      }
+                    },
+                    "required": [
+                      "issuer",
+                      "subject"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "expectedIssuer": {
+                "description": "The only issuer allowed to claim a pending binding.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "revision": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+              },
+              "provisionedAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "providerCheckedAt": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time",
+                    "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "name",
+              "email",
+              "emailVerified",
+              "role",
+              "emergencyAdmin",
+              "identitySource",
+              "externalId",
+              "bindingState",
+              "suspended",
+              "identity",
+              "expectedIssuer",
+              "revision",
+              "createdAt",
+              "provisionedAt",
+              "providerCheckedAt"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "nextCursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "users",
+        "nextCursor"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersGetParams": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$",
+          "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlatformUsersGetResult": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "emailVerified": {
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "emergencyAdmin": {
+              "type": "boolean"
+            },
+            "identitySource": {
+              "type": "string",
+              "enum": [
+                "local",
+                "company"
+              ]
+            },
+            "externalId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bindingState": {
+              "type": "string",
+              "enum": [
+                "local",
+                "unbound",
+                "bound"
+              ]
+            },
+            "suspended": {
+              "type": "boolean"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expectedIssuer": {
+              "description": "The only issuer allowed to claim a pending binding.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "provisionedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerCheckedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "email",
+            "emailVerified",
+            "role",
+            "emergencyAdmin",
+            "identitySource",
+            "externalId",
+            "bindingState",
+            "suspended",
+            "identity",
+            "expectedIssuer",
+            "revision",
+            "createdAt",
+            "provisionedAt",
+            "providerCheckedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "user"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersPutParams": {
+      "type": "object",
+      "properties": {
+        "externalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$",
+          "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\0]+$"
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 320,
+          "format": "email",
+          "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+        },
+        "identity": {
+          "description": "Pre-bind the exact company issuer and subject instead of waiting for a matching first login.",
+          "type": "object",
+          "properties": {
+            "issuer": {
+              "type": "string",
+              "format": "uri"
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^[^\\0]+$"
+            }
+          },
+          "required": [
+            "issuer",
+            "subject"
+          ],
+          "additionalProperties": false
+        },
+        "adoptUserId": {
+          "description": "Explicitly associate an existing company user with this external ID. Requires expectedRevision.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "externalId",
+        "name",
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersPutResult": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "emailVerified": {
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "emergencyAdmin": {
+              "type": "boolean"
+            },
+            "identitySource": {
+              "type": "string",
+              "enum": [
+                "local",
+                "company"
+              ]
+            },
+            "externalId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bindingState": {
+              "type": "string",
+              "enum": [
+                "local",
+                "unbound",
+                "bound"
+              ]
+            },
+            "suspended": {
+              "type": "boolean"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expectedIssuer": {
+              "description": "The only issuer allowed to claim a pending binding.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "provisionedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerCheckedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "email",
+            "emailVerified",
+            "role",
+            "emergencyAdmin",
+            "identitySource",
+            "externalId",
+            "bindingState",
+            "suspended",
+            "identity",
+            "expectedIssuer",
+            "revision",
+            "createdAt",
+            "provisionedAt",
+            "providerCheckedAt"
+          ],
+          "additionalProperties": false
+        },
+        "created": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "user",
+        "created"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersResetIdentityParams": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\0]+$",
+          "description": "Administrative reason for the audit log."
+        },
+        "identity": {
+          "description": "Exact replacement identity; omit to await a new binding from the configured issuer.",
+          "type": "object",
+          "properties": {
+            "issuer": {
+              "type": "string",
+              "format": "uri"
+            },
+            "subject": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "pattern": "^[^\\0]+$"
+            }
+          },
+          "required": [
+            "issuer",
+            "subject"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "userId",
+        "expectedRevision",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersResetIdentityResult": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "emailVerified": {
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "emergencyAdmin": {
+              "type": "boolean"
+            },
+            "identitySource": {
+              "type": "string",
+              "enum": [
+                "local",
+                "company"
+              ]
+            },
+            "externalId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bindingState": {
+              "type": "string",
+              "enum": [
+                "local",
+                "unbound",
+                "bound"
+              ]
+            },
+            "suspended": {
+              "type": "boolean"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expectedIssuer": {
+              "description": "The only issuer allowed to claim a pending binding.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "provisionedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerCheckedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "email",
+            "emailVerified",
+            "role",
+            "emergencyAdmin",
+            "identitySource",
+            "externalId",
+            "bindingState",
+            "suspended",
+            "identity",
+            "expectedIssuer",
+            "revision",
+            "createdAt",
+            "provisionedAt",
+            "providerCheckedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "user"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersSuspendParams": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\0]+$",
+          "description": "Administrative reason for the audit log."
+        }
+      },
+      "required": [
+        "userId",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersSuspendResult": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "emailVerified": {
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "emergencyAdmin": {
+              "type": "boolean"
+            },
+            "identitySource": {
+              "type": "string",
+              "enum": [
+                "local",
+                "company"
+              ]
+            },
+            "externalId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bindingState": {
+              "type": "string",
+              "enum": [
+                "local",
+                "unbound",
+                "bound"
+              ]
+            },
+            "suspended": {
+              "type": "boolean"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expectedIssuer": {
+              "description": "The only issuer allowed to claim a pending binding.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "provisionedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerCheckedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "email",
+            "emailVerified",
+            "role",
+            "emergencyAdmin",
+            "identitySource",
+            "externalId",
+            "bindingState",
+            "suspended",
+            "identity",
+            "expectedIssuer",
+            "revision",
+            "createdAt",
+            "provisionedAt",
+            "providerCheckedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "user"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersRestoreParams": {
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024,
+          "pattern": "^[^\\0]+$"
+        },
+        "expectedRevision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\0]+$",
+          "description": "Administrative reason for the audit log."
+        }
+      },
+      "required": [
+        "userId",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUsersRestoreResult": {
+      "type": "object",
+      "properties": {
+        "user": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "email": {
+              "type": "string"
+            },
+            "emailVerified": {
+              "type": "boolean"
+            },
+            "role": {
+              "type": "string"
+            },
+            "emergencyAdmin": {
+              "type": "boolean"
+            },
+            "identitySource": {
+              "type": "string",
+              "enum": [
+                "local",
+                "company"
+              ]
+            },
+            "externalId": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "bindingState": {
+              "type": "string",
+              "enum": [
+                "local",
+                "unbound",
+                "bound"
+              ]
+            },
+            "suspended": {
+              "type": "boolean"
+            },
+            "identity": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expectedIssuer": {
+              "description": "The only issuer allowed to claim a pending binding.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "revision": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "createdAt": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+            },
+            "provisionedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "providerCheckedAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "email",
+            "emailVerified",
+            "role",
+            "emergencyAdmin",
+            "identitySource",
+            "externalId",
+            "bindingState",
+            "suspended",
+            "identity",
+            "expectedIssuer",
+            "revision",
+            "createdAt",
+            "provisionedAt",
+            "providerCheckedAt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "user"
+      ],
+      "additionalProperties": false
+    },
     "PlatformSettingsListParams": {
       "type": "object",
       "properties": {},
@@ -3105,7 +4275,7 @@
               }
             ]
           },
-          "description": "The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only."
+          "description": "The organizations the caller holds a role in, or administers. A deployment workload that manages providers, vaults, templates or memberships gets every shared organization as its id, handle and name only."
         },
         "canCreate": {
           "type": "boolean"
@@ -6446,6 +7616,638 @@
       },
       "required": [
         "policy"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesListParams": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesListResult": {
+      "type": "object",
+      "properties": {
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "providerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              },
+              "organizationId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "organizationHandle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "providerId",
+              "scope",
+              "mode",
+              "organizationId",
+              "organizationHandle"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "universes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "universeId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "handle": {
+                "type": "string"
+              },
+              "providerIds": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "sync": {
+                "type": "object",
+                "properties": {
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "pending",
+                      "synced",
+                      "failed"
+                    ]
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "status",
+                  "error"
+                ],
+                "additionalProperties": false
+              }
+            },
+            "required": [
+              "universeId",
+              "handle",
+              "providerIds",
+              "sync"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "rules",
+        "universes"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesReadParams": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "providerId"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesReadResult": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "providerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              },
+              "organizationId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "organizationHandle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "providerId",
+              "scope",
+              "mode",
+              "organizationId",
+              "organizationHandle"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "providerId",
+        "rules"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesPutParams": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rules": {
+          "maxItems": 50,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "organization": {
+                "description": "Organization id or handle; required for, and only for, the organization scope.",
+                "type": "string",
+                "minLength": 1
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              }
+            },
+            "required": [
+              "scope",
+              "mode"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "dryRun": {
+          "description": "Compute the result and the universes it would change without writing anything.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "providerId",
+        "rules"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformEnvironmentProvidersRulesPutResult": {
+      "type": "object",
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "providerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              },
+              "organizationId": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "organizationHandle": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "providerId",
+              "scope",
+              "mode",
+              "organizationId",
+              "organizationHandle"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "universeId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "handle": {
+                "type": "string"
+              },
+              "organizationId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "before": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "after": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "affectedEnvironments": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Existing environments affected by revocation, or null if the inventory is unavailable."
+              }
+            },
+            "required": [
+              "universeId",
+              "handle",
+              "organizationId",
+              "before",
+              "after",
+              "affectedEnvironments"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "providerId",
+        "rules",
+        "changes"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUniversesEnvironmentProvidersReadParams": {
+      "type": "object",
+      "properties": {
+        "universe": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "universe"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUniversesEnvironmentProvidersReadResult": {
+      "type": "object",
+      "properties": {
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "providerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "displayName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              },
+              "chosen": {
+                "type": "boolean"
+              },
+              "attached": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "providerId",
+              "displayName",
+              "scope",
+              "mode",
+              "chosen",
+              "attached"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "sync": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "synced",
+                "failed"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "providers",
+        "sync"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUniversesEnvironmentProvidersPutParams": {
+      "type": "object",
+      "properties": {
+        "universe": {
+          "type": "string",
+          "minLength": 1
+        },
+        "providerIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The offered providers chosen by this universe's Owner."
+        },
+        "dryRun": {
+          "description": "Compute the result and the universes it would change without writing anything.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "universe",
+        "providerIds"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformUniversesEnvironmentProvidersPutResult": {
+      "type": "object",
+      "properties": {
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "providerId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "displayName": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "scope": {
+                "type": "string",
+                "enum": [
+                  "deployment",
+                  "organization",
+                  "personalOrganizations"
+                ]
+              },
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "required",
+                  "offered"
+                ]
+              },
+              "chosen": {
+                "type": "boolean"
+              },
+              "attached": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "providerId",
+              "displayName",
+              "scope",
+              "mode",
+              "chosen",
+              "attached"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "sync": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "enum": [
+                "pending",
+                "synced",
+                "failed"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status",
+            "error"
+          ],
+          "additionalProperties": false
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "universeId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "handle": {
+                "type": "string"
+              },
+              "organizationId": {
+                "type": "string",
+                "minLength": 1
+              },
+              "before": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "after": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "affectedEnvironments": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Existing environments affected by revocation, or null if the inventory is unavailable."
+              }
+            },
+            "required": [
+              "universeId",
+              "handle",
+              "organizationId",
+              "before",
+              "after",
+              "affectedEnvironments"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "providers",
+        "sync",
+        "changes"
       ],
       "additionalProperties": false
     },

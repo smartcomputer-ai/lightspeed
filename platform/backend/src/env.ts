@@ -24,6 +24,9 @@ export interface OidcConfig {
   audience?: string;
   sessionMaxAgeSeconds: number;
   autoSignIn: boolean;
+  autoCreate?: boolean;
+  bindingMode?: "exact" | "email" | "claim";
+  bindingClaim?: string;
 }
 
 export interface ServerEnv {
@@ -222,6 +225,12 @@ function loadOidc(): OidcConfig | null {
   const userGroup = required(`${prefix}USER_GROUP`);
   const adminGroup = required(`${prefix}ADMIN_GROUP`);
   if (userGroup === adminGroup) throw new Error("OIDC user and admin entitlements must be distinct");
+  const bindingMode = process.env[`${prefix}BINDING_MODE`] || "exact";
+  if (bindingMode !== "exact" && bindingMode !== "email" && bindingMode !== "claim") {
+    throw new Error("LIGHTSPEED_PLATFORM_OIDC_BINDING_MODE must be exact, email or claim");
+  }
+  const bindingClaim = process.env[`${prefix}BINDING_CLAIM`]?.trim();
+  if (bindingMode === "claim" && !bindingClaim) throw new Error("Missing required environment variable LIGHTSPEED_PLATFORM_OIDC_BINDING_CLAIM");
   const claimsToken = process.env[`${prefix}CLAIMS_TOKEN`] || "id";
   if (claimsToken !== "id" && claimsToken !== "access") throw new Error("OIDC_CLAIMS_TOKEN must be id or access");
   const sessionMaxAgeSeconds = Number(process.env[`${prefix}SESSION_MAX_AGE_SECONDS`] || 28800);
@@ -232,6 +241,8 @@ function loadOidc(): OidcConfig | null {
   if (!scopes.includes("openid") || scopes.includes("offline_access")) throw new Error("OIDC scopes must include openid and must not include offline_access");
   return {
     issuer, discoveryUrl, userGroup, adminGroup, claimsToken, sessionMaxAgeSeconds, scopes,
+    bindingMode, bindingClaim: bindingMode === "claim" ? bindingClaim : undefined,
+    autoCreate: booleanEnv(`${prefix}AUTO_CREATE`, true),
     autoSignIn: booleanEnv(`${prefix}AUTO_SIGN_IN`, true),
     clientId: required(`${prefix}CLIENT_ID`),
     clientSecret: required(`${prefix}CLIENT_SECRET`),

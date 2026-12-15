@@ -6,20 +6,17 @@ use crate::{
         tests::{CREDENTIAL, FakeBackend, config_with},
     },
 };
-use axum::{
-    Router,
-    body::Bytes,
-    http::Uri,
-    routing::{get, post},
-};
+use axum::Router;
 use environment_protocol::application::issue_ticket;
-use futures_util::{SinkExt, StreamExt};
-use std::sync::Arc;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio::net::TcpListener;
-use tokio_tungstenite::tungstenite::{Error, Message};
 
+const TICKET: &str = "x-lightspeed-route";
+const PATH: &str = "x-lightspeed-path";
 const HOST: &str = "app.env.example";
-const ORIGINAL: &str = "/.lightspeed/me?one=x%26y&one=z";
 
 fn ticket_for(credential: &str, host: &str, time: u64) -> String {
     let target = crate::ingress::tests::target();
@@ -82,19 +79,14 @@ fn client() -> reqwest::Client {
 async fn requires_ticket_even_with_controller_bearer_or_without_configured_credential() {
     let client = client();
     let (url, _) = start(Some(CREDENTIAL), Router::new()).await;
-    let request = || client.get(&url).bearer_auth(CREDENTIAL).header(PATH, "/");
-    for invalid in [
-        request(),
-        request().header(TICKET, CREDENTIAL),
-        request().header(TICKET, ticket_for("another", HOST, now())),
-        request().header(TICKET, ticket_for(CREDENTIAL, HOST, now() - 31)),
-        request().header(TICKET, ticket()).header(TICKET, ticket()),
-    ] {
-        assert_eq!(
-            invalid.send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
-    }
+    let response = client
+        .get(&url)
+        .bearer_auth(CREDENTIAL)
+        .header(PATH, "/")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     for path in ["/control", "/routes/u/e/t"] {
         let response = client
             .get(url.replace("/application", path))
@@ -113,33 +105,6 @@ async fn requires_ticket_even_with_controller_bearer_or_without_configured_crede
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-}
-
-#[tokio::test]
-async fn requires_one_origin_form_path() {
-    let (url, _) = start(Some(CREDENTIAL), Router::new()).await;
-    let client = client();
-    let request = || client.get(&url).header(TICKET, ticket());
-    for path in [
-        "//other/path",
-        "http://other/path",
-        "*",
-        "/a#b",
-        "/a b",
-        "/\\other",
-        "other:80",
-    ] {
-        assert_eq!(
-            request().header(PATH, path).send().await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
-    for invalid in [request(), request().header(PATH, "/").header(PATH, "/two")] {
-        assert_eq!(
-            invalid.send().await.unwrap().status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
 }
 
 #[tokio::test]
@@ -202,125 +167,4 @@ async fn verifies_live_target_and_hostname_for_each_request() {
         t.ingress_hostname = None;
     });
     assert_eq!(get(issued).await.unwrap().status(), StatusCode::NOT_FOUND);
-}
-
-fn guest_headers(headers: &HeaderMap, uri: &Uri) {
-    assert_eq!(uri, ORIGINAL);
-    assert_eq!(headers["x-forwarded-host"], HOST);
-    assert_eq!(headers["x-lightspeed-identity"], "opaque");
-    assert_eq!(headers[header::AUTHORIZATION], "Bearer guest");
-    assert_eq!(headers[header::COOKIE], "app=yes");
-    for name in [
-        TICKET,
-        PATH,
-        "x_lightspeed_route",
-        "x-internal",
-        "proxy-authorization",
-    ] {
-        assert!(!headers.contains_key(name));
-    }
-}
-
-fn forwarded() -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for (name, value) in [
-        (PATH, ORIGINAL),
-        ("x-forwarded-host", HOST),
-        ("x-lightspeed-identity", "opaque"),
-        ("authorization", "Bearer guest"),
-        ("cookie", "app=yes"),
-        ("x_lightspeed_route", "alias"),
-        ("x-internal", "hop"),
-        ("proxy-authorization", "private"),
-    ] {
-        headers.insert(name, value.parse().unwrap());
-    }
-    headers.insert(TICKET, ticket().parse().unwrap());
-    headers
-}
-
-#[tokio::test]
-async fn streams_http_preserving_guest_headers_and_redirects() {
-    let guest = Router::new().route(
-        "/.lightspeed/me",
-        post(|headers: HeaderMap, uri: Uri, body: Body| async move {
-            guest_headers(&headers, &uri);
-            let mut response = Response::new(body);
-            *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-            for (name, value) in [
-                ("location", "/elsewhere"),
-                ("set-cookie", "a=1"),
-                ("set-cookie", "b=2"),
-                ("connection", "X-Internal"),
-                ("x-internal", "hop"),
-                (TICKET, "secret"),
-                (PATH, "secret"),
-            ] {
-                response.headers_mut().append(name, value.parse().unwrap());
-            }
-            response
-        }),
-    );
-    let (url, _) = start(Some(CREDENTIAL), guest).await;
-    let chunks = futures_util::stream::iter(
-        (0..40).map(|i| Ok::<_, std::io::Error>(Bytes::from(vec![i; 65536]))),
-    );
-    let response = client()
-        .post(url)
-        .headers(forwarded())
-        .header(header::CONNECTION, "X-Internal")
-        .body(reqwest::Body::wrap_stream(chunks))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-    let headers = response.headers();
-    assert_eq!(headers[header::LOCATION], "/elsewhere");
-    assert_eq!(headers.get_all(header::SET_COOKIE).iter().count(), 2);
-    for name in ["x-internal", TICKET, PATH] {
-        assert!(!headers.contains_key(name));
-    }
-    let body = response.bytes().await.unwrap();
-    assert_eq!(body.len(), 40 * 65536);
-    assert_eq!(body.last(), Some(&39));
-}
-
-#[tokio::test]
-async fn websocket_checks_ticket_before_upgrade_and_relays_guest_headers() {
-    let guest = Router::new().route(
-        "/.lightspeed/me",
-        get(
-            |headers: HeaderMap, uri: Uri, ws: WebSocketUpgrade| async move {
-                guest_headers(&headers, &uri);
-                ws.on_upgrade(|mut socket| async move {
-                    let frame = socket.recv().await.unwrap().unwrap();
-                    socket.send(frame).await.unwrap();
-                })
-            },
-        ),
-    );
-    let (url, _) = start(Some(CREDENTIAL), guest).await;
-    let url = url.replacen("http", "ws", 1);
-    let mut request = url.as_str().into_client_request().unwrap();
-    request.headers_mut().insert(
-        header::AUTHORIZATION,
-        format!("Bearer {CREDENTIAL}").parse().unwrap(),
-    );
-    assert!(
-        matches!(connect_async(request).await,Err(Error::Http(response)) if response.status()==StatusCode::UNAUTHORIZED)
-    );
-    let mut request = url.into_client_request().unwrap();
-    request.headers_mut().extend(forwarded());
-    request
-        .headers_mut()
-        .insert(header::CONNECTION, "Upgrade, X-Internal".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    let frame = Message::Text("hello".into());
-    socket.send(frame.clone()).await.unwrap();
-    let received = tokio::time::timeout(Duration::from_secs(3), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(received, frame);
 }

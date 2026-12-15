@@ -185,8 +185,13 @@ does, so the pipeline holds no Platform Admin's key.
 | `manageVaults` | Create, change, and delete shared vaults, their credentials and providers, and the rules that say where they apply. |
 | `manageTemplates` | Create, change, apply, and delete universe templates and their rules. |
 | `managePersonalUniverses` | Act as Organization Admin in every personal organization: create its universes and apply universe documents to them. |
+| `provisionCompanyUsers` | List users, create and update company users by directory external ID, adopt existing company users, and suspend and restore them. |
+| `resetCompanyIdentities` | Clear or replace the company identity a user is bound to. |
+| `manageMemberships` | Manage members of shared organizations and explicit grants on their universes, without access inside a universe. |
 
-Platform Admins hold all three. Declare a deployment workload under
+Platform Admins hold all of them. For the three user and membership
+permissions, see [Pre-provision company
+users](../access-and-security/company-user-provisioning.md). Declare a deployment workload under
 `deploymentWorkloads` in the federation file from the example above:
 
 ```yaml
@@ -204,7 +209,7 @@ deploymentWorkloads:
 | `issuer` | Required. The `name` of an entry in `issuers`. That issuer must set `maxTokenLifetimeSeconds`. |
 | `subject` | Required. The exact token subject, at most 1,024 bytes. Patterns are not accepted: a deployment permission goes to one identity. |
 | `serviceAccountUid` | Optional. The token's Kubernetes ServiceAccount UID must match. A ServiceAccount deleted and recreated under the same name is then not trusted. |
-| `actions` | Required. One or more of `manageVaults`, `manageTemplates`, and `managePersonalUniverses`. |
+| `actions` | Required. One or more of `manageVaults`, `manageTemplates`, `managePersonalUniverses`, `provisionCompanyUsers`, `resetCompanyIdentities`, and `manageMemberships`. |
 
 A file can declare deployment workloads without any `enrollment` rules.
 Platform does not start, and reports the problem, when:
@@ -233,7 +238,10 @@ subject to a service user returns `409`.
 A deployment workload holds exactly the permissions its entry lists. It is
 never a Platform Admin. Outside personal organizations it has no organization
 or universe access, so it cannot read or change anything inside a universe,
-run sessions, see members, manage keys or users, or change Platform settings.
+run sessions, manage keys, or change Platform settings. Only
+`manageMemberships` lets it see and change the members and universe grants of
+shared organizations. Only `provisionCompanyUsers` and
+`resetCompanyIdentities` let it manage users.
 
 With `managePersonalUniverses` it is Organization Admin of every personal
 organization, and so Owner of every universe in them. A universe document
@@ -292,7 +300,10 @@ use the ServiceAccount only for this pipeline. A workload with
 `manageTemplates` writes MCP servers and profiles into every universe its
 rules reach, personal ones included; one with `manageVaults` hands secrets to
 universes. One with `managePersonalUniverses` can read everyone's personal
-sessions. Give each pipeline only the permission it needs.
+sessions. The user and membership permissions decide who an account belongs
+to and what it can reach. See [Understand the
+risks](../access-and-security/company-user-provisioning.md#understand-the-risks).
+Give each pipeline only the permission it needs.
 
 ## Secure the Temporal connection
 

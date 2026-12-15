@@ -1,0 +1,18 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "operator.name" . }}
+  namespace: {{ .Values.workloadNamespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/managed-by: lightspeed-provider-kubernetes
+  policyTypes: [Ingress, Egress]
+  egress:
+    {{- .Values.workloadEgress | toYaml | nindent 4 }}
+  ingress:
+    - from:
+        {{- include "operator.peer" . | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: 19091

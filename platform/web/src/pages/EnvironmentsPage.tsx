@@ -88,7 +88,7 @@ import {
   lifecycleMessage,
   type EnvironmentPage,
 } from "@/lib/environments";
-import { useActiveUniverse } from "@/lib/universes";
+import { useActiveUniverse, useFeature } from "@/lib/universes";
 
 /// Universe environments are provisioned from the templates offered by the
 /// universe's enabled providers. Physical provider registration stays admin-only.
@@ -111,6 +111,7 @@ const REFRESH_MS = 10_000;
 function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId: string; mintsKeys?: boolean }) {
   const watchConnected = useWatchConnected(universeId);
   const { handle } = useActiveUniverse();
+  const applications = useFeature("applications");
   const permissions = useActionPermissions(universeId);
   const viewerId = usePermissionIdentity();
   const writable = permissions.can("configureResource");
@@ -283,6 +284,7 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
             template={environmentTemplate(selectedEnvironment, templateRows)}
             registrationKey={registrationKeyOf(selectedEnvironment)}
             secrets={secrets.data}
+            applications={applications}
             applicationsPath={handle ? `/u/${encodeURIComponent(handle)}/applications` : undefined}
           />
         )}
@@ -354,6 +356,7 @@ function EnvironmentDetails({
   template,
   registrationKey,
   secrets,
+  applications,
   applicationsPath,
 }: {
   universeId: string;
@@ -364,6 +367,8 @@ function EnvironmentDetails({
   template: EnvironmentTemplate | undefined;
   registrationKey: EnvironmentRegistrationKey | undefined;
   secrets: SecretsInventory | undefined;
+  /** The universe's Applications feature: publishing an environment belongs to it. */
+  applications: boolean;
   applicationsPath?: string;
 }) {
   const [editOpen, setEditOpen] = useState(false);
@@ -440,14 +445,16 @@ function EnvironmentDetails({
         <Detail label="Updated" value={resourceTimestamp(environment.updatedAtMs)} />
       </ResourceDetailsGrid>
       {agentViewerId && <EnvironmentAgents userId={agentViewerId} universeId={universeId} environment={environment} />}
-      <EnvironmentApplication
-        universeId={universeId}
-        environment={environment}
-        environmentName={environmentName(environment)}
-        configurable={configurable}
-        available={Boolean(template?.publicIngress)}
-        applicationsPath={applicationsPath}
-      />
+      {applications && (
+        <EnvironmentApplication
+          universeId={universeId}
+          environment={environment}
+          environmentName={environmentName(environment)}
+          configurable={configurable}
+          available={Boolean(template?.publicIngress)}
+          applicationsPath={applicationsPath}
+        />
+      )}
       <EnvironmentCredentials
         universeId={universeId}
         environment={environment}
@@ -1483,8 +1490,7 @@ function EditRegistrationKeyDialog({
   );
 }
 
-/// The providers this universe may create environments from: those
-/// available to every universe, and those it is bound to.
+/// Providers available for provisioning in this universe.
 function AvailableProviders({ providers }: { providers: AvailableEnvironmentProvider[] }) {
   const [open, setOpen] = useState(false);
 
@@ -1497,8 +1503,6 @@ function AvailableProviders({ providers }: { providers: AvailableEnvironmentProv
           <DropdownCaretIcon className={`ml-auto size-4 text-muted-foreground transition-transform ${open ? "rotate-180" : ""}`} />
         </CollapsibleTrigger>
         <CollapsibleContent>
-          {/* A table without a header: the provider's name and id, and whether
-              every universe may use it or this one through its binding. */}
           <Table aria-label="Providers" className="border-t [&_td]:px-4 [&_td]:py-3 md:[&_td]:px-5">
             <TableBody>
               {providers.map((provider) => (
@@ -1508,9 +1512,6 @@ function AvailableProviders({ providers }: { providers: AvailableEnvironmentProv
                       <span className="font-medium">{provider.displayName ?? humanizeIdentifier(provider.providerId)}</span>
                       <IdText className="text-muted-foreground">{provider.providerId}</IdText>
                     </div>
-                  </TableCell>
-                  <TableCell className="text-right">
-                    <Badge variant="secondary">{provider.availableToAllUniverses ? "All universes" : "This universe"}</Badge>
                   </TableCell>
                 </TableRow>
               ))}

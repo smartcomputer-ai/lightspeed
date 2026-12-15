@@ -60,6 +60,7 @@ export default defineConfig({
           { slug: 'access-and-security/overview' },
           { slug: 'access-and-security/people-and-roles' },
           { slug: 'access-and-security/single-sign-on' },
+          { slug: 'access-and-security/company-user-provisioning' },
           { slug: 'access-and-security/private-and-shared-work' },
           { slug: 'access-and-security/api-keys-and-service-access' },
           { slug: 'access-and-security/agent-and-tool-access' },

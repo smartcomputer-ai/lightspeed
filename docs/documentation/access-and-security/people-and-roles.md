@@ -37,9 +37,13 @@ A pipeline can also hold part of the deployment's administration without
 being a Platform Admin. A **deployment workload**, declared in the Platform's
 federation file, holds `manageVaults` for shared vaults, `manageTemplates`
 for universe templates, `managePersonalUniverses` to administer personal
-organizations, or a combination. It has no other organization or universe access.
-See [Manage shared vaults and templates from a
-pipeline](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline).
+organizations, or a combination. A directory sync job can hold
+`provisionCompanyUsers`, `resetCompanyIdentities`, and `manageMemberships` to
+prepare company users and their shared organization access. A workload has
+no other organization or universe access. See [Manage shared vaults and
+templates from a
+pipeline](../deployment/configuration.md#manage-shared-vaults-and-templates-from-a-pipeline)
+and [Pre-provision company users](company-user-provisioning.md).
 
 ## Universe roles
 
@@ -67,7 +71,8 @@ an Owner leaves or is suspended.
 ## Add people to a shared organization
 
 For a company deployment, people sign in with their [company
-account](single-sign-on.md). On a deployment using local accounts, a Platform
+account](single-sign-on.md). To add them before their first sign-in, see
+[Pre-provision company users](company-user-provisioning.md). On a deployment using local accounts, a Platform
 Admin creates users under **Admin → Platform → Users**.
 
 1. As an Organization Admin, open **Admin**, select the organization, and go

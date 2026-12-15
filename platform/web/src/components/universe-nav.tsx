@@ -39,7 +39,7 @@ export interface UniverseNavGroup {
 /// The universe's own configuration, in the order `/settings` resolves.
 const SETTINGS_NAV: UniverseNavItem[] = [
   { path: "settings/general", label: "General", icon: SettingsIcon, action: "administer" },
-  { path: "settings/templates", label: "Templates", icon: TemplateIcon, action: "administer" },
+  { path: "settings/library", label: "Library", icon: TemplateIcon, action: "administer" },
   { path: "settings/members", label: "Members", icon: MemberIcon, action: "administer" },
 ];
 
@@ -61,7 +61,7 @@ export const UNIVERSE_NAV: UniverseNavGroup[] = [
     items: [
       { path: "profiles", label: "Profiles", icon: ProfileIcon, action: "read" },
       { path: "environments", label: "Environments", icon: EnvironmentIcon, action: "read" },
-      { path: "applications", label: "Applications", icon: ApplicationIcon, action: "read" },
+      { path: "applications", label: "Applications", icon: ApplicationIcon, action: "read", feature: "applications" },
       { path: "mcp-servers", label: "MCP servers", icon: McpServerIcon, action: "read" },
       { path: "models", label: "Models", icon: ModelIcon, action: "read", badge: ModelsNeedKeyBadge },
       { path: "credentials", label: "Credentials", icon: CredentialIcon, action: "configureResource", badge: CredentialsNeedValueBadge },

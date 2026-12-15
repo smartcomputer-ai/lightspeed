@@ -57,15 +57,22 @@ export function getAuth(c: Context<{ Variables: ApiVariables }>): AuthContext {
 /** Credential ceilings always intersect current principal authority, including administrators. */
 export function enforceRestrictions(auth: AuthContext, target: {
   operation: string; organizationId?: string; universeId?: string; write?: boolean; createUniverse?: boolean;
+  /** A membership operation: organization members or universe grants. A
+   * deployment workload holding `manageMemberships` may take it inside a
+   * shared organization; which organizations, membership authority decides. */
+  membership?: boolean;
 }): void {
   const limits = auth.credential.restrictions;
   if (limits.operations && !limits.operations.includes(target.operation)) {
     throw new AuthorizationRefusal(403, "Credential does not permit this operation");
   }
   // A deployment workload holds deployment permissions only: nothing inside an
-  // organization or universe, unless it manages personal universes. Which
+  // organization or universe, unless it manages personal universes, or the
+  // operation is a membership one and it manages memberships. Which
   // organizations those are, organization access decides.
-  if (auth.principal.kind === "deploymentWorkload" && !auth.principal.actions.has("managePersonalUniverses") && (target.organizationId || target.universeId || target.createUniverse)) {
+  if (auth.principal.kind === "deploymentWorkload" && !auth.principal.actions.has("managePersonalUniverses")
+    && !(target.membership && !target.createUniverse && auth.principal.actions.has("manageMemberships"))
+    && (target.organizationId || target.universeId || target.createUniverse)) {
     throw new AuthorizationRefusal(403, "A deployment workload has no organization or universe access");
   }
   if (target.write && limits.universeIds && !target.universeId) throw new AuthorizationRefusal(403, "Universe-limited credentials cannot perform organization-wide operations");

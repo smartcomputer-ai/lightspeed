@@ -35,7 +35,7 @@ const AUTH_METHOD_LABELS: Record<TokenAuthMethod, string> = {
 
 export const appsQueryKey = (organizationId: string) => ["organization-apps", organizationId];
 
-/// Sign-in settings belong to an application, so both lists change together.
+/// An OAuth integration belongs to an application, so both lists change together.
 function refreshApps(client: ReturnType<typeof useQueryClient>, organizationId: string) {
   return Promise.all([
     client.invalidateQueries({ queryKey: appsQueryKey(organizationId) }),
@@ -123,7 +123,7 @@ export function draftValues(draft: AppDraft) {
 }
 
 /// `lockedUniverseId` keeps the universes fixed: an application published in
-/// a universe signs people in to that universe only.
+/// a universe gets an OAuth integration for that universe only.
 export function AppFields({ organizationId, draft, onChange, autoFocus, lockedUniverseId }: {
   organizationId: string; draft: AppDraft; onChange: (draft: AppDraft) => void; autoFocus?: boolean;
   lockedUniverseId?: string;
@@ -146,7 +146,7 @@ export function AppFields({ organizationId, draft, onChange, autoFocus, lockedUn
       </Field>
       {lockedUniverseId ? (
         <p className="text-sm text-muted-foreground">
-          It acts as the signed-in person in this application's universe only, with their own access, never more.
+          It can call Lightspeed APIs only in this application's universe, with no more than the signed-in person's own access.
         </p>
       ) : <Field>
         <FieldLabel htmlFor={`${id}-universes`}>Universes</FieldLabel>
@@ -209,16 +209,19 @@ export function NewAppDialog({ organizationId, close, created }: {
     <Dialog open onOpenChange={(open) => { if (!open) close(); }}>
       <DialogContent className="max-h-[min(92dvh,800px)] overflow-y-auto sm:max-w-xl" showCloseButton={!create.isPending}>
         <DialogHeader>
-          <DialogTitle>New app</DialogTitle>
-          <DialogDescription>People sign in to it with their Lightspeed account, and it acts as them in the universes you choose.</DialogDescription>
+          <DialogTitle>New OAuth integration</DialogTitle>
+          <DialogDescription>
+            OAuth client credentials for an app that calls Lightspeed APIs as the people who sign in to it, with no more
+            than their own access, in the universes you choose. Private applications do not need one.
+          </DialogDescription>
         </DialogHeader>
-        <form className="grid gap-5" onSubmit={submit}>
+        <form className="grid gap-5" onSubmit={submit} aria-label="New OAuth integration">
           <AppFields organizationId={organizationId} draft={draft} onChange={setDraft} autoFocus />
           {submitted && values.problem && <p role="alert" className="text-sm text-destructive">{values.problem}</p>}
           {create.error && <p role="alert" className="text-sm text-destructive">{create.error.message}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={create.isPending} onClick={close}>Cancel</Button>
-            <Button type="submit" disabled={create.isPending}>{create.isPending ? "Creating…" : "Create app"}</Button>
+            <Button type="submit" disabled={create.isPending}>{create.isPending ? "Creating…" : "Create OAuth integration"}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -284,7 +287,7 @@ export function AppDetailsDialog({ organizationId, app, onOpenChange, onSecret, 
 }) {
   return (
     <ResourceDetailsDialog open={app !== null} onOpenChange={onOpenChange} finalFocus={finalFocus}
-      title={app?.name ?? "App"} description="An app people sign in to with their Lightspeed account.">
+      title={app?.name ?? "App"} description="OAuth client credentials for an app that calls Lightspeed APIs.">
       {app && <AppDetails key={app.clientId} organizationId={organizationId} app={app} onSecret={onSecret} onDeleted={() => onOpenChange(false)} />}
     </ResourceDetailsDialog>
   );

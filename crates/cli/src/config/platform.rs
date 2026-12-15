@@ -35,6 +35,9 @@ pub(crate) struct Declared {
     /// The template documents of the run, by handle, with their rules when
     /// the document manages them.
     pub templates: BTreeMap<String, Option<Vec<super::document::TemplateRuleEntry>>>,
+    /// The environment provider documents of the run, by provider id, with
+    /// their rules when the document manages them.
+    pub environment_providers: BTreeMap<String, Option<Vec<super::document::ProviderRuleEntry>>>,
 }
 
 /// The entries a vault document declares, by id, in normal form. An entry
@@ -71,6 +74,11 @@ impl Declared {
                 declared
                     .templates
                     .insert(template.handle.clone(), template.applies_to.clone());
+            }
+            if let super::document::Document::EnvironmentProvider(provider) = &loaded.document {
+                declared
+                    .environment_providers
+                    .insert(provider.provider_id.clone(), provider.applies_to.clone());
             }
             if let super::document::Document::Organization(organization) = &loaded.document {
                 declared.organizations.insert(organization.handle.clone());
@@ -150,6 +158,16 @@ pub(crate) enum PlatformWork {
     /// Replace the offered templates the universe links.
     PutUniverseTemplates {
         templates: Value,
+    },
+    /// Replace every rule of the environment provider with this id.
+    /// Organizations are named as the document names them.
+    PutEnvironmentProviderRules {
+        provider_id: String,
+        rules: Value,
+    },
+    /// Replace the offered environment providers the universe chose.
+    PutUniverseEnvironmentProviders {
+        provider_ids: Vec<String>,
     },
 }
 
@@ -1279,6 +1297,10 @@ pub(crate) async fn export_vault_rules(
 /// Carry out one Platform step.
 pub(crate) async fn run(target: &Target, work: PlatformWork) -> Result<()> {
     match work {
+        work @ (PlatformWork::PutEnvironmentProviderRules { .. }
+        | PlatformWork::PutUniverseEnvironmentProviders { .. }) => {
+            super::environment_providers::run(target, work).await?;
+        }
         PlatformWork::PutVaultRules { handle, rules } => {
             call(
                 target,

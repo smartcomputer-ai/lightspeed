@@ -909,9 +909,10 @@ impl Resource for McpServers {
 
 // --- environment providers ---------------------------------------------------
 
-/// Deployment providers this universe is bound to, for providers that are
-/// not available to every universe
-/// (`deployment/environment-providers/bindings/put`).
+/// Deployment providers this universe is bound to, over a direct runtime
+/// connection (`deployment/environment-providers/bindings/put`). Through
+/// Platform a universe's providers are its choices instead (see
+/// `environment_providers`).
 pub(crate) struct EnvironmentProviders;
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -939,9 +940,6 @@ impl Resource for EnvironmentProviders {
         if !target.exists() {
             return Ok(live);
         }
-        // A provider available to every universe needs no binding, so a
-        // document that names one finds it in place; only real bindings are
-        // exported.
         let response = target
             .call("environments/providers/list", json!({}))
             .await?;
@@ -953,7 +951,7 @@ impl Resource for EnvironmentProviders {
                 id.clone(),
                 Live {
                     entry: json!({ "providerId": id }),
-                    exportable: view["availableToAllUniverses"] != true,
+                    exportable: true,
                     ..Live::default()
                 },
             );

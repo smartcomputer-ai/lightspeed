@@ -45,6 +45,7 @@ jobs:
     runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
+      operator: ${{ steps.classify.outputs.operator }}
       consumers: ${{ steps.classify.outputs.consumers }}
       docs: ${{ steps.classify.outputs.docs }}
     steps:
@@ -150,6 +151,20 @@ jobs:
           embedded_migrations_are_locked_idempotent_and_checksum_guarded
           -- --ignored --test-threads=1
       - run: scripts/release/verify-metadata.sh
+      - if: needs.changes.outputs.operator == 'true'
+        run: scripts/ci/install-helm.sh --with-kind
+      - if: needs.changes.outputs.operator == 'true'
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.8
+          python-version: "3.12"
+      - name: Lint and test the Kubernetes operator chart
+        if: needs.changes.outputs.operator == 'true'
+        run: uv run --no-project --with PyYAML==6.0.3 python scripts/ci/test-kubernetes-operator.py
+      - name: Exercise the packaged operator on a disposable Kind cluster
+        if: needs.changes.outputs.operator == 'true'
+        timeout-minutes: 15
+        run: scripts/ci/test-kubernetes-kind.sh
 
   consumers:
     needs: changes

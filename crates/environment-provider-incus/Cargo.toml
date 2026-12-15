@@ -11,6 +11,7 @@ clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 futures-util = "0.3"
 environment-protocol = { path = "../environment-protocol" }
+environment-provider = { path = "../environment-provider" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 release-info = { path = "../release-info" }
 serde = { version = "1", features = ["derive"] }

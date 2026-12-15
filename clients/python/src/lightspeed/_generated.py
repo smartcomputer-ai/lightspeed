@@ -135,6 +135,7 @@ OPERATIONS = (
     'deployment/environment-providers/read',
     'deployment/environment-providers/delete',
     'deployment/environment-providers/bindings/put',
+    'deployment/environment-providers/bindings/replace',
     'deployment/environment-providers/bindings/delete',
     'deployment/vaults/create',
     'deployment/vaults/list',
@@ -219,7 +220,7 @@ OPERATION_INFO = {
     'environments/registered/release': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': "Release a declared environment's daemon", 'description': 'Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.', 'streaming': False, 'notifications': []},
     'environments/ingress/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Configure environment ingress', 'description': 'Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.', 'streaming': False, 'notifications': []},
     'environments/power/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set environment power', 'description': "Synchronously moves an open provisioned environment's target to running, paused, suspended, or stopped via its provider and records the observation; the provider may also change power on idle. Rejected without provider power control or when the template lacks the state; an internal error, safe to retry, when the provider is unreachable or times out.", 'streaming': False, 'notifications': []},
-    'environments/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available environment providers', 'description': 'Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.', 'streaming': False, 'notifications': []},
+    'environments/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available environment providers', 'description': 'Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.', 'streaming': False, 'notifications': []},
     'environments/providers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an available environment provider', 'description': 'Returns one provider this universe may create environments from; not found when it may not. Templates and physical resource, network, and ingress policy remain provider-owned.', 'streaming': False, 'notifications': []},
     'environments/templates/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environment templates', 'description': 'Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.', 'streaming': False, 'notifications': []},
     'environments/templates/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment template', 'description': 'Returns one template, read live from the controller of a provider available to the universe.', 'streaming': False, 'notifications': []},
@@ -293,12 +294,13 @@ OPERATION_INFO = {
     'deployment/universes/expiry/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Set or clear universe expiry', 'description': 'Sets a future Unix timestamp or clears expiry with explicit null. Protected universes cannot have an expiry. Expiry starts the normal deletion process, attributed to the runtime; activity does not extend it.', 'streaming': False, 'notifications': []},
     'deployment/universes/handle/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Rename a universe', 'description': "Changes the deployment-unique handle without changing the universe UUID or resources. The previous handle is released: requests and URLs that use it stop reaching this universe, and another universe may claim it. Claiming another universe's handle returns a conflict. Does not create a universe.", 'streaming': False, 'notifications': []},
     'deployment/universes/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Request universe deletion', 'description': 'Refuses protected universes. Immediately fences an unprotected universe and releases its handle. A background worker removes schedules, workflows, environments, objects and rows. Repeated requests return deleting or deleted; unknown IDs return notFound.', 'streaming': False, 'notifications': []},
-    'deployment/environment-providers/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Put an environment provider', 'description': 'Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.', 'streaming': False, 'notifications': []},
+    'deployment/environment-providers/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Put an environment provider', 'description': 'Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted.', 'streaming': False, 'notifications': []},
     'deployment/environment-providers/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List environment providers', 'description': 'Returns every deployment-registered provider with its controller endpoint, data route base, and whether a credential is stored.', 'streaming': False, 'notifications': []},
     'deployment/environment-providers/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read an environment provider', 'description': 'Returns one deployment-registered provider with its controller endpoint, data route base, and whether a credential is stored.', 'streaming': False, 'notifications': []},
     'deployment/environment-providers/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete an environment provider', 'description': 'Deletes a deployment provider only when no universe binding and no non-closed environment references it.', 'streaming': False, 'notifications': []},
-    'deployment/environment-providers/bindings/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Put an environment provider binding', 'description': 'Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing.', 'streaming': False, 'notifications': []},
-    'deployment/environment-providers/bindings/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete an environment provider binding', 'description': 'Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again.', 'streaming': False, 'notifications': []},
+    'deployment/environment-providers/bindings/put': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Put an environment provider binding', 'description': 'Allows one universe to use a deployment provider. Repeating it changes nothing.', 'streaming': False, 'notifications': []},
+    'deployment/environment-providers/bindings/replace': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': "Replace a universe's environment provider bindings", 'description': 'Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed.', 'streaming': False, 'notifications': []},
+    'deployment/environment-providers/bindings/delete': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Delete an environment provider binding', 'description': 'Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again.', 'streaming': False, 'notifications': []},
     'deployment/vaults/create': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Create a shared vault', 'description': 'Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict.', 'streaming': False, 'notifications': []},
     'deployment/vaults/list': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'List shared vaults', 'description': "Returns every shared vault ordered by handle, with how many universes have it. The metadata filter requires every supplied key/value pair. A universe's own vault is not listed.", 'streaming': False, 'notifications': []},
     'deployment/vaults/read': {'scope': 'deployment', 'access': {'kind': 'deployment'}, 'summary': 'Read a shared vault', 'description': "Returns one shared vault, addressed by UUID or handle, with how many universes have it. A universe's own vault is not addressed here; the vault methods reach it by the universe's id.", 'streaming': False, 'notifications': []},
@@ -459,6 +461,7 @@ CLIENT_HELPERS = {
     'read_environment_provider': 'deployment/environment-providers/read',
     'delete_environment_provider': 'deployment/environment-providers/delete',
     'put_universe_environment_provider_binding': 'deployment/environment-providers/bindings/put',
+    'replace_universe_environment_provider_bindings': 'deployment/environment-providers/bindings/replace',
     'delete_universe_environment_provider_binding': 'deployment/environment-providers/bindings/delete',
     'read_model_catalog': 'deployment/model-catalog/read',
     'watch': 'universe/watch',
@@ -864,6 +867,9 @@ class GeneratedClient:
     async def call(self, method: Literal['deployment/environment-providers/bindings/put'], params: Api.DeploymentProviderBindingPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentProviderBindingPutResponse: ...
     @overload
+    async def call(self, method: Literal['deployment/environment-providers/bindings/replace'], params: Api.DeploymentProviderBindingsReplaceParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentProviderBindingListResponse: ...
+    @overload
     async def call(self, method: Literal['deployment/environment-providers/bindings/delete'], params: Api.DeploymentProviderBindingDeleteParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.DeploymentProviderBindingDeleteResponse: ...
     @overload
@@ -984,6 +990,24 @@ class GeneratedClient:
     async def call(self, method: Literal['platform/organizations/apps/delete'], params: Platform.PlatformOrganizationsAppsDeleteParams,
                    *, headers: HeadersInput | None = None) -> Platform.PlatformOrganizationsAppsDeleteResult: ...
     @overload
+    async def call(self, method: Literal['platform/users/list'], params: Platform.PlatformUsersListParams | None = None,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersListResult: ...
+    @overload
+    async def call(self, method: Literal['platform/users/get'], params: Platform.PlatformUsersGetParams | None = None,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersGetResult: ...
+    @overload
+    async def call(self, method: Literal['platform/users/put'], params: Platform.PlatformUsersPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/users/reset-identity'], params: Platform.PlatformUsersResetIdentityParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersResetIdentityResult: ...
+    @overload
+    async def call(self, method: Literal['platform/users/suspend'], params: Platform.PlatformUsersSuspendParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersSuspendResult: ...
+    @overload
+    async def call(self, method: Literal['platform/users/restore'], params: Platform.PlatformUsersRestoreParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUsersRestoreResult: ...
+    @overload
     async def call(self, method: Literal['platform/settings/list'], params: Platform.PlatformSettingsListParams | None = None,
                    *, headers: HeadersInput | None = None) -> Platform.PlatformSettingsListResult: ...
     @overload
@@ -1058,6 +1082,21 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['platform/universes/access-policy/put'], params: Platform.PlatformUniversesAccessPolicyPutParams,
                    *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesAccessPolicyPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/environment-providers/rules/list'], params: Platform.PlatformEnvironmentProvidersRulesListParams | None = None,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformEnvironmentProvidersRulesListResult: ...
+    @overload
+    async def call(self, method: Literal['platform/environment-providers/rules/read'], params: Platform.PlatformEnvironmentProvidersRulesReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformEnvironmentProvidersRulesReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/environment-providers/rules/put'], params: Platform.PlatformEnvironmentProvidersRulesPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformEnvironmentProvidersRulesPutResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/environment-providers/read'], params: Platform.PlatformUniversesEnvironmentProvidersReadParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesEnvironmentProvidersReadResult: ...
+    @overload
+    async def call(self, method: Literal['platform/universes/environment-providers/put'], params: Platform.PlatformUniversesEnvironmentProvidersPutParams,
+                   *, headers: HeadersInput | None = None) -> Platform.PlatformUniversesEnvironmentProvidersPutResult: ...
     @overload
     async def call(self, method: Literal['platform/vaults/rules/list'], params: Platform.PlatformVaultsRulesListParams | None = None,
                    *, headers: HeadersInput | None = None) -> Platform.PlatformVaultsRulesListResult: ...
@@ -2018,8 +2057,8 @@ class GeneratedClient:
     async def list_available_environment_providers(self, *, headers: HeadersInput | None = None) -> Api.AvailableEnvironmentProviderListResponse:
         """List available environment providers
 
-        Lists the deployment providers this universe may create environments from: those available
-        to every universe, and those this universe is bound to.
+        Lists the deployment providers this universe may create environments from: those explicitly
+        bound to this universe.
         """
         params: dict[str, Any] = {}
         return cast(Api.AvailableEnvironmentProviderListResponse, await self._invoke('environments/providers/list', params, headers))
@@ -3263,18 +3302,15 @@ class GeneratedClient:
         params['vault'] = vault
         return cast(Api.DeploymentVaultDeleteResponse, await self._invoke('deployment/vaults/delete', params, headers))
 
-    async def put_environment_provider(self, provider_id: str, *, available_to_all_universes: bool | None | Unset = UNSET, clear_credential: bool | Unset = UNSET, controller_endpoint: str, credential: str | None | Unset = UNSET, data_route_base: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentEnvironmentProviderPutResponse:
+    async def put_environment_provider(self, provider_id: str, *, clear_credential: bool | Unset = UNSET, controller_endpoint: str, credential: str | None | Unset = UNSET, data_route_base: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.DeploymentEnvironmentProviderPutResponse:
         """Put an environment provider
 
         Sets the controller endpoint, optional data route base and optional write-only bearer
-        credential (kept when omitted, removed by clearCredential). Availability defaults to all
-        universes on creation and is preserved when omitted on update. The controller is probed: a
-        definitive refusal is invalidRequest, unreachable is accepted.
+        credential (kept when omitted, removed by clearCredential). Universes need explicit bindings
+        to use the provider. The controller is probed: a definitive refusal is invalidRequest,
+        unreachable is accepted.
 
         Args:
-            available_to_all_universes: Allow every universe to use the provider. Set to `false` to
-                require a binding. Omit to keep the current setting. New providers default to
-                `true`.
             clear_credential: Remove the stored credential. Excludes `credential`.
             controller_endpoint: `ws://`, `wss://` or `unix://` URL of the provider controller.
             credential: A new bearer credential; omit to keep the stored one. A provider needs none.
@@ -3284,8 +3320,6 @@ class GeneratedClient:
                 be `ws://` for a `wss://` controller.
         """
         params: dict[str, Any] = {}
-        if available_to_all_universes is not UNSET:
-            params['availableToAllUniverses'] = available_to_all_universes
         if clear_credential is not UNSET:
             params['clearCredential'] = clear_credential
         params['controllerEndpoint'] = controller_endpoint
@@ -3330,8 +3364,7 @@ class GeneratedClient:
     async def put_universe_environment_provider_binding(self, universe: str, provider_id: str, *, headers: HeadersInput | None = None) -> Api.DeploymentProviderBindingPutResponse:
         """Put an environment provider binding
 
-        Allows one universe to use a deployment provider that is not available to all universes.
-        Repeating it changes nothing.
+        Allows one universe to use a deployment provider. Repeating it changes nothing.
 
         Args:
             universe: The universe's UUID or handle.
@@ -3341,11 +3374,28 @@ class GeneratedClient:
         params['universe'] = universe
         return cast(Api.DeploymentProviderBindingPutResponse, await self._invoke('deployment/environment-providers/bindings/put', params, headers))
 
+    async def replace_universe_environment_provider_bindings(self, universe: str, provider_ids: list[str], *, headers: HeadersInput | None = None) -> Api.EnvironmentProviderBindingListResponse:
+        """Replace a universe's environment provider bindings
+
+        Atomically sets the complete set of providers this universe may use. All providers must
+        exist. Duplicates are ignored and retained bindings keep their timestamps. The universe
+        loses access to routes on removed providers. Existing environments remain listed and can be
+        closed.
+
+        Args:
+            universe: The universe's UUID or handle.
+            provider_ids: Complete set of provider IDs. An empty set revokes all access.
+        """
+        params: dict[str, Any] = {}
+        params['providerIds'] = provider_ids
+        params['universe'] = universe
+        return cast(Api.EnvironmentProviderBindingListResponse, await self._invoke('deployment/environment-providers/bindings/replace', params, headers))
+
     async def delete_universe_environment_provider_binding(self, universe: str, provider_id: str, *, headers: HeadersInput | None = None) -> Api.DeploymentProviderBindingDeleteResponse:
         """Delete an environment provider binding
 
-        Stops a universe from using a provider that is not available to all universes. Its open
-        environments on the provider lose access until it is bound again.
+        Stops a universe from using a provider. Its open environments on the provider lose access
+        until it is bound again.
 
         Args:
             universe: The universe's UUID or handle.

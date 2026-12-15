@@ -58,6 +58,16 @@ async function createCredential(ctx: AppContext, auth: AuthContext, owner: Owner
     } });
     try {
       await ctx.db.transaction(async (tx) => {
+        // A reset can land between authenticating this request and the key
+        // plugin's insert. Serialize activation with revocation so that a
+        // request from the old session cannot leave a usable personal key.
+        if (owner.userId && auth.principal.kind === "user") {
+          const [current] = await tx.select({ version: schema.user.accessVersion }).from(schema.user)
+            .where(eq(schema.user.id, owner.userId)).for("update");
+          if (!current || current.version !== auth.principal.user.accessVersion) {
+            throw new HTTPException(403, { message: "Access changed during key creation" });
+          }
+        }
         await tx.insert(schema.credentialBindings).values({ keyId: key.id, userId: owner.userId,
           serviceUserId: owner.serviceUserId, restrictions: input.restrictions, createdBy: auth.actorId });
         await auditIdentity(tx, { actorId: auth.actorId, action: "credential.create", targetId: key.id,

@@ -1,13 +1,12 @@
 /// In-memory state behind the browser demo. Fixtures fill it at boot, the
 /// stub routes read and mutate it, and nothing survives a reload.
 import { applyEvents, emptyTranscript } from "@/lib/sessions/transcript";
-import { effectiveFeatures, mergeFeatureOverrides, type ApplicationView, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult, type TemplateApplyReport, type TemplateContent, type TemplateLinkView, type TemplateResourceKind, type TemplateWorkspaceContents, type VaultRuleMode, type VaultRuleScope } from "@lightspeed-ai/platform-shared";
+import { effectiveFeatures, mergeFeatureOverrides, type ApplicationView, type AuditEvent, type PlatformSettingKey, type FeatureOverrides, type MessageAttachment, type UniverseRole, type UniverseIconName, type UniverseIconColor, type OrganizationRole, type PlatformOperationResult, type TemplateApplyReport, type TemplateContent, type TemplateLinkView, type TemplateResourceKind, type TemplateWorkspaceContents, type EnvironmentProviderRuleView, type VaultRuleMode, type VaultRuleScope } from "@lightspeed-ai/platform-shared";
 import type {
   BlobContent,
   EngineUniverse,
   Environment,
   EnvironmentCredential,
-  EnvironmentProviderBinding,
   EnvironmentRegistrationKey,
   EnvironmentTemplate,
   GitHubApp,
@@ -284,7 +283,7 @@ export interface UniverseState {
   /// Registration keys (core wire shape) with the secret the demo minted,
   /// so a revoke or a re-mint can behave like the real gateway.
   registrationKeys: EnvironmentRegistrationKey[];
-  providerBindings: EnvironmentProviderBinding[];
+  providerChoices: string[];
   environmentTemplates: EnvironmentTemplate[];
   environmentCredentials: EnvironmentCredential[];
   mcpServers: Map<string, McpServer>;
@@ -344,6 +343,7 @@ export class DemoStore {
   readonly universes = new Map<string, UniverseState>();
   /// Engine universes no platform row links to (admin reconcile view).
   readonly orphanEngineUniverses: EngineUniverse[] = [];
+  providerRules: EnvironmentProviderRuleView[] = [];
   readonly environmentProviders = new Map<string, DeploymentEnvironmentProviderView>();
   /// Shared vaults, by id. The demo starts with none.
   readonly vaults = new Map<string, DemoVault>();
@@ -434,7 +434,7 @@ export class DemoStore {
       workspaces: new Map(),
       environments: new Map(),
       registrationKeys: [],
-      providerBindings: [],
+      providerChoices: [],
       environmentTemplates: [],
       environmentCredentials: [],
       mcpServers: new Map(),

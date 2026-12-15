@@ -34,8 +34,8 @@ function engineResult(method: string, params: Record<string, unknown>): unknown 
     case "environments/providers/list":
       return {
         providers: [
-          { providerId: "alpha", availableToAllUniverses: true },
-          { providerId: "beta", availableToAllUniverses: false },
+          { providerId: "alpha" },
+          { providerId: "beta" },
         ],
       };
     case "environments/templates/list":
@@ -60,9 +60,6 @@ function engineResult(method: string, params: Record<string, unknown>): unknown 
       return { registrationKey: { registrationKeyId: params.registrationKeyId }, secret: "lsr_secret" };
     case "deployment/environment-providers/put":
       return { provider: { providerId: params.providerId } };
-    case "deployment/environment-providers/bindings/put":
-    case "deployment/environment-providers/bindings/delete":
-      return { binding: { providerId: params.providerId, createdAtMs: 1, updatedAtMs: 1 } };
     default:
       throw new Error(`unexpected engine call ${method}`);
   }
@@ -324,20 +321,15 @@ it("returns a rotated registration key's secret", async () => {
   expect(callsOf("environments/registration-keys/rotate")[0]?.params).toEqual({ registrationKeyId: "rk_1" });
 });
 
-it("puts and deletes a universe binding by provider id", async () => {
-  expect((await request("PUT", "/admin/universes/u1/environment-provider-bindings/alpha", { enabled: false }, "admin")).status).toBe(400);
-  const put = await request("PUT", "/admin/universes/u1/environment-provider-bindings/alpha", {}, "admin");
-  expect(put.status).toBe(200);
-  const deleted = await request("DELETE", "/admin/universes/u1/environment-provider-bindings/alpha", undefined, "admin");
-  expect(deleted.status).toBe(200);
-  expect(callsOf("deployment/environment-providers/bindings/put")[0]?.params).toEqual({
-    universe: "u1",
-    providerId: "alpha",
-  });
-  expect(callsOf("deployment/environment-providers/bindings/delete")[0]?.params).toEqual({
-    universe: "u1",
-    providerId: "alpha",
-  });
+it("rejects global availability and exposes no direct binding routes", async () => {
+  expect((await request("PUT", "/admin/environment-providers/alpha", {
+    controllerEndpoint: "ws://example.test", availableToAllUniverses: true,
+  }, "admin")).status).toBe(400);
+  expect((await request("GET", "/admin/environment-provider-bindings", undefined, "admin")).status).toBe(404);
+  for (const method of ["PUT", "DELETE"]) {
+    expect((await request(method, "/admin/universes/u1/environment-provider-bindings/alpha", {}, "admin")).status).toBe(404);
+  }
+  expect(calls).toEqual([]);
 });
 
 it("puts a provider without a credential", async () => {
@@ -364,7 +356,7 @@ it("rejects a provider put with both a credential and clearCredential", async ()
 });
 
 it("keeps the deployment routes for platform admins", async () => {
-  const response = await request("PUT", "/admin/universes/u1/environment-provider-bindings/alpha", {});
+  const response = await request("PUT", "/admin/environment-providers/alpha", {});
   expect(response.status).toBe(403);
   expect((await request("GET", "/admin/model-catalog")).status).toBe(403);
   expect(calls).toEqual([]);

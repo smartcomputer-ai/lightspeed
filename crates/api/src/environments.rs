@@ -750,8 +750,7 @@ pub struct EnvironmentView {
     pub closed_at_ms: Option<i64>,
 }
 
-/// A universe allowed to use a provider that is not available to all
-/// universes.
+/// An explicit grant allowing one universe to use a deployment provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentProviderBindingView {
@@ -774,9 +773,6 @@ pub struct AvailableEnvironmentProviderView {
     pub provider_id: EnvironmentProviderId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Available to every universe; otherwise to this one through its
-    /// binding.
-    pub available_to_all_universes: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

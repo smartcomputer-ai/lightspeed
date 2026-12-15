@@ -26,6 +26,7 @@ pub(crate) enum Kind {
     Vault,
     Organization,
     Template,
+    EnvironmentProvider,
 }
 
 /// The most shared vaults a universe uses besides its own vault.
@@ -447,6 +448,90 @@ pub(crate) fn scope_name(scope: VaultRuleScope) -> &'static str {
     }
 }
 
+/// One deployment environment provider: its registration with the runtime
+/// and, through Platform, the rules that decide which universes reach it.
+/// Every field but `providerId` is optional; a field left out is not managed
+/// by the document. Needs `configureDeployment`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct EnvironmentProviderDocument {
+    pub schema_version: u32,
+    pub kind: Kind,
+    /// The provider's deployment-unique id.
+    pub provider_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// `ws://`, `wss://` or `unix://` URL of the provider controller.
+    /// Required to register a provider that does not exist yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_endpoint: Option<String>,
+    /// `ws://` or `wss://` base of the provider's data routes. Left out of a
+    /// new provider, it is derived from the controller endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_route_base: Option<String>,
+    /// Where the bearer credential the provider expects comes from. It is
+    /// sent when the provider is registered, has no credential yet, or its
+    /// other settings change; left out, the stored credential is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_from: Option<SecretSource>,
+    /// Where the provider applies: every rule it has. Platform only. Left
+    /// out, the provider's rules are kept; an empty list removes them all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_to: Option<Vec<ProviderRuleEntry>>,
+}
+
+impl EnvironmentProviderDocument {
+    /// Whether the document manages the provider's registration.
+    pub(crate) fn registers(&self) -> bool {
+        self.display_name.is_some()
+            || self.controller_endpoint.is_some()
+            || self.data_route_base.is_some()
+            || self.credential_from.is_some()
+    }
+}
+
+/// One rule of an environment provider, as the Platform's rule input states
+/// it. The organization is named by handle or id. A required rule makes
+/// every universe it reaches use the provider; an offered one lets the
+/// universe's Owner choose it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProviderRuleEntry {
+    pub scope: VaultRuleScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<String>,
+    pub mode: VaultRuleMode,
+}
+
+/// An environment provider document: a provider id, a rule list as a
+/// vault's, and nothing empty.
+pub(crate) fn check_environment_provider(document: &EnvironmentProviderDocument) -> Result<()> {
+    if document.provider_id.trim().is_empty() {
+        bail!("providerId is empty");
+    }
+    for (field, value) in [
+        ("displayName", &document.display_name),
+        ("controllerEndpoint", &document.controller_endpoint),
+        ("dataRouteBase", &document.data_route_base),
+    ] {
+        if value
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
+            bail!("{field} is empty");
+        }
+    }
+    if let Some(rules) = &document.applies_to {
+        check_rule_targets(
+            "an environment provider",
+            rules
+                .iter()
+                .map(|rule| (rule.scope, rule.organization.as_deref())),
+        )?;
+    }
+    Ok(())
+}
+
 /// One stored template: universe resources that the Platform writes into
 /// every universe the template is installed in and keeps equal to the
 /// template, or copies once where a rule hands it out as a starter.
@@ -638,6 +723,7 @@ pub(crate) enum Document {
     Vault(Box<VaultDocument>),
     Organization(Box<OrganizationDocument>),
     Template(Box<TemplateDocument>),
+    EnvironmentProvider(Box<EnvironmentProviderDocument>),
 }
 
 /// A document and the file it came from. Relative paths inside it (includes
@@ -660,6 +746,9 @@ impl LoadedDocument {
             Document::Vault(vault) => format!("vault {}", vault.handle),
             Document::Organization(organization) => format!("organization {}", organization.handle),
             Document::Template(template) => format!("template {}", template.handle),
+            Document::EnvironmentProvider(provider) => {
+                format!("environment provider {}", provider.provider_id)
+            }
         }
     }
 
@@ -669,7 +758,9 @@ impl LoadedDocument {
         let workspaces = match &self.document {
             Document::Universe(universe) => universe.workspaces.as_deref(),
             Document::Template(template) => template.workspaces.as_deref(),
-            Document::Vault(_) | Document::Organization(_) => None,
+            Document::Vault(_) | Document::Organization(_) | Document::EnvironmentProvider(_) => {
+                None
+            }
         };
         workspaces
             .into_iter()
@@ -804,7 +895,7 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
     let kind: Kind = serde_json::from_value(value.get("kind").cloned().unwrap_or(Value::Null))
         .with_context(|| {
             format!(
-                "kind must be universe, vault, organization or template {}",
+                "kind must be universe, vault, organization, template or environmentProvider {}",
                 located()
             )
         })?;
@@ -837,6 +928,12 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
             }
             check_template(&document).with_context(located)?;
             Document::Template(Box::new(document))
+        }
+        Kind::EnvironmentProvider => {
+            let document: EnvironmentProviderDocument =
+                serde_json::from_value(value).with_context(located)?;
+            check_environment_provider(&document).with_context(located)?;
+            Document::EnvironmentProvider(Box::new(document))
         }
         Kind::Vault => {
             let document: VaultDocument = serde_json::from_value(value).with_context(located)?;
@@ -1253,6 +1350,73 @@ mod tests {
     }
 
     #[test]
+    fn an_environment_provider_document_registers_and_states_rules_without_positions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = write(
+            directory.path(),
+            "gpu.yaml",
+            "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\ncontrollerEndpoint: wss://gpu.example.com/controller\ncredentialFrom: { env: GPU_TOKEN }\nappliesTo:\n  - { scope: organization, organization: research, mode: offered }\n  - { scope: personalOrganizations, mode: required }\n",
+        );
+        let documents = load(&[path]).unwrap();
+        assert_eq!(documents[0].subject(), "environment provider gpu");
+        let Document::EnvironmentProvider(provider) = &documents[0].document else {
+            panic!("an environment provider document");
+        };
+        assert!(provider.registers());
+        assert_eq!(provider.applies_to.as_ref().unwrap().len(), 2);
+        // Only the provider id is needed: such a document manages rules.
+        let path = write(
+            directory.path(),
+            "rules.yaml",
+            "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\nappliesTo: []\n",
+        );
+        let Document::EnvironmentProvider(provider) = &load(&[path]).unwrap()[0].document else {
+            panic!("an environment provider document");
+        };
+        assert!(!provider.registers());
+
+        let refused = |name: &str, text: &str| {
+            let path = write(directory.path(), name, text);
+            format!("{:#}", load(&[path]).unwrap_err())
+        };
+        for (name, text, expected) in [
+            (
+                "a.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: ' '\n",
+                "providerId is empty",
+            ),
+            (
+                "b.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\ncontrollerEndpoint: ''\n",
+                "controllerEndpoint is empty",
+            ),
+            (
+                "c.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\nappliesTo: [{ scope: organization, mode: offered }]\n",
+                "names an organization",
+            ),
+            (
+                "d.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\nappliesTo: [{ scope: deployment, mode: offered, position: 1 }]\n",
+                "unknown field `position`",
+            ),
+            (
+                "e.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\navailableToAllUniverses: true\n",
+                "unknown field `availableToAllUniverses`",
+            ),
+            (
+                "f.yaml",
+                "schemaVersion: 1\nkind: environmentProvider\nproviderId: gpu\nappliesTo: [{ scope: deployment, mode: offered }, { scope: deployment, mode: required }]\n",
+                "twice",
+            ),
+        ] {
+            let error = refused(name, text);
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    #[test]
     fn a_vault_document_holds_only_credentials_and_providers_and_a_list_is_bounded() {
         let directory = tempfile::tempdir().unwrap();
         let refused = |name: &str, text: &str| {
@@ -1278,7 +1442,9 @@ mod tests {
         assert!(error.contains("at most 7"), "{error}");
         let error = refused("e.yaml", "schemaVersion: 1\nkind: cluster\nhandle: u\n");
         assert!(
-            error.contains("kind must be universe, vault, organization or template"),
+            error.contains(
+                "kind must be universe, vault, organization, template or environmentProvider"
+            ),
             "{error}"
         );
     }

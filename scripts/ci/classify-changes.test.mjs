@@ -6,8 +6,23 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { classifyChanges, classifyPaths } from './classify-changes.mjs';
 
-const all = { rust: true, consumers: true, docs: true };
-const none = { rust: false, consumers: false, docs: false };
+const all = { rust: true, consumers: true, docs: true, operator: false };
+const none = { rust: false, consumers: false, docs: false, operator: false };
+const full = { ...all, operator: true };
+
+test('operator inputs select the Rust job and the disposable cluster test', () => {
+  for (const path of ['crates/environment-provider/src/application.rs',
+    'Cargo.toml', 'Cargo.lock', 'release/metadata.env', 'scripts/release/build-dist.sh',
+    'scripts/release/smoke-images.sh', 'scripts/release/prepare-version.mjs',
+    'scripts/release/create-manifest.mjs', 'scripts/release/verify-manifest.mjs',
+    'scripts/release/publish-aliases.sh', 'scripts/release/publish-archives.mjs',
+    'crates/environment-provider-kubernetes/src/config.rs', 'crates/environment-daemon/src/main.rs',
+    'charts/lightspeed-kubernetes-operator/values.yaml', 'scripts/release/package-kubernetes-chart.sh',
+    'scripts/ci/install-helm.sh', 'release/kubernetes-operator.Dockerfile', '.github/workflows/ci.yml']) {
+    const checks = classifyPaths([path]);
+    assert.ok(checks.rust && checks.operator, path);
+  }
+});
 
 test('manual, styles, assets, and included references select docs checks', () => {
   for (const path of [
@@ -34,15 +49,16 @@ test('shared dependencies, CI, and release inputs select their consumers', () =>
   for (const path of ['package.json', 'package-lock.json']) {
     assert.deepEqual(classifyPaths([path]), { ...none, consumers: true, docs: true });
   }
-  for (const path of ['.github/workflows/ci.yml', 'release/build-env.Dockerfile',
+  assert.deepEqual(classifyPaths(['.github/workflows/ci.yml']), full);
+  for (const path of ['release/build-env.Dockerfile',
     'scripts/release/stage-static-sites.sh', 'new-build-input']) {
     assert.deepEqual(classifyPaths([path]), all, path);
   }
 });
 
 test('manual dispatch and initial pushes run all checks; invalid commits fail', () => {
-  assert.deepEqual(classifyChanges({ eventName: 'workflow_dispatch' }), all);
-  assert.deepEqual(classifyChanges({ eventName: 'push', baseSha: '0'.repeat(40) }), all);
+  assert.deepEqual(classifyChanges({ eventName: 'workflow_dispatch' }), full);
+  assert.deepEqual(classifyChanges({ eventName: 'push', baseSha: '0'.repeat(40) }), full);
   assert.throws(() => classifyChanges({ eventName: 'push', baseSha: 'bad', headSha: 'bad' }),
     /full base and head commit SHAs/);
 });

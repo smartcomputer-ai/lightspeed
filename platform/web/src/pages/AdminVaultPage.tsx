@@ -2,13 +2,13 @@ import { useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type GitHubIntegration, type SecretCredential, type SecretProvider, type Vault } from "@/api";
-import type { VaultRuleInput, VaultRuleMode, VaultRuleScope, VaultRuleView } from "@lightspeed-ai/platform-shared";
+import type { VaultRuleInput } from "@lightspeed-ai/platform-shared";
 import { AddIcon, BackIcon, CredentialIcon, LockedIcon, RemoveIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { useDistributionFields } from "@/components/settings/distribution-fields";
 import { TableCell } from "@/components/ui/table";
 import { ConfirmDangerButton } from "@/components/confirm-danger-button";
 import { EmptyState, LoadingNote, PageHeader, SectionHeader, ShowHiddenToggle } from "@/components/page";
@@ -47,7 +47,6 @@ import { headerCredentialsRequest, revokeCredential, vaultStore, type Credential
 import { credentialName, credentialNeedsValue } from "@/lib/credential-value";
 import { resourceTimestamp, type ResourceStatusInfo } from "@/lib/resource-status";
 import { useDocumentTitle } from "@/lib/document-title";
-import { useOrganizations } from "@/lib/platform-api";
 import { vaultName } from "@/lib/vaults";
 
 /// One shared vault, for Platform Admins: the model providers and
@@ -258,47 +257,22 @@ function exposureLabel(credential: SecretCredential): string {
   return credential.exposure === "retrievable" ? "Retrievable by environments" : "Stays inside Lightspeed";
 }
 
-const SCOPES: { value: VaultRuleScope; label: string }[] = [
-  { value: "deployment", label: "All universes" },
-  { value: "organization", label: "One organization" },
-  { value: "personalOrganizations", label: "Personal organizations" },
-];
-const MODES: { value: VaultRuleMode; label: string }[] = [
-  { value: "required", label: "Required" },
-  { value: "offered", label: "Offered" },
-];
-const sameTarget = (rule: VaultRuleView, scope: VaultRuleScope, organizationId: string) =>
-  rule.scope === scope && (scope !== "organization" || rule.organizationId === organizationId);
-
 /// Where the vault applies. Each change puts every rule at once, and the
 /// Platform attaches or detaches the vault in the universes it reaches; a
 /// change that would take away something a universe still uses is refused,
 /// naming the universes.
 function VaultRules({ vaultId }: { vaultId: string }) {
   const rules = useVaultRules(vaultId);
-  const organizations = useOrganizations();
+  const { scope, organizationId, setOrganizationId, mode, target, fields, organizations, matches } = useDistributionFields("required");
   const save = usePutVaultRules(vaultId);
-  const [scope, setScope] = useState<VaultRuleScope>("deployment");
-  const [organizationId, setOrganizationId] = useState("");
-  const [mode, setMode] = useState<VaultRuleMode>("required");
   const [position, setPosition] = useState("");
   const current = sortVaultRules(rules.data ?? []);
-  const organizationOptions = (organizations.data?.organizations ?? []).slice()
-    .sort((left, right) => Number(left.personal) - Number(right.personal) || left.name.localeCompare(right.name));
-  const organizationName = (rule: VaultRuleView) => {
-    const organization = organizationOptions.find((entry) => entry.id === rule.organizationId);
-    if (!organization) return rule.organizationHandle ?? rule.organizationId ?? "an organization";
-    return organization.personal ? `${organization.name} (personal)` : organization.name;
-  };
-  const target = (rule: VaultRuleView) => rule.scope === "organization"
-    ? organizationName(rule)
-    : SCOPES.find((entry) => entry.value === rule.scope)!.label;
   const parsedPosition = position.trim() === "" ? undefined : Number(position);
   // Only a required rule has a position; the field is hidden otherwise.
   const positionValid = mode !== "required" || parsedPosition === undefined
     || (Number.isInteger(parsedPosition) && parsedPosition >= 0 && parsedPosition <= 1000);
   const ready = (scope !== "organization" || organizationId !== "") && positionValid;
-  const existing = current.find((rule) => sameTarget(rule, scope, organizationId));
+  const existing = current.find(matches);
   // Updating a required rule without a new position keeps its position.
   const keptPosition = existing?.mode === "required" ? existing.position : undefined;
   const put = (next: VaultRuleInput[], reset?: boolean) => save.mutate(next, {
@@ -317,7 +291,7 @@ function VaultRules({ vaultId }: { vaultId: string }) {
       mode,
       ...(mode === "required" && (parsedPosition ?? keptPosition) !== undefined ? { position: parsedPosition ?? keptPosition } : {}),
     };
-    put([...current.filter((entry) => !sameTarget(entry, scope, organizationId)).map(vaultRuleInput), rule], true);
+    put([...current.filter((entry) => !matches(entry)).map(vaultRuleInput), rule], true);
   };
   return (
     <section>
@@ -351,40 +325,7 @@ function VaultRules({ vaultId }: { vaultId: string }) {
               </ul>
             )}
             <form onSubmit={add} className="flex flex-wrap items-end gap-3">
-              <Field className="w-48">
-                <FieldLabel>Applies to</FieldLabel>
-                <Select value={scope} onValueChange={(value) => setScope(value as VaultRuleScope)}>
-                  <SelectTrigger aria-label="Applies to"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {SCOPES.map((entry) => <SelectItem key={entry.value} value={entry.value}>{entry.label}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </Field>
-              {scope === "organization" && (
-                <Field className="min-w-48 flex-1">
-                  <FieldLabel>Organization</FieldLabel>
-                  <Select value={organizationId || "none"} onValueChange={(value) => setOrganizationId(value === "none" || !value ? "" : value as string)}>
-                    <SelectTrigger aria-label="Organization"><SelectValue /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="none">Choose an organization</SelectItem>
-                      {organizationOptions.map((organization) => (
-                        <SelectItem key={organization.id} value={organization.id}>
-                          {organization.personal ? `${organization.name} (personal)` : organization.name}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </Field>
-              )}
-              <Field className="w-36">
-                <FieldLabel>Mode</FieldLabel>
-                <Select value={mode} onValueChange={(value) => setMode(value as VaultRuleMode)}>
-                  <SelectTrigger aria-label="Mode"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    {MODES.map((entry) => <SelectItem key={entry.value} value={entry.value}>{entry.label}</SelectItem>)}
-                  </SelectContent>
-                </Select>
-              </Field>
+              {fields}
               {mode === "required" && (
                 <Field className="w-36">
                   <FieldLabel htmlFor="vault-rule-position">Position (optional)</FieldLabel>

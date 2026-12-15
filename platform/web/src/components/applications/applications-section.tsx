@@ -12,11 +12,12 @@ import { ApplicationAccessNote, ApplicationAddress, ApplicationDetailsDialog, ap
 import { PublishApplicationDialog } from "./publish-application-dialog";
 
 /// A scope's applications in one list: published environments and approved
-/// services, and apps people only sign in to. `canManageSignIn` is
-/// organization administration; `actions` adds controls to the header.
-export function ApplicationsSection({ scope, canManageSignIn, actions, emptyHint }: {
+/// services. OAuth integrations, including apps with only one, appear only in
+/// the organization's list, where `canManageOAuth` (organization
+/// administration) manages them; `actions` adds controls to the header.
+export function ApplicationsSection({ scope, canManageOAuth = false, actions, emptyHint }: {
   scope: ApplicationScope;
-  canManageSignIn: boolean;
+  canManageOAuth?: boolean;
   actions?: ReactNode;
   emptyHint: ReactNode;
 }) {
@@ -27,7 +28,8 @@ export function ApplicationsSection({ scope, canManageSignIn, actions, emptyHint
   // Only this state holds a one-time secret; it is dropped when its dialog closes.
   const [secret, setSecret] = useState<AppSecret | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
-  const applications = list.data?.applications ?? [];
+  const showOAuth = scope.kind === "organization";
+  const applications = (list.data?.applications ?? []).filter((application) => showOAuth || application.endpoint);
   const selected = applications.find((application) => application.id === selectedId) ?? null;
   const universeOf = (application: ApplicationView) =>
     universes.data?.find((universe) => universe.lightspeedUniverseId === application.universeId);
@@ -42,7 +44,7 @@ export function ApplicationsSection({ scope, canManageSignIn, actions, emptyHint
   return (
     <>
       <SectionHeader title="Applications"
-        description="Web apps with their own address. Private apps open only for signed-in members."
+        description="Web apps with their own address. Lightspeed authenticates visitors to private apps."
         actions={(canPublishService || actions) && (
           <div className="flex flex-wrap gap-2">
             {actions}
@@ -66,7 +68,7 @@ export function ApplicationsSection({ scope, canManageSignIn, actions, emptyHint
               onOpen={(trigger) => { triggerRef.current = trigger; setSelectedId(application.id); }}>
               <ResourceIdentityCell name={application.name}
                 subtitle={scope.kind === "organization" ? universeOf(application)?.name ?? (application.universeId ? "Universe" : "Organization-wide") : undefined}
-                compactDescription={application.endpoint?.origin ?? "Sign-in only"} />
+                compactDescription={application.endpoint?.origin ?? "OAuth only"} />
               <TableCell className="hidden max-w-72 sm:table-cell">
                 <ResourceValue description={application.endpoint ? (application.endpoint.access === "private" ? "Private" : "Public") : undefined} mono={Boolean(application.endpoint)}>
                   {application.endpoint?.origin ?? "Not published"}
@@ -82,7 +84,7 @@ export function ApplicationsSection({ scope, canManageSignIn, actions, emptyHint
         <PublishApplicationDialog scope={scope} list={list.data} close={() => setPublishing(false)} />
       )}
       <ApplicationDetailsDialog application={selected} list={list.data} finalFocus={triggerRef}
-        unpublishScope={selected ? unpublishScope(selected) : null} canManageSignIn={canManageSignIn}
+        unpublishScope={selected ? unpublishScope(selected) : null} showOAuth={showOAuth} canManageOAuth={showOAuth && canManageOAuth}
         universeName={selected ? universeOf(selected)?.name : undefined}
         onSecret={(result) => setSecret(result)} onOpenChange={(open) => { if (!open) setSelectedId(null); }} />
       <AppSecretDialog key={secret?.clientSecret} secret={secret} close={() => setSecret(null)} />

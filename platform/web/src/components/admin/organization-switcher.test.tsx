@@ -43,18 +43,32 @@ afterEach(async () => {
 function Location() {
   return <output>{useLocation().pathname}</output>;
 }
-async function switchTo(from: string, name: string) {
+async function renderSwitcher(from: string, open = true) {
   await act(async () => root.render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[from]}>
-        <SidebarProvider>
+        <SidebarProvider defaultOpen={open}>
           <OrganizationSwitcher />
           <Location />
         </SidebarProvider>
       </MemoryRouter>
     </QueryClientProvider>,
   ));
-  const trigger = container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+  return container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!;
+}
+
+it("keeps Back clear of the heading and shows only the organization icon when collapsed", async () => {
+  const trigger = await renderSwitcher("/admin/organizations/team/universes", false);
+  expect(container.querySelector("h2")).toBeNull();
+  expect(trigger.getAttribute("aria-label")).toBe("Switch organization: Team");
+  expect(trigger.querySelectorAll("svg")).toHaveLength(1);
+  const back = container.querySelector<HTMLAnchorElement>('a[href="/"]')!;
+  await act(async () => back.click());
+  expect(container.querySelector("output")!.textContent).toBe("/");
+});
+
+async function switchTo(from: string, name: string) {
+  const trigger = await renderSwitcher(from);
   await act(async () => trigger.click());
   await waitForUi(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
   const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((candidate) => candidate.textContent === name)!;

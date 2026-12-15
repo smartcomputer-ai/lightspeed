@@ -12,6 +12,12 @@ export const identityUserFields = {
   accessVersion: { type: "number", required: false, defaultValue: 0, input: false },
   // Written only by company sign-in; kept out of Better Auth's responses.
   directoryGroups: { type: "json", required: false, input: false, returned: false },
+  // Directory provisioning state: written only by Lightspeed's provisioning
+  // and company sign-in, never accepted as input or returned by Better Auth.
+  externalId: { type: "string", required: false, unique: true, input: false, returned: false },
+  provisionedAt: { type: "date", required: false, input: false, returned: false },
+  provisioningRevision: { type: "number", required: false, defaultValue: 0, input: false, returned: false },
+  expectedIssuer: { type: "string", required: false, input: false, returned: false },
 } as const;
 export const identitySessionFields = {
   accessVersion: { type: "number", required: false, defaultValue: 0, input: false },

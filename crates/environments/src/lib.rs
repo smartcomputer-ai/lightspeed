@@ -15,7 +15,11 @@
 //! flight wins. Nothing that only reads a row writes to it; whether a row
 //! may be used is [`EnvironmentRecord::use_gate`].
 
-use std::{collections::BTreeMap, fmt, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    str::FromStr,
+};
 
 use async_trait::async_trait;
 use credentials::{
@@ -242,9 +246,6 @@ pub struct EnvironmentProviderRecord {
     /// A bearer credential is stored; without one no `Authorization` header
     /// is sent on the controller or data routes.
     pub has_credential: bool,
-    /// Every universe may use the provider. Otherwise only universes with a
-    /// binding may ([`provider_available`]).
-    pub available_to_all_universes: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -301,8 +302,6 @@ pub struct PutEnvironmentProvider {
     pub controller_endpoint: EnvironmentEndpoint,
     pub data_route_base: Option<DataRouteBase>,
     pub credential: ProviderCredentialChange,
-    /// Omit to keep the current setting. New providers default to all universes.
-    pub available_to_all_universes: Option<bool>,
     pub updated_at_ms: i64,
 }
 
@@ -330,10 +329,6 @@ impl PutEnvironmentProvider {
             controller_endpoint: self.controller_endpoint,
             data_route_base: self.data_route_base,
             has_credential,
-            available_to_all_universes: self
-                .available_to_all_universes
-                .or_else(|| existing.map(|record| record.available_to_all_universes))
-                .unwrap_or(true),
             created_at_ms,
             updated_at_ms: self.updated_at_ms.max(created_at_ms),
         };
@@ -362,22 +357,12 @@ pub fn validate_provider_credential(
     Ok(())
 }
 
-/// A universe allowed to use a provider that is not available to all
-/// universes. At most one per `(universe, provider)`; for a provider
-/// available to all universes it changes nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentProviderBindingRecord {
     pub universe_id: Uuid,
     pub provider_id: EnvironmentProviderId,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
-}
-
-/// Whether a universe may use a provider: creates, template listing and data
-/// routes all ask this. The provider is available to every universe, or the
-/// universe has a binding.
-pub fn provider_available(provider: &EnvironmentProviderRecord, bound: bool) -> bool {
-    provider.available_to_all_universes || bound
 }
 
 impl EnvironmentProviderBindingRecord {
@@ -1568,9 +1553,9 @@ pub fn clean_state_message(text: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Create a provisioned environment. The store checks that the provider
-/// exists (`NotFound`) and is available to the universe ([`provider_available`],
-/// `InvalidInput`). The same `request_id` with identical inputs returns the
-/// stored row; with different inputs it is `AlreadyExists`.
+/// exists (`NotFound`) and is bound to the universe (`InvalidInput`).
+/// The same `request_id` with identical inputs returns the stored row.
+/// Different inputs yield `AlreadyExists`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateEnvironment {
     pub request_id: EnvironmentProvisionRequestId,
@@ -2678,8 +2663,16 @@ pub trait EnvironmentProviderBindingStore: Send + Sync {
         &self,
         universe_id: Uuid,
     ) -> Result<Vec<EnvironmentProviderBindingRecord>, EnvironmentRegistryError>;
-    /// Refused while the universe has non-closed environments of the
-    /// provider.
+    /// Atomically replace one universe's set. Keep retained records unchanged
+    /// and reject unknown providers without revoking any existing bindings.
+    async fn replace_provider_bindings(
+        &self,
+        universe_id: Uuid,
+        provider_ids: BTreeSet<EnvironmentProviderId>,
+        updated_at_ms: i64,
+    ) -> Result<Vec<EnvironmentProviderBindingRecord>, EnvironmentRegistryError>;
+
+    /// Revokes access without deleting any environment.
     async fn delete_provider_binding(
         &self,
         universe_id: Uuid,

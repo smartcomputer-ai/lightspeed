@@ -350,7 +350,6 @@ impl DeploymentApiService for GatewayDeploymentApi {
                 controller_endpoint: controller_endpoint.clone(),
                 data_route_base,
                 credential,
-                available_to_all_universes: params.available_to_all_universes,
                 updated_at_ms: i64::try_from(current_time_ms()?)
                     .map_err(|_| AgentApiError::internal("current timestamp exceeds i64"))?,
             };
@@ -480,6 +479,38 @@ impl DeploymentApiService for GatewayDeploymentApi {
                     &binding,
                 ),
             })
+        })
+        .await
+    }
+
+    async fn replace_environment_provider_bindings(
+        &self,
+        params: api::DeploymentProviderBindingsReplaceParams,
+    ) -> Result<api::EnvironmentProviderBindingListResponse, AgentApiError> {
+        self.admitted(api::METHOD_DEPLOYMENT_PROVIDER_BINDINGS_REPLACE, async {
+            let universe_id = self.resolve_universe(&params.universe).await?;
+            let provider_ids = params
+                .provider_ids
+                .into_iter()
+                .map(parse_environment_provider_id)
+                .collect::<Result<_, _>>()?;
+            let records = self
+                .runtime
+                .stores()
+                .store_for(universe_id)
+                .replace_provider_bindings(
+                    universe_id,
+                    provider_ids,
+                    i64::try_from(current_time_ms()?)
+                        .map_err(|_| AgentApiError::internal("current timestamp exceeds i64"))?,
+                )
+                .await
+                .map_err(super::service::environment_providers::map_environments_error)?;
+            let bindings = records
+                .iter()
+                .map(super::service::environment_providers::environment_provider_binding_view)
+                .collect();
+            Ok(api::EnvironmentProviderBindingListResponse { bindings })
         })
         .await
     }

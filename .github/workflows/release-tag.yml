@@ -85,6 +85,7 @@ jobs:
     outputs:
       build_environment: ${{ steps.build_environment.outputs.digest }}
       runtime: ${{ steps.runtime.outputs.digest }}
+      provider_kubernetes: ${{ steps.provider_kubernetes.outputs.digest }}
       configurator: ${{ steps.configurator.outputs.digest }}
       platform: ${{ steps.platform.outputs.digest }}
     services:
@@ -185,6 +186,20 @@ jobs:
           tags: ghcr.io/${{ github.repository }}/runtime:${{ needs.identity.outputs.staging_tag }}
           provenance: mode=max
           sbom: true
+      - name: Build and publish the Kubernetes provider image to staging
+        id: provider_kubernetes
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: release/kubernetes-operator.Dockerfile
+          platforms: linux/amd64
+          push: true
+          build-args: |
+            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
+            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
+          tags: ghcr.io/${{ github.repository }}/provider-kubernetes:${{ needs.identity.outputs.staging_tag }}
+          provenance: mode=max
+          sbom: true
       - name: Build and publish Configurator MCP image to staging
         id: configurator
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -215,6 +230,7 @@ jobs:
           sbom: true
       - name: Verify the staged runtime images
         env:
+          LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ steps.provider_kubernetes.outputs.digest }}
           RUNTIME_IMAGE: ghcr.io/${{ github.repository }}/runtime@${{ steps.runtime.outputs.digest }}
           CONFIGURATOR_IMAGE: ghcr.io/${{ github.repository }}/configurator-mcp@${{ steps.configurator.outputs.digest }}
           PLATFORM_IMAGE: ghcr.io/${{ github.repository }}/platform@${{ steps.platform.outputs.digest }}
@@ -271,6 +287,8 @@ jobs:
       git_sha: ${{ needs.identity.outputs.sha }}
       version: ${{ needs.identity.outputs.version }}
       tag: ${{ needs.identity.outputs.tag }}
+    env:
+      LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ needs.linux.outputs.provider_kubernetes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -293,18 +311,29 @@ jobs:
         with:
           name: windows-envd-${{ github.run_id }}-${{ github.run_attempt }}
           path: windows-build
-      - name: Verify and assemble both targets
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.8
+          python-version: "3.12"
+          enable-cache: false
+      - name: Install Helm
+        run: scripts/ci/install-helm.sh
+      - name: Assemble both targets and package the Kubernetes chart
         run: |
           set -euo pipefail
           tar -xzf linux-build.tar.gz
           node scripts/release/import-windows.mjs windows-build "${{ needs.identity.outputs.sha }}"
+          scripts/release/package-kubernetes-chart.sh "${{ needs.identity.outputs.version }}" "$LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE"
           node scripts/release/create-manifest.mjs "${{ needs.identity.outputs.version }}" "${{ needs.identity.outputs.sha }}"
           node scripts/release/verify-manifest.mjs
-      - name: Publish every standalone archive to staging
+      - name: Publish standalone archives and the Kubernetes chart to staging
         env:
           GHCR_ROOT: ghcr.io/${{ github.repository }}
           STAGING_TAG: ${{ needs.identity.outputs.staging_tag }}
-        run: node scripts/release/publish-archives.mjs
+        run: |
+          set -euo pipefail
+          node scripts/release/publish-archives.mjs
+          uv run --no-project --with PyYAML==6.0.3 bash scripts/release/publish-kubernetes-chart.sh "${{ needs.identity.outputs.version }}"
       - name: Finalize the digest-pinned manifest and staged bundle
         id: release_bundle
         env:
@@ -334,6 +363,7 @@ jobs:
           subject-path: |
             dist/archives/*.tar.gz
             dist/npm/*.tgz
+            dist/charts/*.tgz
             dist/checksums.txt
             dist/release-manifest.json
             dist/envd.json
@@ -395,6 +425,8 @@ jobs:
         with:
           node-version: 24.21.0
           registry-url: https://registry.npmjs.org
+      - name: Install Helm for the public chart check
+        run: scripts/ci/install-helm.sh
       - name: Retrieve and verify this build's bundle by digest
         run: |
           set -euo pipefail
@@ -416,6 +448,28 @@ jobs:
           scripts/release/publish-aliases.sh "$VERSION" "$BUNDLE_DIGEST"
           printf 'Release bundle: `%s`\n' \
             "oci://$GHCR_ROOT/release-bundle@$BUNDLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - name: Check anonymous access to the Kubernetes release
+        env:
+          GHCR_ROOT: ghcr.io/${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Do not let the runner's GHCR login mask private package visibility.
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          export HOME="$scratch" DOCKER_CONFIG="$scratch" HELM_REGISTRY_CONFIG="$scratch/config.json"
+          echo '{"auths":{}}' > "$HELM_REGISTRY_CONFIG"
+          chart="$GHCR_ROOT/charts/lightspeed-kubernetes-operator"
+          if helm pull "oci://$chart" --version "$VERSION" --destination "$scratch"; then
+            cmp "$scratch/lightspeed-kubernetes-operator-$VERSION.tgz" "dist/charts/lightspeed-kubernetes-operator-$VERSION.tgz"
+          else
+            echo "::warning::Anonymous Helm pull failed. Check public visibility of $chart."
+          fi
+          for package in provider-kubernetes provider-kubernetes-bundle; do
+            if ! oras resolve --registry-config "$HELM_REGISTRY_CONFIG" "$GHCR_ROOT/$package:$VERSION"; then
+              echo "::warning::Anonymous OCI lookup failed. Check public visibility of $GHCR_ROOT/$package."
+            fi
+          done
       - name: Publish stable TypeScript client
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -452,6 +506,7 @@ jobs:
             for file in \
               dist/archives/*.tar.gz \
               dist/npm/*.tgz \
+              dist/charts/*.tgz \
               dist/checksums.txt \
               dist/release-manifest.json \
               dist/envd.json \
@@ -462,6 +517,7 @@ jobs:
             gh release create "$TAG" --verify-tag --notes-from-tag \
               dist/archives/*.tar.gz \
               dist/npm/*.tgz \
+              dist/charts/*.tgz \
               dist/checksums.txt \
               dist/release-manifest.json \
               dist/envd.json \

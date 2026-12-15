@@ -2,9 +2,32 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
+expected_sha="${EXPECTED_SHA:?EXPECTED_SHA is required}"
+operator_image="${LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE:?LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE is required}"
+if [[ "${1:-}" != --operator-only ]]; then
+  docker pull "$operator_image"
+fi
+test "$(docker image inspect "$operator_image" --format '{{.Config.User}}')" = '65532:65532'
+test "$(docker image inspect "$operator_image" \
+  --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" = "$expected_sha"
+operator_container="$(docker create "$operator_image" --version)"
+trap 'docker rm -f "$operator_container" >/dev/null 2>&1 || true' EXIT
+docker cp "$operator_container:/usr/local/bin/lightspeed-provider-kubernetes" - \
+  | tar -xO | cmp - dist/bin/lightspeed-provider-kubernetes
+docker rm "$operator_container" >/dev/null
+trap - EXIT
+operator_version="$(docker image inspect "$operator_image" \
+  --format '{{ index .Config.Labels "org.opencontainers.image.version" }}')"
+docker run --rm "$operator_image" --version \
+  | grep -F "lightspeed-provider-kubernetes $operator_version (git $expected_sha,"
+docker run --rm "$operator_image" export-crd \
+  | cmp - charts/lightspeed-kubernetes-operator/crds/lightspeedenvironments.yaml
+if [[ "${1:-}" == --operator-only ]]; then
+  exit 0
+fi
+
 platform_image="${PLATFORM_IMAGE:?PLATFORM_IMAGE is required}"
 configurator_image="${CONFIGURATOR_IMAGE:?CONFIGURATOR_IMAGE is required}"
-expected_sha="${EXPECTED_SHA:?EXPECTED_SHA is required}"
 
 docker pull "$platform_image"
 docker pull "$configurator_image"

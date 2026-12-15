@@ -81,7 +81,7 @@ Example patch text:
         BuiltinToolOperation::Glob => "Find files recursively with a glob pattern.",
         BuiltinToolOperation::ListDir => "List one directory.",
         BuiltinToolOperation::Materialize => {
-            "Copy a VFS file or tree to the current environment. Replaces the complete selected destination by default, preserving siblings. Transfers only missing file content."
+            "Copy a VFS file or tree into the active environment. Commands cannot access VFS paths directly. Copy a ZIP archive or other large binary file once and reuse the destination path across commands in that environment. The copies do not sync automatically. Repeating the copy reuses matching files at the destination and transfers only missing file content. By default, this replaces the entire selected destination and preserves siblings."
         }
         BuiltinToolOperation::Capture => {
             "Capture an environment file or tree into a writable VFS workspace. Replaces the selected destination by default. Fails publication if the workspace changed concurrently; returns the captured snapshot for recovery."

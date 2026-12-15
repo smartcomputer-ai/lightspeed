@@ -2730,11 +2730,6 @@ export interface AvailableEnvironmentProviderListResponse {
  * A provider this universe may create environments from.
  */
 export interface AvailableEnvironmentProviderView {
-  /**
-   * Available to every universe; otherwise to this one through its
-   * binding.
-   */
-  availableToAllUniverses: boolean;
   displayName?: string | null;
   providerId: string;
 }
@@ -4162,11 +4157,6 @@ export interface DeploymentEnvironmentProviderDeleteResponse {
 }
 export interface DeploymentEnvironmentProviderView {
   /**
-   * Every universe may use the provider. Otherwise only the universes it
-   * is bound to may.
-   */
-  availableToAllUniverses: boolean;
-  /**
    * `ws://`, `wss://` or `unix://` URL of the provider controller.
    */
   controllerEndpoint: string;
@@ -4202,11 +4192,6 @@ export interface DeploymentEnvironmentProviderListResponse {
  * redacts it; request logging must never echo these params.
  */
 export interface DeploymentEnvironmentProviderPutParams {
-  /**
-   * Allow every universe to use the provider. Set to `false` to require a binding.
-   * Omit to keep the current setting. New providers default to `true`.
-   */
-  availableToAllUniverses?: boolean | null;
   /**
    * Remove the stored credential. Excludes `credential`.
    */
@@ -4402,8 +4387,7 @@ export interface DeploymentProviderBindingDeleteResponse {
   binding: EnvironmentProviderBindingView;
 }
 /**
- * A universe allowed to use a provider that is not available to all
- * universes.
+ * An explicit grant allowing one universe to use a deployment provider.
  */
 export interface EnvironmentProviderBindingView {
   createdAtMs: number;
@@ -4411,9 +4395,7 @@ export interface EnvironmentProviderBindingView {
   updatedAtMs: number;
 }
 /**
- * Allow a universe to use a provider that is not available to all
- * universes. Repeating it changes nothing; for a provider available to all
- * universes it has no effect.
+ * Allow one universe to use one provider.
  */
 export interface DeploymentProviderBindingPutParams {
   providerId: string;
@@ -4424,6 +4406,16 @@ export interface DeploymentProviderBindingPutParams {
 }
 export interface DeploymentProviderBindingPutResponse {
   binding: EnvironmentProviderBindingView;
+}
+export interface DeploymentProviderBindingsReplaceParams {
+  /**
+   * Complete set of provider IDs. An empty set revokes all access.
+   */
+  providerIds: string[];
+  /**
+   * The universe's UUID or handle.
+   */
+  universe: string;
 }
 export interface DeploymentSessionPurgeParams {
   sessionId: string;

@@ -48,7 +48,6 @@ import {
   pollTrigger,
   profile,
   externalEnvironment,
-  providerBinding,
   registeredEnvironment,
   receipt,
   recent,
@@ -915,12 +914,6 @@ function seedEnvironments(universe: UniverseState): void {
     createdAtMs: ago(2 * DAY_MS),
     updatedAtMs: ago(2 * DAY_MS),
   }));
-  universe.providerBindings.push(
-    providerBinding({
-      createdAtMs: ago(24 * DAY_MS),
-      updatedAtMs: ago(24 * DAY_MS),
-    }),
-  );
   universe.environmentTemplates.push(
     template({
       templateId: "dev-small-v1",

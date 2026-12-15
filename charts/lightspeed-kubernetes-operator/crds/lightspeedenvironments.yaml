@@ -1,0 +1,111 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: lightspeedenvironments.environments.lightspeed.ai
+spec:
+  group: environments.lightspeed.ai
+  names:
+    categories: []
+    kind: LightspeedEnvironment
+    plural: lightspeedenvironments
+    shortNames:
+    - lsenv
+    singular: lightspeedenvironment
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.environmentId
+      name: Environment
+      type: string
+    - jsonPath: .spec.template.templateId
+      name: Template
+      type: string
+    - jsonPath: .status.failure
+      name: Failure
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for EnvironmentSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              environmentId:
+                type: string
+              template:
+                properties:
+                  applicationPort:
+                    maximum: 65535.0
+                    minimum: 1024.0
+                    nullable: true
+                    type: integer
+                  cpu:
+                    type: string
+                  displayName:
+                    type: string
+                  ephemeralStorage:
+                    type: string
+                  image:
+                    type: string
+                  memory:
+                    type: string
+                  templateId:
+                    type: string
+                  workspace:
+                    nullable: true
+                    properties:
+                      size:
+                        type: string
+                      storageClassName:
+                        nullable: true
+                        type: string
+                    required:
+                    - size
+                    type: object
+                required:
+                - cpu
+                - displayName
+                - ephemeralStorage
+                - image
+                - memory
+                - templateId
+                type: object
+              universeId:
+                type: string
+            required:
+            - environmentId
+            - template
+            - universeId
+            type: object
+            x-kubernetes-validations:
+            - rule: self == oldSelf
+          status:
+            nullable: true
+            properties:
+              failure:
+                nullable: true
+                type: string
+              podUid:
+                nullable: true
+                type: string
+              pvcUid:
+                nullable: true
+                type: string
+              serviceUid:
+                nullable: true
+                type: string
+              statefulSetUid:
+                nullable: true
+                type: string
+            type: object
+        required:
+        - spec
+        title: LightspeedEnvironment
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

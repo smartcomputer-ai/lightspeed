@@ -148,9 +148,14 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "application_route_index",
         sql: include_str!("../migrations/015_application_route_index.sql"),
     },
+    EmbeddedMigration {
+        version: 16,
+        name: "explicit_provider_bindings",
+        sql: include_str!("../migrations/016_explicit_provider_bindings.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 15;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

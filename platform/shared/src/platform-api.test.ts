@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { templateContentSchema, templateSummarySchema } from "./platform-api.js";
+import { PLATFORM_OPERATIONS, environmentProviderRuleInputSchema, templateContentSchema, templateRuleInputSchema, templateSummarySchema, vaultRuleInputSchema } from "./platform-api.js";
 
 const parse = (content: unknown) => templateContentSchema.safeParse(content);
 const file = (entry: Record<string, unknown>) => ({ workspaces: [{ workspaceId: "w", files: [{ path: "f", ...entry }] }] });
@@ -56,5 +56,24 @@ describe("the template contract's length limits", () => {
 describe("the template summary", () => {
   it("describes entryCount by the rule the Platform counts with", () => {
     expect(templateSummarySchema.shape.entryCount.description).toBe("Entries across all sections: each model default slot and each workspace counts as one; vaults do not.");
+  });
+});
+
+describe("shared distribution contract", () => {
+  it("requires an organization exactly for organization-specific grants", () => {
+    for (const schema of [environmentProviderRuleInputSchema, templateRuleInputSchema, vaultRuleInputSchema]) {
+      for (const scope of ["deployment", "personalOrganizations", "organization"]) {
+        const rule = { scope, mode: "required" };
+        expect(schema.safeParse(rule).success).toBe(scope !== "organization");
+        expect(schema.safeParse({ ...rule, organization: "engineering" }).success).toBe(scope === "organization");
+      }
+    }
+  });
+  it("accepts clearing provider choices, but refuses duplicates and extra binding options", () => {
+    const { params } = PLATFORM_OPERATIONS["platform/universes/environment-providers/put"];
+    const change = { universe: "work", providerIds: [] };
+    expect(params.safeParse(change).success).toBe(true);
+    expect(params.safeParse({ ...change, providerIds: ["cluster", "cluster"] }).success).toBe(false);
+    expect(params.safeParse({ ...change, mode: "required" }).success).toBe(false);
   });
 });

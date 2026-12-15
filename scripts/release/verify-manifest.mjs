@@ -66,6 +66,7 @@ if (value.contractRevision !== `sha256:${contractHash.digest("hex")}`) fail("con
 const expectedImages = [
   "runtime",
   "configuratorMcp",
+  "providerKubernetes",
   "platform",
 ];
 if (JSON.stringify(Object.keys(value.images ?? {}).sort()) !== JSON.stringify(expectedImages.sort())) {
@@ -74,6 +75,33 @@ if (JSON.stringify(Object.keys(value.images ?? {}).sort()) !== JSON.stringify(ex
 for (const [name, image] of Object.entries(value.images)) {
   if (image !== null && !/@sha256:[0-9a-f]{64}$/.test(image)) fail(`image ${name} is not digest-pinned`);
   if (published && image === null) fail(`published image ${name} is missing`);
+}
+const provider = value.binaries?.providerKubernetes;
+if (provider?.file !== `lightspeed-provider-kubernetes-${value.version}-${value.target}.tar.gz`) {
+  fail("missing or unexpected Kubernetes provider archive");
+}
+if (!partial) {
+  const chart = value.charts?.kubernetesOperator;
+  const expected = `lightspeed-kubernetes-operator-${value.version}.tgz`;
+  if (chart?.file !== expected || Object.keys(value.charts).length !== 1) {
+    fail("missing or unexpected Kubernetes operator chart");
+  }
+  const packages = fs.readdirSync("dist/charts").filter((entry) => entry.endsWith(".tgz"));
+  if (packages.length !== 1 || packages[0] !== expected) fail("expected exactly one versioned chart package");
+  if (sha256(path.join("dist/charts", expected)) !== chart.sha256) fail("Kubernetes chart checksum mismatch");
+  if (published) {
+    const root = /^(ghcr\.io\/[a-z0-9._-]+\/[a-z0-9._-]+)\/build-env@/.exec(value.buildImage)?.[1];
+    if (!root) fail("unexpected published build image repository");
+    for (const [ref, repository] of [
+      [value.images.providerKubernetes, `${root}/provider-kubernetes`],
+      [provider.url, `oci://${root}/provider-kubernetes-bundle`],
+      [chart.url, `oci://${root}/charts/lightspeed-kubernetes-operator`],
+    ]) {
+      if (typeof ref !== "string" || /^([^@]+)@sha256:[0-9a-f]{64}$/.exec(ref)?.[1] !== repository) {
+        fail(`expected immutable reference to ${repository}`);
+      }
+    }
+  }
 }
 for (const [name, artifact] of Object.entries({ ...value.binaries, ...value.envdBinaries })) {
   if (!/^[0-9a-f]{64}$/.test(artifact.sha256)) fail(`binary ${name} has an invalid checksum`);

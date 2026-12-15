@@ -165,7 +165,7 @@ it("lists every shared organization's id, handle and name only to a deployment w
 /// refusal is the caller's authority and nothing else.
 function operationRequests() {
   const values: Record<string, string> = {
-    organizationId: "organization-a", universe: "work", vault: "team", template: "starter", key: "sharedUniverseQuota",
+    organizationId: "organization-a", universe: "work", providerId: "alpha", vault: "team", template: "starter", key: "sharedUniverseQuota",
     userId: "nobody", serviceUserId, grantId: crypto.randomUUID(), credentialId: crypto.randomUUID(), keyId: "key", clientId: "lsapp_absent", handle: "guide",
   };
   const bodies: Partial<Record<PlatformOperationId, Record<string, unknown>>> = {
@@ -188,13 +188,21 @@ function operationRequests() {
     "platform/universes/update": { name: "Renamed" },
     "platform/universes/grants/put": { principal: { kind: "user", id: "nobody" }, role: "viewer" },
     "platform/universes/access-policy/put": { policy: {} },
+    "platform/environment-providers/rules/put": { rules: [], dryRun: true },
+    "platform/universes/environment-providers/put": { providerIds: [], dryRun: true },
     "platform/vaults/rules/put": { rules: [], dryRun: true },
     "platform/universes/vaults/put": { vaults: [], dryRun: true },
     "platform/templates/put": { content: {}, dryRun: true },
     "platform/templates/delete": { dryRun: true },
     "platform/universes/templates/put": { templates: [], dryRun: true },
     "platform/universes/document/put": { content: {}, dryRun: true },
+    "platform/users/put": { externalId: "directory-1", name: "Synced", email: "synced@example.test" },
+    "platform/users/reset-identity": { expectedRevision: 0, reason: "Directory reset" },
+    "platform/users/suspend": { reason: "Left the company" },
+    "platform/users/restore": { reason: "Returned" },
   };
+  // A read's own parameters go in its query string.
+  const queries: Partial<Record<PlatformOperationId, Record<string, string>>> = { "platform/users/get": { userId: "nobody" } };
   const fill = (path: string) => path.replace(/\{([^}]+)\}/g, (_, name: string) => encodeURIComponent(values[name] ?? "x"));
   const requests: Array<{ operation: string; method: string; path: string; body?: unknown; unexposed?: boolean }> = [];
   for (const [operation, spec] of Object.entries(PLATFORM_OPERATIONS)) {
@@ -202,10 +210,11 @@ function operationRequests() {
     // The Platform's generic routes validate parameters before authority; a
     // sample that failed validation would hide a refusal.
     const path = Object.fromEntries([...spec.path.matchAll(/\{([^}]+)\}/g)].map(match => [match[1]!, values[match[1]!]]));
+    const query = queries[operation as PlatformOperationId];
     if (!operation.startsWith("platform/session/") && !operation.includes("credentials/") && operation !== "platform/organizations/enroll") {
-      expect(spec.params.safeParse({ ...path, ...body }).success, operation).toBe(true);
+      expect(spec.params.safeParse({ ...path, ...query, ...body }).success, operation).toBe(true);
     }
-    requests.push({ operation, method: spec.method, path: fill(spec.path), ...(spec.method === "GET" ? {} : { body: body ?? {} }) });
+    requests.push({ operation, method: spec.method, path: fill(spec.path) + (query ? `?${new URLSearchParams(query)}` : ""), ...(spec.method === "GET" ? {} : { body: body ?? {} }) });
   }
   // Runtime operations the Platform does not serve are in the table too, so
   // that one served later without review is caught.

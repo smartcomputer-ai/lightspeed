@@ -5895,7 +5895,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "environments/providers/list",
     "group": "environments",
     "summary": "List available environment providers",
-    "description": "Lists the deployment providers this universe may create environments from: those available to every universe, and those this universe is bound to.",
+    "description": "Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.",
     "paramsType": "AvailableEnvironmentProviderListParams",
     "resultType": "AvailableEnvironmentProviderListResponse",
     "inputSchema": {

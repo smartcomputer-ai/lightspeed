@@ -1,11 +1,13 @@
 /// Applications in the demo: environments published by hand at an address
 /// the demo assigns, private unless public is chosen. The demo has no
-/// approved services, and sign-in needs a deployed Platform to issue secrets.
+/// approved services, and an OAuth integration needs a deployed Platform to issue secrets.
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { applicationPublicationSchema, type ApplicationList, type ApplicationView } from "@lightspeed-ai/platform-shared";
 import { demoOrganizationActions, demoUniverseActions } from "../access";
 import type { DemoApplication, DemoStore, UniverseState } from "../store";
+import { availableProviderIds } from "./provider-distribution";
+import { providerTemplates } from "./environments";
 import { badRequest, conflict, notFound, readBody } from "./common";
 
 const DEMO_APPLICATION_DOMAIN = "apps.lightspeed.demo";
@@ -55,7 +57,8 @@ export function applicationRoutes(store: DemoStore) {
     if (source.type !== "provisioned" || environment.state !== "open") {
       return badRequest(c, "only an open provisioned environment can be published");
     }
-    const template = state.environmentTemplates.find((candidate) =>
+    if (!availableProviderIds(store, state).has(source.providerId)) return badRequest(c, "environment provider access revoked");
+    const template = providerTemplates(state, source.providerId).find((candidate) =>
       candidate.providerId === source.providerId && candidate.templateId === source.templateId);
     if (!template?.publicIngress) return badRequest(c, "this environment's template does not support applications");
     if (universeApplications(state).some((application) => application.endpoint?.target.kind === "environment" &&
@@ -97,6 +100,6 @@ export function applicationRoutes(store: DemoStore) {
   app.post("/organizations/:organizationId/applications", (c) =>
     badRequest(c, "service is not approved for this organization"));
   app.post("/organizations/:organizationId/applications/:applicationId/oauth", (c) =>
-    badRequest(c, "Sign-in requires a deployed Platform. The demo cannot issue client secrets."));
+    badRequest(c, "OAuth integrations require a deployed Platform. The demo cannot issue client secrets."));
   return app;
 }

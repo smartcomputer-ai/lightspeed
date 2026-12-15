@@ -178,6 +178,10 @@ pub(super) enum Work {
     ConfigureVault {
         changes: Value,
     },
+    /// Register an environment provider, or change its registration.
+    PutEnvironmentProvider {
+        params: Value,
+    },
     /// Replace the shared vaults a universe uses.
     PutUniverseVaults {
         vaults: Vec<String>,
@@ -355,6 +359,11 @@ pub(crate) async fn plan_with_owner(
             &universe.handle,
             super::platform::WORKLOAD_HAS_NO_ORGANIZATION,
         )),
+        Document::EnvironmentProvider(provider) => Some((
+            "environmentProvider",
+            &provider.provider_id,
+            "a deployment workload does not configure environment providers; apply this document with a Platform Admin's credential, or leave it out",
+        )),
         Document::Universe(_) | Document::Vault(_) | Document::Template(_) => None,
     };
     if let Some((section, handle, message)) = unreachable
@@ -387,6 +396,18 @@ pub(crate) async fn plan_with_owner(
             });
         }
         Document::Vault(vault) => return plan_vault(base, loaded, vault, declared).await,
+        Document::EnvironmentProvider(provider) => {
+            let (steps, target) = super::environment_providers::plan_environment_provider(
+                base, loaded, provider, declared,
+            )
+            .await?;
+            return Ok(DocumentPlan {
+                subject,
+                steps,
+                target,
+                resources: Vec::new(),
+            });
+        }
         Document::Template(template) => {
             let target = connect(base, None).await?;
             let steps = super::templates::plan_template(
@@ -429,6 +450,22 @@ pub(crate) async fn plan_with_owner(
     };
     // Phase 1: every entry is checked before anything is read or written.
     let entries = check_sections(&resources, &sections)?;
+    // Through Platform a universe's providers are its choices among those
+    // the providers' rules offer, which the Platform writes as bindings.
+    let mut entries = entries;
+    let provider_choices = if base.is_platform() {
+        entries
+            .remove(super::environment_providers::UNIVERSE_SECTION)
+            .map(|list| {
+                super::environment_providers::wanted_ids(
+                    &list.into_iter().map(|entry| entry.body).collect::<Vec<_>>(),
+                )
+            })
+            .transpose()
+            .with_context(|| subject.clone())?
+    } else {
+        None
+    };
     let defined = defined_ids(&entries);
     // Through Platform the sections the Platform manages are its to apply,
     // as the universe's own install; over a direct runtime connection the
@@ -601,6 +638,19 @@ pub(crate) async fn plan_with_owner(
     // Before the resources: a reference to a shared vault is written only
     // once the universe uses the vault.
     steps.extend(vaults_steps.before);
+    if let Some(wanted) = &provider_choices {
+        steps.extend(
+            super::environment_providers::plan_universe_choices(
+                &target,
+                &subject,
+                &document.handle,
+                wanted,
+                declared,
+            )
+            .await
+            .with_context(|| format!("{subject}: read environmentProviders"))?,
+        );
+    }
 
     let mut state = read_state(&subject, &resources, &entries, &sections, &target).await?;
     let mut search = VaultSearch::new(
@@ -776,23 +826,6 @@ pub(crate) async fn plan_with_owner(
     steps.extend(note_shared_references(document_before, &found));
     // After the resources: a vault is detached once nothing refers to it.
     steps.extend(vaults_steps.after);
-    if base.is_platform()
-        && !base
-            .principal
-            .as_ref()
-            .is_some_and(|principal| principal.platform_admin)
-    {
-        for step in &mut steps {
-            if step.section == "environmentProviders" && step.action.changes() {
-                step.action = Action::Conflict;
-                step.work = None;
-                step.message = Some(
-                    "changing deployment provider admission requires Platform Admin; have an administrator manage this binding, or omit environmentProviders from this document"
-                        .to_owned(),
-                );
-            }
-        }
-    }
     steps.append(&mut template_steps);
     if let Some(access) = &document.access {
         steps.extend(
@@ -2381,6 +2414,11 @@ pub(crate) async fn apply(plan: &mut DocumentPlan) -> Result<()> {
                     .await
                     .map(drop)
             }
+            Work::PutEnvironmentProvider { params } => plan
+                .target
+                .call("deployment/environment-providers/put", params)
+                .await
+                .map(drop),
             Work::PutUniverseVaults { vaults } => {
                 let params = json!({ "universe": plan.target.universe_id, "vaults": vaults });
                 plan.target

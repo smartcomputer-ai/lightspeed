@@ -24,6 +24,7 @@
     "platformUpgradeFrom",
     "images",
     "binaries",
+    "charts",
     "artifacts",
     "typescriptClient"
   ],
@@ -71,23 +72,34 @@
       "required": [
         "runtime",
         "configuratorMcp",
+        "providerKubernetes",
         "platform"
       ],
       "properties": {
         "runtime": { "$ref": "#/$defs/imageReference" },
         "configuratorMcp": { "$ref": "#/$defs/imageReference" },
+        "providerKubernetes": { "$ref": "#/$defs/imageReference" },
         "platform": { "$ref": "#/$defs/imageReference" }
       }
     },
     "binaries": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["runtime", "providerIncus", "envd", "cli"],
+      "required": ["runtime", "providerIncus", "providerKubernetes", "envd", "cli"],
       "properties": {
         "runtime": { "$ref": "#/$defs/binaryArtifact" },
         "providerIncus": { "$ref": "#/$defs/binaryArtifact" },
+        "providerKubernetes": { "$ref": "#/$defs/binaryArtifact" },
         "envd": { "$ref": "#/$defs/binaryArtifact" },
         "cli": { "$ref": "#/$defs/binaryArtifact" }
+      }
+    },
+    "charts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kubernetesOperator"],
+      "properties": {
+        "kubernetesOperator": { "$ref": "#/$defs/binaryArtifact" }
       }
     },
     "artifacts": {

@@ -69,6 +69,8 @@ pub const METHOD_DEPLOYMENT_ENVIRONMENT_PROVIDERS_DELETE: &str =
     "deployment/environment-providers/delete";
 pub const METHOD_DEPLOYMENT_PROVIDER_BINDINGS_PUT: &str =
     "deployment/environment-providers/bindings/put";
+pub const METHOD_DEPLOYMENT_PROVIDER_BINDINGS_REPLACE: &str =
+    "deployment/environment-providers/bindings/replace";
 pub const METHOD_DEPLOYMENT_PROVIDER_BINDINGS_DELETE: &str =
     "deployment/environment-providers/bindings/delete";
 
@@ -350,9 +352,6 @@ pub struct DeploymentEnvironmentProviderView {
     /// A bearer credential is stored and presented to the controller and
     /// data routes; without one no `Authorization` header is sent.
     pub has_credential: bool,
-    /// Every universe may use the provider. Otherwise only the universes it
-    /// is bound to may.
-    pub available_to_all_universes: bool,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -381,10 +380,6 @@ pub struct DeploymentEnvironmentProviderPutParams {
     /// Remove the stored credential. Excludes `credential`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub clear_credential: bool,
-    /// Allow every universe to use the provider. Set to `false` to require a binding.
-    /// Omit to keep the current setting. New providers default to `true`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub available_to_all_universes: Option<bool>,
 }
 
 impl fmt::Debug for DeploymentEnvironmentProviderPutParams {
@@ -399,10 +394,6 @@ impl fmt::Debug for DeploymentEnvironmentProviderPutParams {
                 &self.credential.as_ref().map(|_| "<redacted>"),
             )
             .field("clear_credential", &self.clear_credential)
-            .field(
-                "available_to_all_universes",
-                &self.available_to_all_universes,
-            )
             .finish()
     }
 }
@@ -447,9 +438,16 @@ pub struct DeploymentEnvironmentProviderDeleteResponse {
     pub provider: DeploymentEnvironmentProviderView,
 }
 
-/// Allow a universe to use a provider that is not available to all
-/// universes. Repeating it changes nothing; for a provider available to all
-/// universes it has no effect.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeploymentProviderBindingsReplaceParams {
+    /// The universe's UUID or handle.
+    pub universe: String,
+    /// Complete set of provider IDs. An empty set revokes all access.
+    pub provider_ids: Vec<EnvironmentProviderId>,
+}
+
+/// Allow one universe to use one provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentProviderBindingPutParams {
@@ -604,6 +602,15 @@ pub trait DeploymentApiService: Send + Sync {
         ))
     }
 
+    async fn replace_environment_provider_bindings(
+        &self,
+        _params: DeploymentProviderBindingsReplaceParams,
+    ) -> Result<EnvironmentProviderBindingListResponse, AgentApiError> {
+        Err(AgentApiError::internal(
+            "environment provider bindings are unavailable",
+        ))
+    }
+
     async fn delete_environment_provider_binding(
         &self,
         _params: DeploymentProviderBindingDeleteParams,
@@ -750,7 +757,7 @@ macro_rules! for_each_deployment_operation {
         ["Request universe deletion", "Refuses protected universes. Immediately fences an unprotected universe and releases its handle. A background worker removes schedules, workflows, environments, objects and rows. Repeated requests return deleting or deleted; unknown IDs return notFound."], access: $crate::MethodAccess::Deployment,
         http: (DELETE, "/api/v1/universes/{universe}", [("universe", "universe")], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_ENVIRONMENT_PROVIDERS_PUT => put_environment_provider($crate::DeploymentEnvironmentProviderPutParams) -> $crate::DeploymentEnvironmentProviderPutResponse =>
-        ["Put an environment provider", "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Availability defaults to all universes on creation and is preserved when omitted on update. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted."], access: $crate::MethodAccess::Deployment,
+        ["Put an environment provider", "Sets the controller endpoint, optional data route base and optional write-only bearer credential (kept when omitted, removed by clearCredential). Universes need explicit bindings to use the provider. The controller is probed: a definitive refusal is invalidRequest, unreachable is accepted."], access: $crate::MethodAccess::Deployment,
         http: (PUT, "/api/v1/environment-providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_ENVIRONMENT_PROVIDERS_LIST => list_environment_providers($crate::DeploymentEnvironmentProviderListParams) -> $crate::DeploymentEnvironmentProviderListResponse =>
         ["List environment providers", "Returns every deployment-registered provider with its controller endpoint, data route base, and whether a credential is stored."], access: $crate::MethodAccess::Deployment,
@@ -762,10 +769,13 @@ macro_rules! for_each_deployment_operation {
         ["Delete an environment provider", "Deletes a deployment provider only when no universe binding and no non-closed environment references it."], access: $crate::MethodAccess::Deployment,
         http: (DELETE, "/api/v1/environment-providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_PROVIDER_BINDINGS_PUT => put_environment_provider_binding($crate::DeploymentProviderBindingPutParams) -> $crate::DeploymentProviderBindingPutResponse =>
-        ["Put an environment provider binding", "Allows one universe to use a deployment provider that is not available to all universes. Repeating it changes nothing."], access: $crate::MethodAccess::Deployment,
+        ["Put an environment provider binding", "Allows one universe to use a deployment provider. Repeating it changes nothing."], access: $crate::MethodAccess::Deployment,
         http: (PUT, "/api/v1/universes/{universe}/deployment-provider-bindings/{providerId}", [("universe", "universe"), ("providerId", "providerId")], [], Json, Ok),
+    $crate::METHOD_DEPLOYMENT_PROVIDER_BINDINGS_REPLACE => replace_environment_provider_bindings($crate::DeploymentProviderBindingsReplaceParams) -> $crate::EnvironmentProviderBindingListResponse =>
+        ["Replace a universe's environment provider bindings", "Atomically sets the complete set of providers this universe may use. All providers must exist. Duplicates are ignored and retained bindings keep their timestamps. The universe loses access to routes on removed providers. Existing environments remain listed and can be closed."], access: $crate::MethodAccess::Deployment,
+        http: (PUT, "/api/v1/universes/{universe}/deployment-provider-bindings", [("universe", "universe")], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_PROVIDER_BINDINGS_DELETE => delete_environment_provider_binding($crate::DeploymentProviderBindingDeleteParams) -> $crate::DeploymentProviderBindingDeleteResponse =>
-        ["Delete an environment provider binding", "Stops a universe from using a provider that is not available to all universes. Its open environments on the provider lose access until it is bound again."], access: $crate::MethodAccess::Deployment,
+        ["Delete an environment provider binding", "Stops a universe from using a provider. Its open environments on the provider lose access until it is bound again."], access: $crate::MethodAccess::Deployment,
         http: (DELETE, "/api/v1/universes/{universe}/deployment-provider-bindings/{providerId}", [("universe", "universe"), ("providerId", "providerId")], [], Json, Ok),
     $crate::METHOD_DEPLOYMENT_VAULTS_CREATE => create_vault($crate::DeploymentVaultCreateParams) -> $crate::DeploymentVaultCreateResponse =>
         ["Create a shared vault", "Creates a vault of credentials and model providers that universes can be given, under a deployment-unique handle, with optional UUID, display name and metadata. Idempotent by handle: an existing vault with the handle is returned unchanged with created false. A UUID that belongs to a universe or another vault returns conflict."], access: $crate::MethodAccess::Deployment,

@@ -1,7 +1,7 @@
 import { userSubject } from "../../test/subject-fixture.js";
 import { Hono } from "hono";
 import { expect, it } from "vitest";
-import { effectiveFeatures, featureOfMethod, mergeFeatureOverrides } from "@lightspeed-ai/platform-shared";
+import { FEATURE_METHOD_PREFIXES, effectiveFeatures, featureOfMethod, mergeFeatureOverrides } from "@lightspeed-ai/platform-shared";
 import type { ApiVariables, AppContext } from "../context.js";
 import { universeRoutes } from "./universes.js";
 
@@ -53,15 +53,15 @@ function setup(role: string, stored: Record<string, boolean>) {
 
 it("works out what is on from defaults and switches", () => {
   // Nothing stored: every feature is off.
-  expect(effectiveFeatures({})).toEqual({ bots: false, externalSessions: false });
-  expect(effectiveFeatures(null)).toEqual({ bots: false, externalSessions: false });
-  expect(effectiveFeatures({ bots: true })).toEqual({ bots: true, externalSessions: false });
+  expect(effectiveFeatures({})).toEqual({ bots: false, externalSessions: false, applications: false });
+  expect(effectiveFeatures(null)).toEqual({ bots: false, externalSessions: false, applications: false });
+  expect(effectiveFeatures({ bots: true })).toEqual({ bots: true, externalSessions: false, applications: false });
 });
 
 it("skips a stored entry it cannot read without touching the others", () => {
-  expect(effectiveFeatures({ nonsense: true })).toEqual({ bots: false, externalSessions: false });
-  expect(effectiveFeatures({ bots: true, nonsense: true })).toEqual({ bots: true, externalSessions: false });
-  expect(effectiveFeatures("on")).toEqual({ bots: false, externalSessions: false });
+  expect(effectiveFeatures({ nonsense: true })).toEqual({ bots: false, externalSessions: false, applications: false });
+  expect(effectiveFeatures({ bots: true, nonsense: true })).toEqual({ bots: true, externalSessions: false, applications: false });
+  expect(effectiveFeatures("on")).toEqual({ bots: false, externalSessions: false, applications: false });
   expect(mergeFeatureOverrides({ nonsense: true }, { bots: true })).toEqual({ bots: true });
 });
 
@@ -78,9 +78,16 @@ it("names the feature a runtime method belongs to", () => {
   }
 });
 
+it("keeps Applications a soft switch that gates no runtime method", () => {
+  expect(FEATURE_METHOD_PREFIXES.applications).toEqual([]);
+  for (const method of ["environments/ingress/access", "environments/ingress/put", "applications/list"]) {
+    expect(featureOfMethod(method), method).toBeNull();
+  }
+});
+
 it("shows a universe that stored nothing with every feature off", async () => {
   const response = await setup("viewer", {}).request();
-  expect(await response.json()).toMatchObject({ features: { bots: false, externalSessions: false } });
+  expect(await response.json()).toMatchObject({ features: { bots: false, externalSessions: false, applications: false } });
 });
 
 it("shows every member what is on, not what is stored", async () => {
@@ -99,7 +106,7 @@ it("lets an Owner enable external sessions independently of bots", async () => {
   const response = await request("PATCH", { features: { externalSessions: true } });
   expect(response.status).toBe(200);
   expect(sets).toEqual([{ features: { bots: true, externalSessions: true } }]);
-  expect(await response.json()).toMatchObject({ features: { bots: true, externalSessions: true } });
+  expect(await response.json()).toMatchObject({ features: { bots: true, externalSessions: true, applications: false } });
 });
 
 it("stores nothing for a switch an admin turns back off", async () => {

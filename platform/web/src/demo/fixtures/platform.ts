@@ -2,7 +2,8 @@
 /// environment providers.
 import type { DemoStore, DemoUser } from "../store";
 
-export const INCUS_PROVIDER_ID = "incus-eu-1";
+const DEFAULT_REGION = "eu-1";
+export const INCUS_PROVIDER_ID = `incus-${DEFAULT_REGION}`;
 
 const OTHER_USERS: DemoUser[] = [
   {
@@ -43,15 +44,20 @@ const OTHER_USERS: DemoUser[] = [
 export function seedPlatform(store: DemoStore): void {
   for (const user of OTHER_USERS) store.users.set(user.id, { ...user });
 
-  store.environmentProviders.set(INCUS_PROVIDER_ID, {
-    providerId: INCUS_PROVIDER_ID,
-    displayName: "Incus (eu-1)",
-    controllerEndpoint: "wss://incus-eu-1.lightspeed.demo:19090/control",
-    effectiveDataRouteBase: "wss://incus-eu-1.lightspeed.demo:19090/routes",
-    hasCredential: true,
-    // Each demo universe is bound to it.
-    availableToAllUniverses: false,
-    createdAtMs: Date.parse("2026-06-05T12:00:00.000Z"),
-    updatedAtMs: Date.parse("2026-08-10T09:00:00.000Z"),
-  });
+  for (const [region, mode] of [[DEFAULT_REGION, "required"], ["us-1", "offered"]] as const) {
+    const providerId = `incus-${region}`;
+    store.providerRules.push({
+      providerId, scope: "deployment", mode, organizationId: null, organizationHandle: null,
+    });
+    const origin = `wss://${providerId}.lightspeed.demo:19090`;
+    store.environmentProviders.set(providerId, {
+      providerId,
+      displayName: `Incus (${region})`,
+      controllerEndpoint: `${origin}/control`,
+      effectiveDataRouteBase: `${origin}/routes`,
+      hasCredential: true,
+      createdAtMs: Date.parse("2026-06-05T12:00:00.000Z"),
+      updatedAtMs: Date.parse("2026-08-10T09:00:00.000Z"),
+    });
+  }
 }

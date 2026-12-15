@@ -25,12 +25,12 @@ export LIGHTSPEED_GIT_SHA="$git_sha"
 # The server reports which daemon targets this release publishes.
 export LIGHTSPEED_ENVD_TARGETS
 cargo build --release --locked --target "$target" \
-  -p temporal-runtime -p environment-provider-incus -p cli
+  -p temporal-runtime -p environment-provider-incus -p environment-provider-kubernetes -p cli
 # The environment daemon alone is a static musl binary, so it runs on any
 # Linux image whatever glibc that image carries.
 cargo build --release --locked --target "$envd_target" -p environment-daemon
 
-for binary in lightspeed-runtime lightspeed-provider-incus lightspeed; do
+for binary in lightspeed-runtime lightspeed-provider-incus lightspeed-provider-kubernetes lightspeed; do
   install -m 0755 "target/$target/release/$binary" "$dist_dir/bin/$binary"
   strip "$dist_dir/bin/$binary"
 done
@@ -76,6 +76,7 @@ scripts/release/stage-runtimes.sh "$dist_dir"
 for spec in \
   "lightspeed-runtime:runtime:$target" \
   "lightspeed-provider-incus:provider-incus:$target" \
+  "lightspeed-provider-kubernetes:provider-kubernetes:$target" \
   "lightspeed-envd:envd:$envd_target" \
   "lightspeed:cli:$target"; do
   IFS=: read -r binary asset archive_target <<<"$spec"

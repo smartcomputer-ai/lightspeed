@@ -319,7 +319,7 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | deployment/sessions | `listDeletedSessions`, `purgeSession` |
 | deployment/environment-provider-bindings | `listDeploymentEnvironmentProviderBindings` |
 | deployment/model-catalog | `readModelCatalog` |
-| deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `deleteUniverseEnvironmentProviderBinding` |
+| deployment/environment-providers | `putEnvironmentProvider`, `listEnvironmentProviders`, `readEnvironmentProvider`, `deleteEnvironmentProvider`, `putUniverseEnvironmentProviderBinding`, `replaceUniverseEnvironmentProviderBindings`, `deleteUniverseEnvironmentProviderBinding` |
 | universe | `watch` |
 | session/events | `readEvents`, `followSession` |
 
@@ -338,11 +338,13 @@ Use `client.platform` for the following helpers.
 | --- | --- |
 | session | `readCurrentSession`, `revokeCurrentSession` |
 | settings | `listPlatformSettings`, `putPlatformSetting` |
+| users | `listPlatformUsers`, `getPlatformUser`, `putPlatformUser`, `resetPlatformUserIdentity`, `suspendPlatformUser`, `restorePlatformUser` |
 | credentials | `listPersonalApiKeys`, `createPersonalApiKey`, `replacePersonalApiKey`, `revokePersonalApiKey` |
 | service-users | `listServiceUserApiKeys`, `createServiceUserApiKey`, `putServiceUserApiKey`, `replaceServiceUserApiKey`, `revokeServiceUserApiKey`, `listFederatedCredentials`, `putFederatedCredential`, `deleteFederatedCredential` |
 | organizations | `listOrganizations`, `enrollOrganization`, `createOrganization`, `readOrganization`, `updateOrganization`, `listOrganizationMembers`, `putOrganizationMember`, `removeOrganizationMember`, `listOrganizationApiKeys`, `listServiceUsers`, `createServiceUser`, `updateServiceUser` |
 | organization apps | `listOrganizationApps`, `readOrganizationApp`, `createOrganizationApp`, `putOrganizationApp`, `updateOrganizationApp`, `rotateOrganizationAppSecret`, `deleteOrganizationApp` |
-| universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy`, `readUniverseVaultChoices`, `putUniverseVaultChoices`, `readUniverseTemplates`, `putUniverseTemplates`, `applyUniverseTemplates`, `readUniverseDocument`, `putUniverseDocument`, `deleteUniverseDocument` |
+| universes | `adoptUniverse`, `createUniverse`, `readPlatformUniverse`, `updateUniverse`, `listUniverseGrants`, `putUniverseGrant`, `removeUniverseGrant`, `readUniverseAccessPolicy`, `putUniverseAccessPolicy`, `readUniverseEnvironmentProviderChoices`, `putUniverseEnvironmentProviderChoices`, `readUniverseVaultChoices`, `putUniverseVaultChoices`, `readUniverseTemplates`, `putUniverseTemplates`, `applyUniverseTemplates`, `readUniverseDocument`, `putUniverseDocument`, `deleteUniverseDocument` |
+| environment-providers | `listEnvironmentProviderRules`, `readEnvironmentProviderRules`, `putEnvironmentProviderRules` |
 | vaults | `listVaultRules`, `readVaultRules`, `putVaultRules` |
 | templates | `listTemplates`, `readTemplate`, `putTemplate`, `deleteTemplate`, `applyTemplate` |
 

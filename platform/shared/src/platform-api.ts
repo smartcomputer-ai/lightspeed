@@ -2,6 +2,7 @@ import { z } from "zod";
 import { CREDENTIAL_OPERATIONS, credentialRestrictionsSchema } from "./credential-api.js";
 import { SESSION_OPERATIONS, platformSessionViewSchema } from "./session-api.js";
 import { OAUTH_APP_OPERATIONS } from "./oauth-app-api.js";
+import { USER_OPERATIONS } from "./user-api.js";
 import { baseUniverseRoleSchema, deploymentActionSchema, organizationActionSchema, organizationRoleSchema, universeRoleSchema } from "./access.js";
 import { MAX_TEMPLATE_PATH_LENGTH, normaliseTemplatePath, pathsOverlap, TEMPLATE_TEXT_NUL_MESSAGE, templateFileBytes, templateFileCount, templateTextStorable } from "./template-files.js";
 import { workspaceIdSchema } from "./workspace-transfers.js";
@@ -66,7 +67,7 @@ export const platformSettingPutSchema = z.object({
   value: platformSettingValueSchema.nullable().describe("The new value; null returns the setting to its default."),
 }).strict();
 export const organizationViewSchema = z.object({ id, name, handle: id.describe("The organization's deployment-unique name."), personal: z.boolean(), role: organizationRoleSchema.nullable().describe("The highest organization role the caller holds, for display."), direct: z.boolean().optional().describe("Whether the caller holds a role here itself, rather than only through platform administration. Absent means it does."), actions: z.array(organizationActionSchema).describe("What the caller may do in the organization: the union of every role it holds there."), universeQuota: z.number().int().nonnegative().describe("How many universes the organization may hold."), universeQuotaSource: z.enum(["organization", "deployment"]).describe("Whether the organization has its own universe limit, or follows the deployment default for its kind."), canCreateUniverse: z.boolean().describe("Whether the caller may create a universe here now: it holds createUniverse and the organization is under its universe limit."), universeCount: z.number().int().nonnegative().optional(), baseUniverseRole: baseUniverseRoleSchema.nullable().describe("The universe role every member person holds on every universe in the organization; null gives members access only through grants."), defaultProtected: z.boolean(), requireProtected: z.boolean(), membershipPolicy: organizationPolicy.optional(), enrollment: z.object({ issuer: id, subject: id, subjectPattern: id }).optional(), createdAt: timestamp });
-/** How a deployment workload that manages vaults or templates sees every organization: enough to name the organizations a rule reaches. */
+/** The shared organization directory for deployment workloads managing vaults, templates or memberships. */
 export const organizationReferenceSchema = z.object({ id, name, handle: id.describe("The organization's deployment-unique name.") });
 export const organizationCreateSchema = z.object({ name, handle, initialAdminUserId: id.optional(), universeQuota: universeQuotaSchema.nullable().optional().describe("The organization's own universe limit; omitted or null follows the deployment default."), baseUniverseRole: baseUniverseRoleSchema.nullable().optional(), defaultProtected: z.boolean().optional(), requireProtected: z.boolean().optional() }).strict();
 export const organizationUpdateSchema = z.object({ name: name.optional(), universeQuota: universeQuotaSchema.nullable().optional().describe("The organization's own universe limit; null returns it to the deployment default."), baseUniverseRole: baseUniverseRoleSchema.nullable().optional(), defaultProtected: z.boolean().optional(), requireProtected: z.boolean().optional(), membershipPolicy: organizationPolicy.optional() }).strict();
@@ -105,26 +106,27 @@ export const platformUniverseViewSchema = z.object({
 
 /** A universe uses at most this many shared vaults besides its own. */
 export const MAX_SHARED_UNIVERSE_VAULTS = 7;
-/** Where a vault rule applies: every Platform universe, the universes of one
- * organization, or those of every personal organization. */
-export const vaultRuleScopeSchema = z.enum(["deployment", "organization", "personalOrganizations"]);
-/** A required vault is attached to every universe it reaches; an offered one
- * only when the universe's admin chooses it. Required wins over offered. */
-export const vaultRuleModeSchema = z.enum(["required", "offered"]);
-export const vaultRuleInputSchema = z.object({
-  scope: vaultRuleScopeSchema,
+/** Distribution rules for shared vaults, templates and environment providers. */
+export const distributionScopeSchema = z.enum(["deployment", "organization", "personalOrganizations"]);
+export const distributionModeSchema = z.enum(["required", "offered"]);
+export type DistributionScope = z.infer<typeof distributionScopeSchema>;
+export type DistributionMode = z.infer<typeof distributionModeSchema>;
+export const vaultRuleScopeSchema = distributionScopeSchema;
+export const vaultRuleModeSchema = distributionModeSchema;
+const distributionRule = {
+  scope: distributionScopeSchema,
   organization: id.optional().describe("Organization id or handle; required for, and only for, the organization scope."),
-  mode: vaultRuleModeSchema,
-  position: z.number().int().min(0).max(1000).optional().describe("Orders required vaults within one scope; lower first. Default 0."),
-}).strict().superRefine((rule, context) => {
+  mode: distributionModeSchema,
+};
+function checkScope(rule: { scope: DistributionScope; organization?: string }, context: z.RefinementCtx) {
   if ((rule.organization !== undefined) !== (rule.scope === "organization")) {
-    context.addIssue({
-      code: "custom",
-      path: ["organization"],
-      message: rule.scope === "organization" ? "The organization scope names an organization." : "Only the organization scope names an organization.",
-    });
+    context.addIssue({ code: "custom", path: ["organization"], message: rule.scope === "organization" ? "The organization scope names an organization." : "Only the organization scope names an organization." });
   }
-});
+}
+export const vaultRuleInputSchema = z.object({
+  ...distributionRule,
+  position: z.number().int().min(0).max(1000).optional().describe("Orders required vaults within one scope; lower first. Default 0."),
+}).strict().superRefine(checkScope);
 export const vaultRuleViewSchema = z.object({
   vaultId: id, scope: vaultRuleScopeSchema,
   organizationId: id.nullable(), organizationHandle: z.string().nullable(),
@@ -150,6 +152,30 @@ export type VaultRuleInput = z.infer<typeof vaultRuleInputSchema>;
 export type VaultRuleView = z.infer<typeof vaultRuleViewSchema>;
 export type UniverseVaultChange = z.infer<typeof universeVaultChangeSchema>;
 export type UniverseVaultEntry = z.infer<typeof universeVaultEntrySchema>;
+export const environmentProviderRuleInputSchema = z.object(distributionRule).strict().superRefine(checkScope);
+export const environmentProviderRuleViewSchema = z.object({
+  providerId: id, scope: distributionScopeSchema, mode: distributionModeSchema,
+  organizationId: id.nullable(), organizationHandle: z.string().nullable(),
+});
+export const universeEnvironmentProviderEntrySchema = z.object({
+  providerId: id, displayName: z.string().nullable(), scope: distributionScopeSchema,
+  mode: distributionModeSchema, chosen: z.boolean(), attached: z.boolean(),
+});
+export const providerSyncStatusSchema = z.object({
+  status: z.enum(["pending", "synced", "failed"]), error: z.string().nullable(),
+});
+export const universeEnvironmentProviderChangeSchema = z.object({
+  universeId: id, handle: z.string(), organizationId: id, before: z.array(id), after: z.array(id),
+  affectedEnvironments: z.number().int().nonnegative().nullable().describe("Existing environments affected by revocation, or null if the inventory is unavailable."),
+});
+const providerRules = { providerId: id, rules: z.array(environmentProviderRuleViewSchema) };
+const providerChoices = { providers: z.array(universeEnvironmentProviderEntrySchema), sync: providerSyncStatusSchema };
+export type EnvironmentProviderRuleInput = z.infer<typeof environmentProviderRuleInputSchema>;
+export type EnvironmentProviderRuleView = z.infer<typeof environmentProviderRuleViewSchema>;
+export type UniverseEnvironmentProviderEntry = z.infer<typeof universeEnvironmentProviderEntrySchema>;
+export type ProviderSyncStatus = z.infer<typeof providerSyncStatusSchema>;
+export type UniverseEnvironmentProviderChange = z.infer<typeof universeEnvironmentProviderChangeSchema>;
+
 /** Universe templates: the limits of one template and of the templates linked to one universe. */
 export const MAX_TEMPLATE_RULES = 50;
 /** Entries across all sections: each model default slot and each workspace counts as one; vaults do not. */
@@ -333,15 +359,11 @@ export const universeDocumentStageSchema = z.enum(["credentials", "rest"]);
  * universe's own document. */
 export const templateOwnerSchema = z.enum(["template", "document"]);
 export const templateRuleInputSchema = z.object({
-  scope: vaultRuleScopeSchema,
-  organization: id.optional().describe("Organization id or handle; required for, and only for, the organization scope."),
-  mode: vaultRuleModeSchema,
+  ...distributionRule,
   takeOver: z.boolean().optional().describe("Replace a resource that already holds one of the template's ids and that no template owns. Only with mode required, and never with starter. Default false."),
   starter: z.boolean().optional().describe("Hand the template out as a copy instead of installing it: the ids that are free are created once, nothing is managed afterwards, and later template changes do not arrive. A required rule copies once per universe; an offered one when the Owner adds it. Default false."),
 }).strict().superRefine((rule, context) => {
-  if ((rule.organization !== undefined) !== (rule.scope === "organization")) {
-    context.addIssue({ code: "custom", path: ["organization"], message: rule.scope === "organization" ? "The organization scope names an organization." : "Only the organization scope names an organization." });
-  }
+  checkScope(rule, context);
   if (rule.takeOver && rule.mode !== "required") context.addIssue({ code: "custom", path: ["takeOver"], message: "Only a required rule takes over; an Owner chooses takeover when linking an offered template." });
   if (rule.starter && rule.takeOver) context.addIssue({ code: "custom", path: ["starter"], message: "A starter rule never takes over." });
 });
@@ -471,9 +493,10 @@ export const PLATFORM_OPERATIONS = {
   ...SESSION_OPERATIONS,
   ...CREDENTIAL_OPERATIONS,
   ...OAUTH_APP_OPERATIONS,
+  ...USER_OPERATIONS,
   "platform/settings/list": { helper: { name: "listPlatformSettings" }, method: "GET", path: "/api/v1/platform/settings", params: z.object({}).strict(), result: z.object({ settings: z.array(platformSettingViewSchema) }) },
   "platform/settings/put": { helper: { name: "putPlatformSetting" }, method: "PUT", path: "/api/v1/platform/settings/{key}", params: platformSettingPutSchema, result: z.object({ setting: platformSettingViewSchema }) },
-  "platform/organizations/list": { helper: { name: "listOrganizations" }, method: "GET", path: "/api/v1/platform/organizations", params: z.object({}).strict(), result: z.object({ organizations: z.array(z.union([organizationViewSchema, organizationReferenceSchema])).describe("The organizations the caller holds a role in, or administers. A deployment workload that manages vaults or templates gets every organization as its id, handle and name only."), canCreate: z.boolean() }) },
+  "platform/organizations/list": { helper: { name: "listOrganizations" }, method: "GET", path: "/api/v1/platform/organizations", params: z.object({}).strict(), result: z.object({ organizations: z.array(z.union([organizationViewSchema, organizationReferenceSchema])).describe("The organizations the caller holds a role in, or administers. A deployment workload that manages providers, vaults, templates or memberships gets every shared organization as its id, handle and name only."), canCreate: z.boolean() }) },
   "platform/organizations/enroll": { helper: { name: "enrollOrganization" }, method: "POST", path: "/api/v1/organizations/enroll",
     params: organizationCreateSchema.pick({ handle: true, name: true }),
     result: z.object({ organizationId: id, enrolled: z.boolean().describe("True when this request created the organization; false when the workload already belongs to it.") }) },
@@ -498,6 +521,18 @@ export const PLATFORM_OPERATIONS = {
   "platform/universes/read": { helper: { name: "readPlatformUniverse" }, method: "GET", path: "/api/v1/platform/universes/{universe}", params: z.object(universePath).strict(), result: z.object({ universe: platformUniverseViewSchema }) },
   "platform/universes/access-policy/read": { helper: { name: "readUniverseAccessPolicy" }, method: "GET", path: "/api/v1/platform/universes/{universe}/access-policy", params: z.object(universePath).strict(), result: z.object({ policy: universeAccessPolicySchema }) },
   "platform/universes/access-policy/put": { helper: { name: "putUniverseAccessPolicy" }, method: "PUT", path: "/api/v1/platform/universes/{universe}/access-policy", params: z.object({ ...universePath, policy: universeAccessPolicySchema }).strict(), result: z.object({ policy: universeAccessPolicySchema }) },
+  "platform/environment-providers/rules/list": { helper: { name: "listEnvironmentProviderRules" }, method: "GET", path: "/api/v1/platform/environment-provider-rules",
+    params: z.object({}).strict(), result: z.object({ rules: z.array(environmentProviderRuleViewSchema), universes: z.array(z.object({ universeId: id, handle: z.string(), providerIds: z.array(id), sync: providerSyncStatusSchema })) }) },
+  "platform/environment-providers/rules/read": { helper: { name: "readEnvironmentProviderRules" }, method: "GET", path: "/api/v1/platform/environment-providers/{providerId}/rules",
+    params: z.object({ providerId: id }).strict(), result: z.object(providerRules) },
+  "platform/environment-providers/rules/put": { helper: { name: "putEnvironmentProviderRules" }, method: "PUT", path: "/api/v1/platform/environment-providers/{providerId}/rules",
+    params: z.object({ providerId: id, rules: z.array(environmentProviderRuleInputSchema).max(50), dryRun }).strict(),
+    result: z.object({ ...providerRules, changes: z.array(universeEnvironmentProviderChangeSchema) }) },
+  "platform/universes/environment-providers/read": { helper: { name: "readUniverseEnvironmentProviderChoices" }, method: "GET", path: "/api/v1/platform/universes/{universe}/environment-providers",
+    params: z.object(universePath).strict(), result: z.object(providerChoices) },
+  "platform/universes/environment-providers/put": { helper: { name: "putUniverseEnvironmentProviderChoices" }, method: "PUT", path: "/api/v1/platform/universes/{universe}/environment-providers",
+    params: z.object({ ...universePath, providerIds: z.array(id).refine(ids => new Set(ids).size === ids.length, "Each provider is listed once.").describe("The offered providers chosen by this universe's Owner."), dryRun }).strict(),
+    result: z.object({ ...providerChoices, changes: z.array(universeEnvironmentProviderChangeSchema) }) },
   "platform/vaults/rules/list": { helper: { name: "listVaultRules" }, method: "GET", path: "/api/v1/platform/vault-rules", params: z.object({}).strict(), result: z.object({ rules: z.array(vaultRuleViewSchema) }) },
   "platform/vaults/rules/read": { helper: { name: "readVaultRules" }, method: "GET", path: "/api/v1/platform/vaults/{vault}/rules", params: z.object(vaultPath).strict(), result: z.object({ vaultId: id, rules: z.array(vaultRuleViewSchema) }) },
   "platform/vaults/rules/put": { helper: { name: "putVaultRules" }, method: "PUT", path: "/api/v1/platform/vaults/{vault}/rules",

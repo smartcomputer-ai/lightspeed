@@ -7,7 +7,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, type Universe } from "@/api";
 import { PermissionIdentityProvider } from "@/lib/permissions";
-import { UniverseTemplatesPage } from "@/pages/UniverseTemplatesPage";
+import { UniverseLibraryPage } from "@/pages/UniverseLibraryPage";
 import { waitForUi } from "@/test/wait-for-ui";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
@@ -56,6 +56,7 @@ beforeEach(() => {
   refusal = null;
   mocks.api.mockReset().mockImplementation(async (method: string, path: string, body?: { vaults: string[] }) => {
     if (method === "GET" && path === "/api/ui/universes") return [universe];
+    if (method === "GET" && path === "/api/v1/platform/universes/platform-id/environment-providers") return { providers: [], sync: { status: "synced", error: null } };
     if (method === "GET" && path === CHOICES) return { vaults: view() };
     if (method === "PUT" && path === CHOICES) {
       if (refusal) throw new ApiError(409, { error: refusal });
@@ -80,8 +81,8 @@ afterEach(async () => {
 async function show(platformAdmin: boolean) {
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={platformAdmin}>
-      <MemoryRouter initialEntries={["/u/factory/settings/templates"]}>
-        <Routes><Route path="/u/:handle/settings/templates" element={<UniverseTemplatesPage />} /></Routes>
+      <MemoryRouter initialEntries={["/u/factory/settings/library"]}>
+        <Routes><Route path="/u/:handle/settings/library" element={<UniverseLibraryPage />} /></Routes>
       </MemoryRouter>
     </PermissionIdentityProvider></QueryClientProvider>,
   ));
@@ -123,7 +124,7 @@ it("shows a universe Owner its shared vaults in order, with required ones locked
 it("links each vault to its page for a Platform Admin", async () => {
   await show(true);
   expect(table()?.querySelector("a")?.getAttribute("href")).toBe("/admin/platform/vaults/team");
-  expect(container.querySelector("a[href='/admin/platform/vaults']")?.textContent).toBe("Admin → Vaults");
+  expect(container.querySelector("a[href='/admin/platform/vaults']")?.textContent).toBe("Vaults");
 });
 
 it("adds, reorders and removes offered vaults, saving the chosen ones each time", async () => {

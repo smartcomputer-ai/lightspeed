@@ -1,7 +1,7 @@
-import { and, eq, getTableColumns, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, getTableColumns, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
 import { ORGANIZATION_ROLES, highestRole, organizationActions, organizationRoleSchema, type OrganizationAction, type OrganizationRole, type UniverseRole } from "@lightspeed-ai/platform-shared";
-import { deploymentAllows, type AuthContext } from "./auth-context.js";
+import { deploymentAllows, enforceRestrictions, type AuthContext } from "./auth-context.js";
 import type { AppContext } from "./context.js";
 import { HTTPException } from "hono/http-exception";
 
@@ -148,4 +148,65 @@ export async function listOrganizationsForPrincipal(ctx: AppContext, auth: AuthC
     const access = organizationAccess(auth, organization, held);
     return access ? [access] : [];
   });
+}
+
+/** Whether a person can act at all: not suspended and, for a company user,
+ * bound to the issuer and subject they sign in with. A user provisioned
+ * ahead of sign-in is unbound until then, and so is one whose identity was
+ * reset: neither can sign in yet, so neither keeps an organization or a
+ * universe administered. */
+export function usableIdentity(user: Pick<Identity, "banned" | "identitySource" | "oidcSubject">): boolean {
+  return !user.banned && !(user.identitySource === "company" && user.oidcSubject === null);
+}
+
+/** The SQL form of `usableIdentity`, over the `user` table. */
+export const usableIdentityCondition = () => and(
+  or(isNull(schema.user.banned), eq(schema.user.banned, false)),
+  or(ne(schema.user.identitySource, "company"), isNotNull(schema.user.oidcSubject)),
+);
+
+/** Whether another person than `excludingUserId` holds the explicit Admin
+ * role in the organization and can act: an unbound or suspended Admin does
+ * not keep the organization administered. Run it inside the transaction that
+ * locks the organization row. */
+export async function usableAdminRemains(db: Pick<AppContext["db"], "select">, organizationId: string, excludingUserId: string): Promise<boolean> {
+  const [other] = await db.select({ id: schema.member.id }).from(schema.member)
+    .innerJoin(schema.user, eq(schema.user.id, schema.member.userId))
+    .where(and(eq(schema.member.organizationId, organizationId), eq(schema.member.role, "admin"), ne(schema.member.userId, excludingUserId), usableIdentityCondition()))
+    .limit(1);
+  return other !== undefined;
+}
+
+/** Whether the deployment-level membership authority reaches the
+ * organization: a deployment workload holding `manageMemberships`, in a
+ * shared organization its credential is not narrowed away from. It holds no
+ * organization role there, so this admits membership operations only. */
+export function administersMemberships(auth: AuthContext, organization: Pick<typeof schema.organization.$inferSelect, "id" | "personalUserId">): boolean {
+  const limits = auth.credential.restrictions;
+  return auth.principal.kind === "deploymentWorkload" && auth.principal.actions.has("manageMemberships")
+    && organization.personalUserId === null && !limits.universeIds
+    && (!limits.organizationIds || limits.organizationIds.includes(organization.id));
+}
+
+/** The organization whose members the caller manages: through its own
+ * `manageMembers`, or through `manageMemberships` at the deployment. A
+ * personal organization, which the deployment authority does not reach, is
+ * not found. Pass the transaction to recheck under the organization lock. */
+export async function requireMembershipAuthority(ctx: AppContext, auth: AuthContext, organizationId: string, operation: string, action: "manageMembers" | "browse" = "manageMembers"): Promise<{ organization: typeof schema.organization.$inferSelect; deployment: boolean; access: OrganizationAccess | null }> {
+  if (auth.principal.kind === "deploymentWorkload" && auth.principal.actions.has("manageMemberships")) {
+    const [organization] = await ctx.db.select().from(schema.organization).where(eq(schema.organization.id, organizationId)).limit(1);
+    if (organization && administersMemberships(auth, organization)) {
+      enforceRestrictions(auth, { operation, organizationId, membership: true, write: action === "manageMembers" });
+      return { organization, deployment: true, access: null };
+    }
+    // A workload that also manages personal universes administers those itself.
+    if (!auth.principal.actions.has("managePersonalUniverses")) throw new HTTPException(404, { message: "organization not found" });
+  }
+  if (action === "browse") {
+    const access = await organizationForPrincipal(ctx, auth, organizationId);
+    if (!access) throw new HTTPException(404, { message: "organization not found" });
+    return { organization: access.organization, deployment: false, access };
+  }
+  const access = await requireOrganizationAction(ctx, auth, organizationId, "manageMembers");
+  return { organization: access.organization, deployment: false, access };
 }
