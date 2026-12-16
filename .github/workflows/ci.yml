@@ -166,6 +166,67 @@ jobs:
         timeout-minutes: 15
         run: scripts/ci/test-kubernetes-kind.sh
 
+  temporal-mcp-live:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
+        env:
+          POSTGRES_USER: lightspeed
+          POSTGRES_PASSWORD: lightspeed
+          POSTGRES_DB: lightspeed
+        ports:
+          - 5432
+        options: >-
+          --health-cmd "pg_isready -U lightspeed"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.head }}
+      - name: Start Flux (Temporal-compatible server)
+        uses: flux-systems-dev/flux@main
+      - name: Install Protocol Buffers compiler
+        env:
+          PROTOC_VERSION: "29.3"
+          PROTOC_SHA256: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/protoc.zip"
+          root="$RUNNER_TEMP/protoc"
+          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
+          echo "$PROTOC_SHA256  $archive" | sha256sum --check --strict
+          rm -rf "$root"
+          unzip -q "$archive" -d "$root"
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "PROTOC_INCLUDE=$root/include" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.21.0
+          cache: npm
+          cache-dependency-path: package-lock.json
+      - run: npm ci
+      - name: Migrate store-pg and run live Temporal + MCP acceptance suite
+        env:
+          LIGHTSPEED_POSTGRES_URL: postgres://lightspeed:lightspeed@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/lightspeed
+          LIGHTSPEED_TEST_POSTGRES_URL: postgres://lightspeed:lightspeed@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/lightspeed
+          LIGHTSPEED_PG_UNIVERSE_ID: "00000000-0000-0000-0000-000000000001"
+          LIGHTSPEED_SECRETS_MASTER_KEY: "bGlnaHRzcGVlZC1sb2NhbC1kZXYtbWFzdGVyLWtleSE="
+          LIGHTSPEED_MCP_PRIVATE_NETWORKS: "localhost,127.0.0.1,::1"
+        run: |
+          cargo run --locked -p temporal-runtime --bin lightspeed-runtime -- migrate
+          cargo test --locked -p temporal-runtime --test mcp_live -- --ignored --test-threads=1
+
   consumers:
     needs: changes
     if: needs.changes.outputs.consumers == 'true'
