@@ -1,27 +1,8 @@
 import { useEffect, useState } from "react";
 import { CopiedIcon, CopyIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { cn } from "@/lib/utils";
-
-/// Copies text, falling back to a hidden textarea where the async clipboard
-/// API is unavailable (plain-HTTP origins other than localhost).
-export async function copyText(text: string): Promise<void> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return;
-  } catch {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    document.body.append(area);
-    area.select();
-    const copied = document.execCommand("copy");
-    area.remove();
-    if (!copied) throw new Error("Copy failed");
-  }
-}
 
 /// A titled monospace block with a copy button in its header.
 export function CodeCopy({ code, title, label = "Copy", className }: { code: string; title: string; label?: string; className?: string }) {
