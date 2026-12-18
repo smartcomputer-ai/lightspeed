@@ -277,6 +277,10 @@ mod tests {
             temporal_workflow::WorkflowActivities::tool_prepare_promise_controls.name()
         );
         assert_eq!(
+            WorkerActivities::refresh_session_identity.name(),
+            temporal_workflow::WorkflowActivities::refresh_session_identity.name()
+        );
+        assert_eq!(
             WorkerActivities::runtime_projection_refresh.name(),
             temporal_workflow::WorkflowActivities::runtime_projection_refresh.name()
         );
@@ -641,6 +645,16 @@ impl WorkerActivities {
         storage::prepare_joined_context(state.storage(), request).await
     }
 
+    #[activity(name = temporal_workflow::ACTIVITY_NATIVE_SUBMISSION)]
+    pub async fn native_submission(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::NativeSubmissionRequest,
+    ) -> Result<Option<temporal_workflow::NativeSubmissionReceipt>, ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        storage::native_submission(state.storage(), request).await
+    }
+
     #[activity(name = ACTIVITY_APPEND_EVENTS)]
     pub async fn append_events(
         self: Arc<Self>,
@@ -789,6 +803,22 @@ impl WorkerActivities {
         let state = self.state_for(&ctx).await?;
         let service = preparation_service(&state, &ctx)?;
         preparation_activity_result(service.prepare_profile(request).await)
+    }
+
+    #[activity(name = temporal_workflow::ACTIVITY_REFRESH_SESSION_IDENTITY)]
+    pub async fn refresh_session_identity(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::RefreshSessionIdentityRequest,
+    ) -> Result<Option<harness::CoreAgentCommand>, ActivityError> {
+        let (universe, session) = Self::activity_session_identity(&ctx)?;
+        if session != request.session_id {
+            return Err(common::non_retryable_activity_error(
+                "identity request does not match calling session",
+            ));
+        }
+        let state = self.state_for_universe(universe).await?;
+        context_refresh::session_identity(&state, request).await
     }
 
     #[activity(name = ACTIVITY_RUNTIME_PROJECTION_REFRESH)]

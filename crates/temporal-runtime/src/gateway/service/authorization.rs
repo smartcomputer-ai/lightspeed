@@ -19,6 +19,30 @@ pub(crate) async fn with_controller_authority<F: Future>(
     CONTROLLER.scope(authority, future).await
 }
 
+/// Only the authority performing this write can establish name provenance.
+/// A controller takes precedence over any surrounding request.
+pub(super) fn session_name_source(
+    name: Option<&str>,
+) -> Option<harness::storage::DisplayNameSource> {
+    use harness::storage::DisplayNameSource;
+    name?;
+    if let Ok(source) = CONTROLLER.try_with(|controller| match &controller.actor {
+        ResourceRef::Bot(_) => Some(DisplayNameSource::System),
+        ResourceRef::Session(_) => Some(DisplayNameSource::Agent),
+        _ => None,
+    }) {
+        return source;
+    }
+    let caller = crate::gateway::request_context::request_context().ok()?;
+    let actor = caller.actor.as_deref()?;
+    // Platform also forwards service and deployment principals.
+    (caller.token_name.as_deref() == Some("platform")
+        && !actor.trim().is_empty()
+        && !actor.starts_with("serviceUser:")
+        && !actor.starts_with("deploymentWorkload:"))
+    .then_some(DisplayNameSource::User)
+}
+
 fn denied() -> AgentApiError {
     AgentApiError::forbidden()
 }
@@ -465,6 +489,50 @@ pub(crate) fn not_found(resource: &ResourceRef) -> AgentApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn name_source_follows_the_writer_and_clears_with_the_name() {
+        use crate::gateway::request_context::with_request_context;
+        use harness::storage::DisplayNameSource::{Agent, System, User};
+        let universe_id = uuid::Uuid::nil();
+        let name = Some("Review");
+        assert_eq!(session_name_source(name), None);
+        for (token, actor, expected) in [
+            (None, None, None),
+            (Some("platform"), None, None),
+            (Some("operator"), Some("alice"), None),
+            (Some("platform"), Some("serviceUser:job"), None),
+            (Some("platform"), Some("deploymentWorkload:job"), None),
+            (Some("platform"), Some("alice"), Some(User)),
+        ] {
+            let context = RequestContext {
+                scope: AccessScope::Universe { universe_id },
+                token_name: token.map(String::from),
+                actor: actor.map(String::from),
+            };
+            with_request_context(context, async {
+                assert_eq!(session_name_source(name), expected);
+                assert_eq!(session_name_source(None), None);
+                for (actor, source) in [
+                    (ResourceRef::Bot("triage".into()), System),
+                    (ResourceRef::Session("parent".into()), Agent),
+                ] {
+                    let controller = ControllerContext {
+                        universe_id,
+                        root: actor.clone(),
+                        actor,
+                        cause: "test".into(),
+                    };
+                    with_controller_authority(controller, async {
+                        assert_eq!(session_name_source(name), Some(source));
+                        assert_eq!(session_name_source(None), None);
+                    })
+                    .await;
+                }
+            })
+            .await;
+        }
+    }
 
     /// What a session event records for a request must read back, through
     /// the projection, as the attribution the request had.

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { platformApi } from "@/lib/platform-api";
 import { Button } from "@/components/ui/button";
+import { InlineCode } from "@/components/ui/code-block";
 import { Input } from "@/components/ui/input";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { SettingsDisclosure } from "@/components/ui/settings-disclosure";
@@ -57,7 +58,7 @@ export function FederatedCredentials(owner: { organizationId: string; serviceUse
       platformApi("platform/service-users/federated-credentials/delete", { ...owner, credentialId }),
     onSuccess: refresh,
   });
-  const error = list.error ?? put.error ?? remove.error;
+  const error = list.error ?? put.error;
   if (error && !list.data) return <p role="alert">Could not load federated credentials. {error.message}</p>;
   if (!list.data) return null;
   const exists = list.data.credentials.some(
@@ -69,7 +70,7 @@ export function FederatedCredentials(owner: { organizationId: string; serviceUse
       {list.data.issuers.length === 0 && (
         <p className="text-sm text-muted-foreground">
           To add a workload credential, configure a trusted issuer in the Platform backend’s{" "}
-          <code>LIGHTSPEED_PLATFORM_FEDERATION_FILE</code> and restart the backend.
+          <InlineCode>LIGHTSPEED_PLATFORM_FEDERATION_FILE</InlineCode> and restart the backend.
         </p>
       )}
       {list.data.credentials.map((binding) => (
@@ -101,7 +102,7 @@ export function FederatedCredentials(owner: { organizationId: string; serviceUse
             title="Revoke federated credential?"
             pending={remove.isPending}
             description={`The workload ${binding.subject} will lose access through this binding.`}
-            onConfirm={() => remove.mutate(binding.id)}
+            onConfirm={() => remove.mutateAsync(binding.id)}
           />
         </div>
       ))}

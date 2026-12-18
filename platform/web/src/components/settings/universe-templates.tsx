@@ -10,6 +10,7 @@ import { ResourceIdentityCell, ResourceRow, ResourceStatusBadge, ResourceTable, 
 import { TemplatePlanView } from "@/components/templates/template-report";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { InlineCode } from "@/components/ui/code-block";
 import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { InfoBox } from "@/components/ui/info-box";
@@ -490,7 +491,7 @@ function DocumentDetails({ document, link, stoppable, finalFocus, checking, chec
       open
       onOpenChange={(next) => { if (!next) onClose(); }}
       title="Universe document"
-      description={<>The sections <code className="font-mono text-xs">lightspeed config apply</code> of this universe's document manages through the Platform. It changes only by applying the document.</>}
+      description={<>The sections <InlineCode>lightspeed config apply</InlineCode> of this universe's document manages through the Platform. It changes only by applying the document.</>}
       icon={<UniverseIcon icon={DOCUMENT_ILLUSTRATION} className="size-6" />}
       finalFocus={finalFocus}
     >

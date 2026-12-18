@@ -5,10 +5,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BlobRef, CompactionPolicy, ContextEntryId, ContextEntryKey, CoreAgentEvent,
     CoreAgentEventProposal, CoreAgentJoins, CoreAgentState, CoreAgentStatus, DomainError,
-    PlanningError, ProviderApiKind, RunId, RunSource, RunStatus, SteeringId, ToolBatchId,
-    ToolCallId, ToolName, TurnId,
+    PlanningError, ProviderApiKind, RunId, RunStatus, SteeringId, ToolBatchId, ToolCallId,
+    ToolName, TurnId,
 };
 
+pub const SESSION_IDENTITY_CONTEXT_KEY: &str = "runtime.session.identity";
 const RESERVED_RUN_CONTEXT_KEY_PREFIX: &str = "run";
 const INSTRUCTIONS_KEY_PREFIX: &str = "instructions.";
 pub const OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND: &str = "openai.responses.compaction";
@@ -652,8 +653,22 @@ pub(crate) fn standalone_prefix_ids(state: &CoreAgentState) -> Vec<ContextEntryI
             .unwrap_or(ids.len())
     };
     let cut = if cut == 0 { ids.len() } else { cut };
+    // Identity is a complete snapshot. Include stale versions even in the
+    // retained tail so only the latest can become canonical after compaction.
+    // The compactable list already excludes the current version.
     ids.into_iter()
-        .take(cut)
+        .enumerate()
+        .filter(|(index, id)| {
+            *index < cut
+                || entry_by_id(state, *id).is_some_and(|entry| {
+                    entry
+                        .key
+                        .as_ref()
+                        .is_some_and(|key| key.as_str() == SESSION_IDENTITY_CONTEXT_KEY)
+                        && is_supersedable_catalog_kind(&entry.kind)
+                })
+        })
+        .map(|(_, id)| id)
         .take_while(|id| validate_entry_is_not_unconsumed_active_run_input(state, *id).is_ok())
         .collect()
 }
@@ -1406,7 +1421,7 @@ fn missing_run_input_entries(state: &CoreAgentState) -> Result<Vec<ContextEntry>
     let Some(active_run) = state.runs.active.as_ref() else {
         return Ok(Vec::new());
     };
-    let RunSource::Input { input } = &active_run.source;
+    let input = active_run.source.input();
     if active_run.input_entry_ids.len() >= input.len() {
         return Ok(Vec::new());
     }
@@ -2108,7 +2123,7 @@ fn record_entry_materialization(
         } => {
             let active_run = crate::core::components::run::active_run_mut(state, *run_id)?;
             let index = *input_index as usize;
-            let RunSource::Input { input } = &active_run.source;
+            let input = active_run.source.input();
             let Some(expected) = input.get(index) else {
                 return Err(DomainError::InvariantViolation(format!(
                     "run input context entry {} references missing input index {}",
@@ -2412,7 +2427,7 @@ fn context_key_starts_with(key: &ContextEntryKey, key_prefix: &ContextEntryKey) 
             .is_some_and(|suffix| suffix.starts_with('.'))
 }
 
-fn context_entry_input_from_active(entry: &ContextEntry) -> ContextEntryInput {
+pub fn context_entry_input_from_active(entry: &ContextEntry) -> ContextEntryInput {
     ContextEntryInput {
         kind: entry.kind.clone(),
         content: entry.content.clone(),

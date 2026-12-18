@@ -326,7 +326,7 @@ pub(super) async fn ready(
                 .driver
                 .set_config_option(id, value)
                 .map_err(instance::generation_error)?;
-            instance::send(ctx, args, s, command, None, None).await
+            instance::send(ctx, args, s, command, None, None, None).await
         }
         Err(reason) => reject(ctx, args, s, AgentApiError::rejected(reason), false).await,
         Ok(None) => {

@@ -22,6 +22,7 @@ import {
   canDeleteSession,
   effectiveFeatures,
   featureOfMethod,
+  firstSendSessionId,
   type FeatureKey,
   type FeatureStates,
   type UniverseAction,
@@ -219,6 +220,7 @@ export class UniverseClient extends LightspeedClient {
   needsPolicyBody(operation: string): boolean {
     return (operation === "session/start" && !(this.can("setSessionRetention") && this.can("configureSession") && this.can("useResource")))
       || ((operation === "session/runs/start" || operation === "session/config/put") && !this.can("configureSession"))
+      || (operation === "session/runs/steer" && !this.can("stopSession"))
       || operation === "environments/ingress/put"
       || TEMPLATE_LOCK_BODIES.has(operation);
   }
@@ -232,6 +234,37 @@ export class UniverseClient extends LightspeedClient {
     if (method.startsWith("platform/")) throw new GateRefusal(403, "Platform operations require the native organization authorization gate");
     const authorized = await this.authorizeOperation(method, params as unknown as Record<string, unknown>, options);
     return authorized.response !== undefined ? authorized.response as ClientOperationResult<M> : super.call(method, authorized.params as ClientOperationParams<M>, options);
+  }
+
+  /// The runtime can reserve a private row before session/start finishes
+  /// setup and stamps its creator. Only the web first send may recover such
+  /// a row, and only under an id we derive from the signed-in actor's intent.
+  async startFirstSend(submissionId: string, setup: Omit<OperationParams<"session/start">, "sessionId">): Promise<SessionView> {
+    // Authorize the same setup as an unnamed start, including any retention
+    // and template policies. A client-selected target never reaches this path.
+    const { params } = await this.authorizeOperation("session/start", { ...setup });
+    const sessionId = firstSendSessionId(this.universeId, this.caller.actorId, submissionId, setup.engine?.type === "external");
+    const owned = (session: SessionView) => session.access.createdBy?.kind === "actor"
+      && session.access.createdBy.id === this.caller.actorId;
+    try {
+      const { session } = await super.call("session/read", { sessionId, runLimit: 1 });
+      const unstamped = !session.access.createdBy && session.access.visibility === "restricted";
+      if (session.id !== sessionId || (!unstamped && !owned(session))) {
+        throw new GateRefusal(409, "Unable to recover this session.");
+      }
+    } catch (error) {
+      // A workflow can fail before creating its row. Only session/start
+      // can retry that bootstrap under the original id.
+      if (!(error instanceof LightspeedApiError)
+        || (error.kind !== "notFound" && error.kind !== "sessionBootstrapFailed")) throw error;
+    }
+    const started = await super.call("session/start", { ...params, sessionId });
+    if (started.session.id !== sessionId) throw new GateRefusal(409, "Unable to recover this session.");
+    // Use the ordinary visibility gate after setup. Even an Owner must be
+    // the recorded creator before we hand the session back to the composer.
+    const { session } = await this.call("session/read", { sessionId });
+    if (session.id !== sessionId || !owned(session)) throw new GateRefusal(409, "Unable to recover this session.");
+    return session;
   }
 
   async authorizeOperation(method: string, params: Record<string, unknown>, options: CallOptions = {}): Promise<{ params: Record<string, unknown>; response?: OperationResult<"transcriptions/read"> }> {
@@ -257,6 +290,9 @@ export class UniverseClient extends LightspeedClient {
       throw new GateRefusal(403, `universe permission required: ${required}`);
     } else if (modelChoice && !this.can("chooseSessionModel")) {
       throw new GateRefusal(403, "universe permission required for run configuration overrides: configureSession");
+    }
+    if (method === "session/runs/steer" && params.queuedRunId != null && !this.can("stopSession")) {
+      throw new GateRefusal(403, "universe permission required: stopSession");
     }
     if (REGISTRATION_KEY_MINTING.has(method) && !this.caller.mintsRegistrationKeys) {
       throw new GateRefusal(403, "only an Organization Admin may create or rotate registration keys on this deployment");

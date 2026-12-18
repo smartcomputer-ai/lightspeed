@@ -34,7 +34,7 @@ const show = () => act(async () => root.render(
     <Header />
     <Dialog open>
       <DialogContent starscape>
-        <DialogTitle>New session</DialogTitle>
+        <DialogTitle>New universe</DialogTitle>
       </DialogContent>
     </Dialog>
   </>,

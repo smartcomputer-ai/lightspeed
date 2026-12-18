@@ -225,6 +225,6 @@ it("deletes a provider after confirmation and shows why the engine refused", asy
   await act(async () => buttonIn(section("incus-a"), "Delete")!.click());
   await waitForUi(() => expect(alertDialog()?.textContent).toContain("Delete provider incus-a?"));
   await act(async () => buttonIn(alertDialog()!, "Delete provider")!.click());
-  await waitForUi(() => expect(container.textContent).toContain("provider still has bindings"));
+  await waitForUi(() => expect(alertDialog()?.textContent).toContain("provider still has bindings"));
   expect(mocks.api).toHaveBeenCalledWith("DELETE", "/api/ui/admin/environment-providers/incus-a");
 });

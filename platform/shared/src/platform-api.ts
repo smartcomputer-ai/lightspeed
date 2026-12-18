@@ -24,18 +24,34 @@ const universeRole = universeRoleSchema;
 const id = z.string().min(1);
 const name = z.string().trim().min(1).max(120);
 const handle = z.string().regex(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/);
+const companyUser = USER_OPERATIONS["platform/users/put"].params.shape;
+const byEmail = z.strictObject({ email: companyUser.email });
+const bySubject = companyUser.identity.unwrap();
+const byExternalId = z.strictObject({ externalId: companyUser.externalId });
+const byUserId = z.strictObject({ userId: USER_OPERATIONS["platform/users/get"].params.shape.userId.unwrap() });
+export const personReferenceSchema = z.union([byEmail, bySubject, byExternalId, byUserId]);
+export type PersonReference = z.infer<typeof personReferenceSchema>;
+
+const personalOwner = z.union([
+  byUserId, byExternalId, bySubject,
+  // Only a personal declaration can provision a missing company account.
+  byEmail.extend({ name: companyUser.name.optional(), externalId: companyUser.externalId.optional(), identity: companyUser.identity }),
+]).describe("Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.");
 const timestamp = z.string().datetime();
-function declaredMemberSchema<T extends z.ZodType>(role: T) {
-  return z.union([z.object({ email: z.email(), role }).strict(), z.object({ issuer: z.string().url(), subject: z.string().min(1), role }).strict()]);
+
+function declaredPolicy<T extends z.ZodType>(role: T) {
+  const member = z.union([
+    byEmail.extend({ role }), bySubject.extend({ role }), byExternalId.extend({ role }), byUserId.extend({ role }),
+  ]);
+  return z.strictObject({
+    members: z.array(member).max(1000).optional(),
+    directoryGroupMappings: z.array(z.strictObject({ issuer: z.string().url(), group: id, role })).max(1000).optional(),
+  });
 }
-const organizationPolicy = z.object({
-  members: z.array(declaredMemberSchema(organizationRoleSchema)).max(1000).optional(),
-  directoryGroupMappings: z.array(z.object({ issuer: z.string().url(), group: id, role: organizationRoleSchema }).strict()).max(1000).optional(),
-}).strict();
-export const universeAccessPolicySchema = z.object({
-  members: z.array(declaredMemberSchema(universeRole)).max(1000).optional(),
-  directoryGroupMappings: z.array(z.object({ issuer: z.string().url(), group: id, role: universeRole }).strict()).max(1000).optional(),
-}).strict();
+const organizationPolicy = declaredPolicy(organizationRoleSchema);
+export const universeAccessPolicySchema = declaredPolicy(universeRole);
+export type OrganizationMembershipPolicy = z.infer<typeof organizationPolicy>;
+export type UniverseAccessPolicy = z.infer<typeof universeAccessPolicySchema>;
 const universeQuotaSchema = z.number().int().min(0).max(100000);
 
 /** Deployment-wide settings a Platform Admin can change. A value in the
@@ -501,6 +517,19 @@ export const PLATFORM_OPERATIONS = {
     params: organizationCreateSchema.pick({ handle: true, name: true }),
     result: z.object({ organizationId: id, enrolled: z.boolean().describe("True when this request created the organization; false when the workload already belongs to it.") }) },
   "platform/organizations/create": { helper: { name: "createOrganization" }, method: "POST", path: "/api/v1/platform/organizations", params: organizationCreateSchema, result: z.object({ organization: organizationViewSchema }) },
+  "platform/organizations/ensure-personal": {
+    helper: { name: "ensurePersonalOrganization" }, method: "PUT", path: "/api/v1/platform/organizations/personal",
+    params: z.strictObject({
+      handle: handle.describe("Handle for a new personal organization. An existing personal organization keeps its handle."),
+      personal: personalOwner,
+      dryRun: z.boolean().optional().describe("Preview without creating a user, organization or membership."),
+    }),
+    result: z.object({
+      organizationId: id.nullable().describe("Null only when previewing a new organization."),
+      handle: id.describe("The organization's actual handle, which may differ from the requested handle."),
+      created: z.boolean().describe("Whether this call created the organization or would create it in a dry run."),
+    }),
+  },
   "platform/organizations/read": { helper: { name: "readOrganization" }, method: "GET", path: "/api/v1/platform/organizations/{organizationId}", params: z.object(organizationPath).strict(), result: z.object({ organization: organizationViewSchema }) },
   "platform/organizations/update": { helper: { name: "updateOrganization" }, method: "PATCH", path: "/api/v1/platform/organizations/{organizationId}", params: organizationUpdateSchema.extend(organizationPath), result: z.object({ organization: organizationViewSchema }) },
   "platform/organizations/members/list": { helper: { name: "listOrganizationMembers" }, method: "GET", path: "/api/v1/platform/organizations/{organizationId}/members", params: z.object(organizationPath).strict(), result: z.object({ members: z.array(organizationMemberViewSchema) }) },

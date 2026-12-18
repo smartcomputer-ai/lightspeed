@@ -1,11 +1,46 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 
-import { PLATFORM_OPERATIONS, environmentProviderRuleInputSchema, templateContentSchema, templateRuleInputSchema, templateSummarySchema, vaultRuleInputSchema } from "./platform-api.js";
+import { PLATFORM_OPERATIONS, environmentProviderRuleInputSchema, personReferenceSchema, templateContentSchema, templateRuleInputSchema, templateSummarySchema, vaultRuleInputSchema } from "./platform-api.js";
 
 const parse = (content: unknown) => templateContentSchema.safeParse(content);
 const file = (entry: Record<string, unknown>) => ({ workspaces: [{ workspaceId: "w", files: [{ path: "f", ...entry }] }] });
 const messages = (content: unknown) => parse(content).error?.issues.map(issue => issue.message) ?? [];
+
+it("requires an unambiguous owner for a personal organization and excludes shared settings", () => {
+  const params = PLATFORM_OPERATIONS["platform/organizations/ensure-personal"].params;
+  const profile = { email: "ada@example.test", name: "Ada" };
+  const user = { userId: "uid" };
+  const directory = { externalId: "employee-1" };
+  const identity = { issuer: "https://company.example", subject: "ada" };
+  const checkMember = (reference: Record<string, unknown>, valid: boolean) => {
+    expect(personReferenceSchema.safeParse(reference).success).toBe(valid);
+    expect(PLATFORM_OPERATIONS["platform/organizations/update"].params.safeParse({
+      organizationId: "org", membershipPolicy: { members: [{ ...reference, role: "admin" }] },
+    }).success).toBe(valid);
+    expect(PLATFORM_OPERATIONS["platform/universes/access-policy/put"].params.safeParse({
+      universe: "office", policy: { members: [{ ...reference, role: "owner" }] },
+    }).success).toBe(valid);
+  };
+  for (const personal of [{ email: profile.email }, identity, user, directory]) {
+    checkMember(personal, true);
+    expect(params.safeParse({ handle: "ada", personal }).success).toBe(true);
+  }
+  for (const personal of [profile, { ...profile, identity }, { ...profile, ...directory }]) {
+    checkMember(personal, false);
+    expect(params.safeParse({ handle: "ada", personal }).success).toBe(true);
+  }
+  for (const mixed of [{ ...user, ...directory }, { ...user, ...identity }, { ...identity, email: profile.email },
+    { email: profile.email, ...directory }, { subject: "ada" }, { userId: "" }, { externalId: "a\0b" }]) {
+    checkMember(mixed, false);
+  }
+  for (const personal of [null, {}, { ...user, ...directory }, { ...user, ...profile }, { name: "Ada" },
+    { subject: "ada" }, { ...identity, email: profile.email }, { ...identity, group: "staff" },
+    { ...profile, email: "invalid" }, { ...profile, identity: { subject: "ada" } }, { ...profile, role: "admin" }]) {
+    expect(params.safeParse({ handle: "ada", personal }).success).toBe(false);
+  }
+  expect(params.safeParse({ handle: "ada", personal: user, membershipPolicy: {} }).success).toBe(false);
+});
 
 describe("the template contract's file content", () => {
   it("refuses text content with a NUL character, which jsonb cannot store, and accepts it as base64", () => {

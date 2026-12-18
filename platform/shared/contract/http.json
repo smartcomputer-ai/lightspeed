@@ -301,6 +301,16 @@
       "result": "PlatformOrganizationsCreateResult"
     },
     {
+      "operationId": "platform/organizations/ensure-personal",
+      "helper": {
+        "name": "ensurePersonalOrganization"
+      },
+      "method": "PUT",
+      "path": "/api/v1/platform/organizations/personal",
+      "params": "PlatformOrganizationsEnsurePersonalParams",
+      "result": "PlatformOrganizationsEnsurePersonalResult"
+    },
+    {
       "operationId": "platform/organizations/read",
       "helper": {
         "name": "readOrganization"

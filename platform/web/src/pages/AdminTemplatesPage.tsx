@@ -2,6 +2,7 @@ import { useState } from "react";
 import { TemplateIcon } from "@/icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { InlineCode } from "@/components/ui/code-block";
 import { TableCell } from "@/components/ui/table";
 import { EmptyState, LoadingNote, PageHeader } from "@/components/page";
 import { ReadError } from "@/components/read-error";
@@ -28,7 +29,7 @@ export function AdminTemplatesPage() {
       {templates.error && <ReadError error={templates.error} loading={!templates.data} prefix="Templates unavailable" />}
       {templates.data && all.length === 0 && (
         <EmptyState icon={TemplateIcon} title="No templates yet">
-          Write templates as documents and apply them with <code className="font-mono text-xs">lightspeed config apply</code>.
+          Write templates as documents and apply them with <InlineCode>lightspeed config apply</InlineCode>.
         </EmptyState>
       )}
       {tags.length > 0 && (

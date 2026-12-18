@@ -363,11 +363,24 @@ fn steering_requires_an_advertised_active_turn_only_policy() {
             false,
             false,
         ),
+        ("pi-acp", "0.0.35", true, false),
+        ("pi-acp", "0.0.36-rc.1", true, false),
+        ("pi-acp", "0.0.36", true, true),
+        ("pi-acp", "0.0.36", false, false),
         ("custom", "1.0.0", true, false),
     ] {
         let init = json!({"agentInfo":{"name":agent,"version":version},"_meta":{"steering":{"supported":supported}}});
-        assert_eq!(steering::supports_active_turn_steering(&init), expected);
+        assert_eq!(
+            steering::supports_active_turn_steering(&init),
+            expected,
+            "{agent} {version} supported={supported}"
+        );
     }
+    let incompatible = json!({
+        "agentInfo": {"name":"pi-acp","version":"0.0.36"},
+        "_meta": {"steering":{"supported":true,"idleBehaviors":["startedNewTurn"]}}
+    });
+    assert!(!steering::supports_active_turn_steering(&incompatible));
     let mut driver = ready();
     driver.prompt().unwrap();
     assert!(matches!(driver.steer(), Err(AcpError::Unsupported(_))));

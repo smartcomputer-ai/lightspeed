@@ -24,9 +24,9 @@ afterEach(async () => {
   await act(async () => root.unmount());
   client.clear(); container.remove(); vi.useRealTimers(); vi.unstubAllGlobals();
 });
-async function show(currentName: string | null) {
+async function show(currentName: string | null, currentNameSource?: "user" | "agent" | "system") {
   await act(async () => root.render(<QueryClientProvider client={client}>
-    <RenameSessionDialog universeId="u" sessionId="s" currentName={currentName} open onOpenChange={mocks.openChange} />
+    <RenameSessionDialog universeId="u" sessionId="s" currentName={currentName} currentNameSource={currentNameSource} open onOpenChange={mocks.openChange} />
   </QueryClientProvider>));
   await settleQueries(client, { minSteps: 4 });
 }
@@ -45,7 +45,7 @@ async function submit() {
 }
 
 it("starts from the current name and renames only once it changes", async () => {
-  await show("Scratch chat");
+  await show("Scratch chat", "user");
   expect(input().value).toBe("Scratch chat");
   expect(rename().disabled).toBe(true);
   await type("  Release review ");
@@ -54,11 +54,24 @@ it("starts from the current name and renames only once it changes", async () => 
   expect(mocks.openChange).toHaveBeenCalledWith(false);
 });
 
+it.each(["agent", "system", undefined] as const)("confirms an existing name with source %s as a user choice", async source => {
+  const key = ["session", "u", "s"];
+  client.setQueryData(key, { id: "s", displayName: "Review", displayNameSource: source });
+  mocks.api.mockResolvedValueOnce({ id: "s", displayName: "Review", displayNameSource: "user" });
+  await show("Review", source);
+  await submit();
+  expect(mocks.api.mock.calls).toEqual([["PUT", "/api/ui/universes/u/sessions/s/name", { displayName: "Review" }]]);
+  expect(client.getQueryData(key)).toMatchObject({ displayName: "Review", displayNameSource: "user" });
+});
+
 it("clears the name when left empty", async () => {
-  await show("Scratch chat");
+  const key = ["session", "u", "s"];
+  client.setQueryData(key, { id: "s", displayName: "Scratch chat", displayNameSource: "agent" });
+  await show("Scratch chat", "agent");
   await type("   ");
   await submit();
   expect(mocks.api.mock.calls).toEqual([["PUT", "/api/ui/universes/u/sessions/s/name", { displayName: null }]]);
+  expect(client.getQueryData(key)).toEqual({ id: "s", displayName: null });
 });
 
 it("shows why a rename failed and stays open", async () => {

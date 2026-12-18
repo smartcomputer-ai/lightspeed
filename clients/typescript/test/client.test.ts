@@ -33,6 +33,21 @@ describe("HTTP client", () => {
     await expect(client.startRun("s", "hello", { submissionId: "stable", config: null })).rejects.toBeInstanceOf(LightspeedTransportError);
     expect(bodies).toEqual([{ source: { type: "input", items: [{ type: "text", text: "hello" }] }, submissionId: "stable", config: null }]);
   });
+  it("keeps queued steering separate from new input on the same target", async () => {
+    const bodies: unknown[] = [];
+    const result = { run: { id: "1", status: "running" }, steeringId: "3" };
+    const client = new LightspeedClient({ endpoint: "http://runtime/api/v1", universe: "u", fetch: async (url, init) => {
+      expect(String(url)).toBe("http://runtime/api/v1/universes/u/sessions/s/runs/1/steer");
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json(result);
+    } });
+    expect(await client.steerQueuedRun("s", "1", "2")).toEqual(result);
+    await client.steerRun("s", "1", "more", { enqueueIfFinished: true, submissionId: "stable" });
+    expect(bodies).toEqual([
+      { queuedRunId: "2" },
+      { items: [{ type: "text", text: "more" }], enqueueIfFinished: true, submissionId: "stable" },
+    ]);
+  });
   it("preserves HTTP problems and proxy statuses", async () => {
     const client = new LightspeedClient({ endpoint: "http://runtime/api/v1", fetch: async () => problem("unauthenticated", 401) });
     await expect(client.initialize()).rejects.toMatchObject({ name: "LightspeedApiError", status: 401, kind: "unauthenticated" });

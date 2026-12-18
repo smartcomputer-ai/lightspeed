@@ -13,6 +13,7 @@ pub enum AwaitOutcome {
     Terminal,
     Timeout,
     Cancelled,
+    Interrupted,
 }
 
 /// Stable identifier for a promise: a session-scoped counter rendered as
@@ -53,6 +54,15 @@ impl PromiseId {
     /// through `try_new`.
     pub fn new(value: impl Into<String>) -> Self {
         Self::try_new(value).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    pub fn followup_submission_id(&self) -> crate::SubmissionId {
+        let digest = BlobRef::from_bytes(format!("detached_promise:{self}").as_bytes());
+        let suffix = digest
+            .as_str()
+            .strip_prefix("sha256:")
+            .unwrap_or(digest.as_str());
+        crate::SubmissionId::new(format!("detached_promise_{suffix:.32}"))
     }
 
     pub fn number(&self) -> u64 {
@@ -204,6 +214,51 @@ pub struct Promise {
     pub error_ref: Option<BlobRef>,
     /// Harness-owned hard deadline, independent of any await.
     pub deadline_at_ms: Option<u64>,
+}
+
+impl Promise {
+    /// A parked batch that named this promise already owns delivery.
+    pub(crate) fn detached_run_source(
+        &self,
+        state: &CoreAgentState,
+        event: &Event,
+    ) -> Option<crate::RunSource> {
+        if self.scope != PromiseScope::Session
+            || state.lifecycle.status != crate::CoreAgentStatus::Open
+        {
+            return None;
+        }
+        if state
+            .runs
+            .active
+            .as_ref()
+            .and_then(|run| run.parked_tool_batch.as_ref())
+            .is_some_and(|batch| {
+                batch
+                    .suspension
+                    .spec()
+                    .promise_ids
+                    .contains(&self.promise_id)
+            })
+        {
+            return None;
+        }
+        let (status, payload_ref, error_ref) = match event {
+            Event::Resolved { payload_ref, .. } => {
+                (PromiseStatus::Resolved, payload_ref.clone(), None)
+            }
+            Event::Failed { error_ref, .. } => (PromiseStatus::Failed, None, error_ref.clone()),
+            Event::Cancelled { .. } | Event::Created { .. } | Event::Detached { .. } => {
+                return None;
+            }
+        };
+        Some(crate::RunSource::DetachedPromise {
+            promise_id: self.promise_id.clone(),
+            status,
+            payload_ref,
+            error_ref,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

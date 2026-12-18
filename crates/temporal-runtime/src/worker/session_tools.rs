@@ -358,6 +358,68 @@ impl SessionTools {
         failed_result(self.blobs.as_ref(), call.call_id.clone(), refusal).await
     }
 
+    /// Renames the session that owns the call. The target comes from the
+    /// trusted request, never the arguments, and the source is always
+    /// `agent`. The rename is store metadata: it starts no run and wakes no
+    /// wait.
+    async fn invoke_session_rename(
+        &self,
+        request: &harness::ToolInvocationCallRequest,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
+        use harness::storage::{DisplayNameSource, SessionStoreError};
+        use tools::session_rename::{SessionRenameArgs, SessionRenameOutput};
+        let call = &request.call;
+        let args: SessionRenameArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        let name = match args.validate() {
+            Ok(name) => name.to_owned(),
+            Err(error) => {
+                return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                    .await;
+            }
+        };
+        let sessions = self
+            .sessions
+            .as_deref()
+            .ok_or_else(|| io_error("renaming a session requires a session store"))?;
+        let record = match sessions
+            .set_session_display_name(
+                &request.session_id,
+                Some(name),
+                Some(DisplayNameSource::Agent),
+            )
+            .await
+        {
+            Ok(record) => record,
+            Err(SessionStoreError::SessionNotFound { .. }) => {
+                return failed_result(
+                    self.blobs.as_ref(),
+                    call.call_id.clone(),
+                    "this session no longer exists",
+                )
+                .await;
+            }
+            Err(error) => {
+                return Err(CoreAgentIoError::Retryable {
+                    message: format!("rename session: {error}"),
+                    retry_after: None,
+                });
+            }
+        };
+        let (Some(name), Some(source)) = (record.display_name, record.display_name_source) else {
+            return Err(io_error("the renamed session record has no named source"));
+        };
+        let output = SessionRenameOutput {
+            name,
+            source: source.as_str().to_owned(),
+        };
+        // Debug formatting quotes and escapes the name as data.
+        let text = format!("Renamed this session to {:?}.", output.name);
+        self.succeeded_tool_result(call, &output, text).await
+    }
+
     async fn invoke_cancel_call(
         &self,
         call: &harness::ToolInvocationRequest,
@@ -2040,6 +2102,16 @@ impl SessionTools {
                 .await
                 .map(ToolCallExecution::Completed);
         }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::session_rename::SESSION_RENAME_TOOL_ID)
+        {
+            return self
+                .invoke_session_rename(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
         let batch_request = request.into_batch_request();
         if call.tool_id.as_ref().is_some_and(is_concurrency_tool) {
             // A per-call dispatch owns exactly one promise slot.
@@ -2974,6 +3046,7 @@ mod tests {
                 &harness::SubmissionId::new("submission-1"),
                 CreateSession {
                     session_id: child.session_id.clone(),
+                    display_name_source: None,
                     display_name: None,
                     metadata: Default::default(),
                     origin: child.origin.clone(),
@@ -3033,6 +3106,7 @@ mod tests {
         sessions
             .create_session(CreateSession {
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: None,
@@ -3362,6 +3436,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -3662,6 +3737,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: SessionId::new("unrelated-session-created-after-scheduling"),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -4008,6 +4084,155 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn session_rename_renames_only_the_calling_session_without_a_delegation_grant() {
+        use crate::worker::agent_directory::tests::open;
+        use harness::storage::{DisplayNameSource, SubagentOriginAgent};
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let sessions = Arc::new(InMemorySessionStore::new());
+        open(sessions.as_ref(), "root", None, None, 1).await;
+        open(
+            sessions.as_ref(),
+            "agent_child",
+            Some((
+                "root",
+                SubagentOriginAgent::Profile {
+                    profile_id: "reviewer".into(),
+                    profile_revision: 1,
+                },
+            )),
+            None,
+            2,
+        )
+        .await;
+        sessions
+            .set_session_display_name(
+                &SessionId::new("root"),
+                Some("Release review".into()),
+                Some(DisplayNameSource::User),
+            )
+            .await
+            .unwrap();
+        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+            .with_session_store(sessions.clone());
+        let call = |session: &str, args: serde_json::Value| {
+            let blobs = blobs.clone();
+            let args = serde_json::to_vec(&args).unwrap();
+            let session = SessionId::new(session);
+            async move {
+                blobs.put_bytes(args.clone()).await.unwrap();
+                let mut call = per_call_request("session_rename", &args, &[]);
+                call.call.tool_id = Some(harness::ToolId::new(
+                    tools::session_rename::SESSION_RENAME_TOOL_ID,
+                ));
+                call.session_id = session;
+                call
+            }
+        };
+        let name = |id: &str| {
+            let sessions = sessions.clone();
+            let id = SessionId::new(id);
+            async move {
+                let record = sessions.load_session(&id).await.unwrap().expect("record");
+                (record.display_name, record.display_name_source)
+            }
+        };
+
+        let renamed = tools
+            .invoke_call(
+                call(
+                    "agent_child",
+                    serde_json::json!({"name": "Rollback reviewer"}),
+                )
+                .await,
+            )
+            .await
+            .unwrap();
+        assert_eq!(renamed.status, ToolCallStatus::Succeeded);
+        let output: serde_json::Value = serde_json::from_slice(
+            &blobs
+                .read_bytes(&renamed.output_ref.unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            output,
+            serde_json::json!({"name": "Rollback reviewer", "source": "agent"})
+        );
+        assert_eq!(
+            name("agent_child").await,
+            (
+                Some("Rollback reviewer".into()),
+                Some(DisplayNameSource::Agent)
+            )
+        );
+        let user_named = (
+            Some("Release review".to_owned()),
+            Some(DisplayNameSource::User),
+        );
+        assert_eq!(name("root").await, user_named);
+
+        // No argument can redirect the rename to another session.
+        for args in [
+            serde_json::json!({"name": "Hijacked", "session_id": "root"}),
+            serde_json::json!({"name": "Hijacked", "child_session_id": "root"}),
+        ] {
+            let refused = tools
+                .invoke_call(call("agent_child", args).await)
+                .await
+                .unwrap();
+            assert_eq!(refused.status, ToolCallStatus::Failed);
+        }
+        assert_eq!(name("root").await, user_named);
+
+        // The sub-agent label rules apply, and a refusal leaves the name alone.
+        for invalid in ["", "  ", "a\0b"] {
+            let refused = tools
+                .invoke_call(call("agent_child", serde_json::json!({"name": invalid})).await)
+                .await
+                .unwrap();
+            assert_eq!(refused.status, ToolCallStatus::Failed);
+        }
+        assert_eq!(
+            name("agent_child").await.0.as_deref(),
+            Some("Rollback reviewer")
+        );
+
+        // Code mode reaches the same session-bound path; a user-assigned name
+        // becomes the agent's once the session renames itself.
+        let CodeToolCallExecution::Completed(renamed) = tools
+            .invoke_code_tool_call_execution(
+                call("root", serde_json::json!({"name": "Rollback review"})).await,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("a rename completes inline");
+        };
+        assert_eq!(renamed.status, ToolCallStatus::Succeeded);
+        assert!(
+            renamed.effects.is_empty(),
+            "a rename starts and wakes nothing"
+        );
+        assert_eq!(
+            name("root").await,
+            (
+                Some("Rollback review".into()),
+                Some(DisplayNameSource::Agent)
+            )
+        );
+
+        let missing = tools
+            .invoke_call(call("gone", serde_json::json!({"name": "Anything"})).await)
+            .await
+            .unwrap();
+        assert_eq!(
+            failure_text(&blobs, &missing).await,
+            "this session no longer exists"
+        );
+    }
+
     async fn failure_text(blobs: &InMemoryBlobStore, result: &ToolInvocationResult) -> String {
         assert_eq!(result.status, ToolCallStatus::Failed);
         assert!(result.effects.is_empty(), "a refused call must not emit");
@@ -4324,6 +4549,7 @@ mod tests {
         let child = SessionId::new("review-child");
         let session = |id: &SessionId| CreateSession {
             session_id: id.clone(),
+            display_name_source: None,
             display_name: None,
             metadata: Default::default(),
             origin: None,
@@ -6334,6 +6560,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: parent.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,

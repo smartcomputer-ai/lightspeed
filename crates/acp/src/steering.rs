@@ -12,14 +12,14 @@ pub(super) fn supports_active_turn_steering(result: &Value) -> bool {
             .as_array()
             .is_some_and(|values| values.iter().any(|v| v == "promptRequired"));
     }
-    // These adapters also advertised the extension on releases that silently
-    // started a detached turn if the target ended before the steer arrived.
-    // They identify the idle policy only by their implementation version.
+    // Some adapters advertise steering without listing idle behaviors.
+    // Only accept versions known to honor promptRequired if the turn ends.
     let info = &result["agentInfo"];
     let minimum = match info["name"].as_str() {
         Some("@agentclientprotocol/codex-acp") => semver::Version::new(2, 4, 0),
         // 0.65.0 keeps the original prompt open until the steer settles.
         Some("@agentclientprotocol/claude-agent-acp") => semver::Version::new(0, 65, 0),
+        Some("pi-acp") => semver::Version::new(0, 0, 36),
         _ => return false,
     };
     info["version"]

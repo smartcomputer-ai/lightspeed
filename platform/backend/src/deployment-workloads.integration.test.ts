@@ -1,3 +1,4 @@
+import { creatingRuntime } from "../test/creating-runtime.js";
 import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
@@ -174,6 +175,7 @@ function operationRequests() {
     "platform/service-users/credentials/put": { name: "pipeline", secret: "x" },
     "platform/settings/put": { value: 5 },
     "platform/organizations/create": { name: "New", handle: "new-organization" },
+    "platform/organizations/ensure-personal": { handle: "personal-lookup", personal: { externalId: "directory-1" }, dryRun: true },
     "platform/organizations/enroll": { name: "Enrolled", handle: "enrolled" },
     "platform/organizations/update": { name: "Renamed" },
     "platform/organizations/members/put": { role: "member" },
@@ -273,36 +275,20 @@ it("admits a deployment workload to exactly the operations its permissions cover
   expect((await call(bearer, "/api/ui/me")).status).toBe(401);
 }, 60_000);
 
-/// The fake runtime, also creating universes: it holds the personal
-/// universe, and one it does not hold is not found until created.
-function creatingRuntime() {
-  forwarded = [];
-  const created = new Map<string, string>([[personalUniverseId, "mine"]]);
-  vi.stubGlobal("fetch", vi.fn(async (url: string | Request | URL, init?: RequestInit) => {
-    const request = decodeHttpRequest(url, { ...init, body: typeof init?.body === "string" ? init.body : null });
-    if (request.operation === "initialize") return Response.json({ runtime: "runtime", contractRevision: HTTP_CONTRACT_REVISION, caller: { single: false }, serverInfo: { name: "Runtime", version: "1" } });
-    forwarded.push(request.operation);
-    const params = request.params as Record<string, string>;
-    const id = params.universeId ?? params.universe ?? request.universe ?? "";
-    const view = () => ({ universeId: id, handle: created.get(id), metadata: {}, protected: false, expiresAtMs: null, createdAtMs: 1, sessions: 0, profiles: 0, workspaces: 0, blobBytes: 0 });
-    switch (request.operation) {
-      case "deployment/vaults/list": return Response.json({ vaults: [] });
-      case "deployment/universes/list": return Response.json({ universes: [...created.keys()].map(universeId => ({ universeId })) });
-      case "deployment/universes/create": created.set(id, params.handle!); return Response.json({ created: true, universe: view() });
-      case "deployment/universes/read": case "deployment/universes/configuration/put":
-        return created.has(id) ? Response.json({ universe: view() }) : problemResponse({ status: 404, kind: "notFound", detail: "universe not found" });
-      default: return Response.json({});
-    }
-  }));
-}
-
 it("makes a workload that manages personal universes an Admin of every personal organization, and of nothing else", async () => {
-  creatingRuntime();
+  forwarded = [];
+  vi.stubGlobal("fetch", creatingRuntime(new Map([[personalUniverseId, "mine"]]), request => forwarded.push(request.operation)));
   const bearer = await token(subjects.personal);
   // Personal organizations in full, and no shared one.
   const listed = await (await call(bearer, "/api/v1/platform/organizations")).json() as { organizations: Array<Record<string, unknown>> };
   expect(listed.organizations.find(organization => organization.id === "personal-person")).toMatchObject({ handle: "personal-person", name: "Person", personal: true, role: "admin", direct: false });
   expect(listed.organizations.every(organization => organization.personal === true)).toBe(true);
+  const ensure = "/api/v1/platform/organizations/personal";
+  const lookup = await call(bearer, ensure, "PUT", { handle: "my-person", personal: { userId: "person" } });
+  expect(await lookup.json()).toEqual({ organizationId: "personal-person", handle: "personal-person", created: false });
+  for (const personal of [{ externalId: "directory-1" }, { email: "person@example.test" }, { issuer: "https://company.example", subject: "person" }]) {
+    expect((await call(bearer, ensure, "PUT", { handle: "my-person", personal, dryRun: true })).status).toBe(403);
+  }
   // The person, to match with the automation's own directory.
   const members = await (await call(bearer, "/api/v1/platform/organizations/personal-person/members")).json() as { members: unknown[] };
   expect(members.members).toEqual([expect.objectContaining({ userId: "person", email: "person@example.test", role: "admin" })]);

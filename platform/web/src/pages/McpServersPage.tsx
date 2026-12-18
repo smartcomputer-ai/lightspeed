@@ -1,3 +1,5 @@
+import { HelpMenu } from "@/components/ui/help-menu";
+import { helpTarget } from "@/components/ui/help-target";
 import { useActionPermissions } from "@/lib/permissions";
 import { ConfirmDangerButton } from "@/components/confirm-danger-button";
 import { ResourceIdentityCell, ResourceRow, ResourceStatus, ResourceTable, ResourceValue } from "@/components/resource-table";
@@ -246,11 +248,10 @@ function ServerDetails({ universeId, server, owner, credentials, credentialsLoad
           </ul>
         </details>
       )}
-      {remove.error && <p role="alert" className="text-sm text-destructive">{remove.error.message}</p>}
       {writable && (editable || isOAuthPolicy(server.authPolicy.type)) && <ResourceActions>
         {editable && <ConfirmDangerButton label="Delete server" title={`Delete ${serverName(server)}?`}
           description={<>Sessions and profiles attaching <code>{server.serverId}</code> keep working without it: their next run leaves its tools out and tells the model why.</>}
-          pending={remove.isPending} onConfirm={() => remove.mutate()} />}
+          pending={remove.isPending} onConfirm={() => remove.mutateAsync()} />}
         <div className="ml-auto flex flex-wrap gap-2">
           {isOAuthPolicy(server.authPolicy.type) && <Button variant="outline" size="sm" onClick={() => setOAuthOpen(true)}>
             <SignInIcon data-icon="inline-start" />{server.credential ? "Reconnect" : "Connect"}
@@ -323,6 +324,7 @@ function ServerDialog({
   onDone: (server: McpServer, connectOAuth: boolean) => void;
 }) {
   const editing = server !== null;
+  const scope = useRef<HTMLDivElement>(null);
   const [step, setStep] = useState<1 | 2>(editing ? 2 : 1);
   const [displayName, setDisplayName] = useState(server?.displayName ?? "");
   const [serverId, setServerId] = useState(server?.serverId ?? "");
@@ -560,7 +562,10 @@ function ServerDialog({
 
   const serverFields = (
     <>
-      <Field>
+      <Field {...helpTarget({
+        title: "Name the server",
+        content: "Choose a name people will recognize in tool approvals. Profiles reference the server by its ID, which stays the same when you rename it.",
+      })}>
         <FieldLabel htmlFor="mcp-name">Name</FieldLabel>
         <Input
           id="mcp-name"
@@ -606,7 +611,10 @@ function ServerDialog({
           </SettingsDisclosure>
         )}
       </Field>
-      <Field>
+      <Field {...helpTarget({
+        title: "Connect to the MCP endpoint",
+        content: "Enter the full URL of the server’s MCP endpoint. When adding a server, continue to check how it expects you to sign in.",
+      })}>
         <FieldLabel htmlFor="mcp-url">Server URL</FieldLabel>
         <Input
           id="mcp-url"
@@ -649,7 +657,10 @@ function ServerDialog({
 
   const connectionFields = (
     <>
-      <Field>
+      <Field {...helpTarget({
+        title: "Choose how to sign in",
+        content: "Use OAuth for an interactive sign-in or select a stored credential for a bearer token. Choose no authentication only for public servers or ones configured with a custom authentication header.",
+      })}>
         <FieldLabel>Authentication</FieldLabel>
         {detectedOAuth && (
           <div className="mb-2 flex items-center gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-700 dark:text-emerald-300">
@@ -734,10 +745,17 @@ function ServerDialog({
         })}
         action="Customize"
         label="Customize connection options"
+        help={{
+          title: "Review tool access",
+          content: "Expand these settings to choose who calls tools, when to ask for approval and which headers to send. New servers initially allow every advertised tool.",
+        }}
         contentClassName="gap-6"
       >
         <SettingsGroup title="Tools">
-          <Field>
+          <Field {...helpTarget({
+            title: "Choose who calls the server",
+            content: "Lightspeed can reach permitted private servers. Direct provider execution requires a public endpoint and a retried generation may repeat a tool call.",
+          })}>
             <FieldLabel>Execution</FieldLabel>
             <Select
               value={execution}
@@ -782,7 +800,10 @@ function ServerDialog({
               </FieldDescription>
             </Field>
           )}
-          <Field>
+          <Field {...helpTarget({
+            title: "Review tool calls before execution",
+            content: "Ask for approval when a tool can change data or take actions on your behalf. Separately, you can edit a saved server to restrict which tools are available.",
+          })}>
             <FieldLabel>Tool approval</FieldLabel>
             <Select value={approval} onValueChange={(value) => setApproval(value as string)}>
               <SelectTrigger className="w-full" aria-label="Tool approval">
@@ -883,9 +904,10 @@ function ServerDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
+        ref={scope}
         className={`max-h-[min(92dvh,860px)] gap-0 p-0 sm:max-w-xl ${editing ? "grid-rows-[auto_minmax(0,1fr)_auto]" : "grid-rows-[auto_auto_minmax(0,1fr)_auto]"}`}
       >
-        <DialogHeader className="border-b p-6 pr-14">
+        <DialogHeader className="border-b p-6 pr-24">
           <DialogTitle>{editing ? `Edit ${server.displayName || server.serverId}` : "Add MCP server"}</DialogTitle>
           <DialogDescription>
             {editing
@@ -966,6 +988,7 @@ function ServerDialog({
           </DialogFooter>
           </div>
         </form>
+        <HelpMenu scope={scope} manualTitle="MCP server setup" variant="ghost" className="absolute top-4 right-13" />
       </DialogContent>
     </Dialog>
   );

@@ -176,6 +176,7 @@ function botSession(store: DemoStore, universe: UniverseState, bot: BotView, lab
   const profile = universe.profiles.get(bot.profileId);
   return newSession(store, universe, {
     displayName: `${bot.botId} · ${label}`,
+    displayNameSource: "system",
     lifecycleControlled: true,
     integration: {
       version: 1,

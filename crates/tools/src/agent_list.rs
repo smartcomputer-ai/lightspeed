@@ -1,6 +1,6 @@
 //! Discovery of the sessions available to a native agent.
 use crate::{definitions::output_schema_for, runtime::FunctionDefinition};
-use harness::storage::{SessionActivity, SessionEngine};
+use harness::storage::{DisplayNameSource, SessionActivity, SessionEngine};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,6 +21,16 @@ pub enum AgentRelation {
     Sibling,
 }
 
+/// Older names and user-supplied names may exceed the agent label limit.
+pub fn bounded_label(label: &str) -> std::borrow::Cow<'_, str> {
+    let limit = crate::subagents::MAX_SUBAGENT_LABEL_BYTES;
+    if label.len() <= limit {
+        return label.into();
+    }
+    let end = label.floor_char_boundary(limit - '…'.len_utf8());
+    format!("{}…", &label[..end]).into()
+}
+
 /// Fields shared by the static directory and the live listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentDirectoryEntry {
@@ -35,6 +45,10 @@ pub struct AgentDirectoryEntry {
     pub environment_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub label: Option<String>,
+    /// Who chose this label, when known (user, agent or system).
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    #[schemars(with = "Option<String>")]
+    pub label_source: Option<DisplayNameSource>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -55,7 +69,7 @@ pub struct AgentListOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         "agent_list",
-        "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+        "List open parent, child and sibling sessions with IDs, labels, who chose them and current activity. Only direct children can take assignments from you.",
         json!({
             "type": "object",
             "properties": {"after": {"type": "string", "description": "Session ID returned as next_after on the previous page."}},

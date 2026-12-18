@@ -25,6 +25,7 @@ pub mod fs;
 pub mod limits;
 pub mod prompts;
 pub mod runtime;
+pub mod session_rename;
 pub mod skills;
 mod subagent_catalog_text;
 pub mod subagents;

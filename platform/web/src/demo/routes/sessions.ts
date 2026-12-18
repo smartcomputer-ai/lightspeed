@@ -14,8 +14,10 @@ import {
   canDeleteSession,
   canRenameSession,
   externalSessionEngineSchema,
+  firstSendIdSchema,
+  firstSendSessionId,
   sessionMessageSchema,
-  sessionSteerSchema,
+  sessionSteerRequestSchema,
   type MessageAttachment,
 } from "@lightspeed-ai/platform-shared";
 import type { Environment, ModelConfig, ProfileSessionRetention, ProfileSource, SessionView } from "@/api";
@@ -33,6 +35,7 @@ import {
   setInstructions,
   startRun,
   steerRun,
+  steerQueuedRun,
   unsupportedInputRefusal,
   waitForEvents,
 } from "../engine";
@@ -125,6 +128,7 @@ export function sessionRoutes(store: DemoStore): Hono {
     const universe = universeFor(store, c);
     if (!universe) return notFound(c);
     const body = await readBody<{
+      submissionId?: string;
       displayName?: string;
       metadata?: Record<string, string>;
       deleteAfterCloseMs?: number | null;
@@ -132,15 +136,34 @@ export function sessionRoutes(store: DemoStore): Hono {
       engine?: unknown;
       access?: { visibility: "restricted" | "universe" };
     }>(c);
+    if (Object.hasOwn(body, "sessionId")) return badRequest(c, "sessionId is read-only");
+    const submission = firstSendIdSchema.safeParse(body.submissionId);
+    if (!submission.success) return badRequest(c, "invalid submissionId");
+    if (Object.hasOwn(body, "displayNameSource")) return badRequest(c, "displayNameSource is read-only");
+    const displayName = body.displayName?.trim();
+    const name = displayName ? { displayName, displayNameSource: "user" as const } : {};
     if (Object.hasOwn(body, "environment")) return badRequest(c, "environment is not a session creation field; configure environment attachments instead");
     const actions = demoUniverseActions(store, universe);
+    if (!actions.has("createSession")) return c.json({ error: "permission required to start a session" }, 403);
     if (!actions.has("setSessionRetention") && body.deleteAfterCloseMs != null) return c.json({ error: "universe permission required for deletion retention: setSessionRetention" }, 403);
+    if (body.engine !== undefined && (!actions.has("configureSession") || !actions.has("useResource"))) {
+      return c.json({ error: "permission required to launch an environment agent" }, 403);
+    }
+    const sessionId = submission.data && firstSendSessionId(
+      universe.universe.id, store.currentUser.id, submission.data, body.engine !== undefined,
+    );
+    if (sessionId) {
+      if (store.deletedSessions.has(`${universe.universe.id}:${sessionId}`)) return notFound(c);
+      const previous = universe.sessions.get(sessionId);
+      if (previous) {
+        const creator = previous.view.access.createdBy;
+        if (creator?.kind !== "actor" || creator.id !== store.currentUser.id) return conflict(c, "Unable to recover this session.");
+        return c.json(previous.view);
+      }
+    }
     if (body.engine !== undefined) {
       const parsed = externalSessionEngineSchema.safeParse(body.engine);
       if (!parsed.success || body.profile !== undefined) return badRequest(c, "choose an environment agent or a profile");
-      if (!actions.has("createSession") || !actions.has("configureSession") || !actions.has("useResource")) {
-        return c.json({ error: "permission required to launch an environment agent" }, 403);
-      }
       const { environmentId, agentId, cwd } = parsed.data;
       const environment = universe.environments.get(environmentId);
       if (!environment) return notFound(c, "environment not found");
@@ -149,7 +172,8 @@ export function sessionRoutes(store: DemoStore): Hono {
       const agent = agents.find((item) => item.agentId === agentId);
       if (!agent) return badRequest(c, "unknown environment agent");
       return c.json(newSession(store, universe, {
-        displayName: body.displayName?.trim() || null,
+        id: sessionId,
+        ...name,
         metadata: body.metadata,
         deleteAfterCloseMs: body.deleteAfterCloseMs,
         access: { visibility: body.access?.visibility ?? "restricted", createdBy: { kind: "actor", id: store.currentUser.id } },
@@ -161,12 +185,11 @@ export function sessionRoutes(store: DemoStore): Hono {
     if (!profile) return notFound(c, "not found in engine");
     const config = sessionConfig(profile.config, universe.modelDefaults.agentRun);
     if (!config) return c.json({ error: "No default agent model is selected. Choose a model in Models.", kind: "modelDefaultUnset", modelDefaultSlot: "agentRun" }, 400);
-    const sessionId = store.nextId("session");
     const resolved = resolveEnvironment(universe, profile);
     if ("error" in resolved) return conflict(c, `engine conflict: ${resolved.error}`);
     const session = newSession(store, universe, {
       id: sessionId,
-      displayName: body.displayName?.trim() || null,
+      ...name,
       metadata: { ...profile.metadata, ...(body.metadata ?? {}) },
       deleteAfterCloseMs: !actions.has("setSessionRetention") ? null : Object.hasOwn(body, "deleteAfterCloseMs")
         ? body.deleteAfterCloseMs
@@ -232,9 +255,12 @@ export function sessionRoutes(store: DemoStore): Hono {
       return c.json({ error: "universe permission required: controlSession" }, 403);
     }
     const body = await readBody<{ displayName?: unknown }>(c);
+    if (Object.hasOwn(body, "displayNameSource")) return badRequest(c, "displayNameSource is read-only");
     const name = typeof body.displayName === "string" ? body.displayName.trim() : body.displayName;
     if (name !== null && (typeof name !== "string" || !name || name.length > 200)) return badRequest(c, "invalid session name");
     found.session.view.displayName = name;
+    if (name === null) delete found.session.view.displayNameSource;
+    else found.session.view.displayNameSource = "user";
     return c.json(found.session.view);
   });
 
@@ -638,28 +664,45 @@ export function sessionRoutes(store: DemoStore): Hono {
     return c.json({ run: { id: run.id, status: run.status, startedAtMs: run.startedAtMs } });
   });
 
-  /// Only a running run takes steering; queued, cancelling, and finished
-  /// runs refuse it the way the engine does.
   app.post("/:id/sessions/:sessionId/runs/:runId/steer", async (c) => {
     const found = lookup(c);
     if (!found) return notFound(c, "not found in engine");
     const { session } = found;
     const runId = c.req.param("runId");
-    const body = sessionSteerSchema.safeParse(await readBody(c));
+    const body = sessionSteerRequestSchema.safeParse(await readBody(c));
     if (!body.success) return badRequest(c, body.error.issues[0]?.message ?? "Invalid steering");
+    if (body.data.queuedRunId !== undefined) {
+      const actions = demoUniverseActions(store, found.universe);
+      if (!actions.has("controlSession") || !actions.has("stopSession")) {
+        return c.json({ error: "Queued steering requires controlSession and stopSession" }, 403);
+      }
+      const result = steerQueuedRun(store, found.universe, session, runId, body.data.queuedRunId);
+      if (!result) return conflict(c, "The queued message cannot be steered into this run.");
+      return c.json({ steeringId: result.steeringId, run: { id: result.run.id, status: result.run.status } });
+    }
     const missing = missingAttachment(body.data.attachments);
     if (missing) return badRequest(c, `blob ${missing} was not found`);
     const run = findRun(session, runId);
     if (!run) return notFound(c, "not found in engine");
     const refusal = unsupportedInputRefusal(found.universe, modelFromConfig(session.view.config), body.data.attachments);
     if (refusal) return c.json({ error: refusal, kind: "inputTypeUnsupported" }, 400);
-    const steered = steerRun(store, session, runId, body.data.text, `user:${store.currentUser.id}`, body.data.attachments, body.data.submissionId);
-    if (!steered) {
-      return c.json({
-        error: `run ${runId} is ${run.status}; only a running run accepts steering`,
-        kind: "steering_not_submitted",
-      }, 409);
+    const { text, attachments, submissionId, enqueueIfFinished } = body.data;
+    const origin = `user:${store.currentUser.id}`;
+    if (enqueueIfFinished && submissionId) {
+      const prior = session.events.find(event => event.joins.submissionId === submissionId
+        && event.kind.type === "runSteeringAccepted" && event.kind.runId === runId);
+      if (prior?.kind.type === "runSteeringAccepted") {
+        return c.json({ steeringId: prior.kind.steeringId, run: { id: run.id, status: run.status } });
+      }
     }
+    if (enqueueIfFinished && ["completed", "cancelled", "failed"].includes(run.status)) {
+      if (session.view.lifecycleStatus === "closed") return conflict(c, "engine conflict: session is closed");
+      if (session.view.engine === "external" && attachments.length) return badRequest(c, "environment agents accept text messages");
+      const next = startRun(store, found.universe, session, { text, media: attachments, origin, submissionId });
+      return c.json({ run: { id: next.id, status: next.status } });
+    }
+    const steered = steerRun(store, session, runId, text, origin, attachments, submissionId);
+    if (!steered) return conflict(c, `run ${runId} is not accepting steering`);
     return c.json({
       steeringId: steered.steeringId,
       run: { id: steered.run.id, status: steered.run.status },

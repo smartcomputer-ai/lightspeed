@@ -105,6 +105,15 @@ impl CoreAgentDrive {
         observed_at_ms: u64,
         max_steps: Option<usize>,
     ) -> Result<CoreAgentAction, CoreAgentDriveError> {
+        if self
+            .state
+            .runs
+            .active
+            .as_ref()
+            .is_some_and(crate::ActiveRun::needs_preparation)
+        {
+            return Ok(CoreAgentAction::Idle);
+        }
         let proposals = crate::core::planning::plan_next(&self.state)?;
         if !proposals.is_empty() {
             if !self.increment_steps(max_steps) {
@@ -1477,6 +1486,14 @@ pub fn await_wake(state: &CoreAgentState, now_ms: u64) -> Option<AwaitOutcome> {
     match spec.mode {
         AwaitMode::All if terminal == spec.promise_ids.len() => Some(AwaitOutcome::Terminal),
         AwaitMode::Any if terminal >= 1 => Some(AwaitOutcome::Terminal),
+        // A ready result wins the race. Either way the next turn consumes
+        // steering, so this batch of input cannot interrupt a later await.
+        _ if matches!(parked.suspension, ToolBatchSuspension::AwaitTool { .. })
+            && crate::core::components::run::has_unconsumed_steering(active_run)
+            && active_run.open_interactions().next().is_none() =>
+        {
+            Some(AwaitOutcome::Interrupted)
+        }
         _ => None,
     }
 }
@@ -6775,6 +6792,10 @@ mod tests {
             )
             .unwrap();
         let entries = commit_action(&mut drive, valid);
+        assert_eq!(
+            entries[0].joins.submission_id.as_ref(),
+            Some(&crate::SubmissionId::new("steer-3"))
+        );
         let mut replayed = checkpoint;
         for entry in entries {
             let stored = CoreAgentCodec.encode_entry(&entry).unwrap();
@@ -6979,61 +7000,178 @@ mod tests {
         assert!(rejection.message.contains("cancelling"), "{rejection:?}");
     }
 
-    /// A run parked on an `await` accepts steering without waking; the
-    /// steering materializes after the batch unparks and is part
-    /// of the next generation request.
-    #[test]
-    fn steering_parked_run_is_accepted_and_materializes_on_unpark() {
-        let session_id = SessionId::new("session-a");
-        let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
-        let request = drive_to_single_tool_invocation(&mut drive);
-        let parked = park_on_wait_promise(&mut drive, &request);
-        let parked = drive
-            .resume_tool_batch_outcome(parked, 90)
-            .expect("park tool batch");
-        commit_action(&mut drive, parked);
-        assert_eq!(
-            drive.state().runs.active.as_ref().expect("active").status,
-            RunStatus::Parked
-        );
-
-        let steering = drive
-            .admit_command(
-                CoreAgentCommand::RequestRunSteering {
-                    submission_id: crate::SubmissionId::new("steer-6"),
-                    requested_by: None,
-                    run_id: crate::RunId::new(1),
-                    input: user_input(BlobRef::from_bytes(b"steer while parked")),
-                },
-                91,
-            )
-            .expect("steer parked run");
-        commit_action(&mut drive, steering);
-        // Parked: the await is not woken and nothing materializes yet.
-        assert!(matches!(
-            drive.next_action(92, 64).expect("next action"),
-            CoreAgentAction::Idle
+    fn dispatch_await(
+        logged: &mut LoggedDrive,
+        request: &LlmGenerationRequest,
+        call: &str,
+    ) -> ToolInvocationBatchRequest {
+        logged.resume(tool_call_turn(
+            request,
+            LlmFinish::ToolCalls,
+            vec![observed_call(call, "await")],
         ));
-        let active_run = drive.state().runs.active.as_ref().expect("active");
-        assert_eq!(active_run.status, RunStatus::Parked);
-        assert_eq!(active_run.steering.len(), 1);
-        assert!(active_run.steering[0].entry_ids.is_empty());
+        logged.until_tools()
+    }
 
-        let resumed = drive
-            .admit_command(unpark_tool_batch_command(&request), 93)
-            .expect("unpark await");
-        commit_action(&mut drive, resumed);
-        let next_request = drive_until_generate(&mut drive);
-        assert_eq!(
-            entry_labels(&next_request.request.context.entries),
-            ["input", "result:call_wait", "steer"],
-            "next turn must carry the steering entry behind the result"
+    fn park_indefinitely(logged: &mut LoggedDrive, batch: &ToolInvocationBatchRequest) {
+        let outcome = parked_await_outcome_with_spec(
+            batch,
+            AwaitSpec {
+                deadline_at_ms: None,
+                ..wait_await_spec()
+            },
         );
-        let active_run = drive.state().runs.active.as_ref().expect("active");
-        assert_eq!(
-            active_run.steering[0].consumed_by_turn_id,
-            Some(next_request.turn_id)
-        );
+        let park = logged.drive.resume_tool_batch_outcome(outcome, 80).unwrap();
+        logged.commit(park);
+    }
+
+    fn logged_await_dispatch() -> (LoggedDrive, ToolInvocationBatchRequest) {
+        let mut logged = LoggedDrive::open(config(), &["timer", "await"]);
+        logged.request_run(b"input");
+        let first = logged.until_generate();
+        logged.resume(tool_call_turn(
+            &first,
+            LlmFinish::ToolCalls,
+            vec![observed_call("call_timer", "timer")],
+        ));
+        let timer = logged.until_tools();
+        let outcome = ToolBatchOutcome::completed(promise_tool_result(&timer, WAIT_PROMISE_ID));
+        let created = logged.drive.resume_tool_batch_outcome(outcome, 75).unwrap();
+        logged.commit(created);
+        let request = logged.until_generate();
+        let batch = dispatch_await(&mut logged, &request, "call_wait");
+        (logged, batch)
+    }
+
+    #[test]
+    fn steering_interrupts_explicit_await_once_before_or_during_parking_and_replays() {
+        for before_park in [true, false] {
+            let (mut logged, batch) = logged_await_dispatch();
+            let promises = logged.drive.state().promises.clone();
+            if before_park {
+                logged.steer(batch.run_id, b"steer");
+            }
+            park_indefinitely(&mut logged, &batch);
+            if !before_park {
+                logged.request_run(b"queued");
+                append_note(&mut logged, "runtime.agent_message.note");
+                assert_eq!(await_wake(logged.drive.state(), u64::MAX), None);
+                logged.steer(batch.run_id, b"steer");
+            }
+            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+            assert_eq!(
+                await_wake(logged.drive.state(), 91),
+                Some(AwaitOutcome::Interrupted)
+            );
+            logged.assert_replays(|_| {});
+            let unpark = unpark_tool_batch_command_with_claim(&batch, AwaitOutcome::Interrupted);
+            let resumed = logged.drive.admit_command(unpark.clone(), 91).unwrap();
+            logged.commit(resumed);
+            assert!(matches!(
+                logged.drive.admit_command(unpark, 92).unwrap(),
+                CoreAgentAction::Idle
+            ));
+            assert_eq!(logged.drive.state().promises, promises);
+
+            let next = logged.until_generate();
+            assert_eq!(next.run_id, batch.run_id);
+            let labels = entry_labels(&next.request.context.entries);
+            assert_eq!(
+                labels
+                    .iter()
+                    .filter(|label| *label == "result:call_wait")
+                    .count(),
+                1
+            );
+            assert_eq!(labels.last().unwrap(), "steer");
+            assert_eq!(steering_entries_in(&next.request.context.entries), 1);
+            // A result can arrive on either side of the next await.
+            let payload = BlobRef::from_bytes(b"late result");
+            let id = PromiseId::new(WAIT_PROMISE_ID);
+            let resolve = CoreAgentCommand::ResolvePromise {
+                promise_id: id.clone(),
+                resolution: crate::PromiseResolution::Resolved {
+                    payload_ref: Some(payload.clone()),
+                },
+            };
+            if before_park {
+                logged.admit(resolve.clone());
+            }
+            let second = dispatch_await(&mut logged, &next, "call_again");
+            park_indefinitely(&mut logged, &second);
+            if !before_park {
+                assert_eq!(await_wake(logged.drive.state(), u64::MAX), None);
+                logged.admit(resolve);
+            }
+            assert_eq!(
+                await_wake(logged.drive.state(), 93),
+                Some(AwaitOutcome::Terminal)
+            );
+            assert_eq!(
+                logged.drive.state().promises.promises[&id]
+                    .payload_ref
+                    .as_ref(),
+                Some(&payload)
+            );
+            logged.assert_replays(|_| {});
+        }
+    }
+
+    #[test]
+    fn completion_racing_steering_returns_once_and_carries_both_inputs_on_replay() {
+        for completion_first in [true, false] {
+            let (mut logged, batch) = logged_await_dispatch();
+            park_indefinitely(&mut logged, &batch);
+            if !completion_first {
+                logged.steer(batch.run_id, b"steer");
+                assert_eq!(
+                    await_wake(logged.drive.state(), 91),
+                    Some(AwaitOutcome::Interrupted)
+                );
+            }
+            let id = PromiseId::new(WAIT_PROMISE_ID);
+            let payload = BlobRef::from_bytes(b"ready");
+            logged.admit(CoreAgentCommand::ResolvePromise {
+                promise_id: id.clone(),
+                resolution: crate::PromiseResolution::Resolved {
+                    payload_ref: Some(payload.clone()),
+                },
+            });
+            if completion_first {
+                logged.steer(batch.run_id, b"steer");
+            } else {
+                let stale = unpark_tool_batch_command_with_claim(&batch, AwaitOutcome::Interrupted);
+                let error = logged.drive.admit_command(stale, 92).unwrap_err();
+                assert_eq!(rejection_of(error).kind, CommandRejectionKind::Conflict);
+            }
+            assert_eq!(
+                await_wake(logged.drive.state(), 92),
+                Some(AwaitOutcome::Terminal)
+            );
+            let command = unpark_tool_batch_command_with_claim(&batch, AwaitOutcome::Terminal);
+            let action = logged.drive.admit_command(command, 92).unwrap();
+            logged.commit(action);
+            let next = logged.until_generate();
+            assert_eq!(next.run_id, batch.run_id);
+            assert_eq!(
+                entry_labels(&next.request.context.entries),
+                [
+                    "input",
+                    "call:call_timer",
+                    "result:call_timer",
+                    "call:call_wait",
+                    "result:call_wait",
+                    "steer"
+                ]
+            );
+            assert_eq!(
+                logged.drive.state().promises.promises[&id]
+                    .payload_ref
+                    .as_ref(),
+                Some(&payload)
+            );
+            logged.assert_replays(|_| {});
+        }
     }
 
     #[test]
@@ -9910,6 +10048,10 @@ mod tests {
         assert_eq!(parked.suspension.spec().deadline_at_ms, None);
         let promise = &drive.state().promises.promises[&promise_id];
         assert_eq!(promise.deadline_at_ms, None);
+        let steering = drive
+            .admit_command(steer_command(active.run_id), 91)
+            .unwrap();
+        commit_action(&mut drive, steering);
         assert_eq!(await_wake(drive.state(), u64::MAX), None);
     }
 
@@ -14178,6 +14320,9 @@ mod tests {
         }
     }
 
+    mod detached;
+    mod queued_steering;
+
     fn tool_call_input(call: &ObservedToolCall) -> ContextEntryInput {
         ContextEntryInput {
             kind: ContextEntryKind::ToolCall {
@@ -14655,6 +14800,8 @@ mod tests {
             .expect("park");
         logged.commit(parked);
         logged.steer(batch.run_id, b"steer");
+        assert_eq!(await_wake(logged.drive.state(), u64::MAX), None);
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
 
         // The decision unparks the run with the gated call still pending.
         decide_all_approvals(&mut logged, batch.run_id, 1);
@@ -16236,11 +16383,9 @@ mod tests {
         logged.resume(turn);
         let batch = logged.until_tools();
         insert_wait_promise(&mut logged.drive, batch.run_id);
-        let parked = logged
-            .drive
-            .resume_tool_batch_outcome(parked_await_outcome(&batch), 80)
-            .expect("defer");
-        logged.commit(parked);
+        park_indefinitely(&mut logged, &batch);
+        logged.steer(batch.run_id, b"steer");
+        assert_eq!(await_wake(logged.drive.state(), u64::MAX), None);
 
         let entries = logged.admit(hosted_approval_decision(batch.run_id));
         assert!(
@@ -16253,7 +16398,10 @@ mod tests {
         assert_eq!(run.status, RunStatus::Parked);
         assert!(run.parked_tool_batch.is_some());
 
-        logged.steer(batch.run_id, b"steer");
+        assert_eq!(
+            await_wake(logged.drive.state(), 91),
+            Some(AwaitOutcome::Interrupted)
+        );
         assert!(matches!(logged.pump(), CoreAgentAction::Idle));
         assert_eq!(
             context_kinds(&logged.drive)
@@ -16261,12 +16409,15 @@ mod tests {
                 .filter(|kind| *kind == "User")
                 .count(),
             1,
-            "steering waits for the batch to wake"
+            "steering waits for the interrupted result"
         );
 
         let resumed = logged
             .drive
-            .admit_command(unpark_tool_batch_command(&batch), 92)
+            .admit_command(
+                unpark_tool_batch_command_with_claim(&batch, AwaitOutcome::Interrupted),
+                92,
+            )
             .expect("resume");
         logged.commit(resumed);
         let run = logged.drive.state().runs.active.as_ref().expect("active");
@@ -18083,6 +18234,42 @@ mod tests {
         assert!(matches!(logged.pump(), CoreAgentAction::Idle));
     }
 
+    #[test]
+    fn compaction_keeps_only_the_latest_session_identity_even_in_the_retained_tail() {
+        let mut logged = LoggedDrive::open(standalone_compaction_config(None, None), &[]);
+        let key = ContextEntryKey::new(crate::SESSION_IDENTITY_CONTEXT_KEY);
+        let publish = |logged: &mut LoggedDrive, body: &[u8]| {
+            logged.admit(CoreAgentCommand::UpsertContext {
+                expected_revision: None,
+                key: key.clone(),
+                entry: catalog_input(BlobRef::from_bytes(body)),
+            });
+        };
+        publish(&mut logged, b"initial");
+        for text in [&b"one"[..], b"two", b"three"] {
+            finished_run(&mut logged, text);
+        }
+        publish(&mut logged, b"renamed");
+        finished_run(&mut logged, b"four");
+        publish(&mut logged, b"visibility changed");
+        let latest = crate::current_context_entry(logged.drive.state(), &key)
+            .unwrap()
+            .clone();
+        logged.admit(CoreAgentCommand::CompactContext);
+        let request = until_compaction(&mut logged);
+        finish_compaction(&mut logged, &request, ContextCompactionStatus::Succeeded);
+        let identities = logged
+            .drive
+            .state()
+            .context
+            .entries
+            .iter()
+            .filter(|entry| entry.key.as_ref() == Some(&key))
+            .collect::<Vec<_>>();
+        assert_eq!(identities, [&latest]);
+        logged.assert_replays(|_| {});
+    }
+
     /// A superseded catalog version follows conversation retention: compaction
     /// removes one inside the prefix it covers and keeps one in the retained tail.
     #[test]
@@ -18764,7 +18951,7 @@ mod tests {
 
         // Only the active context changed. The record still has what was sent.
         assert_eq!(logged.drive.state().context.entries, earlier);
-        let crate::RunSource::Input { input: recorded } = &logged.last_run().source;
+        let recorded = logged.last_run().source.input();
         assert_eq!(
             recorded[0].content.content_ref,
             BlobRef::from_bytes(b"an image this model cannot read")

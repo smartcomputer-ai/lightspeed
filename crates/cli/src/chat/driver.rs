@@ -690,6 +690,8 @@ impl ChatSessionDriver {
         let response = self
             .api
             .steer_run(api::RunSteerParams {
+                queued_run_id: None,
+                enqueue_if_finished: false,
                 submission_id: None,
                 session_id: self.session_id.clone(),
                 run_id,
@@ -705,7 +707,7 @@ impl ChatSessionDriver {
             "steered",
             format!(
                 "steering {} accepted; the model sees it at the next turn",
-                response.steering_id
+                response.steering_id.as_deref().unwrap_or_default()
             ),
         )];
         events.extend(self.drain_event_log().await?);
@@ -1237,6 +1239,7 @@ impl ChatSessionDriver {
             | SessionEventKindView::PromiseResolved { .. }
             | SessionEventKindView::PromiseFailed { .. }
             | SessionEventKindView::PromiseCancelled { .. }
+            | SessionEventKindView::RunPrepared { .. }
             | SessionEventKindView::PromiseDetached { .. } => {}
             SessionEventKindView::TurnStarted { .. } => events.push(self.status_event("planning")),
             SessionEventKindView::TurnPlanned { .. } => events.push(self.status_event("thinking")),
@@ -1819,7 +1822,10 @@ fn run_is_terminal(status: api::RunStatus) -> bool {
 }
 
 fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings) -> ChatTurn {
-    let api::RunSummarySourceView::Input { preview, .. } = &summary.source;
+    let preview = match &summary.source {
+        api::RunSummarySourceView::Input { preview, .. } => preview.clone(),
+        api::RunSummarySourceView::DetachedPromise { .. } => None,
+    };
     let run = match run_event_from_summary(summary, settings, run_seq_from_id(&summary.id)) {
         ChatEvent::RunChanged(run) => Some(run),
         _ => None,
@@ -1827,7 +1833,7 @@ fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings
     ChatTurn {
         steps: vec![],
         turn_id: summary.id.clone(),
-        user: preview.clone().map(|content| ChatMessageView {
+        user: preview.map(|content| ChatMessageView {
             id: format!("{}:input:0", summary.id),
             role: "user".into(),
             content,
@@ -1843,8 +1849,8 @@ fn turn_from_summary(summary: &api::RunSummaryView, settings: &ChatDraftSettings
 /// Fills a summary turn from the full run: the untruncated text input, the
 /// last assistant message, and the run's tool chains.
 fn apply_run_detail(turn: &mut ChatTurn, run: &api::RunView) {
-    let api::RunViewSource::Input { items } = &run.source;
-    if let Some(InputItem::Text { text, .. }) = items.first()
+    if let api::RunViewSource::Input { items } = &run.source
+        && let Some(InputItem::Text { text, .. }) = items.first()
         && let Some(user) = turn.user.as_mut()
     {
         user.content = text.clone();

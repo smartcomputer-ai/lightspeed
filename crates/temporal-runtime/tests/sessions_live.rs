@@ -31,6 +31,97 @@ use temporalio_client::{
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Result<()> {
+    use temporal_runtime::gateway::request_context::{RequestContext, with_request_context};
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+    let activities = fake_worker_activities().await?;
+    run_with_live_worker(activities, |client, task_queue, session_id| async move {
+        let store = pg_store_from_env().await?;
+        support::live::seed_agent_default(&store, &openai_live_model()).await?;
+        let api = GatewayAgentApi::builder(client, store)
+            .with_task_queue(task_queue)
+            .build();
+        let mut context = RequestContext::local(api::AccessScope::Universe {
+            universe_id: api.universe_id(),
+        });
+        context.actor = Some("alice".into());
+        context.token_name = Some("platform".into());
+        with_request_context(context, async {
+            let id = session_id.as_str().to_owned();
+            api.start_session(SessionStartParams {
+                engine: None,
+                access: Some(api::AccessInput {
+                    visibility: Some(api::Visibility::Restricted),
+                }),
+                session_id: Some(id.clone()),
+                display_name: Some("Review".into()),
+                metadata: std::collections::BTreeMap::from([(
+                    "internal".into(),
+                    "not-for-model".into(),
+                )]),
+                config: None,
+                profile: None,
+                delete_after_close_ms: None,
+                integration: None,
+            })
+            .await?;
+            let mut first = None;
+            for step in 0..4 {
+                if step == 2 {
+                    api.rename_session(api::SessionRenameParams {
+                        session_id: id.clone(),
+                        display_name: Some("New review".into()),
+                    })
+                    .await?;
+                } else if step == 3 {
+                    api.share_session(api::SessionShareParams {
+                        session_id: id.clone(),
+                    })
+                    .await?;
+                }
+                let run = start_text_run(&api, &session_id, "hello").await?;
+                let finished = wait_for_terminal_run(&api, &session_id, &run.id).await?;
+                assert_eq!(finished.status, api::RunStatus::Completed);
+                let view = read_session_view(&api, &session_id).await?;
+                assert_eq!(view.display_name_source, Some(api::DisplayNameSource::User));
+                let entries: Vec<_> = view
+                    .active_context
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.key.as_deref() == Some(harness::SESSION_IDENTITY_CONTEXT_KEY)
+                    })
+                    .collect();
+                assert_eq!(entries.len(), [1, 1, 2, 3][step]);
+                assert_eq!(
+                    first.get_or_insert_with(|| entries[0].content.clone()),
+                    &entries[0].content
+                );
+                let text = entries
+                    .last()
+                    .unwrap()
+                    .text
+                    .as_deref()
+                    .expect("identity catalog");
+                assert!(
+                    text.contains(&id) && text.contains("Named by: user") && text.contains("alice"),
+                    "{text}"
+                );
+                assert_eq!(text.contains("New review"), step >= 2);
+                assert_eq!(text.contains("Visibility: universe"), step == 3);
+                assert!(!text.contains("not-for-model"));
+            }
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
 async fn temporal_live_a_failed_start_leaves_nothing_live() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
@@ -448,6 +539,7 @@ async fn temporal_live_event_long_poll_wakes_across_connections_and_falls_back_w
         writer
             .create_session(CreateSession {
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: None,

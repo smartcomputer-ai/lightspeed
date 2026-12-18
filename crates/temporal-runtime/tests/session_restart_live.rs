@@ -7,6 +7,10 @@
 //! cargo test -p temporal-runtime --test session_restart_live -- --ignored --test-threads=1
 //! ```
 
+#[path = "session_restart_live/detached_followups.rs"]
+mod detached_followups;
+#[path = "session_restart_live/native_receipts.rs"]
+mod native_receipts;
 mod support;
 
 use std::{sync::Arc, time::Duration};

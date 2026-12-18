@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AddIcon, BackIcon, CollapseIcon, CommandIcon, CopiedIcon, CopyIcon, DeleteIcon, ExpandIcon, InboxIcon, PauseIcon, PollIcon, ResumeIcon, ScheduleIcon, SendIcon, WebhookIcon } from "@/icons";
+import { AddIcon, BackIcon, CollapseIcon, CommandIcon, DeleteIcon, ExpandIcon, InboxIcon, PauseIcon, PollIcon, ResumeIcon, ScheduleIcon, SendIcon, WebhookIcon } from "@/icons";
 import {
   api,
   botLabel,
@@ -17,6 +17,8 @@ import {
 } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { CopyButton } from "@/components/ui/copy-button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Combobox,
@@ -31,6 +33,7 @@ import {
 } from "@/components/ui/combobox";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -811,7 +814,6 @@ export function TriggersSection({
       )}
       {triggers.error && <p className="text-xs text-destructive">{triggers.error.message}</p>}
       {toggle.error && <p className="text-xs text-destructive">{toggle.error.message}</p>}
-      {remove.error && <p className="text-xs text-destructive">{remove.error.message}</p>}
       {sample.error && <p className="text-xs text-destructive">{sample.error.message}</p>}
       {sample.isSuccess && (
         <p className="text-xs text-muted-foreground">Sample sent — it shows up under Activity in a moment.</p>
@@ -867,25 +869,23 @@ export function TriggersSection({
                   >
                     {enabled ? <PauseIcon /> : <ResumeIcon />}
                   </Button>
-                  {pendingDelete === trigger.triggerId ? (
-                    <Button
-                      variant="destructive"
-                      size="xs"
-                      onClick={() => remove.mutate(trigger.triggerId)}
-                      disabled={remove.isPending}
-                    >
-                      Delete?
-                    </Button>
-                  ) : (
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={() => setPendingDelete(trigger.triggerId)}
-                      aria-label="Delete trigger"
-                    >
-                      <DeleteIcon />
-                    </Button>
-                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => setPendingDelete(trigger.triggerId)}
+                    aria-label="Delete trigger"
+                    disabled={remove.isPending}
+                  >
+                    <DeleteIcon />
+                  </Button>
+                  <ConfirmDialog
+                    open={pendingDelete === trigger.triggerId}
+                    onOpenChange={(next) => setPendingDelete(next ? trigger.triggerId : null)}
+                    title={<>Delete trigger {trigger.triggerId}?</>}
+                    description={<>This bot will no longer receive events from this trigger ({summary}).</>}
+                    confirmLabel="Delete trigger"
+                    onConfirm={() => remove.mutateAsync(trigger.triggerId)}
+                  />
               </>
             ) : undefined}
             collapsedDetails={(
@@ -1175,7 +1175,6 @@ function WebhookRowDetail({
   trigger: WebhookTrigger;
   manage: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
   const verification = trigger.verification ?? { scheme: "token" as const };
   const secrets = useQuery({ ...triggerSecretsQuery(universeId, botId, trigger), enabled: manage });
   const url = secrets.data?.ingestPath ? ingestUrl(secrets.data.ingestPath) : null;
@@ -1186,19 +1185,7 @@ function WebhookRowDetail({
           <code className="w-0 min-w-0 flex-1 truncate text-muted-foreground" title={url}>
             {url}
           </code>
-          <Button
-            variant="ghost"
-            size="icon-xs"
-            aria-label="Copy ingest URL"
-            onClick={() => {
-              void navigator.clipboard.writeText(url).then(() => {
-                setCopied(true);
-                setTimeout(() => setCopied(false), 1_500);
-              });
-            }}
-          >
-            {copied ? <CopiedIcon /> : <CopyIcon />}
-          </Button>
+          <CopyButton text={url} label="Copy ingest URL" />
         </div>
       )}
       {manage && secrets.error && (
@@ -1284,7 +1271,7 @@ function deliveryFormFromTrigger(trigger: BotTriggerView): DeliveryFormState {
     maxWaitSeconds: trigger.coalesce ? String(trigger.coalesce.maxWaitMs / 1000) : "",
     maxCount: trigger.coalesce ? String(trigger.coalesce.maxCount) : "",
     closeMode: trigger.sessionCloseAfterMs == null ? "inherit" : trigger.sessionCloseAfterMs === 0 ? "forever" : "hours",
-    closeHours: trigger.sessionCloseAfterMs ? String(Math.round(trigger.sessionCloseAfterMs / 3_600_000)) : "",
+    closeHours: trigger.sessionCloseAfterMs ? String(trigger.sessionCloseAfterMs / 3_600_000) : "",
   };
 }
 
@@ -1324,7 +1311,7 @@ function pollFormFromTrigger(trigger: PollTrigger): PollFormState {
     environmentId: source.kind === "exec" ? (source.environmentId ?? "") : "",
     argvText: source.kind === "exec" ? source.argv.join("\n") : "",
     cwd: source.kind === "exec" ? (source.cwd ?? "") : "",
-    intervalMinutes: String(Math.round(trigger.intervalMs / 60_000)),
+    intervalMinutes: String(trigger.intervalMs / 60_000),
     items: trigger.items ?? "",
     dedupe: specCursor?.kind ?? "idSet",
     dedupeField: specCursor === null ? "id" : specCursor.kind === "idSet" ? specCursor.id : specCursor.field,
@@ -1412,7 +1399,7 @@ export function pollFormProblem(form: PollFormState, env?: BotEnvStatus): string
     }
     if (pollArgv(form).length === 0) return "Give the command to run (one argv entry per line).";
   }
-  const minutes = Number(form.intervalMinutes);
+  const minutes = parseNumberDraft(form.intervalMinutes);
   if (!Number.isFinite(minutes) || minutes < 1) return "Poll at most once a minute.";
   if (!form.dedupeField.trim()) {
     return form.dedupe === "idSet"
@@ -1424,17 +1411,21 @@ export function pollFormProblem(form: PollFormState, env?: BotEnvStatus): string
 
 export function deliveryFormProblem(form: DeliveryFormState): string | null {
   if (form.debounceSeconds.trim() !== "") {
-    const debounce = Number(form.debounceSeconds);
+    const debounce = parseNumberDraft(form.debounceSeconds);
     if (!Number.isFinite(debounce) || debounce < 0.1) {
       return "Debounce must be at least 0.1 seconds.";
     }
-    const maxWait = Number(form.maxWaitSeconds.trim() || form.debounceSeconds);
+    const maxWait = parseNumberDraft(form.maxWaitSeconds.trim() || form.debounceSeconds);
     if (!Number.isFinite(maxWait) || maxWait < debounce) {
       return "Max wait must be at least the debounce.";
     }
+    const maxCount = parseNumberDraft(form.maxCount.trim() || "50");
+    if (!Number.isInteger(maxCount) || maxCount < 2 || maxCount > 100) {
+      return "Max batch must be a whole number between 2 and 100.";
+    }
   }
   if (form.routePolicy !== "bot" && form.closeMode === "hours") {
-    const hours = Number(form.closeHours);
+    const hours = parseNumberDraft(form.closeHours);
     if (!Number.isFinite(hours) || hours < 1) return "Idle close must be at least 1 hour.";
   }
   return null;
@@ -1647,12 +1638,11 @@ function DeliveryFieldsBody<T extends DeliveryFormState>({
           {form.closeMode === "hours" && (
             <Field>
               <FieldLabel htmlFor="trigger-close-hours">Idle hours</FieldLabel>
-              <Input
+              <NumberInput
                 id="trigger-close-hours"
-                type="number"
                 min={1}
                 value={form.closeHours}
-                onChange={(event) => setForm({ ...form, closeHours: event.target.value })}
+                onDraftChange={(text) => setForm({ ...form, closeHours: text })}
                 placeholder="24"
               />
             </Field>
@@ -1675,37 +1665,35 @@ function DeliveryFieldsBody<T extends DeliveryFormState>({
       <div className="grid grid-cols-3 gap-3">
         <Field>
           <FieldLabel htmlFor="webhook-debounce">Debounce (s)</FieldLabel>
-          <Input
+          <NumberInput
             id="webhook-debounce"
-            type="number"
             min={0.1}
             step={0.1}
             value={form.debounceSeconds}
-            onChange={(event) => setForm({ ...form, debounceSeconds: event.target.value })}
+            onDraftChange={(text) => setForm({ ...form, debounceSeconds: text })}
             placeholder="Off"
           />
         </Field>
         <Field>
           <FieldLabel htmlFor="webhook-maxwait">Max wait (s)</FieldLabel>
-          <Input
+          <NumberInput
             id="webhook-maxwait"
-            type="number"
             min={0.1}
             step={0.1}
             value={form.maxWaitSeconds}
-            onChange={(event) => setForm({ ...form, maxWaitSeconds: event.target.value })}
+            onDraftChange={(text) => setForm({ ...form, maxWaitSeconds: text })}
             placeholder="= debounce"
           />
         </Field>
         <Field>
           <FieldLabel htmlFor="webhook-maxcount">Max batch</FieldLabel>
-          <Input
+          <NumberInput
             id="webhook-maxcount"
-            type="number"
+            integer
             min={2}
             max={100}
             value={form.maxCount}
-            onChange={(event) => setForm({ ...form, maxCount: event.target.value })}
+            onDraftChange={(text) => setForm({ ...form, maxCount: text })}
             placeholder="50"
           />
         </Field>
@@ -1846,12 +1834,11 @@ export function PollFields({
       <div className="grid grid-cols-2 gap-3">
         <Field>
           <FieldLabel htmlFor="poll-interval">Every (minutes)</FieldLabel>
-          <Input
+          <NumberInput
             id="poll-interval"
-            type="number"
             min={1}
             value={form.intervalMinutes}
-            onChange={(event) => setForm({ ...form, intervalMinutes: event.target.value })}
+            onDraftChange={(text) => setForm({ ...form, intervalMinutes: text })}
           />
         </Field>
         <Field>

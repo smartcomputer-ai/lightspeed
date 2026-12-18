@@ -73,11 +73,9 @@ be `/workspace/changes.md`. In the workspace browser, the same file is simply
 
 ## Start a session from the profile
 
-Open **Sessions**, choose **New session**, and enter `First release notes`
-as the **Name**. Select **Release editor** under **Profile**, then choose
-**Create**.
-
-Send this task:
+Open **Sessions → New session** and select **Release editor** from the
+profile picker below the message box. Send the following task to start the
+session.
 
 ```text
 Read /workspace/changes.md and write release notes to
@@ -105,7 +103,8 @@ from `changes.md`.
 
 ## Continue the same session
 
-Return to **First release notes** and send:
+Open **Sessions** and return to the conversation where you asked for the
+release notes. Send this follow-up.
 
 ```text
 Revise /workspace/release-notes.md so the opening addresses the reader as

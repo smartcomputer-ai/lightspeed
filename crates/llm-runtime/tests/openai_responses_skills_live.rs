@@ -145,6 +145,7 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
         .create_session(CreateSession {
             metadata: Default::default(),
             session_id: session_id.clone(),
+            display_name_source: None,
             display_name: None,
             origin: None,
             delete_after_close_ms: None,
@@ -365,15 +366,7 @@ fn session_config(
 }
 
 fn run_config() -> RunConfig {
-    RunConfig {
-        max_turns: None,
-        reasoning_effort: None,
-        parallel_tool_use: None,
-        processing_tier: None,
-        model_override: None,
-        max_output_tokens: None,
-        tool_choice: None,
-    }
+    RunConfig::default()
 }
 
 async fn selected_skill_read_call_id(

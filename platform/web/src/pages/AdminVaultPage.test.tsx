@@ -287,7 +287,7 @@ it("shows the runtime's reason when a vault that universes still use is deleted"
   await show();
   await click(buttonIn(section("Settings"), "Delete vault"));
   await confirm("Delete vault");
-  expect(section("Settings").querySelector('[role="alert"]')?.textContent).toBe(deletionRefusal);
+  expect(document.querySelector('[role="alertdialog"] [role="alert"]')?.textContent).toBe(deletionRefusal);
   expect(location()).toBe("/admin/platform/vaults/team");
 });
 

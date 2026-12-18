@@ -1416,7 +1416,7 @@
     },
     "OrganizationDocument": {
       "additionalProperties": false,
-      "description": "Platform only. The configuration of one organization. A field left out is not managed by the document.",
+      "description": "Platform only. The configuration of one shared organization. A field left out is not managed by the document.",
       "properties": {
         "apps": {
           "items": {
@@ -1554,7 +1554,6 @@
             "directoryGroupMappings": {
               "items": {
                 "additionalProperties": false,
-                "description": "Everyone in a company directory group holds the role.",
                 "properties": {
                   "group": {
                     "minLength": 1,
@@ -1580,6 +1579,7 @@
                 ],
                 "type": "object"
               },
+              "maxItems": 1000,
               "type": "array"
             },
             "members": {
@@ -1590,6 +1590,8 @@
                     "properties": {
                       "email": {
                         "format": "email",
+                        "maxLength": 320,
+                        "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
                         "type": "string"
                       },
                       "role": {
@@ -1623,7 +1625,9 @@
                         "type": "string"
                       },
                       "subject": {
+                        "maxLength": 1024,
                         "minLength": 1,
+                        "pattern": "^[^\\u0000]+$",
                         "type": "string"
                       }
                     },
@@ -1633,10 +1637,59 @@
                       "role"
                     ],
                     "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "externalId": {
+                        "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.",
+                        "maxLength": 1024,
+                        "minLength": 1,
+                        "pattern": "^[^\\u0000]+$",
+                        "type": "string"
+                      },
+                      "role": {
+                        "enum": [
+                          "member",
+                          "creator",
+                          "admin"
+                        ],
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "externalId",
+                      "role"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "role": {
+                        "enum": [
+                          "member",
+                          "creator",
+                          "admin"
+                        ],
+                        "type": "string"
+                      },
+                      "userId": {
+                        "maxLength": 1024,
+                        "minLength": 1,
+                        "pattern": "^[^\\u0000]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "userId",
+                      "role"
+                    ],
+                    "type": "object"
                   }
-                ],
-                "description": "A person declared by verified email, or by their company sign-in issuer and subject."
+                ]
               },
+              "maxItems": 1000,
               "type": "array"
             }
           },
@@ -1848,6 +1901,136 @@
         "schemaVersion",
         "kind",
         "handle"
+      ],
+      "type": "object"
+    },
+    "PersonalOrganizationDocument": {
+      "additionalProperties": false,
+      "description": "Platform only. Ensure one person's organization exists. Universe documents in the same run can reference it by this handle.",
+      "properties": {
+        "handle": {
+          "description": "Handle for a new personal organization. An existing personal organization keeps its handle.",
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+          "type": "string"
+        },
+        "kind": {
+          "const": "organization"
+        },
+        "personal": {
+          "anyOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "userId": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "userId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "externalId": {
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.",
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "externalId"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "issuer": {
+                  "format": "uri",
+                  "type": "string"
+                },
+                "subject": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "issuer",
+                "subject"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "email": {
+                  "format": "email",
+                  "maxLength": 320,
+                  "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
+                  "type": "string"
+                },
+                "externalId": {
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.",
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000]+$",
+                  "type": "string"
+                },
+                "identity": {
+                  "additionalProperties": false,
+                  "description": "Pre-bind the exact company issuer and subject instead of waiting for a matching first login.",
+                  "properties": {
+                    "issuer": {
+                      "format": "uri",
+                      "type": "string"
+                    },
+                    "subject": {
+                      "maxLength": 1024,
+                      "minLength": 1,
+                      "pattern": "^[^\\u0000]+$",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "type": "object"
+                },
+                "name": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^[^\\u0000]+$",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "email"
+              ],
+              "type": "object"
+            }
+          ],
+          "description": "Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in."
+        },
+        "schemaVersion": {
+          "const": 1,
+          "description": "The layout of this file. It is not a revision of the configuration."
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "handle",
+        "personal"
       ],
       "type": "object"
     },
@@ -2850,7 +3033,6 @@
         "directoryGroupMappings": {
           "items": {
             "additionalProperties": false,
-            "description": "Everyone in a company directory group holds the role.",
             "properties": {
               "group": {
                 "minLength": 1,
@@ -2877,6 +3059,7 @@
             ],
             "type": "object"
           },
+          "maxItems": 1000,
           "type": "array"
         },
         "members": {
@@ -2887,6 +3070,8 @@
                 "properties": {
                   "email": {
                     "format": "email",
+                    "maxLength": 320,
+                    "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$",
                     "type": "string"
                   },
                   "role": {
@@ -2922,7 +3107,9 @@
                     "type": "string"
                   },
                   "subject": {
+                    "maxLength": 1024,
                     "minLength": 1,
+                    "pattern": "^[^\\u0000]+$",
                     "type": "string"
                   }
                 },
@@ -2932,10 +3119,61 @@
                   "role"
                 ],
                 "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "externalId": {
+                    "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.",
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]+$",
+                    "type": "string"
+                  },
+                  "role": {
+                    "enum": [
+                      "viewer",
+                      "contributor",
+                      "operator",
+                      "owner"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "externalId",
+                  "role"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "role": {
+                    "enum": [
+                      "viewer",
+                      "contributor",
+                      "operator",
+                      "owner"
+                    ],
+                    "type": "string"
+                  },
+                  "userId": {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]+$",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "userId",
+                  "role"
+                ],
+                "type": "object"
               }
-            ],
-            "description": "A person declared by verified email, or by their company sign-in issuer and subject."
+            ]
           },
+          "maxItems": 1000,
           "type": "array"
         },
         "serviceUsers": {
@@ -3693,6 +3931,9 @@
     },
     {
       "$ref": "#/definitions/OrganizationDocument"
+    },
+    {
+      "$ref": "#/definitions/PersonalOrganizationDocument"
     },
     {
       "$ref": "#/definitions/TemplateDocument"

@@ -3,8 +3,8 @@ import { filesFromAttachments } from "@/lib/file-references";
 import { useContext, useEffect, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { MediaStrip } from "@/components/session/media";
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/transcript-links";
-import { AwaitToolIcon, BotEventIcon, CancelledIcon, CodeToolIcon, CopiedIcon, CopyIcon, DelegateToolIcon, EditToolIcon, EmitToSelfIcon, ExecuteToolIcon, ExploreToolIcon, FailedIcon, LoadingIcon, McpToolIcon, NewTabIcon, OtherToolIcon, ThinkingIcon, ToolGroupIcon, WaitingIcon } from "@/icons";
-import { Button } from "@/components/ui/button";
+import { AwaitToolIcon, BotEventIcon, CancelledIcon, CodeToolIcon, DelegateToolIcon, EditToolIcon, EmitToSelfIcon, ExecuteToolIcon, ExploreToolIcon, FailedIcon, LoadingIcon, McpToolIcon, NewTabIcon, OtherToolIcon, ThinkingIcon, ToolGroupIcon, WaitingIcon } from "@/icons";
+import { CopyButton } from "@/components/ui/copy-button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { MarkdownContent } from "@/components/session/markdown-content";
 import {
@@ -479,8 +479,6 @@ export function formatBytes(bytes: number): string {
 }
 
 function DetailBlock({ value, tone = "default" }: { value: string; tone?: "default" | "warning" }) {
-  const [copied, setCopied] = useState(false);
-
   return (
     <div className="relative min-w-0 max-w-full">
       <pre
@@ -491,21 +489,7 @@ function DetailBlock({ value, tone = "default" }: { value: string; tone?: "defau
       >
         {value}
       </pre>
-      <Button
-        variant="ghost"
-        size="icon-xs"
-        className="absolute right-2 top-2 bg-background/80"
-        aria-label={copied ? "Copied" : "Copy details"}
-        title={copied ? "Copied" : "Copy details"}
-        onClick={() => {
-          void navigator.clipboard.writeText(value).then(() => {
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1_500);
-          }).catch(() => undefined);
-        }}
-      >
-        {copied ? <CopiedIcon /> : <CopyIcon />}
-      </Button>
+      <CopyButton text={value} label="Copy details" className="absolute right-2 top-2 bg-background/80" />
     </div>
   );
 }

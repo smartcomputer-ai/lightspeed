@@ -136,7 +136,9 @@ export interface SessionRecord {
   /// All detailed runs; `view.runs` carries the bounded summary shape.
   runs: Map<string, RunView>;
   /// Runs queued behind the active one.
-  queue: Array<{ runId: string; begin: () => void }>;
+  queue: Array<{ runId: string; begin: () => void; input: { text: string; media?: MessageAttachment[]; origin?: string } }>;
+  /// Remember the original conversion even after the target finishes.
+  queuedSteering: Map<string, { runId: string; steeringId: string }>;
   /// Steering admitted while a run is in flight; consumed at the run's
   /// next turn boundary, where the entry carries its steering source.
   steering: Array<{ text: string; steeringId: string; origin?: string; media?: MessageAttachment[] }>;
@@ -489,6 +491,7 @@ export function basicSessionSummary(record: SessionRecord): SessionSummary {
     engine: view.engine,
     ...(view.externalAgentId ? { externalAgentId: view.externalAgentId } : {}),
     displayName: view.displayName ?? null,
+    ...(view.displayNameSource ? { displayNameSource: view.displayNameSource } : {}),
     metadata: view.metadata ?? {},
     createdAtMs: view.createdAtMs,
     updatedAtMs: view.updatedAtMs,

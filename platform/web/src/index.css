@@ -30,6 +30,22 @@
     animation: transcript-enter var(--content-transition-duration) ease-out;
 }
 
+@keyframes session-title-out {
+    to { opacity: 0; transform: translateY(-4px); }
+}
+
+@keyframes session-title-in {
+    from { opacity: 0; transform: translateY(4px); filter: blur(2px); }
+}
+
+:root[data-motion="full"] .session-title-out {
+    animation: session-title-out 270ms ease-in forwards;
+}
+
+:root[data-motion="full"] .session-title-in {
+    animation: session-title-in 570ms 180ms ease-out backwards;
+}
+
 /* The words a live reply has just written (marked by rehypeStreamWords) fade
    in at the leading edge; settled text carries no class. The reveal keeps
    the class on for FADE_MS (lib/sessions/reveal.ts), which must cover this

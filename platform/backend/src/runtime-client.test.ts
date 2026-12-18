@@ -61,6 +61,20 @@ describe("method actions", () => {
     }
   });
 
+  it("requires both control and stop for queued steering, including proxied bodies", async () => {
+    const calls = core({ s: { visibility: "universe" } });
+    const target = { sessionId: "s", runId: "active" };
+    const convert = { ...target, queuedRunId: "queued" };
+    const controller = universeClient(ctx, universe, { actorId: "alice", actions: new Set(["controlSession"]), mintsRegistrationKeys: false });
+    const stopper = universeClient(ctx, universe, { actorId: "alice", actions: new Set(["stopSession"]), mintsRegistrationKeys: false });
+    expect(controller.needsPolicyBody("session/runs/steer")).toBe(true);
+    await expect(controller.authorizeOperation("session/runs/steer", convert)).rejects.toThrow("stopSession");
+    await expect(stopper.authorizeOperation("session/runs/steer", convert)).rejects.toThrow("controlSession");
+    expect(calls).toHaveLength(0);
+    await controller.authorizeOperation("session/runs/steer", { ...target, items: [{ type: "text", text: "Hello" }] });
+    await as("contributor").authorizeOperation("session/runs/steer", convert);
+  });
+
   it("refuse a role below the method's before reaching core", async () => {
     const calls = core({ s: { visibility: "universe" } });
     const viewer = await refusal(as("viewer").call("session/runs/start", { sessionId: "s", source: { type: "input", items: [] } }));
@@ -238,6 +252,14 @@ describe("session targets", () => {
     expect((error as GateRefusal).status).toBe(404);
     const missing = await refusal(as("contributor").call("session/events/read", { sessionId: "gone" }));
     expect(missing).toBeInstanceOf(LightspeedApiError);
+  });
+
+  it("refuses an unstamped private row on an ordinary named start", async () => {
+    const calls = core({ pending: { visibility: "restricted" } });
+    const error = await refusal(as("contributor").call("session/start", { sessionId: "pending" }));
+    expect(error).toBeInstanceOf(GateRefusal);
+    expect((error as GateRefusal).status).toBe(404);
+    expect(calls.map((call) => call.method)).toEqual(["session/read"]);
   });
 });
 

@@ -101,6 +101,16 @@ export function compactSessionId(id: string, length = 18): string {
   return `${id.slice(0, length)}${id.length > length ? "…" : ""}`;
 }
 
+/// Sub-agents follow their root. Only shared roots need a mark in a list.
+export function sessionSharingItem(visibility: SessionSummary["access"]["visibility"], subAgent = false): MetaItem {
+  const shared = visibility === "universe";
+  return {
+    key: "sharing", label: shared ? "Shared" : "Private", icon: shared ? SharedIcon : PrivateIcon, text: shared ? "Shared" : "Private",
+    tooltip: shared ? "Shared: every member of the universe sees this" : "Private: only you can see this session",
+    priority: 4, ...(shared && !subAgent ? {} : { places: PAGE }),
+  };
+}
+
 /// The session's meta items, most important first in each group.
 export function sessionMetaItems({ session, subAgents, controller, lineage, lineageHref, resources = [], onOpenAgentSettings }: SessionMetaInput): MetaItem[] {
   const items: MetaItem[] = [];
@@ -200,16 +210,7 @@ export function sessionMetaItems({ session, subAgents, controller, lineage, line
     });
   }
 
-  // Who sees it. Sub-agents follow their root, so a list marks only a root,
-  // and only when shared: private is the default.
-  if (session.access) {
-    const shared = session.access.visibility === "universe";
-    items.push({
-      key: "sharing", label: shared ? "Shared" : "Private", icon: shared ? SharedIcon : PrivateIcon, text: shared ? "Shared" : "Private",
-      tooltip: shared ? "Shared: every member of the universe sees this" : "Private: only its creator and admins see this",
-      priority: 4, ...(shared && !session.origin ? {} : { places: PAGE }),
-    });
-  }
+  if (session.access) items.push(sessionSharingItem(session.access.visibility, Boolean(session.origin)));
 
   items.push(...resources);
 

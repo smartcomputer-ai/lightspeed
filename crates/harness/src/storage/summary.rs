@@ -537,6 +537,7 @@ mod tests {
             .create_session(CreateSession {
                 session_id: SessionId::new("summary-replay"),
                 display_name: None,
+                display_name_source: None,
                 metadata: Default::default(),
                 origin: None,
                 delete_after_close_ms: None,

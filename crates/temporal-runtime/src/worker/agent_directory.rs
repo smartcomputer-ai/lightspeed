@@ -188,7 +188,11 @@ fn entry(record: SessionRecord, relation: AgentRelation) -> AgentListEntry {
                     _ => None,
                 }),
             agent: record.origin.map(|origin| origin.agent.name().to_owned()),
-            label: record.display_name,
+            label: record
+                .display_name
+                .as_deref()
+                .map(|name| tools::agent_list::bounded_label(name).into_owned()),
+            label_source: record.display_name_source,
         },
         activity: record.activity,
     }
@@ -241,6 +245,7 @@ pub(super) mod tests {
                 CreateSession {
                     session_id: session_id.clone(),
                     display_name: Some(id.into()),
+                    display_name_source: Some(harness::storage::DisplayNameSource::User),
                     metadata: Default::default(),
                     origin,
                     delete_after_close_ms: None,
@@ -384,6 +389,10 @@ pub(super) mod tests {
         assert_eq!(
             live.agents[0].session.environment_id.as_deref(),
             Some("dev")
+        );
+        assert_eq!(
+            live.agents[0].session.label_source,
+            Some(harness::storage::DisplayNameSource::User)
         );
         let reachable = live
             .agents

@@ -1,18 +1,9 @@
 name: snapshot main
 
-# An internal release: builds one commit of this private development repository
-# into a snapshot and deploys it to production. It runs only by hand, so main can
-# gather work that is not ready to ship:
-#
-#   gh workflow run snapshot-main.yml --repo smartcomputer-ai/lightspeed-internal
-#
-# releases the tip of main. `-f commit=<sha>` releases an earlier commit of main,
-# for example to roll back. `-f commit=<sha> -f hotfix=true` releases a commit
-# that is not on main but builds on the last release, for a fix that cannot wait
-# for main. The release first runs CI for everything that changed since the last
-# release, then builds, deploys, and moves the `released` branch to the commit.
-# A commit that already has a snapshot is deployed again without a rebuild. The
-# public repository carries the same file but publishes only versioned releases.
+# Run manually to build and deploy a snapshot of main.
+# Use `-f commit=<sha>` for an earlier commit on main or add `-f hotfix=true`
+# for an urgent fix based on the last release. CI checks changes since the
+# previous release. A commit with an existing snapshot skips the rebuild.
 on:
   workflow_dispatch:
     inputs:
@@ -404,9 +395,8 @@ jobs:
           scripts/release/publish-aliases.sh "sha-$SHA" "$BUNDLE_DIGEST"
           printf 'Snapshot bundle: `%s`\n' \
             "oci://$GHCR_ROOT/release-bundle@$BUNDLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-      # GitHub artifact attestations need GitHub Enterprise Cloud in a private
-      # repository. Snapshots rely on the digest-pinned bundle and the images'
-      # own SBOM and provenance; versioned releases are attested in public.
+      # Snapshots rely on the digest-pinned bundle and the images' own
+      # SBOM and provenance. Versioned releases also have attestations.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: lightspeed-snapshot-${{ needs.identity.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}

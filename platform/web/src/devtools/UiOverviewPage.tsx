@@ -116,6 +116,10 @@ import { collectRoleUsage, iconRoles, libraryGlyphs, type IconRole, type RoleGly
 import { MetaBotExample, MetaModesExample, MetaSessionListExample, MetaSessionPageExample } from "./meta-toolbar-examples";
 import { ExpandableBotListExample, ExpandableSessionListExample, ExpandSwitch } from "./list-expander-examples";
 import { MetaDetailsInToolbarExample, MetaDetailsLongListExample, MetaDetailsPartsExample, MetaDetailsUsagesExample } from "./meta-details-examples";
+import { CodeBlockDocs, CodeInCardExample, CodeLanguagesExample, CodeLongLinesExample, CodeTallExample, InlineCodeExample } from "./code-block-examples";
+import { ConfirmDeleteExample, ConfirmDialogDocs, ConfirmSendExample, ConfirmTypedExample, ErrorCausesExample, ErrorDialogDocs, ErrorMessageExample, ErrorRetryExample } from "./dialog-examples";
+import { NumberDialogExample, NumberInputDocs, NumberStatesExample, NumberStepsExample, NumberTableExample, NumberTypingExample } from "./number-input-examples";
+import { BotSettingsExample, EnvironmentTabsExample, HelpGuidance, SingleTopicExample, ToolApprovalsExample } from "./help-examples";
 
 /// Every shared UI component and its variations, one page per category,
 /// for reviewing the design system in both themes: the overview's tiles
@@ -135,16 +139,20 @@ const CATEGORIES = [
   { id: "meta", title: "Meta toolbar", summary: "An entity's facts in rows, headers and strips." },
   { id: "meta-details", title: "Meta details", summary: "What a meta item's popover shows: headings, rows, notes and actions." },
   { id: "inputs", title: "Inputs", summary: "Text inputs, text areas, input groups and labels." },
+  { id: "numbers", title: "Number inputs", summary: "Numbers to type freely or step, with a range, whole or blank." },
   { id: "selects", title: "Selects & comboboxes", summary: "Selects and comboboxes." },
   { id: "toggles", title: "Checkboxes & switches", summary: "Checkboxes and switches." },
   { id: "forms", title: "Forms", summary: "Field layouts, field sets and settings disclosures." },
   { id: "menus", title: "Menus", summary: "Dropdown menus." },
   { id: "overlays", title: "Dialogs & overlays", summary: "Dialogs, sheets, popovers and tooltips." },
+  { id: "confirm-error", title: "Confirm & error dialogs", summary: "The question before an action, and the explanation when one failed." },
+  { id: "help", title: "Help & documentation", summary: "Inline help topics, read as a page manual or a guided tour." },
   { id: "navigation", title: "Navigation", summary: "Tabs and progress steps." },
   { id: "lists", title: "Lists", summary: "List panes with nested rows, status dots and selection; the file list." },
   { id: "cards", title: "Cards & layout", summary: "Cards, empty states, separators and collapsibles." },
   { id: "tables", title: "Tables", summary: "Table cards and id text." },
   { id: "data", title: "Data display", summary: "Avatars, markers and skeletons." },
+  { id: "code", title: "Code", summary: "Code blocks to copy, and code in running text." },
   { id: "messages", title: "Messages", summary: "Conversations and chat bubbles." },
 ] as const;
 
@@ -162,16 +170,20 @@ const SECTIONS: Record<CategoryId, () => ReactNode> = {
   meta: MetaToolbarSection,
   "meta-details": MetaDetailsSection,
   inputs: InputsSection,
+  numbers: NumbersSection,
   selects: SelectsSection,
   toggles: TogglesSection,
   forms: FormsSection,
   menus: MenusSection,
   overlays: OverlaysSection,
+  "confirm-error": ConfirmErrorSection,
+  help: HelpSection,
   navigation: NavigationSection,
   lists: ListsSection,
   cards: CardsSection,
   tables: TablesSection,
   data: DataSection,
+  code: CodeSection,
   messages: MessagesSection,
 };
 
@@ -1091,6 +1103,31 @@ function InputsSection() {
   );
 }
 
+function NumbersSection() {
+  return (
+    <Category id="numbers" description="NumberInput (ui/number-input): a field that keeps what is typed, while its owner always holds a value it can save.">
+      <Specimen title="Typing" note="Type -0.5, clear a field, or type 99 for the turns, and watch what is held" className="grid items-start gap-5 sm:grid-cols-3">
+        <NumberTypingExample />
+      </Specimen>
+      <Specimen title="Steps and decimals" note="Up and Down; ten times the step with Shift, a tenth with Alt" className="grid items-start gap-5 sm:grid-cols-3">
+        <NumberStepsExample />
+      </Specimen>
+      <Specimen title="In a table" note="Named by aria-label; the totals follow as you type" className="block p-0 border-0">
+        <NumberTableExample />
+      </Specimen>
+      <Specimen title="In a dialog" note="Escape undoes the edit before it closes the dialog">
+        <NumberDialogExample />
+      </Specimen>
+      <Specimen title="States" className="grid items-start gap-5 sm:grid-cols-3">
+        <NumberStatesExample />
+      </Specimen>
+      <Specimen title="Documentation" className="block">
+        <NumberInputDocs />
+      </Specimen>
+    </Category>
+  );
+}
+
 const MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "gpt-6.2-sol", "gemini-3-pro"];
 
 function SelectsSection() {
@@ -1298,7 +1335,7 @@ function MenusSection() {
 function OverlaysSection() {
   return (
     <Category id="overlays">
-      <Specimen title="Dialog" note="and with the starscape on its backdrop (DialogContent starscape), as a new session's">
+      <Specimen title="Dialog" note="and with the starscape on its backdrop (DialogContent starscape), as a new workspace's">
         <Dialog>
           <DialogTrigger render={<Button variant="outline" />}>Open dialog</DialogTrigger>
           <DialogContent>
@@ -1317,10 +1354,10 @@ function OverlaysSection() {
           <DialogTrigger render={<Button variant="outline" />}>Open with starscape</DialogTrigger>
           <DialogContent starscape>
             <DialogHeader>
-              <DialogTitle>New session</DialogTitle>
-              <DialogDescription>Start from a named profile or customize an inline setup.</DialogDescription>
+              <DialogTitle>New workspace</DialogTitle>
+              <DialogDescription>Start with an empty workspace.</DialogDescription>
             </DialogHeader>
-            <Input placeholder="Scratch chat" aria-label="Session name" />
+            <Input placeholder="Design files" aria-label="Workspace name" />
             <DialogFooter>
               <DialogClose render={<Button variant="outline" />}>Cancel</DialogClose>
               <DialogClose render={<Button />}>Create</DialogClose>
@@ -1386,6 +1423,70 @@ function OverlaysSection() {
             <TooltipContent side={side}>Tooltip on the {side}</TooltipContent>
           </Tooltip>
         ))}
+      </Specimen>
+    </Category>
+  );
+}
+
+function ConfirmErrorSection() {
+  return (
+    <Category id="confirm-error" description="ConfirmDialog (ui/confirm-dialog) and ErrorDialog (ui/error-dialog), both built on the alert dialog. The examples change nothing.">
+      <Specimen title="Confirm: waiting and failing" note="onConfirm returns a promise: the first closes when it is done, the second stays open with the reason">
+        <ConfirmDeleteExample />
+      </Specimen>
+      <Specimen title="Confirm: weighty, not destructive" note="tone primary, with what is affected in the body">
+        <ConfirmSendExample />
+      </Specimen>
+      <Specimen title="Confirm: type the name" note="confirmDisabled until it matches">
+        <ConfirmTypedExample />
+      </Specimen>
+      <Specimen title="Confirm dialog documentation" className="block">
+        <ConfirmDialogDocs />
+      </Specimen>
+      <Specimen title="Error: message only" note="What failed, why, and what to do">
+        <ErrorMessageExample />
+      </Specimen>
+      <Specimen title="Error: with causes" note="Each has a label, a message and a technical hint; the report is behind Show details">
+        <ErrorCausesExample />
+      </Specimen>
+      <Specimen title="Error: report and retry" note="size lg, defaultDetailsOpen, and Try again in actions">
+        <ErrorRetryExample />
+      </Specimen>
+      <Specimen title="Error dialog documentation" className="block">
+        <ErrorDialogDocs />
+      </Specimen>
+    </Category>
+  );
+}
+
+function HelpSection() {
+  return (
+    <Category
+      id="help"
+      description="A screen documents itself where each feature is used: helpTarget (ui/help-target) attaches a topic to the element it explains, and the screen's HelpMenu (ui/help-menu) reads the visible topics as a page manual or a guided tour. Open Help on each example."
+    >
+      <Specimen
+        title="A documented screen"
+        note="Help in the card's header; topics on the card, the table and each action. Approve or reject a call, and Reset joins the help."
+        className="block"
+      >
+        <ToolApprovalsExample />
+      </Specimen>
+      <Specimen
+        title="Help in a page header"
+        note="variant ghost among the header's tools. One topic per field set, a prerequisite first by priority, a disabled Save that explains itself; open Customize limits and its topic joins."
+        className="block"
+      >
+        <BotSettingsExample />
+      </Specimen>
+      <Specimen title="Topics follow what is shown" note="Only the open tab's topics are read; switch tabs during the tour and it follows." className="block">
+        <EnvironmentTabsExample />
+      </Specimen>
+      <Specimen title="A single topic" note="Nothing to tour: the menu offers the manual alone.">
+        <SingleTopicExample />
+      </Specimen>
+      <Specimen title="Writing help" className="block">
+        <HelpGuidance />
       </Specimen>
     </Category>
   );
@@ -1918,6 +2019,31 @@ function DataSection() {
             <Skeleton className="h-4 w-2/3" />
           </div>
         </div>
+      </Specimen>
+    </Category>
+  );
+}
+
+function CodeSection() {
+  return (
+    <Category id="code" description="CodeBlock and InlineCode (ui/code-block): code, configuration and output to read and copy, without highlighting.">
+      <Specimen title="Languages" note="The header names the language, or what the text is" className="grid items-start gap-4 lg:grid-cols-2">
+        <CodeLanguagesExample />
+      </Specimen>
+      <Specimen title="Long lines" note="Commands scroll sideways; a log wraps" className="grid items-start gap-4 lg:grid-cols-2">
+        <CodeLongLinesExample />
+      </Specimen>
+      <Specimen title="Long output" note="With a maximum height, it scrolls under the header">
+        <CodeTallExample />
+      </Specimen>
+      <Specimen title="In running text" note="InlineCode">
+        <InlineCodeExample />
+      </Specimen>
+      <Specimen title="Together">
+        <CodeInCardExample />
+      </Specimen>
+      <Specimen title="Documentation" className="block">
+        <CodeBlockDocs />
       </Specimen>
     </Category>
   );

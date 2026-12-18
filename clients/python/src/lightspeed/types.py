@@ -1424,6 +1424,12 @@ class DeploymentVfsSnapshotCopyParams(TypedDict):
     """
 
 
+DisplayNameSource: TypeAlias = Literal['user', 'agent', 'system']
+"""
+Who chose the session's current display name, independent of its creator.
+"""
+
+
 EnvironmentAccess: TypeAlias = Literal['read', 'edit', 'exec', 'jobs']
 """
 Per-attachment environment access, an ordered ladder: `edit` adds file
@@ -3204,6 +3210,15 @@ provider's endpoint both carry them. A name listed in
 """
 
 
+class RunAcceptedSourceViewDetachedPromise(TypedDict):
+    """
+    A detached result, before the run has prepared its input.
+    """
+
+    promiseId: str
+    type: Literal['detachedPromise']
+
+
 class RunCancelParams(TypedDict):
     runId: str
     sessionId: str
@@ -3294,14 +3309,25 @@ RunStatus: TypeAlias = Literal[
 ]
 
 
-class RunSummarySourceView1(TypedDict):
+class RunSummarySourceViewDetachedPromise(TypedDict):
+    """
+    A detached result, before the run has prepared its input.
+    """
+
+    promiseId: str
+    type: Literal['detachedPromise']
+
+
+class RunSummarySourceViewInput(TypedDict):
     blobRef: NotRequired[str | None]
     preview: NotRequired[str | None]
     previewTruncated: NotRequired[bool]
     type: Literal['input']
 
 
-RunSummarySourceView: TypeAlias = RunSummarySourceView1
+RunSummarySourceView: TypeAlias = (
+    RunSummarySourceViewDetachedPromise | RunSummarySourceViewInput
+)
 
 
 class RunSummaryView(TypedDict):
@@ -3336,6 +3362,15 @@ class RunSummaryView(TypedDict):
 
 class RunTerminalNotificationInput(TypedDict):
     token: str
+
+
+class RunViewSourceDetachedPromise(TypedDict):
+    """
+    A detached result, before the run has prepared its input.
+    """
+
+    promiseId: str
+    type: Literal['detachedPromise']
 
 
 RuntimeKind: TypeAlias = Literal['runtime', 'platform']
@@ -6644,44 +6679,54 @@ RunStartSource: TypeAlias = RunStartSource1
 
 
 class RunSteerParams(TypedDict):
-    items: list[InputItem]
+    enqueueIfFinished: NotRequired[bool]
     """
-    Steering input, same vocabulary as run input. Delivered to the model
-    at the next turn boundary of the run; it does not interrupt the
-    in-flight turn or wake a parked run. If the run fails before that
-    boundary, the input still enters context and the next run sees it as
-    history. Cancelling the run drops it. External agents that advertise
-    steering accept user text and acknowledge injection into the active prompt.
+    If the target has finished without accepting this input, start an ordinary
+    run instead. Defaults to false. An uncertain outcome is never a fallback.
+    """
+    items: NotRequired[list[InputItem]]
+    """
+    Explicit steering interrupts a native `await` without cancelling its
+    promises. Joined calls and blocking interactions still wait. External
+    agents that support steering inject text into the active prompt.
+    """
+    queuedRunId: NotRequired[str | None]
+    """
+    Instead of items, use this queued user message to steer runId. Requires
+    stop and control permissions. Omit submissionId and enqueueIfFinished;
+    retry with the same run IDs. Native conversion is atomic. External agents
+    must acknowledge steering before the message leaves the queue. If the
+    acknowledgement is lost, the message may run even if the agent saw it.
     """
     runId: str
     """
-    The run to steer. Must be the session's current active run, running or
-    parked; a queued, finished or cancelling run is rejected so a late steer
-    never lands on the next run.
+    Target only this run, never a later one.
     """
     sessionId: str
     submissionId: NotRequired[str | None]
     """
-    Client-supplied idempotency key. Retrying with the same id and the same items
-    lands the steering once and returns its original id; reusing the id with other
-    items is rejected. The run recognizes it among its most recent steering batches.
+    Retry the same target and input with this ID to recover the original
+    disposition. Reusing the ID for a different request is a conflict.
     """
 
 
 class RunSteerResponse(TypedDict):
     run: RunSummaryView
-    steeringId: str
     """
-    Identifier of the accepted steering batch within the session.
+    The run that accepted the input, including a queued fallback run.
+    """
+    steeringId: NotRequired[str | None]
+    """
+    Steering batch ID. Omitted when the input started a new run instead.
     """
 
 
-class RunViewSource1(TypedDict):
+class RunViewSourceInput(TypedDict):
     items: list[InputItem]
     type: Literal['input']
 
 
-RunViewSource: TypeAlias = RunViewSource1
+RunViewSource: TypeAlias = RunViewSourceDetachedPromise | RunViewSourceInput
 
 
 class SessionCloseResponse(TypedDict):
@@ -7885,12 +7930,14 @@ class ModelListResponse(TypedDict):
     providers: NotRequired[list[ModelProviderDiscoveryView]]
 
 
-class RunAcceptedSourceView1(TypedDict):
+class RunAcceptedSourceViewInput(TypedDict):
     entries: list[ContextEntryInputView]
     type: Literal['input']
 
 
-RunAcceptedSourceView: TypeAlias = RunAcceptedSourceView1
+RunAcceptedSourceView: TypeAlias = (
+    RunAcceptedSourceViewDetachedPromise | RunAcceptedSourceViewInput
+)
 
 
 class RunStartParams(TypedDict):
@@ -8018,6 +8065,16 @@ class SessionEventKindViewRunAccepted(TypedDict):
     type: Literal['runAccepted']
 
 
+class SessionEventKindViewRunPrepared(TypedDict):
+    """
+    A detached result has been materialized as input for the running model.
+    """
+
+    input: list[ContextEntryInputView]
+    runId: str
+    type: Literal['runPrepared']
+
+
 class SessionEventKindViewRunSteeringAccepted(TypedDict):
     input: list[ContextEntryInputView]
     requestedBy: NotRequired[Attribution | None]
@@ -8074,6 +8131,7 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewSessionClosed
     | SessionEventKindViewRunAccepted
     | SessionEventKindViewRunStarted
+    | SessionEventKindViewRunPrepared
     | SessionEventKindViewRunSteeringAccepted
     | SessionEventKindViewRunCancellationRequested
     | SessionEventKindViewInteractionRequested
@@ -8242,6 +8300,10 @@ class SessionSummaryView(TypedDict):
     closedAtMs: NotRequired[int | None]
     createdAtMs: int
     displayName: NotRequired[str | None]
+    displayNameSource: NotRequired[DisplayNameSource | None]
+    """
+    Absent when the session is unnamed or the name's origin is unknown.
+    """
     engine: NotRequired[SessionEngine]
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
@@ -8751,6 +8813,10 @@ class SessionView(TypedDict):
     configRevision: int
     createdAtMs: int
     displayName: NotRequired[str | None]
+    displayNameSource: NotRequired[DisplayNameSource | None]
+    """
+    Absent when the session is unnamed or the name's origin is unknown.
+    """
     engine: NotRequired[SessionEngine]
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """

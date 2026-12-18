@@ -97,6 +97,7 @@ impl ActivityUniverseProbe {
                 SubagentLivenessActivityRequest {
                     universe_id: args.universe,
                     session_id: "never-started-child".into(),
+                    run_id: Some(1),
                 },
                 options(),
             )

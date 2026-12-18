@@ -54,12 +54,12 @@ pub struct AgentMessageOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         "agent_message",
-        "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+        "Leave a note without starting work or interrupting a wait. Native agents read it at their next model step; external agents on their next explicit prompt, subject to input limits.",
         json!({
             "type": "object",
             "properties": {
-                "to": { "type": "string", "minLength": 1, "description": "Use parent to address your parent, or the session ID of a direct child or a sibling." },
-                "text": { "type": "string", "minLength": 1, "description": "The message to add to the recipient's context." }
+                "to": { "type": "string", "minLength": 1, "description": "Use `parent` or a direct child or sibling session ID from agent_list." },
+                "text": { "type": "string", "minLength": 1, "description": "Note for the recipient." }
             },
             "required": ["to", "text"],
             "additionalProperties": false

@@ -882,6 +882,7 @@ export function controlledSession(store: DemoStore, universe: UniverseState, ini
   return newSession(store, universe, {
     id: init.id,
     displayName: init.displayName,
+    displayNameSource: "system",
     lifecycleControlled: true,
     integration: {
       version: 1,
@@ -1160,6 +1161,7 @@ export function subagentSession(store: DemoStore, universe: UniverseState, init:
   return newSession(store, universe, {
     id: init.id,
     displayName: init.displayName,
+    displayNameSource: "agent",
     config: structuredClone(init.profile.config),
     instructions: init.profile.instructions,
     origin,

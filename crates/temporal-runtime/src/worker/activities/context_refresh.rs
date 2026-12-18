@@ -26,6 +26,79 @@ use tools::{
 
 use super::{common::activity_error, state::RuntimeProjectionActivityDeps};
 
+use super::{common::session_store_failure, state::ActivityState};
+use harness::storage::SessionStoreError;
+
+/// Both engines compare the published bytes before writing another blob.
+pub(super) async fn changed_identity(
+    state: &ActivityState,
+    session_id: &harness::SessionId,
+    previous: Option<&harness::BlobRef>,
+) -> Result<Option<String>, ActivityError> {
+    let record = state
+        .storage()
+        .sessions
+        .load_session(session_id)
+        .await
+        .map_err(session_store_failure)?
+        .ok_or_else(|| {
+            session_store_failure(SessionStoreError::SessionNotFound {
+                session_id: session_id.clone(),
+            })
+        })?;
+    // Use the gateway's root-aware lookup even for a delegated session.
+    let access = match &state.preparation_store {
+        Some(store) => store_pg::PgAccessStore::new(store.pool().clone())
+            .session_access(store.config().universe_id, session_id.as_str())
+            .await
+            .map_err(activity_error)?,
+        None => None,
+    };
+    Ok(identity_update(
+        &record,
+        access.as_ref().map(|a| &a.audience),
+        previous,
+    ))
+}
+
+fn identity_update(
+    record: &harness::storage::SessionRecord,
+    access: Option<&api::ResourceAccessSummary>,
+    previous: Option<&harness::BlobRef>,
+) -> Option<String> {
+    let text = crate::session_identity::render(record, access);
+    (previous != Some(&harness::BlobRef::from_bytes(text.as_bytes()))).then_some(text)
+}
+
+pub(super) async fn session_identity(
+    state: &ActivityState,
+    request: temporal_workflow::RefreshSessionIdentityRequest,
+) -> Result<Option<CoreAgentCommand>, ActivityError> {
+    let previous = request
+        .current
+        .as_ref()
+        .map(|entry| &entry.content.content_ref);
+    let Some(text) = changed_identity(state, &request.session_id, previous).await? else {
+        return Ok(None);
+    };
+    // Identity is already a complete projection. Don't persist raw session metadata
+    // or caller attribution as a separate provenance snapshot.
+    let snapshot = harness::BlobRef::from_bytes(text.as_bytes());
+    let entry = tools::catalog::catalog_context_input(
+        state.storage().blobs.as_ref(),
+        "Session identity",
+        text,
+        snapshot,
+    )
+    .await
+    .map_err(activity_error)?;
+    Ok(tools::catalog::catalog_publication_command(
+        request.current.as_ref(),
+        harness::SESSION_IDENTITY_CONTEXT_KEY,
+        entry,
+    ))
+}
+
 pub(super) async fn refresh_context(
     deps: Option<&RuntimeProjectionActivityDeps>,
     request: RuntimeProjectionRefreshActivityRequest,

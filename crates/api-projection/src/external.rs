@@ -959,6 +959,7 @@ mod tests {
         use harness::external::ExternalAgentMessageDispatch;
         let blobs = InMemoryBlobStore::new();
         let normal = ExternalAgentMessageDispatch {
+            identity: None,
             through: 3,
             undeliverable: vec![],
             deferred: false,
@@ -971,6 +972,8 @@ mod tests {
         };
         for (notes, omitted) in [(None, false), (Some(normal), false), (Some(warning), true)] {
             let event = ExternalEvent::CommandDispatched {
+                submission_id: None,
+                steering_input: None,
                 run_id: Some(1),
                 instance_id: "instance".into(),
                 operation_id: "prompt".into(),
@@ -1079,6 +1082,7 @@ mod tests {
             }
         );
         let accepted = ExternalEvent::RunAccepted {
+            steering_target: None,
             run_id: 1,
             submission_id: None,
             source: RunSource::Input { input: vec![] },
@@ -1109,6 +1113,7 @@ mod tests {
         };
         let events = [
             ExternalEvent::RunAccepted {
+                steering_target: None,
                 run_id: 1,
                 submission_id: None,
                 source: RunSource::Input { input: vec![] },
@@ -1363,6 +1368,7 @@ mod tests {
                 CreateSession {
                     session_id: session_id.clone(),
                     display_name: None,
+                    display_name_source: None,
                     metadata: Default::default(),
                     origin: None,
                     created_at_ms: 1,
@@ -1384,6 +1390,7 @@ mod tests {
                 },
             };
         let accepted = |run_id| ExternalEvent::RunAccepted {
+            steering_target: None,
             run_id,
             submission_id: None,
             source: RunSource::Input {

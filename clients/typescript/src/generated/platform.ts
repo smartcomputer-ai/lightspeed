@@ -31,6 +31,7 @@ export interface PlatformOperationMap {
   "platform/organizations/list": { params: T.PlatformOrganizationsListParams; result: T.PlatformOrganizationsListResult };
   "platform/organizations/enroll": { params: T.PlatformOrganizationsEnrollParams; result: T.PlatformOrganizationsEnrollResult };
   "platform/organizations/create": { params: T.PlatformOrganizationsCreateParams; result: T.PlatformOrganizationsCreateResult };
+  "platform/organizations/ensure-personal": { params: T.PlatformOrganizationsEnsurePersonalParams; result: T.PlatformOrganizationsEnsurePersonalResult };
   "platform/organizations/read": { params: T.PlatformOrganizationsReadParams; result: T.PlatformOrganizationsReadResult };
   "platform/organizations/update": { params: T.PlatformOrganizationsUpdateParams; result: T.PlatformOrganizationsUpdateResult };
   "platform/organizations/members/list": { params: T.PlatformOrganizationsMembersListParams; result: T.PlatformOrganizationsMembersListResult };
@@ -196,6 +197,10 @@ export const PLATFORM_OPERATIONS = {
   "platform/organizations/create": {
     "method": "POST",
     "path": "/api/v1/platform/organizations"
+  },
+  "platform/organizations/ensure-personal": {
+    "method": "PUT",
+    "path": "/api/v1/platform/organizations/personal"
   },
   "platform/organizations/read": {
     "method": "GET",

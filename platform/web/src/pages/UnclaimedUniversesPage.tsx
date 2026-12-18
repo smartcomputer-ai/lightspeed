@@ -72,11 +72,6 @@ export function UnclaimedUniversesPage() {
           prefix="Runtime inventory unavailable"
         />
       )}
-      {remove.error && (
-        <p role="alert" className="mb-4 text-sm text-destructive">
-          {remove.error.message}
-        </p>
-      )}
       {inventory.data && !inventory.error && !universes.length && (
         <p className="text-sm text-muted-foreground">No unclaimed universes.</p>
       )}
@@ -122,7 +117,8 @@ export function UnclaimedUniversesPage() {
                       name={universe.displayName?.trim() || universe.handle}
                       handle={universe.handle}
                       protected={universe.protected}
-                      onDelete={() => remove.mutate(universe)}
+                      pending={remove.isPending}
+                      onDelete={() => remove.mutateAsync(universe)}
                     />
                   </TableActionsCell>
                 </TableRow>

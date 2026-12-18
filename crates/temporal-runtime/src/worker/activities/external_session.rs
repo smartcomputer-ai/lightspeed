@@ -154,6 +154,7 @@ pub(super) async fn open(
             .create_session_with_engine(
                 CreateSession {
                     session_id: args.session_id.clone(),
+                    display_name_source: args.display_name_source,
                     display_name: args.display_name,
                     metadata: args.metadata,
                     origin: None,
@@ -208,6 +209,12 @@ pub(super) async fn open(
     Ok(ExternalOpenResult { state })
 }
 
+// ACP receives plain text blocks. Budget the same heading the transport
+// adds to the stored catalog body, without changing its content address.
+fn identity_block(body: &str) -> String {
+    format!("Session identity:\n\n{body}")
+}
+
 async fn prompt_text(
     state: &ActivityState,
     entry: &harness::ContextEntryInput,
@@ -226,6 +233,10 @@ async fn prompt_text(
     }
     let bytes = blobs.read_bytes(reference).await.map_err(activity_error)?;
     let text = String::from_utf8(bytes).map_err(invalid)?;
+    if matches!(entry.kind, harness::ContextEntryKind::Catalog { .. }) {
+        let block = identity_block(&text);
+        return Ok((block.len() as u64 <= remaining).then_some(block));
+    }
     Ok(Some(text))
 }
 
@@ -244,6 +255,19 @@ pub(super) async fn prompt_notes(
     state: &ActivityState,
     request: temporal_workflow::ExternalPromptNotesRequest,
 ) -> Result<temporal_workflow::ExternalPromptNotes, ActivityError> {
+    let identity = super::context_refresh::changed_identity(
+        state,
+        &request.session_id,
+        request.previous_identity.as_ref(),
+    )
+    .await?;
+    let has_notes = request.after < request.through;
+    if identity.is_none() && !has_notes {
+        return Ok(temporal_workflow::ExternalPromptNotes {
+            dispatch: None,
+            entries: Vec::new(),
+        });
+    }
     let client = client(state, &request.environment_id).await?;
     let limit = client
         .initialize_response()
@@ -260,19 +284,37 @@ pub(super) async fn prompt_notes(
         budget.reserve_input(size);
     }
 
+    // Never truncate explicit input. Leave the old snapshot in place if
+    // this frame is full, so a later prompt can carry the replacement.
+    let identity = match identity {
+        Some(text) if budget.try_reserve_input(input_block_bytes(&identity_block(&text))) => Some(
+            state
+                .storage()
+                .blobs
+                .put_bytes(text.into_bytes())
+                .await
+                .map_err(activity_error)?,
+        ),
+        _ => None,
+    };
     // Return references only, bounding the Temporal activity result even for many tiny notes.
-    let notes = state
-        .storage()
-        .sessions
-        .read_external_agent_messages(harness::storage::ReadSessionEventRange {
-            session_id: request.session_id,
-            after: harness::EventSeq::new(request.after),
-            through: harness::EventSeq::new(request.through),
-            limit: 512,
-        })
-        .await
-        .map_err(session_store_failure)?;
+    let notes = if has_notes {
+        state
+            .storage()
+            .sessions
+            .read_external_agent_messages(harness::storage::ReadSessionEventRange {
+                session_id: request.session_id,
+                after: harness::EventSeq::new(request.after),
+                through: harness::EventSeq::new(request.through),
+                limit: 512,
+            })
+            .await
+            .map_err(session_store_failure)?
+    } else {
+        Vec::new()
+    };
     let mut dispatch = harness::external::ExternalAgentMessageDispatch {
+        identity,
         through: request.after,
         deferred: false,
         undeliverable: Vec::new(),
@@ -294,7 +336,10 @@ pub(super) async fn prompt_notes(
         dispatch.through = seq;
     }
     dispatch.deferred = dispatch.through < request.through;
-    Ok(temporal_workflow::ExternalPromptNotes { dispatch, entries })
+    Ok(temporal_workflow::ExternalPromptNotes {
+        dispatch: Some(dispatch),
+        entries,
+    })
 }
 
 pub(super) async fn transport(
@@ -390,29 +435,32 @@ pub(super) async fn prepare_steering(
     if let Some(receipt) = state
         .storage()
         .sessions
-        .external_submission_event(
-            &request.session_id,
-            &request.submission_id,
-            Some(request.run_id),
-        )
+        .external_submission_event(&request.session_id, &request.submission_id)
         .await
         .map_err(session_store_failure)?
     {
-        let ExternalEvent::SteeringAccepted { input, .. } = ExternalCodec
-            .decode_event(&receipt.event)
-            .map_err(invalid)?
-        else {
-            return Err(invalid(anyhow::anyhow!(
-                "unexpected external steering receipt"
-            )));
-        };
-        return Ok(if input == request.input {
-            AlreadyDelivered
-        } else {
-            Rejected(api::AgentApiError::conflict(
-                "submission ID already belongs to different steering input",
-            ))
-        });
+        return Ok(
+            match ExternalCodec
+                .decode_event(&receipt.event)
+                .map_err(invalid)?
+            {
+                ExternalEvent::SteeringAccepted { run_id, input, .. }
+                    if run_id == request.run_id.as_u64() && input == request.input =>
+                {
+                    AlreadyDelivered
+                }
+                ExternalEvent::CommandDispatched {
+                    run_id: Some(run_id),
+                    steering_input: Some(input),
+                    ..
+                } if run_id == request.run_id.as_u64() && input == request.input => Rejected(
+                    api::AgentApiError::operation_pending("external steering delivery is unknown"),
+                ),
+                _ => Rejected(api::AgentApiError::conflict(
+                    "external submission ID already in use",
+                )),
+            },
+        );
     }
 
     let client = client(state, &request.environment_id).await?;
@@ -442,20 +490,115 @@ pub(super) async fn submission_matches(
     let entry = state
         .storage()
         .sessions
-        .external_run_submission(&request.session_id, &request.submission_id)
+        .external_submission_event(&request.session_id, &request.submission_id)
         .await
         .map_err(session_store_failure)?;
     let Some(entry) = entry else { return Ok(None) };
     match ExternalCodec.decode_event(&entry.event).map_err(invalid)? {
         ExternalEvent::RunAccepted {
+            steering_target,
             source,
             notify_on_terminal,
             ..
         } => Ok(Some(
-            source == request.source && notify_on_terminal == request.notify,
+            steering_target == request.steering_target
+                && source == request.source
+                && notify_on_terminal == request.notify,
         )),
-        _ => Err(invalid(anyhow::anyhow!(
-            "unexpected stored external submission event"
-        ))),
+        _ => Ok(Some(false)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::context_refresh::changed_identity;
+    use super::*;
+    use crate::worker::{FakeLlm, FakeTools};
+    use harness::storage::{
+        DisplayNameSource, InMemoryBlobStore, InMemorySessionStore, SessionStore,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn external_identity_compares_the_rendered_snapshot() {
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let state = ActivityState::new(
+            sessions.clone(),
+            blobs.clone(),
+            Arc::new(FakeLlm::new(blobs.clone())),
+            Arc::new(FakeTools::new(blobs)),
+        );
+        let session_id = harness::SessionId::new("external");
+        sessions
+            .create_session_with_engine(
+                CreateSession {
+                    session_id: session_id.clone(),
+                    display_name: None,
+                    display_name_source: None,
+                    metadata: Default::default(),
+                    origin: None,
+                    delete_after_close_ms: None,
+                    created_at_ms: 1,
+                },
+                SessionEngine::External,
+            )
+            .await
+            .unwrap();
+        let first = changed_identity(&state, &session_id, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.contains("Session ID: \"external\""));
+        let previous = state
+            .storage()
+            .blobs
+            .put_bytes(first.clone().into_bytes())
+            .await
+            .unwrap();
+        let entry = harness::ContextEntryInput {
+            kind: harness::ContextEntryKind::Catalog {
+                title: "Session identity".into(),
+            },
+            content: harness::ContentRef::text(previous.clone()),
+            preview: None,
+            origin: None,
+            provenance_ref: None,
+            token_estimate: None,
+        };
+        let block = format!("Session identity:\n\n{first}");
+        let limit = block.len() as u64;
+        assert_eq!(prompt_text(&state, &entry, limit - 1).await.unwrap(), None);
+        assert_eq!(
+            prompt_text(&state, &entry, limit).await.unwrap(),
+            Some(block)
+        );
+        sessions
+            .set_session_metadata(
+                &session_id,
+                BTreeMap::from([("other".into(), "ignored".into())]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            changed_identity(&state, &session_id, Some(&previous))
+                .await
+                .unwrap(),
+            None
+        );
+        sessions
+            .set_session_display_name(
+                &session_id,
+                Some("New name".into()),
+                Some(DisplayNameSource::User),
+            )
+            .await
+            .unwrap();
+        let renamed = changed_identity(&state, &session_id, Some(&previous))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(renamed.contains("Name: \"New name\""));
+        assert!(renamed.contains("Named by: user"));
     }
 }

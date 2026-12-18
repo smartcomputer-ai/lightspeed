@@ -33,6 +33,7 @@ export const PLATFORM_CLIENT_HELPERS = {
   "listOrganizations": "platform/organizations/list",
   "enrollOrganization": "platform/organizations/enroll",
   "createOrganization": "platform/organizations/create",
+  "ensurePersonalOrganization": "platform/organizations/ensure-personal",
   "readOrganization": "platform/organizations/read",
   "updateOrganization": "platform/organizations/update",
   "listOrganizationMembers": "platform/organizations/members/list",
@@ -166,6 +167,9 @@ export class PlatformHelpers {
   }
   createOrganization(params: PlatformOperationParams<"platform/organizations/create">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/create">> {
     return this.client.call("platform/organizations/create", params, options);
+  }
+  ensurePersonalOrganization(params: PlatformOperationParams<"platform/organizations/ensure-personal">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/ensure-personal">> {
+    return this.client.call("platform/organizations/ensure-personal", params, options);
   }
   readOrganization(params: PlatformOperationParams<"platform/organizations/read">, options: CallOptions = {}): Promise<PlatformOperationResult<"platform/organizations/read">> {
     return this.client.call("platform/organizations/read", params, options);

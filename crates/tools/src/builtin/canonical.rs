@@ -96,10 +96,10 @@ Example patch text:
             "Continue with a running handle: optionally send input or a signal, then wait up to `wait_ms` and return the output produced since the last call. With nothing but the handle it only waits. Once the process has exited it returns the remaining output and the exit code."
         }
         BuiltinToolOperation::JobSubmit => {
-            "Start one or more durable environment jobs asynchronously from argv, with no implicit shell. Returns one Promise per job; use await, cancel, or detach when appropriate."
+            "Start jobs from argv without an implicit shell. Returns promises keyed by job_id. Await the handles for results or detach them before ending this run."
         }
         BuiltinToolOperation::JobRun => {
-            "Run one durable environment job from argv, with no implicit shell, and wait for its terminal readable result. Use job_submit for dependency groups, longer work, or explicit Promise control."
+            "Run one job from argv without an implicit shell and wait for its result. Use job_submit for dependencies or background work."
         }
         BuiltinToolOperation::JobRead => {
             "Read durable environment job status and bounded output tails."

@@ -122,6 +122,10 @@ pub(super) fn known_submission(state: &CoreAgentState, command: &CoreAgentComman
     let Some(id) = &request.submission_id else {
         return false;
     };
+    known_run_id(state, id)
+}
+
+pub(super) fn known_run_id(state: &CoreAgentState, id: &SubmissionId) -> bool {
     state
         .runs
         .active
@@ -242,12 +246,11 @@ pub(super) struct PendingToolset {
 pub(super) async fn publish_pending_tools(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
     drive: &mut CoreAgentDrive,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<()> {
     if harness::tools_frozen(drive.state()) {
-        return Ok(false);
+        return Ok(());
     }
     let pending = ctx.state_mut(|state| std::mem::take(&mut state.pending_toolsets));
-    let changed = !pending.is_empty();
     for pending in pending {
         if drive.state().lifecycle.status != CoreAgentStatus::Open {
             break;
@@ -275,7 +278,7 @@ pub(super) async fn publish_pending_tools(
             .await?;
         }
     }
-    Ok(changed)
+    Ok(())
 }
 
 pub(super) async fn apply(
@@ -664,17 +667,19 @@ fn run_model(
     let CoreAgentCommand::RequestRun(request) = command else {
         return None;
     };
-    Some(
-        request
-            .run_config
-            .model_override
-            .clone()
-            .unwrap_or_else(|| config.model.clone()),
-    )
+    Some(selected_model(config, &request.run_config))
 }
 
-/// Every new run passes through preparation, whoever asked for it, so this is where
-/// each one picks up the facts resolved for its model.
+pub(super) fn selected_model(
+    config: &harness::SessionConfig,
+    run: &harness::RunConfig,
+) -> harness::ModelSelection {
+    run.model_override
+        .clone()
+        .unwrap_or_else(|| config.model.clone())
+}
+
+/// Copy the facts observed before admission onto the request.
 pub(super) fn take_model_facts(
     command: &mut CoreAgentCommand,
     prepared: &SessionToolsetPreparation,
@@ -883,8 +888,6 @@ mod tests {
         assert_eq!(run_model(&config, &CoreAgentCommand::CompactContext), None);
     }
 
-    /// The same step serves every source of a run. A detached promise's follow-up is
-    /// built in the workflow and gets its facts here, as a client's run does.
     #[test]
     fn take_model_facts_sets_every_fact() {
         let pending = pending();

@@ -23,6 +23,7 @@ async fn setup(engine: SessionEngine) -> (PgStore, SessionId) {
             CreateSession {
                 session_id: id.clone(),
                 display_name: None,
+                display_name_source: None,
                 metadata: Default::default(),
                 origin: None,
                 delete_after_close_ms: None,

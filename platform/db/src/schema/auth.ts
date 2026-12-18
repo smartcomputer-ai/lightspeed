@@ -1,3 +1,4 @@
+import type { OrganizationMembershipPolicy } from "@lightspeed-ai/platform-shared";
 import { relations, sql } from "drizzle-orm";
 import {
   pgTable,
@@ -154,10 +155,7 @@ export const organization = pgTable(
     baseUniverseRole: text("base_universe_role", { enum: ["viewer", "contributor", "operator", "owner"] }).default("viewer"),
     defaultProtected: boolean("default_protected").default(true).notNull(),
     requireProtected: boolean("require_protected").default(false).notNull(),
-    membershipPolicy: jsonb("membership_policy").$type<{
-      members?: { email?: string; issuer?: string; subject?: string; role: "admin" | "creator" | "member" }[];
-      directoryGroupMappings?: { issuer: string; group: string; role: "admin" | "creator" | "member" }[];
-    }>().default({}).notNull(),
+    membershipPolicy: jsonb("membership_policy").$type<OrganizationMembershipPolicy>().default({}).notNull(),
   },
   (table) => [uniqueIndex("organization_slug_uidx").on(table.slug)],
 );

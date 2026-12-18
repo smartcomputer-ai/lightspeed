@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   api: vi.fn(),
   tail: vi.fn(),
   reconcileRuns: vi.fn(),
+  refetchSession: vi.fn(),
   scrollable: { start: true, end: true },
   scrollToEnd: vi.fn(),
   scrollToMessage: vi.fn(),
@@ -47,7 +48,7 @@ vi.mock("@tanstack/react-query", () => ({
   useQueryClient: () => ({}),
   useQuery: ({ queryKey, refetchInterval }: { queryKey: string[]; refetchInterval?: unknown }) => {
     if (queryKey[0] === "session" && refetchInterval) mocks.sessionRefetchInterval = refetchInterval;
-    return { data: queryKey[0] === "session" ? mocks.session : undefined, refetch: vi.fn() };
+    return { data: queryKey[0] === "session" ? mocks.session : undefined, refetch: queryKey[0] === "session" ? mocks.refetchSession : vi.fn() };
   },
   useInfiniteQuery: () => ({ data: undefined, refetch: vi.fn() }),
   useMutation: () => ({ isPending: false }),
@@ -88,6 +89,7 @@ beforeEach(() => {
   mocks.session = undefined;
   transcript = emptyTranscript();
   mocks.reconcileRuns.mockReset();
+  mocks.refetchSession.mockReset();
   mocks.tail.mockReturnValue({
     transcript, phase: "live", error: null, reconcileRuns: mocks.reconcileRuns,
     hasOlder: false, loadingOlder: false, historyError: null, historyRevision: 0, loadOlder: vi.fn(),
@@ -106,13 +108,14 @@ beforeEach(() => {
 
 describe("queued message steering", () => {
   const base = "/api/ui/universes/universe/sessions/session";
-  const text = "Complete message. ".repeat(500) + "Keep the final sentence.";
-  const attachment = { blobRef: `sha256:${"a".repeat(64)}`, mime: "application/pdf", kind: "document", name: "notes.pdf" };
-  const queued = { id: "queued-run", status: "queued", source: { type: "input", items: [
-    { type: "media", ...attachment }, { type: "text", text },
-  ] } };
+  const conversion = ["POST", `${base}/runs/active-run/steer`, { queuedRunId: "queued-run" }];
 
-  function prepare() {
+  beforeEach(() => {
+    mocks.session = { id: "session", engine: "core", activity: "working" } as SessionView;
+  });
+
+  function prepare(engine: "core" | "external" = "core") {
+    mocks.session = { id: "session", engine, supportsSteering: engine === "external", activity: "working" } as SessionView;
     transcript.activeRun = { runId: "active-run", label: "thinking", cancelling: false };
     transcript.queuedRuns = [{ runId: "queued-run" }];
     transcript.runPhases.set("queued-run", "queued");
@@ -120,30 +123,52 @@ describe("queued message steering", () => {
       Object.assign(transcript, reconcileRuns(transcript, runs));
       publishTranscript();
     });
-    mocks.api.mockImplementation(async (method, path) => {
-      if (method === "GET") return queued;
-      if (path.endsWith("/cancel")) return { run: { id: "queued-run", status: "cancelled" } };
-      if (path.endsWith("/steer")) return { steeringId: "steer", run: { id: "active-run", status: "running" } };
-      return { run: { id: "requeued-run", status: "queued" } };
-    });
+    mocks.api.mockResolvedValue({ steeringId: "steer", run: { id: "active-run", status: "running" } });
   }
   function steerButton() {
     return container.querySelector<HTMLButtonElement>('[aria-label="Steer with queued message"]');
   }
 
-  it.each<Pathway>(["session", "bot-main", "bot-other"])("converts a backend-loaded message with its full input in %s", async (pathway) => {
-    await show(pathway);
-    prepare();
-    await show(pathway);
-    await act(async () => steerButton()!.click());
-    expect(mocks.api.mock.calls).toEqual([
-      ["GET", `${base}/runs/queued-run`],
-      ["POST", `${base}/runs/queued-run/cancel`, {}],
-      ["POST", `${base}/runs/active-run/steer`, expect.objectContaining({ text, attachments: [attachment], submissionId: expect.any(String) })],
-    ]);
-    expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
-    expect(container.textContent).toContain(text);
-    expect(container.textContent).not.toContain("Saved message");
+  describe.each(["core", "external"] as const)("%s sessions", engine => {
+    it.each<Pathway>(["session", "bot-main", "bot-other"])("converts by ID in %s", async pathway => {
+      prepare(engine);
+      await show(pathway);
+      await act(async () => steerButton()!.click());
+      expect(mocks.api.mock.calls).toEqual([conversion]);
+      expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
+      expect(mocks.refetchSession).toHaveBeenCalled();
+    });
+
+    it("follows a pending conversion with the original run pair", async () => {
+      prepare(engine);
+      mocks.api.mockRejectedValueOnce(new ApiError(409, { error: "Still pending", kind: "operationPending" }));
+      await show("session");
+      await act(async () => steerButton()!.click());
+      expect(mocks.api.mock.calls).toEqual([conversion, conversion]);
+      expect(steerButton()).toBeNull();
+    });
+
+    it.each([new ApiError(409, { error: "Target finished" }), new Error("Connection lost"),
+      new ApiError(502, { error: "Delivery unconfirmed" })])("refetches without resending or cancelling: %s", async error => {
+      prepare(engine);
+      mocks.api.mockRejectedValueOnce(error);
+      await show("session");
+      mocks.refetchSession.mockClear();
+      await act(async () => steerButton()!.click());
+      expect(mocks.api.mock.calls).toEqual([conversion]);
+      expect(mocks.refetchSession).toHaveBeenCalled();
+      expect(container.textContent).toContain(error.message);
+      expect(steerButton()!.disabled).toBe(false);
+    });
+  });
+
+  it("leaves cancel available when an external agent has not advertised steering", async () => {
+    prepare("external");
+    mocks.session = { ...mocks.session!, supportsSteering: false };
+    await show("session");
+    expect(steerButton()).toBeNull();
+    expect(container.querySelector('[aria-label="Cancel queued message"]')).not.toBeNull();
+    expect(mocks.api).not.toHaveBeenCalled();
   });
 
   it("waits for acceptance before offering conversion of an optimistic message", async () => {
@@ -161,16 +186,7 @@ describe("queued message steering", () => {
     expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
   });
 
-  it("does not cancel a stale queue entry that has already started", async () => {
-    prepare();
-    mocks.api.mockResolvedValue({ ...queued, status: "running" });
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(mocks.api).toHaveBeenCalledOnce();
-    expect(container.textContent).toContain("no longer queued");
-  });
-
-  it("prevents duplicate clicks and cancellation while loading the message", async () => {
+  it("prevents duplicate clicks and cancellation during conversion", async () => {
     prepare();
     let resolve!: (result: unknown) => void;
     mocks.api.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
@@ -179,189 +195,8 @@ describe("queued message steering", () => {
     expect(mocks.api).toHaveBeenCalledOnce();
     expect(steerButton()!.disabled).toBe(true);
     expect(container.querySelector('[aria-label="Cancel queued message"]')).toBeNull();
-    await act(async () => resolve(queued));
-    expect(mocks.api).toHaveBeenCalledTimes(3);
-  });
-
-  it("keeps a recoverable copy when steering fails after cancellation", async () => {
-    await show("session");
-    prepare();
-    const implementation = mocks.api.getMockImplementation()!;
-    mocks.api.mockImplementation((method, path, body) => path.endsWith("/steer")
-      ? Promise.reject(new Error("The active run ended")) : implementation(method, path, body));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
-    expect(container.textContent).toContain("steering could not be confirmed");
-    expect(container.textContent).toContain(text);
-    expect(container.textContent).toContain("notes.pdf");
-    expect(mocks.api).toHaveBeenCalledTimes(3);
-    await navigateAway();
-    await show("session", "universe", "other");
-    expect(container.textContent).not.toContain("Saved message");
-    await show("session");
-    expect(container.textContent).toContain("Saved message");
-    expect(container.textContent).toContain("notes.pdf");
-    const requeue = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Queue again")!;
-    await act(async () => requeue.click());
-    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/messages`, {
-      text, attachments: [attachment], submissionId: expect.any(String),
-    });
-    expect(container.textContent).not.toContain("Saved message");
-  });
-
-  it("sends one follow-up when the original steering target finishes during conversion", async () => {
-    prepare();
-    const implementation = mocks.api.getMockImplementation()!;
-    let rejectSteer!: (error: Error) => void;
-    mocks.api.mockImplementation((method, path, body) => path.endsWith("/steer")
-      ? new Promise((_resolve, reject) => { rejectSteer = reject; }) : implementation(method, path, body));
-    await show("session");
-    await act(async () => { steerButton()!.click(); steerButton()!.click(); });
-    transcript.activeRun = { runId: "next-active-run", label: "thinking", cancelling: false };
-    await show("session");
-    await act(async () => rejectSteer(new ApiError(409, {
-      error: "run is already terminal: active-run", kind: "steering_not_submitted",
-    })));
-    expect(mocks.api.mock.calls.filter(([, path]) => path.endsWith("/steer"))).toHaveLength(1);
-    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/messages`, {
-      text, attachments: [attachment], submissionId: "queued-steer:queued-run",
-    });
-    expect(mocks.api).toHaveBeenCalledTimes(4);
-    expect(container.textContent).toContain("Sent your message as a follow-up");
-    expect(container.textContent).not.toContain("run is already terminal");
-    expect(container.textContent).not.toContain("Saved message");
-    expect(container.querySelector('[aria-label="Queued messages"]')?.textContent).toContain(text);
-  });
-
-  it.each([
-    new Error("Connection lost"),
-    new ApiError(409, { error: "run ended before steering reached it: active-run" }),
-    new ApiError(502, { error: "Runtime unavailable" }),
-  ])("does not automatically resend an uncertain steering outcome: %s", async (error) => {
-    prepare();
-    mocks.api.mockResolvedValueOnce(queued)
-      .mockResolvedValueOnce({ run: { id: "queued-run", status: "cancelled" } })
-      .mockRejectedValueOnce(error);
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(mocks.api).toHaveBeenCalledTimes(3);
-    expect(container.textContent).toContain("Saved message");
-  });
-
-  it("retries an unconfirmed follow-up with the same submission id after reload", async () => {
-    prepare();
-    mocks.api.mockResolvedValueOnce(queued)
-      .mockResolvedValueOnce({ run: { id: "queued-run", status: "cancelled" } })
-      .mockRejectedValueOnce(new ApiError(409, { error: "Target finished", kind: "steering_not_submitted" }))
-      .mockRejectedValueOnce(new Error("Response lost"));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    const firstSubmission = mocks.api.mock.calls.at(-1);
-    expect(firstSubmission).toEqual(["POST", `${base}/messages`, {
-      text, attachments: [attachment], submissionId: "queued-steer:queued-run",
-    }]);
-    expect(container.textContent).toContain("Saved message");
-    await navigateAway();
-    await show("session");
-    mocks.api.mockResolvedValueOnce({ run: { id: "requeued-run", status: "completed" } });
-    const requeue = [...container.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === "Queue again")!;
-    await act(async () => { requeue.click(); requeue.click(); });
-    expect(mocks.api).toHaveBeenCalledTimes(5);
-    expect(mocks.api.mock.calls.at(-1)).toEqual(firstSubmission);
-    expect(container.textContent).not.toContain("Saved message");
-    expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
-    // The completion receipt must not erase input before the tail catches up.
-    expect(container.textContent).toContain(text);
-  });
-
-  it("restores the original session without showing a follow-up in the newly opened session", async () => {
-    prepare();
-    const implementation = mocks.api.getMockImplementation()!;
-    let rejectSteer!: (error: Error) => void;
-    mocks.api.mockImplementation((method, path, body) => path.endsWith("/steer")
-      ? new Promise((_resolve, reject) => { rejectSteer = reject; }) : implementation(method, path, body));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    await show("session", "universe", "other");
-    await act(async () => rejectSteer(new ApiError(409, {
-      error: "run is already terminal: active-run", kind: "steering_not_submitted",
-    })));
-    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/messages`, {
-      text, attachments: [attachment], submissionId: "queued-steer:queued-run",
-    });
-    expect(container.textContent).not.toContain(text);
-    expect(container.textContent).not.toContain("Sent your message as a follow-up");
-    expect(container.textContent).not.toContain("Saved message");
-  });
-
-  it.each([
-    { status: "cancelling", startedAtMs: 10 },
-    { status: "cancelled", startedAtMs: 10 },
-  ])("does not steer after the queued run started during cancellation: %j", async (run) => {
-    prepare();
-    mocks.api.mockResolvedValueOnce(queued).mockResolvedValueOnce({ run: { id: "queued-run", ...run } });
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(mocks.api).toHaveBeenCalledTimes(2);
-    expect(container.textContent).toContain("started before it could be converted");
-    expect(container.textContent).toContain("Saved message");
-  });
-
-  it("does not steer when cancellation cannot be confirmed", async () => {
-    prepare();
-    mocks.api.mockResolvedValueOnce(queued).mockRejectedValueOnce(new Error("Connection lost"));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(mocks.api).toHaveBeenCalledTimes(2);
-    expect(container.textContent).toContain("Steering was not sent");
-    expect(container.textContent).toContain("Saved message");
-  });
-
-  it("keeps steering pinned to the original active run", async () => {
-    prepare();
-    let cancelled!: (result: unknown) => void;
-    mocks.api.mockResolvedValueOnce(queued).mockReturnValueOnce(new Promise((resolve) => { cancelled = resolve; }));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    transcript.activeRun = { runId: "next-active-run", label: "thinking", cancelling: false };
-    await show("session");
-    await act(async () => cancelled({ run: { id: "queued-run", status: "cancelled" } }));
-    expect(mocks.api).toHaveBeenLastCalledWith("POST", `${base}/runs/active-run/steer`, expect.objectContaining({ text, attachments: [attachment] }));
-  });
-
-  it("does not cancel after navigating away during the input read", async () => {
-    prepare();
-    let loaded!: (result: unknown) => void;
-    mocks.api.mockReturnValueOnce(new Promise((resolve) => { loaded = resolve; }));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    await show("session", "universe", "other");
-    await act(async () => loaded(queued));
+    await act(async () => resolve({ steeringId: "steer", run: { id: "active-run", status: "running" } }));
     expect(mocks.api).toHaveBeenCalledOnce();
-  });
-
-  it("keeps the message queued if the active run ends while reading input", async () => {
-    prepare();
-    let loaded!: (result: unknown) => void;
-    mocks.api.mockReturnValueOnce(new Promise((resolve) => { loaded = resolve; }));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    transcript.activeRun = null;
-    await show("session");
-    await act(async () => loaded(queued));
-    expect(mocks.api).toHaveBeenCalledOnce();
-    expect(container.textContent).toContain("message is still queued");
-  });
-
-  it("leaves the queue untouched when full input cannot be loaded", async () => {
-    prepare();
-    mocks.api.mockRejectedValue(new Error("Input unavailable"));
-    await show("session");
-    await act(async () => steerButton()!.click());
-    expect(mocks.api).toHaveBeenCalledOnce();
-    expect(container.querySelector('[aria-label="Queued messages"]')).not.toBeNull();
-    expect(container.textContent).toContain("Input unavailable");
   });
 
   it.each([null, { runId: "active-run", label: "cancelling", cancelling: true }])("disables conversion without a steerable run: %j", async (active) => {
@@ -648,7 +483,7 @@ describe("composer", () => {
     await show(pathway);
     await enter({ ctrlKey: true });
     expect(mocks.api).toHaveBeenCalledWith("POST", expect.stringContaining("/runs/active-run/steer"),
-      { text: "Focus on the failing test", submissionId: expect.any(String) });
+      { text: "Focus on the failing test", enqueueIfFinished: true, submissionId: expect.any(String) });
     expect(input().value).toBe("");
   });
 
@@ -666,7 +501,7 @@ describe("composer", () => {
     expect(mocks.api).toHaveBeenCalledWith(
       "POST",
       `/api/ui/universes/universe/sessions/session/${mode === "steer" ? "runs/active-run/steer" : "messages"}`,
-      { text: "send this", submissionId: expect.any(String) },
+      { text: "send this", submissionId: expect.any(String), ...(mode === "steer" ? { enqueueIfFinished: true } : {}) },
     );
     expect(mocks.scrollToEnd).not.toHaveBeenCalled();
     const messageSelector = mode === "queue" ? '[aria-label="Queued messages"] li' : '[data-slot="bubble"]';
@@ -675,7 +510,9 @@ describe("composer", () => {
     expect(message.className).not.toContain("opacity-60");
     expect(message.className).not.toContain("transition-opacity");
     const messageClass = message.className;
-    await act(async () => accept({ run: { id: "accepted-run", status: mode === "queue" ? "queued" : "running" } }));
+    await act(async () => accept(mode === "steer"
+      ? { steeringId: "steer", run: { id: "active-run", status: "running" } }
+      : { run: { id: "accepted-run", status: mode === "queue" ? "queued" : "running" } }));
     expect(container.querySelector(messageSelector)!.className).toBe(messageClass);
     expect(mocks.scrollToEnd).toHaveBeenCalledWith({ behavior: "auto" });
     expect(input().value).toBe("");
@@ -1074,6 +911,7 @@ it.each(["completed", "failed"] as const)("retains input when a %s POST and snap
 });
 
 it("offers queue controls when the tail reveals another author started first", async () => {
+  mocks.session = { id: "session", engine: "core" } as SessionView;
   mocks.api.mockReturnValue(new Promise(() => {}));
   await show("session");
   await type("My follow-up");
@@ -1110,6 +948,32 @@ it("keeps pending steering and the preceding note mounted when a snapshot finish
   expect(after).toHaveLength(2);
   expect(after[0]).toBe(bubbles[0]);
   expect(after[1]).toBe(bubbles[1]);
+});
+
+it.each(["post-first", "tail-first"] as const)("moves steering to the actual follow-up run (%s)", async order => {
+  await deliver({ type: "runStarted", runId: "original" });
+  let accept!: (value: unknown) => void;
+  mocks.api.mockReturnValue(new Promise(resolve => { accept = resolve; }));
+  await type("Check the logs");
+  await enter({ ctrlKey: true });
+  const submissionId = mocks.api.mock.calls[0]![2].submissionId as string;
+  const acknowledge = () => act(async () => accept({ run: { id: "next", status: "queued" } }));
+  if (order === "post-first") {
+    await acknowledge();
+    expect(container.querySelector('[aria-label="Queued messages"]')?.textContent).toContain("Check the logs");
+  }
+  await deliver({ type: "runCompleted", runId: "original" });
+  expect(container.textContent).not.toContain("steering not delivered");
+  await deliver({ type: "runAccepted", runId: "next", submissionId, source: { type: "input", entries: [] } });
+  await deliver({ type: "runStarted", runId: "next" });
+  const bubble = container.querySelector('[data-slot="bubble"]');
+  expect(bubble?.textContent).toContain("Check the logs");
+  await deliver(appliedMessage("Check the logs", "next"));
+  if (order === "tail-first") await acknowledge();
+  expect(container.querySelectorAll('[data-slot="bubble"]')).toHaveLength(1);
+  expect(container.querySelector('[data-slot="bubble"]')).toBe(bubble);
+  expect(container.textContent).not.toContain("steering not delivered");
+  expect(container.querySelector('[aria-label="Queued messages"]')).toBeNull();
 });
 
 it.each(["post-first", "tail-first"] as const)("preserves steering identity and expansion with repeated text (%s)", async order => {

@@ -176,6 +176,7 @@ describe("demo debug commands", () => {
     vi.advanceTimersByTime(4_000);
     const children = [...universe.sessions.values()].filter((child) => child.view.origin?.parentSessionId === session.view.id && child.view.displayName?.startsWith("Debug"));
     expect(children).toHaveLength(2);
+    expect(children.every(child => sessionSummary(child).displayNameSource === "system")).toBe(true);
     expect(children.every((child) => child.view.activity === "working")).toBe(true);
     vi.advanceTimersByTime(20_000);
     expect(children.every((child) => child.view.activity === "idle")).toBe(true);

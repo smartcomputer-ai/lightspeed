@@ -149,6 +149,10 @@ impl<'a> CoreAgentProjector<'a> {
             access: params.access.clone(),
             id: params.session_id.as_str().to_owned(),
             display_name: params.record.display_name.clone(),
+            display_name_source: params
+                .record
+                .display_name_source
+                .map(display_name_source_to_api),
             metadata: params.record.metadata.clone(),
             lifecycle_status: session_lifecycle_status(params.state),
             activity: session_activity(params.state),
@@ -393,6 +397,11 @@ impl<'a> CoreAgentProjector<'a> {
                     preview_truncated,
                 })
             }
+            Some(RunSource::DetachedPromise { promise_id, .. }) => {
+                Ok(RunSummarySourceView::DetachedPromise {
+                    promise_id: promise_id.as_str().to_owned(),
+                })
+            }
             None => Ok(RunSummarySourceView::Input {
                 blob_ref: None,
                 preview: None,
@@ -422,6 +431,9 @@ impl<'a> CoreAgentProjector<'a> {
             started_at_ms: params.started_at_ms,
             finished_at_ms: params.finished_at_ms,
             source: match params.source {
+                RunSource::DetachedPromise { promise_id, .. } => RunViewSource::DetachedPromise {
+                    promise_id: promise_id.as_str().to_owned(),
+                },
                 RunSource::Input { input } => RunViewSource::Input {
                     items: self.project_input_entries(input).await?,
                 },
@@ -958,6 +970,11 @@ impl<'a> CoreAgentProjector<'a> {
                         .as_ref()
                         .map(|id| id.as_str().to_owned()),
                     source: match &accepted.source {
+                        RunSource::DetachedPromise { promise_id, .. } => {
+                            RunAcceptedSourceView::DetachedPromise {
+                                promise_id: promise_id.as_str().to_owned(),
+                            }
+                        }
                         RunSource::Input { input } => RunAcceptedSourceView::Input {
                             entries: project_context_entry_inputs(input),
                         },
@@ -966,6 +983,10 @@ impl<'a> CoreAgentProjector<'a> {
                 }),
                 RunEvent::Started { run_id } => Ok(SessionEventKindView::RunStarted {
                     run_id: api_run_id(*run_id),
+                }),
+                RunEvent::Prepared { run_id, input, .. } => Ok(SessionEventKindView::RunPrepared {
+                    run_id: api_run_id(*run_id),
+                    input: project_context_entry_inputs(input),
                 }),
                 RunEvent::SteeringAccepted {
                     run_id,
@@ -2600,6 +2621,18 @@ fn subagents_feature_to_api(
     })
 }
 
+/// Project the stored source of the current session name.
+pub fn display_name_source_to_api(
+    source: harness::storage::DisplayNameSource,
+) -> api::DisplayNameSource {
+    use harness::storage::DisplayNameSource;
+    match source {
+        DisplayNameSource::User => api::DisplayNameSource::User,
+        DisplayNameSource::Agent => api::DisplayNameSource::Agent,
+        DisplayNameSource::System => api::DisplayNameSource::System,
+    }
+}
+
 /// Project a session record's delegation provenance for API views.
 pub fn session_origin_to_api(
     origin: &harness::storage::SessionOrigin,
@@ -3400,6 +3433,12 @@ fn tool_call_display(
                 .as_ref()
                 .and_then(|json| first_string(json, &["text"]))
                 .map(|text| summary_line(&text)),
+        },
+        "session_rename" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "Rename session".to_owned(),
+            target: json.as_ref().and_then(|json| first_string(json, &["name"])),
+            detail: None,
         },
         "agent_close" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
@@ -4957,7 +4996,8 @@ mod tests {
             summary: Default::default(),
             metadata: Default::default(),
             session_id: session_id.clone(),
-            display_name: None,
+            display_name: Some("Review".into()),
+            display_name_source: Some(harness::storage::DisplayNameSource::Agent),
             lifecycle_status: harness::storage::SessionLifecycleStatus::New,
             closed_at_seq: None,
             closed_at_ms: None,
@@ -4996,6 +5036,11 @@ mod tests {
             .expect("project detailed integrated session");
 
         assert!(session.0.lifecycle_controlled);
+        assert_eq!(session.0.display_name.as_deref(), Some("Review"));
+        assert_eq!(
+            session.0.display_name_source,
+            Some(api::DisplayNameSource::Agent)
+        );
     }
 
     #[test]
@@ -5020,6 +5065,62 @@ mod tests {
 
         assert_eq!(projected.len(), 1);
         assert_eq!(projected[0].entry_id, ContextEntryId::new(1));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_acceptance_needs_no_blob_and_preparation_exposes_the_input() {
+        let blobs = InMemoryBlobStore::new();
+        let projector = CoreAgentProjector::new(&blobs);
+        let run_id = RunId::new(2);
+        let promise_id = harness::PromiseId::new("promise_1");
+        let result = BlobRef::from_bytes(b"result");
+        let source = RunSource::DetachedPromise {
+            promise_id: promise_id.clone(),
+            status: harness::PromiseStatus::Resolved,
+            payload_ref: Some(result.clone()),
+            error_ref: None,
+        };
+        assert_eq!(
+            projector
+                .project_run_summary_source(Some(&source))
+                .await
+                .unwrap(),
+            RunSummarySourceView::DetachedPromise {
+                promise_id: promise_id.as_str().to_owned()
+            }
+        );
+        let accepted = RunEvent::Accepted(harness::AcceptedRunEvent {
+            run_id,
+            source,
+            submission_id: Some(promise_id.followup_submission_id()),
+            run_config: Default::default(),
+            model_facts: Default::default(),
+            config_revision: 1,
+            notify_on_terminal: Vec::new(),
+            requested_by: None,
+        });
+        assert!(
+            matches!(projector.project_event_kind(&CoreAgentEvent::Run(accepted)).await.unwrap(),
+            SessionEventKindView::RunAccepted { source: RunAcceptedSourceView::DetachedPromise { promise_id }, .. } if promise_id == "promise_1")
+        );
+        let prepared = RunEvent::Prepared {
+            run_id,
+            model_facts: Default::default(),
+            input: vec![ContextEntryInput {
+                kind: ContextEntryKind::Message {
+                    role: ContextMessageRole::User,
+                },
+                content: harness::ContentRef::text(result.clone()),
+                preview: None,
+                origin: None,
+                provenance_ref: None,
+                token_estimate: None,
+            }],
+        };
+        assert!(
+            matches!(projector.project_event_kind(&CoreAgentEvent::Run(prepared)).await.unwrap(),
+            SessionEventKindView::RunPrepared { input, .. } if input[0].content.blob_ref == result.as_str())
+        );
     }
 
     #[test]

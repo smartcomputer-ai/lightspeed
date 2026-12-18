@@ -80,6 +80,10 @@ impl ConfigArgs {
             organizations.next().is_none(),
             "--enroll requires exactly one organization document"
         );
+        anyhow::ensure!(
+            org.personal.is_none(),
+            "--enroll requires a shared organization"
+        );
         let params = serde_json::json!({"handle": org.handle, "name": org.display_name.as_deref().unwrap_or(&org.handle)});
         args.loaded = Some(documents);
         Ok(Some(params))
@@ -217,20 +221,20 @@ fn base_connection() -> ResolvedConnection {
 async fn plan_all(
     documents: &[document::LoadedDocument],
     args: &DocumentArgs,
-) -> Result<Vec<DocumentPlan>> {
+) -> Result<(Vec<DocumentPlan>, platform::PersonalOrganizations)> {
     let (owner, universe_id) = (&args.owner, args.universe_id);
     anyhow::ensure!(
         universe_id.is_none() || documents.len() == 1,
         "--universe-id requires exactly one document"
     );
     let base = base_connection();
-    let declared = platform::Declared::of(documents);
+    let mut declared = platform::Declared::of(documents);
     let mut ordered: Vec<&document::LoadedDocument> = documents.iter().collect();
     ordered.sort_by_key(|loaded| apply_rank(&loaded.document));
     let mut plans = Vec::new();
     for loaded in ordered {
         plans.push(
-            plan::plan_with_owner(&base, loaded, owner.value(), universe_id, &declared)
+            plan::plan_with_owner(&base, loaded, owner.value(), universe_id, &mut declared)
                 .await
                 .with_context(|| format!("{}", loaded.path.display()))?,
         );
@@ -240,7 +244,7 @@ async fn plan_all(
             .iter_mut()
             .for_each(DocumentPlan::treat_warnings_as_conflicts);
     }
-    Ok(plans)
+    Ok((plans, declared.personal))
 }
 
 /// The order documents are planned and applied in: organizations first, so
@@ -260,7 +264,7 @@ fn apply_rank(document: &document::Document) -> u8 {
 /// `lightspeed config diff`: exit status 0 when nothing would change, 2 when
 /// something would.
 async fn diff(args: DocumentArgs) -> Result<()> {
-    let plans = plan_all(&document::load(&args.files)?, &args).await?;
+    let (plans, _) = plan_all(&document::load(&args.files)?, &args).await?;
     report(&plans, args.json)?;
     if plans.iter().any(DocumentPlan::has_conflicts) {
         bail!("the documents ask for changes apply will not make");
@@ -280,7 +284,7 @@ async fn apply(args: ApplyArgs) -> Result<()> {
         None => document::load(&args.document.files)?,
     };
     let args = args.document;
-    let mut plans = plan_all(&documents, &args).await?;
+    let (mut plans, mut personal) = plan_all(&documents, &args).await?;
     if plans.iter().any(DocumentPlan::has_conflicts) {
         report(&plans, args.json)?;
         if enrolled {
@@ -290,7 +294,7 @@ async fn apply(args: ApplyArgs) -> Result<()> {
     }
     let mut outcome = Ok(());
     for plan in &mut plans {
-        outcome = plan::apply(plan).await;
+        outcome = plan::apply(plan, &mut personal).await;
         if outcome.is_err() {
             break;
         }

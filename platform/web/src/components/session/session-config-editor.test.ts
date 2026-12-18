@@ -301,7 +301,6 @@ describe("model defaults", () => {
     expect(html).toContain('placeholder="Model default: medium"');
     expect(html).toContain('placeholder="Model default: 32,000"');
     expect(html).toContain('placeholder="Model limit: 922,000"');
-    expect(html).toContain('max="128000"');
     expect(html).toContain("released Jun 2026");
     expect(html).toContain("images and PDFs");
     expect(html).toContain("$2/$10 per 1M tokens");

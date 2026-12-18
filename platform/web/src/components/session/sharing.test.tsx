@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SharingMark } from "./sharing";
+import { sessionSharingItem } from "./session-meta";
 
 let root: Root;
 let container: HTMLDivElement;
@@ -16,6 +17,10 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+});
+
+it("shows the private session tooltip", () => {
+  expect(sessionSharingItem("restricted").tooltip).toBe("Private: only you can see this session");
 });
 
 it("marks private work with a lock and shared work with people", async () => {

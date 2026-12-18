@@ -17,6 +17,7 @@ import {
 import { BackIcon, LockedIcon, RefreshIcon } from "@/icons";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CodeBlock, InlineCode } from "@/components/ui/code-block";
 import { Card, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { LoadingNote, PageHeader, SectionHeader } from "@/components/page";
@@ -99,7 +100,7 @@ function TemplateDetails({ template, links }: { template: TemplateView; links: T
             <ResourceDetail label="Content hash" mono>{template.contentHash.slice(0, 12)}</ResourceDetail>
           </ResourceDetailsGrid>
           <p className="mt-4 text-sm text-muted-foreground">
-            Templates are written as documents and applied with <code className="font-mono text-xs">lightspeed config apply</code>.
+            Templates are written as documents and applied with <InlineCode>lightspeed config apply</InlineCode>.
           </p>
         </section>
         <TemplateRules rules={template.rules} />
@@ -216,7 +217,7 @@ function TemplateDocument({ template }: { template: TemplateView }) {
       )} />
       <details className="rounded-lg border p-4">
         <summary className="cursor-action text-sm font-medium">Raw document</summary>
-        <pre aria-label="Template document" className="mt-3 max-h-[32rem] overflow-auto rounded-md bg-muted/50 p-3 font-mono text-xs">{JSON.stringify(document, null, 2)}</pre>
+        <CodeBlock aria-label="Template document" className="mt-3 max-h-[32rem]" language="JSON" code={JSON.stringify(document, null, 2)} />
       </details>
     </section>
   );

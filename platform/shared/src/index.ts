@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { universeIconSchema, universeIconColorSchema } from "./universe-appearance.js";
 import { universeRoleSchema } from "./access.js";
+import { sha256Hex } from "./template-files.js";
 import { workspaceIdSchema } from "./workspace-transfers.js";
 export * from "./access.js";
 export * from "./applications.js";
@@ -14,6 +15,16 @@ export const externalSessionEngineSchema = z.strictObject({
   agentId: z.string().min(1),
   cwd: z.string().min(1).optional(),
 });
+
+/// A web first send carries a random UUID across retries of both creation
+/// and message delivery. Scope it to the authenticated actor and universe
+/// before using the runtime's idempotent named session/start.
+export const firstSendIdSchema = z.uuid().optional();
+export function firstSendSessionId(universeId: string, actorId: string, submissionId: string, external: boolean): string {
+  const key = JSON.stringify([universeId, actorId, submissionId]);
+  const suffix = sha256Hex(new TextEncoder().encode(key)).slice(0, 32);
+  return `${external ? "session_ext_" : "session_"}${suffix}`;
+}
 
 /// Input shapes shared by the API (validation) and the CLI (request typing).
 
@@ -217,6 +228,7 @@ export {
   messageRunOptionsSchema,
   sessionMessageSchema,
   sessionSteerSchema,
+  sessionSteerRequestSchema,
   type AttachmentKind,
   type AttachmentType,
   type ModelInputType,

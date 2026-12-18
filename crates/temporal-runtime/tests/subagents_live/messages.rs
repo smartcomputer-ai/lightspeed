@@ -97,7 +97,7 @@ async fn parent_and_child_exchange_notes_without_waking_or_forwarding_steering()
     run_with_subagent_gateway(
         SubagentWaitPolicy::default(),
         None,
-        Some(gate.clone()),
+        Some(WorkerHook::Messages(gate.clone())),
         support::live::LIVE_TEST_BUDGET,
         move |client, parent, api, _, sessions, model| async move {
             let profile = create_child_profile(&api).await?;
@@ -141,6 +141,8 @@ async fn check_message_exchange(
     }).await?;
     let steered = api
         .steer_run(api::RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             session_id: parent.to_string(),
             run_id: first.to_owned(),
             submission_id: None,

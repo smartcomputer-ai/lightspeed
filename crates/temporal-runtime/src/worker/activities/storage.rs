@@ -49,6 +49,7 @@ pub(super) async fn create_or_load_session(
             .sessions
             .create_session(CreateSession {
                 session_id: request.session_id.clone(),
+                display_name_source: request.display_name_source,
                 display_name: request.display_name.clone(),
                 metadata: request.metadata.clone(),
                 origin: None,
@@ -580,6 +581,24 @@ pub(super) async fn read_blob(
     Ok(ReadBlobResult { bytes })
 }
 
+pub(super) async fn native_submission(
+    deps: &StorageActivityDeps,
+    request: temporal_workflow::NativeSubmissionRequest,
+) -> Result<Option<temporal_workflow::NativeSubmissionReceipt>, ActivityError> {
+    let entry = deps
+        .sessions
+        .native_submission_event(&request.session_id, &request.submission_id)
+        .await
+        .map_err(session_store_failure)?;
+    entry
+        .map(|entry| {
+            temporal_workflow::NativeSubmissionReceipt::from_event(&entry.event).ok_or_else(|| {
+                non_retryable_activity_error(anyhow::anyhow!("invalid native submission event"))
+            })
+        })
+        .transpose()
+}
+
 pub(super) async fn append_events(
     deps: &StorageActivityDeps,
     request: AppendEventsRequest,
@@ -809,6 +828,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -978,6 +998,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -1050,6 +1071,7 @@ mod tests {
             &deps,
             CreateOrLoadSessionRequest {
                 metadata: Default::default(),
+                display_name_source: None,
                 display_name: None,
                 session_id: session_id.clone(),
                 delete_after_close_ms: None,
@@ -1108,6 +1130,7 @@ mod tests {
                 summary: Default::default(),
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 lifecycle_status: harness::storage::SessionLifecycleStatus::New,
                 closed_at_seq: None,
@@ -1165,6 +1188,117 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn native_receipt_survives_full_replay_and_checkpoint_without_growing_state() {
+        use harness::{
+            AcceptedRunEvent, CoreAgentEvent, CoreAgentLifecycleEvent, RunEvent, RunId, RunSource,
+            SubmissionId,
+        };
+        let store = Arc::new(InMemorySessionStore::new());
+        let session_id = create_test_session(&store).await;
+        let deps = storage_deps(store.clone());
+        let mut events = Vec::new();
+        let mut push = |event, joins| {
+            events.push(
+                harness::CoreAgentCodec
+                    .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
+                        event,
+                        joins,
+                        observed_at_ms: 10,
+                    })
+                    .unwrap(),
+            );
+        };
+        push(
+            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                config: volume_session_config(),
+            }),
+            Default::default(),
+        );
+        for n in 1..=300 {
+            let run_id = RunId::new(n);
+            let submission_id = Some(SubmissionId::new(format!("key-{n}")));
+            let joins = harness::CoreAgentJoins {
+                run_id: Some(run_id),
+                submission_id: submission_id.clone(),
+                ..Default::default()
+            };
+            push(
+                CoreAgentEvent::Run(RunEvent::Accepted(AcceptedRunEvent {
+                    run_id,
+                    submission_id,
+                    source: RunSource::Input { input: Vec::new() },
+                    run_config: Default::default(),
+                    model_facts: Default::default(),
+                    config_revision: 0,
+                    notify_on_terminal: Vec::new(),
+                    requested_by: None,
+                })),
+                joins.clone(),
+            );
+            push(
+                CoreAgentEvent::Run(RunEvent::QueuedCancelled {
+                    run_id,
+                    requested_by: None,
+                }),
+                joins,
+            );
+        }
+        let first = events[1].clone();
+        store
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head: None,
+                events,
+            })
+            .await
+            .unwrap();
+        let head = store.head(&session_id).await.unwrap();
+        let request = CreateOrLoadSessionRequest {
+            metadata: Default::default(),
+            display_name_source: None,
+            display_name: None,
+            session_id: session_id.clone(),
+            delete_after_close_ms: None,
+            observed_at_ms: 11,
+        };
+        for expected_count in [601, 0] {
+            let loaded = create_or_load_session(&deps, request.clone())
+                .await
+                .unwrap();
+            assert_eq!(loaded.replayed_event_count, expected_count);
+            let state = loaded.core_state.unwrap();
+            assert_eq!(state.runs.finished.len(), 256);
+            assert!(state.runs.is_pruned(RunId::new(1)));
+            assert!(temporal_workflow::native_history_needed(&state));
+            let receipt = native_submission(
+                &deps,
+                temporal_workflow::NativeSubmissionRequest {
+                    session_id: session_id.clone(),
+                    submission_id: SubmissionId::new("key-1"),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(serde_json::to_vec(&receipt).unwrap().len() < 128);
+            assert!(
+                matches!(receipt, temporal_workflow::NativeSubmissionReceipt::Run { run_id, .. } if run_id == RunId::new(1))
+            );
+        }
+        // Even a writer using the current head cannot append a duplicate.
+        let error = store
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head: head.clone(),
+                events: vec![first],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SessionStoreError::DataRejected { .. }));
+        assert_eq!(store.head(&session_id).await.unwrap(), head);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn a_delayed_delegated_bootstrap_cannot_recreate_a_discarded_child() {
         let store = Arc::new(InMemorySessionStore::new());
         let id = temporal_workflow::subagent_child_session_id("late-prepare");
@@ -1172,6 +1306,7 @@ mod tests {
             &storage_deps(store.clone()),
             CreateOrLoadSessionRequest {
                 session_id: id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 delete_after_close_ms: None,
@@ -1825,48 +1960,6 @@ mod tests {
             blob_graph: None,
         };
 
-        let materialized = materialize_await_result(
-            &deps,
-            temporal_workflow::AwaitMaterializationRequest {
-                outcome: temporal_workflow::AwaitOutcome::Timeout,
-                results: vec![
-                    temporal_workflow::AwaitPromiseResult {
-                        promise_id: "json".to_owned(),
-                        status: "resolved".to_owned(),
-                        payload_ref: Some(json_ref),
-                        error_ref: None,
-                    },
-                    temporal_workflow::AwaitPromiseResult {
-                        promise_id: "text".to_owned(),
-                        status: "failed".to_owned(),
-                        payload_ref: None,
-                        error_ref: Some(text_ref),
-                    },
-                    temporal_workflow::AwaitPromiseResult {
-                        promise_id: "opaque".to_owned(),
-                        status: "resolved".to_owned(),
-                        payload_ref: Some(opaque_ref.clone()),
-                        error_ref: None,
-                    },
-                    temporal_workflow::AwaitPromiseResult {
-                        promise_id: "pending".to_owned(),
-                        status: "pending".to_owned(),
-                        payload_ref: None,
-                        error_ref: None,
-                    },
-                ],
-            },
-        )
-        .await
-        .expect("materialize await");
-        let value: serde_json::Value = serde_json::from_slice(
-            &blobs
-                .read_bytes(&materialized.result_ref)
-                .await
-                .expect("aggregate bytes"),
-        )
-        .expect("aggregate JSON");
-
         let definition = tools::concurrency::concurrency_tool_definitions(
             &tools::concurrency::ConcurrencyToolsetConfig::timer(),
         )
@@ -1875,22 +1968,71 @@ mod tests {
         .find(|definition| definition.name.as_str() == "await")
         .unwrap();
         let schema = jsonschema::validator_for(&definition.output_schema.unwrap()).unwrap();
-        schema
-            .validate(&value)
-            .expect("actual materialized await matches its advertised schema");
-        let mut invalid = value.clone();
-        invalid["results"] = json!("not an array");
-        assert!(!schema.is_valid(&invalid));
 
-        assert_eq!(value["outcome"], "timeout");
-        assert_eq!(value["results"][0]["output"], json!({"answer": 42}));
-        assert_eq!(value["results"][1]["error"], "delegated answer");
-        assert_eq!(
-            value["results"][2]["output"]["blob_ref"],
-            opaque_ref.as_str()
-        );
-        assert_eq!(value["results"][2]["output"]["byte_len"], 2);
-        assert!(value["results"][3].get("output").is_none());
+        for (outcome, expected) in [
+            (temporal_workflow::AwaitOutcome::Timeout, "timeout"),
+            (temporal_workflow::AwaitOutcome::Interrupted, "interrupted"),
+        ] {
+            let materialized = materialize_await_result(
+                &deps,
+                temporal_workflow::AwaitMaterializationRequest {
+                    outcome,
+                    results: vec![
+                        temporal_workflow::AwaitPromiseResult {
+                            promise_id: "json".to_owned(),
+                            status: "resolved".to_owned(),
+                            payload_ref: Some(json_ref.clone()),
+                            error_ref: None,
+                        },
+                        temporal_workflow::AwaitPromiseResult {
+                            promise_id: "text".to_owned(),
+                            status: "failed".to_owned(),
+                            payload_ref: None,
+                            error_ref: Some(text_ref.clone()),
+                        },
+                        temporal_workflow::AwaitPromiseResult {
+                            promise_id: "opaque".to_owned(),
+                            status: "resolved".to_owned(),
+                            payload_ref: Some(opaque_ref.clone()),
+                            error_ref: None,
+                        },
+                        temporal_workflow::AwaitPromiseResult {
+                            promise_id: "pending".to_owned(),
+                            status: "pending".to_owned(),
+                            payload_ref: None,
+                            error_ref: None,
+                        },
+                    ],
+                },
+            )
+            .await
+            .expect("materialize await");
+            let value: serde_json::Value = serde_json::from_slice(
+                &blobs
+                    .read_bytes(&materialized.result_ref)
+                    .await
+                    .expect("aggregate bytes"),
+            )
+            .expect("aggregate JSON");
+
+            schema
+                .validate(&value)
+                .expect("actual materialized await matches its advertised schema");
+            let mut invalid = value.clone();
+            invalid["results"] = json!("not an array");
+            assert!(!schema.is_valid(&invalid));
+
+            assert_eq!(value["outcome"], expected);
+            assert_eq!(value["results"][0]["output"], json!({"answer": 42}));
+            assert_eq!(value["results"][1]["error"], "delegated answer");
+            assert_eq!(
+                value["results"][2]["output"]["blob_ref"],
+                opaque_ref.as_str()
+            );
+            assert_eq!(value["results"][2]["output"]["byte_len"], 2);
+            assert!(value["results"][3].get("output").is_none());
+            assert_eq!(value["results"][3]["status"], "pending");
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1928,6 +2070,7 @@ mod tests {
             .create_session_with_engine(
                 CreateSession {
                     session_id: session_id.clone(),
+                    display_name_source: None,
                     display_name: None,
                     metadata: Default::default(),
                     origin: None,

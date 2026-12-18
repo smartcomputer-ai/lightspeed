@@ -9,6 +9,10 @@ use temporal_runtime::{
     environments::gateway::EnvironmentGatewayClientConfig,
     gateway::{DEFAULT_MAX_REQUEST_BODY_BYTES, GatewayRoutes, GatewayState, gateway_router},
 };
+use temporalio_sdk::interceptors::{
+    ActivityInboundInterceptor, ExecuteActivityInput, ExecuteActivityOutput, Next,
+};
+use tokio::sync::{Notify, watch};
 
 const SIBLING_NOTE: &str = "Check rollback with an empty table.";
 
@@ -46,18 +50,8 @@ pub(super) async fn generate_peer_exchange(
             )
             .await;
     }
-    if brief == "DELEGATE_ENV_HOLD" {
-        let results: Vec<_> = request
-            .request
-            .context
-            .entries
-            .iter()
-            .filter(|entry| {
-                matches!(entry.source, harness::ContextEntrySource::Tool { run_id, .. } if run_id == request.run_id)
-                    && matches!(entry.kind, ContextEntryKind::ToolResult { .. })
-            })
-            .collect();
-        return match results.as_slice() {
+    if matches!(brief, "DELEGATE_ENV_HOLD" | "DETACH_ENV_HOLD") {
+        return match outputs.as_slice() {
             [] => {
                 let pair = environment_reviewer(model, request).await?;
                 model
@@ -71,31 +65,22 @@ pub(super) async fn generate_peer_exchange(
                     .await
             }
             [ack] => {
-                let ack = model
-                    .blobs
-                    .read_text(&ack.content.content_ref)
-                    .await
-                    .map_err(io_error)?;
-                let promise = super::parse_reply_promise(&ack)
+                let promise = super::parse_reply_promise(ack)
                     .ok_or_else(|| io_error(format!("no promise: {ack}")))?;
-                model
-                    .tool_calls_result(
-                        request,
-                        vec![(
-                            AWAIT_TOOL_NAME,
-                            serde_json::json!({"promises": [promise], "mode": "all", "timeout_ms": 120_000}),
-                        )],
+                let call = if brief == "DETACH_ENV_HOLD" {
+                    (
+                        tools::concurrency::DETACH_TOOL_NAME,
+                        serde_json::json!({"promises": [promise]}),
                     )
-                    .await
+                } else {
+                    (
+                        AWAIT_TOOL_NAME,
+                        serde_json::json!({"promises": [promise], "mode": "all", "timeout_ms": 120_000}),
+                    )
+                };
+                model.tool_calls_result(request, vec![call]).await
             }
-            [_, awaited] => {
-                let text = model
-                    .blobs
-                    .read_text(&awaited.content.content_ref)
-                    .await
-                    .map_err(io_error)?;
-                model.final_result(request, text).await
-            }
+            [_, result] => model.final_result(request, result.clone()).await,
             _ => Err(io_error("unexpected extra tool call")),
         };
     }
@@ -199,7 +184,14 @@ async fn force_closing_a_stopped_external_child_releases_the_awaiting_parent() -
     reviewer_trial(None, Scenario::ForceCloseStoppedChild).await
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal, PostgreSQL and python3"]
+async fn detached_result_survives_lost_external_terminal_notification() -> anyhow::Result<()> {
+    reviewer_trial(None, Scenario::LostNotification).await
+}
+
 enum Scenario {
+    LostNotification,
     ReviewTwice,
     ForceCloseStoppedChild,
 }
@@ -266,10 +258,22 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
         uuid::Uuid::new_v4().to_string(),
     );
     gateway.allow_external_environments = true;
+    let (release, blocked) = watch::channel(false);
+    let committed = Arc::new(Notify::new());
+    let recovered = Arc::new(Notify::new());
+    let mut wait = SubagentWaitPolicy::default();
+    let hook = matches!(scenario, Scenario::LostNotification).then(|| {
+        wait.liveness_check_interval_ms = 500;
+        WorkerHook::LostTerminal(LostTerminal {
+            blocked,
+            committed: committed.clone(),
+            recovered: recovered.clone(),
+        })
+    });
     let result = run_with_subagent_gateway(
-        SubagentWaitPolicy::default(),
+        wait,
         Some(gateway),
-        None,
+        hook,
         Duration::from_secs(300),
         move |client, parent, api, _, sessions, model| async move {
             let router = gateway_router(
@@ -310,6 +314,30 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                         working_directory: None,
                     }],
                 });
+                if let Scenario::LostNotification = scenario {
+                    let fault = TerminalFault {
+                        release,
+                        committed,
+                        recovered,
+                    };
+                    let run = start_subagent_parent_with_features(
+                        &api,
+                        &parent,
+                        &model,
+                        features,
+                        "DETACH_ENV_HOLD",
+                    )
+                    .await?;
+                    return Box::pin(fault.exercise(
+                        &client,
+                        &api,
+                        &sessions,
+                        &parent,
+                        &fixture_dir,
+                        &run,
+                    ))
+                    .await;
+                }
                 if let Scenario::ForceCloseStoppedChild = scenario {
                     return force_close_stopped_child(
                         &client,
@@ -488,6 +516,204 @@ async fn review_twice(
         recheck.output_text
     );
     Ok(child.session_id.clone())
+}
+
+// Keep the successful append reply from reaching the external workflow. Its
+// next step would signal the assignment. Also hold the supervisor's first
+// check until the replacement controller is running, so neither the original
+// live controller nor a stopped-session check can satisfy this test.
+pub(super) struct LostTerminal {
+    blocked: watch::Receiver<bool>,
+    committed: Arc<Notify>,
+    recovered: Arc<Notify>,
+}
+
+impl ActivityInboundInterceptor for LostTerminal {
+    fn execute_activity<'a>(
+        &'a self,
+        input: ExecuteActivityInput,
+        next: Next<'a, ExecuteActivityInput, ExecuteActivityOutput<'a>>,
+    ) -> ExecuteActivityOutput<'a> {
+        let terminal = input
+            .args_ref::<temporal_workflow::AppendEventsRequest>()
+            .is_some_and(|request| {
+                request
+                    .events
+                    .iter()
+                    .any(|entry| entry.event.kind == harness::external::kind::RUN_COMPLETED)
+            });
+        let check = input
+            .args_ref::<temporal_workflow::SubagentLivenessActivityRequest>()
+            .is_some();
+        let execute = next.run(input);
+        if !check && !terminal {
+            return execute;
+        }
+        Box::pin(async move {
+            let mut release = self.blocked.clone();
+            if check {
+                let _ = release.wait_for(|ready| *ready).await;
+            }
+            let result = execute.await?;
+            if terminal {
+                self.committed.notify_one();
+                let _ = release.wait_for(|ready| *ready).await;
+            }
+            if check
+                && matches!(
+                    result.downcast_ref::<temporal_workflow::SubagentLivenessActivityResult>(),
+                    Some(temporal_workflow::SubagentLivenessActivityResult::Finished { .. })
+                )
+            {
+                self.recovered.notify_one();
+            }
+            Ok(result)
+        })
+    }
+}
+
+struct TerminalFault {
+    release: watch::Sender<bool>,
+    committed: Arc<Notify>,
+    recovered: Arc<Notify>,
+}
+
+impl TerminalFault {
+    async fn exercise(
+        self,
+        client: &Client,
+        api: &GatewayAgentApi,
+        sessions: &Arc<dyn SessionStore>,
+        parent: &SessionId,
+        fixture_dir: &std::path::Path,
+        run: &str,
+    ) -> anyhow::Result<()> {
+        let initial = wait_for_terminal_run(api, parent, run).await?;
+        anyhow::ensure!(initial.status == api::RunStatus::Completed, "{initial:?}");
+        let calls: Vec<_> = initial
+            .tool_batches
+            .iter()
+            .flat_map(|batch| &batch.calls)
+            .filter(|call| call.status == api::ToolItemStatus::Succeeded)
+            .map(|call| call.tool_name.as_str())
+            .collect();
+        anyhow::ensure!(
+            calls
+                == [
+                    AGENT_DELEGATE_TOOL_NAME,
+                    tools::concurrency::DETACH_TOOL_NAME
+                ],
+            "expected delegate and detach: {initial:?}"
+        );
+        wait_until("delegated prompt", Duration::from_secs(30), async || {
+            Ok(fixture_dir.join("in-flight").exists())
+        })
+        .await?;
+        let children = list_children(sessions, parent).await?;
+        let [child] = children.as_slice() else {
+            anyhow::bail!("expected one external reviewer: {children:?}")
+        };
+        let child = &child.session_id;
+        std::fs::write(fixture_dir.join("release-prompt"), "")?;
+        tokio::time::timeout(Duration::from_secs(30), self.committed.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("external terminal append was not intercepted"))?;
+        client
+            .get_workflow_handle::<temporalio_client::UntypedWorkflow>(
+                temporal_workflow::compose_workflow_id(support::live::live_universe_id()?, child),
+            )
+            .terminate(
+                temporalio_client::WorkflowTerminateOptions::builder()
+                    .reason("lose external terminal notification after commit")
+                    .build(),
+            )
+            .await?;
+        let restart = api
+            .restart_session(api::SessionRestartParams {
+                session_id: child.to_string(),
+            })
+            .await?;
+        anyhow::ensure!(restart.restarted, "child controller was not restarted");
+        let before = support::live::read_session_view(api, parent).await?;
+        anyhow::ensure!(
+            before.runs.len() == 1,
+            "follow-up preceded liveness: {:?}",
+            before.runs
+        );
+        self.release.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(15), self.recovered.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("liveness did not recover the committed run"))?;
+
+        let followup = wait_for_terminal_run(api, parent, "run_2").await?;
+        anyhow::ensure!(followup.status == api::RunStatus::Completed, "{followup:?}");
+        let api::RunViewSource::Input { items } = &followup.source else {
+            anyhow::bail!("unprepared follow-up: {followup:?}");
+        };
+        let aggregate = items
+            .iter()
+            .find_map(|item| match item {
+                InputItem::Text { text, .. } => {
+                    serde_json::from_str::<tools::concurrency::AwaitOutput>(text).ok()
+                }
+                _ => None,
+            })
+            .ok_or_else(|| anyhow::anyhow!("missing detached result: {items:?}"))?;
+        let [result] = aggregate.results.as_slice() else {
+            anyhow::bail!("expected one detached result: {aggregate:?}");
+        };
+        anyhow::ensure!(result.status == "resolved", "{result:?}");
+        let output: tools::subagents::SubagentResultEnvelope = serde_json::from_value(
+            result
+                .output
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no child output: {result:?}"))?,
+        )?;
+        anyhow::ensure!(
+            output.session_id == child.as_str()
+                && output.run_id.as_deref() == Some("run_1")
+                && output.status == tools::subagents::SubagentResultStatus::Completed
+                && output.output.as_deref() == Some("held prompt finished"),
+            "wrong recovered result: {output:?}"
+        );
+        // A prepared run projects as normal input. Count the original
+        // admissions to verify a single follow-up for the detached promise.
+        let history = api
+            .read_session_events(SessionEventsReadParams {
+                session_id: parent.to_string(),
+                limit: Some(500),
+                direction: Default::default(),
+                before: None,
+                after: None,
+                wait_ms: None,
+            })
+            .await?;
+        anyhow::ensure!(history.complete, "incomplete parent history");
+        let mut detached = Vec::new();
+        let mut followups = Vec::new();
+        for event in &history.events {
+            match &event.kind {
+                api::SessionEventKindView::PromiseDetached { promise_id } => {
+                    detached.push(promise_id)
+                }
+                api::SessionEventKindView::RunAccepted {
+                    run_id,
+                    source: api::RunAcceptedSourceView::DetachedPromise { promise_id },
+                    ..
+                } => followups.push((run_id, promise_id)),
+                _ => {}
+            }
+        }
+        anyhow::ensure!(
+            detached == [&result.promise_id],
+            "unexpected detachments: {detached:?}"
+        );
+        anyhow::ensure!(
+            followups == [(&followup.id, &result.promise_id)],
+            "unexpected follow-ups: {followups:?}"
+        );
+        Ok(())
+    }
 }
 
 /// The parent awaits an external child whose controller was terminated

@@ -11,10 +11,11 @@ import { Button } from "@/components/ui/button";
 /// The model pill: the model and reasoning effort the next message runs
 /// with. Choices override the session for each message sent from here and
 /// never change the stored configuration unless saved as its default.
-export function ModelPicker({ choice, stored, runActive, canSaveDefault, onChange, onSaveDefault }: {
+export function ModelPicker({ choice, stored, runActive, newSession, canSaveDefault, onChange, onSaveDefault }: {
   choice: ComposerModelChoice;
   stored: RunChoice;
   runActive: boolean;
+  newSession?: boolean;
   canSaveDefault: boolean;
   onChange: (next: RunChoice) => void;
   onSaveDefault: () => Promise<void>;
@@ -68,7 +69,7 @@ export function ModelPicker({ choice, stored, runActive, canSaveDefault, onChang
           {saveError
             ? <span className="text-destructive">{saveError}</span>
             : overridden
-              ? "Applies to each message you send from here. Steering joins the running run as it is."
+              ? newSession ? "Applies to messages you send in this session." : "Applies to each message you send from here. Steering joins the running run as it is."
               : "Matches the session configuration."}
         </p>
         {overridden && (

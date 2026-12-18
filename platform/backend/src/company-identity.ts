@@ -84,6 +84,11 @@ export function companyClaimsReader(config: OidcConfig) {
   };
 }
 
+// Email binding trusts the configured issuer when it omits the claim.
+export function companyEmailVerified(config: OidcConfig, identity: JWTPayload): boolean {
+  return identity.email_verified === true || (config.bindingMode === "email" && identity.email_verified === undefined);
+}
+
 export async function admitCompanyIdentity(
   db: Db, config: OidcConfig, identity: JWTPayload,
   access: { admitted: boolean; admin: boolean; directoryGroups?: string[] },
@@ -95,6 +100,7 @@ export async function admitCompanyIdentity(
   const claim = mode === "claim" && config.bindingClaim ? identity[config.bindingClaim] : undefined;
   const externalId = typeof claim === "string" && claim.length > 0 ? claim : undefined;
   const email = z.email().safeParse(identity.email).data?.toLowerCase();
+  const emailVerified = companyEmailVerified(config, identity);
   const providerId = companyProviderId(config);
   const { user, account } = schema;
   return db.transaction(async (tx) => {
@@ -132,8 +138,7 @@ export async function admitCompanyIdentity(
     if (!existing && target) {
       if (!target.provisionedAt || target.oidcIssuer !== null || target.oidcSubject !== null ||
           (target.expectedIssuer !== null && target.expectedIssuer !== config.issuer)) return null;
-      const byEmail = mode === "email" && target.email.toLowerCase() === email &&
-        (identity.email_verified === undefined || identity.email_verified === true);
+      const byEmail = mode === "email" && target.email.toLowerCase() === email && emailVerified;
       const byClaim = mode === "claim" && externalId !== undefined && target.externalId === externalId;
       if (!byEmail && !byClaim) return null;
     }
@@ -153,7 +158,7 @@ export async function admitCompanyIdentity(
     const name = typeof identity.name === "string" && identity.name.trim() ? identity.name :
       typeof identity.preferred_username === "string" && identity.preferred_username ? identity.preferred_username : email;
     const profile = {
-      name, email, emailVerified: identity.email_verified === true, directoryGroups: access.directoryGroups ?? [],
+      name, email, emailVerified, directoryGroups: access.directoryGroups ?? [],
       role: access.admin ? "admin" : "user", companyAdmitted: true, providerCheckedAt: now, updatedAt: now,
       oidcIssuer: config.issuer, oidcSubject: subject, expectedIssuer: null,
     };

@@ -593,6 +593,7 @@ impl EvalRuntime {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,

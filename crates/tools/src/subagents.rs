@@ -95,7 +95,7 @@ pub struct AgentCallArgs {
     pub child_session_id: Option<String>,
     /// The brief for this assignment.
     pub input: String,
-    /// Human-readable name shown in the sessions tree.
+    /// Set the child's display name. Omit to keep an existing name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
@@ -105,15 +105,24 @@ impl AgentCallArgs {
         match (&self.agent, &self.environment_agent, &self.child_session_id) {
             (Some(agent), None, None) if !agent.trim().is_empty() => {}
             (None, Some(target), None) => {
-                harness::EnvironmentId::try_new(&target.environment_id)
-                    .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
-                environment_protocol::ids::ServerName::new(&target.agent_id)
-                    .map_err(|error| ToolError::InvalidRequest { message: error.to_string() })?;
+                harness::EnvironmentId::try_new(&target.environment_id).map_err(|error| {
+                    ToolError::InvalidRequest {
+                        message: error.to_string(),
+                    }
+                })?;
+                environment_protocol::ids::ServerName::new(&target.agent_id).map_err(|error| {
+                    ToolError::InvalidRequest {
+                        message: error.to_string(),
+                    }
+                })?;
             }
-            (None, None, Some(id)) if self.label.is_none() && harness::SessionId::try_new(id).is_ok() => {}
-            _ => return Err(ToolError::InvalidRequest {
-                message: "choose exactly one of agent, environment_agent or child_session_id. A label is only valid on a new child.".to_owned(),
-            }),
+            (None, None, Some(id)) if harness::SessionId::try_new(id).is_ok() => {}
+            _ => {
+                return Err(ToolError::InvalidRequest {
+                    message: "choose exactly one of agent, environment_agent or child_session_id."
+                        .to_owned(),
+                });
+            }
         }
         if self.input.trim().is_empty() {
             return Err(ToolError::InvalidRequest {
@@ -125,24 +134,8 @@ impl AgentCallArgs {
                 message: format!("input must be at most {MAX_SUBAGENT_INPUT_BYTES} bytes"),
             });
         }
-        if let Some(label) = &self.label
-            && (label.trim().is_empty() || label.len() > MAX_SUBAGENT_LABEL_BYTES)
-        {
-            return Err(ToolError::InvalidRequest {
-                message: format!(
-                    "label must be non-empty and at most {MAX_SUBAGENT_LABEL_BYTES} bytes"
-                ),
-            });
-        }
-        // The label names the child session, in a text column that cannot hold NUL.
-        if self
-            .label
-            .as_deref()
-            .is_some_and(|label| label.contains('\0'))
-        {
-            return Err(ToolError::InvalidRequest {
-                message: "label cannot contain a NUL character".to_owned(),
-            });
+        if let Some(label) = &self.label {
+            crate::session_rename::validate_session_name("label", label)?;
         }
         Ok(())
     }
@@ -327,10 +320,10 @@ pub fn subagent_tool_definition(
 ) -> ToolResult<crate::runtime::FunctionDefinition> {
     let description = match kind {
         SubagentToolKind::Run => {
-            "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together."
+            "Assign work to a child and wait for its result. Multiple calls in one turn run in parallel and return together."
         }
         SubagentToolKind::Delegate => {
-            "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure."
+            "Assign work and keep going. Reuse the returned session_id as child_session_id for repeated assignments in the same conversation. Await the promise for the result or setup failure. Detach pending work before ending your run or it is cancelled."
         }
     };
     let definition = crate::runtime::FunctionDefinition::new(
@@ -355,11 +348,11 @@ fn agent_call_input_schema() -> Value {
         "properties": {
             "agent": {
                 "type": "string",
-                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id."
+                "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id."
             },
             "environment_agent": {
                 "type": "object",
-                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "description": "New external child: copy an advertised environment_id and agent_id pair.",
                 "properties": {
                     "environment_id": { "type": "string" },
                     "agent_id": { "type": "string" }
@@ -369,15 +362,16 @@ fn agent_call_input_schema() -> Value {
             },
             "child_session_id": {
                 "type": "string",
-                "description": "Session ID of your existing child to receive another assignment."
+                "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy."
             },
             "input": {
                 "type": "string",
-                "description": "The brief for this assignment. Include context the child needs."
+                "description": "Give the child a self-contained brief with the context and expected result."
             },
             "label": {
                 "type": "string",
-                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups."
+                "minLength": 1,
+                "description": format!("Set or replace the child's display name (up to {MAX_SUBAGENT_LABEL_BYTES} bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.")
             }
         },
         "required": ["input"],
@@ -429,7 +423,34 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_target_is_required_and_existing_children_keep_their_labels() {
+    fn repeated_assignments_validate_labels_and_reject_caller_supplied_sources() {
+        let child = json!({"child_session_id": "child-1", "input": "Review"});
+        let mut call = child.clone();
+        call["label"] = json!("é".repeat(MAX_SUBAGENT_LABEL_BYTES / 2));
+        serde_json::from_value::<AgentCallArgs>(call.clone())
+            .unwrap()
+            .validate()
+            .unwrap();
+        call["label_source"] = json!("user");
+        assert!(serde_json::from_value::<AgentCallArgs>(call).is_err());
+        for label in [
+            "  ".into(),
+            "x\0y".into(),
+            "a".repeat(MAX_SUBAGENT_LABEL_BYTES + 1),
+        ] {
+            let mut call = child.clone();
+            call["label"] = json!(label);
+            assert!(matches!(
+                serde_json::from_value::<AgentCallArgs>(call)
+                    .unwrap()
+                    .validate(),
+                Err(ToolError::InvalidRequest { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn exactly_one_target_is_required() {
         let child = json!({"child_session_id": "child-1", "input": "Review the fix"});
         assert!(
             serde_json::from_value::<AgentCallArgs>(child)
@@ -450,7 +471,6 @@ mod tests {
             json!({"environment_agent": {"environment_id": "dev", "agent_id": "bad id"}, "input": "Review"}),
             json!({"input": "Review"}),
             json!({"child_session_id": "child-1", "agent": "reviewer", "input": "Review"}),
-            json!({"child_session_id": "child-1", "label": "rename", "input": "Review"}),
         ] {
             assert!(
                 serde_json::from_value::<AgentCallArgs>(invalid)

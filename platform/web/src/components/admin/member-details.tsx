@@ -109,11 +109,10 @@ function PersonDetails({ organizationId, personal, member, onRemoved }: { organi
               description={member.declared
                 ? "The membership policy still makes them a member, so they keep their access."
                 : "They lose access to this organization's universes, and the roles they were given in them."}
-              onConfirm={() => remove.mutate()} />
+              onConfirm={() => remove.mutateAsync()} />
           ) : (
             <p className="text-sm text-muted-foreground">The membership policy makes them a member. Change the policy to remove them.</p>
           )}
-          {remove.error && <p role="alert" className="text-sm text-destructive">{remove.error.message}</p>}
         </ResourceActions>
       )}
     </>
@@ -176,11 +175,11 @@ function ServiceUserDetails({ organizationId, serviceUser }: { organizationId: s
         {serviceUser.enabled ? (
           <ConfirmDangerButton label="Disable" title={`Disable ${serviceUser.name}?`} pending={setEnabled.isPending}
             description="Its API keys stop working until you enable it again. Its universe roles and the universes it created stay."
-            onConfirm={() => setEnabled.mutate(false)} />
+            onConfirm={() => setEnabled.mutateAsync(false)} />
         ) : (
           <Button variant="outline" size="sm" disabled={setEnabled.isPending} onClick={() => setEnabled.mutate(true)}>Enable</Button>
         )}
-        {setEnabled.error && <p role="alert" className="text-sm text-destructive">{setEnabled.error.message}</p>}
+        {setEnabled.variables && setEnabled.error && <p role="alert" className="text-sm text-destructive">{setEnabled.error.message}</p>}
       </ResourceActions>
     </>
   );

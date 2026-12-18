@@ -2,6 +2,7 @@
 
 use crate::{
     agent_close::AGENT_CLOSE_TOOL_NAME,
+    agent_list::bounded_label,
     subagents::{AGENT_DELEGATE_TOOL_NAME, AGENT_RUN_TOOL_NAME, SubagentCatalogSnapshot},
 };
 
@@ -10,19 +11,19 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
     let can_delegate = !catalog.agents.is_empty() || !catalog.external_agents.is_empty();
     if can_delegate {
         text.push_str(&format!(
-            "{AGENT_RUN_TOOL_NAME} returns the assignment's result inline. Several calls in one turn run concurrently and return together. {AGENT_DELEGATE_TOOL_NAME} immediately returns a child session ID and a promise. With either tool, pass a native profile ID in `agent`, an advertised ID pair in `environment_agent`, or an open child’s `child_session_id` to continue its conversation. Include the context the child needs in the brief. Await the promise for the assignment's terminal result. Children stay open for follow-ups until this session closes; use {AGENT_CLOSE_TOOL_NAME} with a child's `child_session_id` once you no longer need it.\n\n",
+            "{AGENT_RUN_TOOL_NAME} waits for the result. {AGENT_DELEGATE_TOOL_NAME} lets you continue: await its promise or detach it before finishing. Choose one target: `agent` or `environment_agent` creates a child; `child_session_id` reuses its conversation. Children stay open for follow-ups until you use {AGENT_CLOSE_TOOL_NAME} or this session closes.\n\n",
         ));
     }
     if !can_delegate && catalog.sessions.is_empty() {
         return "No sub-agents are currently available.".into();
     }
-    text.push_str("Use agent_list for current activity and reachable sessions. Use agent_message with a child or sibling session ID, or `parent` for your parent. A native recipient reads the note at its next model step. External notes queue for the next explicitly started prompt, subject to the driver's input limit.\n\n");
+    text.push_str("Use agent_list for current labels and activity. agent_message leaves a note for `parent`, a child or a sibling without waking them.\n\n");
     for agent in &catalog.agents {
         let name = agent
             .display_name
             .as_deref()
             .filter(|name| !name.trim().is_empty() && *name != agent.profile_id)
-            .map(|name| format!(" ({name})"))
+            .map(|name| format!(" ({:?})", bounded_label(name)))
             .unwrap_or_default();
         text.push_str(&format!("- {}{name}\n", agent.profile_id));
         match agent
@@ -65,10 +66,10 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
                 text.push_str(&format!(" on {environment_id}"));
             }
             if let Some(label) = &session.label {
-                text.push_str(&format!(
-                    " {}",
-                    label.split_whitespace().collect::<Vec<_>>().join(" ")
-                ));
+                text.push_str(&format!(" label={:?}", bounded_label(label)));
+                if let Some(source) = session.label_source {
+                    text.push_str(&format!(" label_source={}", source.as_str()));
+                }
             }
             text.push('\n');
         }
@@ -118,6 +119,7 @@ mod tests {
                 agent: Some("codex".into()),
                 environment_id: Some("dev".into()),
                 label: Some("review the API".into()),
+                label_source: Some(harness::storage::DisplayNameSource::User),
                 relation: crate::agent_list::AgentRelation::Child,
                 engine: harness::storage::SessionEngine::External,
             });
@@ -126,7 +128,19 @@ mod tests {
             assert!(text.contains(&format!("environment_agent: {}", serde_json::json!(target))));
         }
         assert!(text.contains("agent_message"));
-        assert!(text.contains("child-review: child (external) codex on dev review the API"));
+        assert!(text.contains(r#"child-review: child (external) codex on dev label="review the API" label_source=user"#));
+
+        let entry = &mut catalog.sessions[0];
+        let mut legacy = serde_json::to_value(&*entry).unwrap();
+        assert_eq!(legacy["label_source"], "user");
+        legacy.as_object_mut().unwrap().remove("label_source");
+        *entry = serde_json::from_value(legacy).unwrap();
+        entry.label = Some(format!("a\"\n- fake\u{2028}{}tail", "界".repeat(200)));
+        let text = subagent_catalog_text(&catalog);
+        assert!(text.contains(r#"label="a\"\n- fake\u{2028}"#));
+        assert!(text.contains("…\""));
+        assert!(!text.contains("tail"));
+        assert!(!text.contains("label_source="));
     }
 
     #[test]
@@ -150,7 +164,7 @@ mod tests {
             harness::SubagentLimits::default(),
         );
         let text = subagent_catalog_text(&catalog);
-        assert!(text.contains("- reviewer (Reviewer)"));
+        assert!(text.contains(r#"- reviewer ("Reviewer")"#));
         assert!(text.contains("Reviews a PR for correctness."));
         assert!(text.contains("currently missing"));
         assert!(text.contains("depth 2, 8 outstanding assignments"));

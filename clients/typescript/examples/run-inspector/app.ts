@@ -100,7 +100,7 @@ function runRow(sessionId: string, run: RunSummaryView): HTMLElement {
   const row = button("", () => selectRun(sessionId, run.id), "row");
   row.dataset.id = run.id;
   row.append(
-    h("span", { text: run.source.preview ?? run.id }),
+    h("span", { text: run.source.type === "input" ? run.source.preview ?? run.id : run.source.promiseId }),
     h("small", { text: `${run.status} · ${when(run.acceptedAtMs)}` }),
   );
   return row;

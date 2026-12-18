@@ -15,7 +15,7 @@ import { organization } from "better-auth/plugins/organization";
 import { and, eq, sql } from "drizzle-orm";
 import { schema, identityUserFields, identitySessionFields, organizationFields, type Db } from "@lightspeed-ai/platform-db";
 import type { ServerEnv } from "./env.js";
-import { admitCompanyIdentity, companyClaimsReader, companyProviderId, revokeCompanyCredentials, type LoginIdentity } from "./company-identity.js";
+import { admitCompanyIdentity, companyClaimsReader, companyEmailVerified, companyProviderId, revokeCompanyCredentials, type LoginIdentity } from "./company-identity.js";
 import { canUsePassword, passwordMode, principalAllowed, sessionAllowed } from "./auth-access.js";
 import { auditIdentity } from "./identity-audit.js";
 import { hasPlatformAdminRole } from "./context.js";
@@ -160,7 +160,7 @@ export function createAuth(db: Db, env: ServerEnv) {
             const admitted = await admitCompanyIdentity(db, oidc, identity, access);
             if (!admitted) return null;
             state.identity = admitted;
-            return { ...identity, email: identity.email as string, name: typeof identity.name === "string" ? identity.name : identity.email as string, emailVerified: identity.email_verified === true };
+            return { ...identity, email: identity.email as string, name: typeof identity.name === "string" ? identity.name : identity.email as string, emailVerified: companyEmailVerified(oidc, identity) };
           } catch {
             return null;
           }

@@ -50,6 +50,20 @@ it("locks a setting the environment holds and names the variable that sets it", 
   expect(container.textContent).toContain("Set by LIGHTSPEED_PLATFORM_PERSONAL_ORGANIZATIONS in the deployment's environment.");
 });
 
+it("keeps invalid quota drafts visible and rejects them instead of saving a clamped value", async () => {
+  const limit = field("sharedUniverseQuota");
+  for (const text of ["-1", "100001", "1.5", "0x10", ""]) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(limit, text);
+      limit.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(limit.value).toBe(text);
+    expect(limit.getAttribute("aria-invalid")).toBe("true");
+    await act(async () => limit.form!.requestSubmit());
+  }
+  expect(puts()).toHaveLength(0);
+});
+
 it("saves a limit only with its own Save, and resets one changed here to the default", async () => {
   expect(section("sharedUniverseQuota").textContent).toContain("Using the default.");
   await act(async () => {

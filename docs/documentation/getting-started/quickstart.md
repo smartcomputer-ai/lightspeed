@@ -117,35 +117,33 @@ session. A saved key needs access to the model you will select.
 ## Start a conversation
 
 1. Open **Sessions** and choose the plus button labeled **New session**.
-2. Enter `First conversation` as the **Name**. Leave **Profile** at **No
-   profile (universe default)**, or choose a profile if your team has
-   prepared one.
-3. If you just connected a provider, choose **Customize setup…**. Under
-   **Model configuration → Model**, select a conversational model from that
-   provider. If a prepared profile or universe default already provides a
-   model, you can use it directly.
-4. Choose **Create session**.
+2. Check the profile below the message box. Keep the default, select a
+   profile your team prepared, or choose **No profile** to use the universe's
+   default model.
+3. If no model is set, open **Session settings** in the upper right. Under
+   **Model configuration → Model**, select a conversational model from your
+   provider and choose **Apply setup**. This requires Operator or Owner access.
 
-![New session dialog with First conversation entered as the name, no profile selected, and the Customize setup button.](../images/new-session.png)
-
-*Demo mode: choose **Customize setup…** to select a model before creating
-the conversation.*
-
-To make a connected model available without customizing every session, an
-Operator or Owner can select it under **Models → Defaults → Agent runs**.
-A session uses this route when neither its setup nor its profile specifies a
-model.
-
-Send a short message:
+Type this message in the center of the session pane.
 
 ```text
 Give me three questions to ask when reviewing an incident report.
 ```
 
-An assistant answer confirms that the web app, runtime, and provider
-connection work together. Refresh the page and open the same session: the
-conversation should still be there. The answer completed one run; another
-message will start a new run in this session.
+![New session pane with the incident report question in the message box and No profile selected below it.](../images/new-session.png)
+
+*The demo shows the draft before you send it.*
+
+Press **Enter** or choose **Send message**. Sending the first message creates
+the session and starts its first run. An assistant answer confirms that the
+web app, runtime, and provider connection work together. Refresh the page
+and reopen the session to check that the conversation is still there. Each
+follow-up starts another run in the same session.
+
+To make a connected model available without customizing every session, an
+Operator or Owner can select it under **Models → Defaults → Agent runs**.
+A session uses this route when neither its setup nor its profile specifies a
+model.
 
 ## Stop and return later
 

@@ -547,6 +547,41 @@ it("mints a registration key under a chosen id, and reopens the id field when th
   expect((document.getElementById("registration-key-secret") as HTMLInputElement).value).toBe("lsrk_secret");
 });
 
+it("keeps the registration key available for manual copying after clipboard failure", async () => {
+  mocks.role = "operator";
+  await show();
+  await click(buttonIn(container, "Registration key"));
+  await type("registration-key-name", "CI runners");
+  mocks.api.mockResolvedValueOnce({ registrationKey, secret: "lsrk_secret" });
+  await click(buttonIn(dialogTitled("Mint a registration key"), "Mint key"));
+
+  const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  const key = dialogTitled("Copy the registration key");
+  await click(buttonIn(key, "Copy"));
+  expect(key.querySelector('[role="alert"]')?.textContent).toContain("copy it manually");
+  expect(key.querySelector<HTMLInputElement>("#registration-key-secret")?.value).toBe("lsrk_secret");
+  await click(buttonIn(key, "Copy"));
+  expect(writeText).toHaveBeenCalledWith("lsrk_secret");
+  expect(buttonIn(key, "Copied")).toBeDefined();
+  expect(key.querySelector('[role="alert"]')).toBeNull();
+});
+
+it("keeps fractional disconnect times and rejects fractional environment counts", async () => {
+  keys = [registrationKey];
+  await showRegistrationKeys();
+  await click(buttonIn(container, "Edit"));
+  const save = () => buttonIn(dialogTitled("Edit “Build machines”"), "Save");
+  await type("registration-key-offline", "1.25");
+  await type("registration-key-max", "1.25");
+  expect(save().disabled).toBe(true);
+  await type("registration-key-max", "");
+  await click(save());
+  expect(writes()).toEqual([["PUT", "/api/ui/universes/universe/environment-registration-keys/key-id", {
+    displayName: "Build machines", offlineCloseAfterMs: 75_000, declaredOnly: true,
+  }]]);
+});
+
 it("offers the declared-only policy for persistent keys only", async () => {
   keys = [{ ...registrationKey, identityMode: "ephemeral", declaredOnly: undefined, offlineCloseAfterMs: null }];
   await showRegistrationKeys();

@@ -95,6 +95,9 @@ PLATFORM_OPERATIONS: dict[str, Any] = {'platform/session/read': {'method': 'GET'
  'platform/organizations/create': {'method': 'POST',
                                    'path': '/api/v1/platform/organizations',
                                    'helper': {'name': 'createOrganization'}},
+ 'platform/organizations/ensure-personal': {'method': 'PUT',
+                                            'path': '/api/v1/platform/organizations/personal',
+                                            'helper': {'name': 'ensurePersonalOrganization'}},
  'platform/organizations/read': {'method': 'GET',
                                  'path': '/api/v1/platform/organizations/{organizationId}',
                                  'helper': {'name': 'readOrganization'}},
@@ -316,6 +319,9 @@ class PlatformApi:
 
     async def create_organization(self, params: Api.PlatformOrganizationsCreateParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsCreateResult:
         return cast(Api.PlatformOrganizationsCreateResult, await self._invoke('platform/organizations/create', dict(params or {}), headers))
+
+    async def ensure_personal_organization(self, params: Api.PlatformOrganizationsEnsurePersonalParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsEnsurePersonalResult:
+        return cast(Api.PlatformOrganizationsEnsurePersonalResult, await self._invoke('platform/organizations/ensure-personal', dict(params or {}), headers))
 
     async def read_organization(self, params: Api.PlatformOrganizationsReadParams, *, headers: HeadersInput | None = None) -> Api.PlatformOrganizationsReadResult:
         return cast(Api.PlatformOrganizationsReadResult, await self._invoke('platform/organizations/read', dict(params or {}), headers))

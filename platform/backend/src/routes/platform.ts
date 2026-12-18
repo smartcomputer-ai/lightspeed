@@ -8,6 +8,7 @@ import type { AppContext, ApiVariables } from "../context.js";
 import { administersDeployment, deploymentAllows, enforceRestrictions, getAuth, type AuthContext } from "../auth-context.js";
 import { organizationForPrincipal, listOrganizationsForPrincipal, declaredPrincipalRole, refusePersonalOrganization, requireMembershipAuthority, requireOrganizationAction, usableAdminRemains, usableIdentity, withOwnerNames, type OrganizationAccess } from "../organization-access.js";
 import { handleUserOperation } from "../user-provisioning.js";
+import { ensurePersonalOrganizationForOwner } from "../personal-organizations.js";
 import { listDirectoryServiceUsers, listFederatedCredentials, putFederatedCredential, deleteFederatedCredential } from "../federated-credentials.js";
 import { auditAsSubject } from "../identity-audit.js";
 import { createOAuthApp, deleteOAuthApp, listOAuthApps, putOAuthApp, readOAuthApp, rotateOAuthAppSecret, updateOAuthApp } from "../oauth-apps.js";
@@ -117,10 +118,8 @@ export function platformRoutes(ctx: AppContext) {
   return app;
 }
 
-/** Deployment-wide state: settings (configureDeployment), shared vault rules
- * (manageVaults) or templates (manageTemplates), with a credential not
- * narrowed to some organizations or universes. */
-function requireDeploymentAuthority(auth: AuthContext, action: "configureDeployment" | "manageVaults" | "manageTemplates") {
+/** Deployment-wide state requires a credential with no organization or universe scope. */
+function requireDeploymentAuthority(auth: AuthContext, action: "configureDeployment" | "manageVaults" | "manageTemplates" | "managePersonalUniverses" | "provisionCompanyUsers") {
   if (!deploymentAllows(auth, action)) throw new GateRefusal(403, `deployment permission required: ${action}`);
   if (auth.credential.restrictions.organizationIds || auth.credential.restrictions.universeIds) throw new GateRefusal(403, "credential is limited to some organizations or universes");
 }
@@ -194,6 +193,13 @@ async function dispatch(ctx: AppContext, auth: AuthContext, operation: PlatformO
         platformSettings(ctx.db, ctx.env),
       ]);
       return { organizations: [...directory, ...accessible.map((access, index) => ({ ...organizationView(named[index]!, access, counts.get(access.organization.id) ?? 0, settings), enrollment: access.enrollment }))], canCreate };
+    }
+    case "platform/organizations/ensure-personal": {
+      const input = params as PlatformOperationParams<typeof operation>;
+      requireDeploymentAuthority(auth, "managePersonalUniverses");
+      // Even a preview by email or external ID can reveal a directory entry.
+      if (!("userId" in input.personal)) requireDeploymentAuthority(auth, "provisionCompanyUsers");
+      return ensurePersonalOrganizationForOwner(ctx, auth, input);
     }
     case "platform/organizations/create": {
       if (!deploymentAllows(auth, "createOrganization")) throw new GateRefusal(403, "deployment permission required: createOrganization");

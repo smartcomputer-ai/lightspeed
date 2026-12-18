@@ -303,10 +303,10 @@ function UserDetails({ user, currentUserId, passwordMode }: {
         ) : (
           <ConfirmDangerButton label="Suspend access" title={`Suspend ${user.name}?`} pending={accessChange.isPending}
             description="They lose Platform access and are signed out of every device. Their data and memberships stay."
-            onConfirm={() => accessChange.mutate("suspend")} />
+            onConfirm={() => accessChange.mutateAsync("suspend")} />
         ))}
         <Button variant="outline" size="sm" disabled={accessChange.isPending} onClick={() => accessChange.mutate("revoke")}>Sign out all sessions</Button>
-        {accessChange.error && <p role="alert" className="text-sm text-destructive">{accessChange.error.message}</p>}
+        {accessChange.variables !== "suspend" && accessChange.error && <p role="alert" className="text-sm text-destructive">{accessChange.error.message}</p>}
       </ResourceActions>
     </>
   );

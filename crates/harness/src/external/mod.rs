@@ -158,6 +158,9 @@ pub enum ExternalRunFailure {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalAgentMessageDispatch {
+    /// Complete identity snapshot appended to this prompt, if it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<BlobRef>,
     /// Notes through this log sequence were included or explicitly rejected by this dispatch.
     pub through: u64,
     pub undeliverable: Vec<u64>,
@@ -247,6 +250,8 @@ pub enum ExternalEvent {
     ConversationLost { reason: String },
     #[serde(rename = "lightspeed.external.run.accepted")]
     RunAccepted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steering_target: Option<crate::RunId>,
         run_id: u64,
         submission_id: Option<SubmissionId>,
         source: RunSource,
@@ -298,6 +303,11 @@ pub enum ExternalEvent {
     RunInterrupted { run_id: u64, reason: String },
     #[serde(rename = "lightspeed.external.command.dispatched")]
     CommandDispatched {
+        /// A steering write may reach the agent even if its acknowledgement is lost.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submission_id: Option<SubmissionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steering_input: Option<Vec<ContextEntryInput>>,
         run_id: Option<u64>,
         instance_id: String,
         operation_id: String,

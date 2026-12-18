@@ -112,6 +112,7 @@ function subagentsTurn(words: string[], { store, universe, session, run }: Debug
         };
         const child = newSession(store, universe, {
           displayName: `Debug sub-agent ${i + 1}`,
+          displayNameSource: "system",
           config: structuredClone(session.view.config ?? undefined) ?? undefined,
           origin,
           activeEnvironmentId: session.view.activeEnvironmentId ?? null,

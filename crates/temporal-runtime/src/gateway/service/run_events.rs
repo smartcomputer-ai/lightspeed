@@ -180,6 +180,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,

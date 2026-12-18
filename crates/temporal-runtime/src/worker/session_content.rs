@@ -57,6 +57,7 @@ fn records_content(kind: &str) -> bool {
             | event_kind::CONTEXT_ENTRIES_REPLACED
             | event_kind::CONTEXT_KEY_PREFIX_REPLACED
             | event_kind::RUN_ACCEPTED
+            | event_kind::RUN_PREPARED
             | event_kind::RUN_STEERING_ACCEPTED
     )
 }
@@ -121,7 +122,9 @@ impl RecordedAttachments {
                 }
             }
             CoreAgentEvent::Run(RunEvent::Accepted(run)) => self.inputs(run.source.input()),
-            CoreAgentEvent::Run(RunEvent::SteeringAccepted { input, .. }) => self.inputs(&input),
+            CoreAgentEvent::Run(
+                RunEvent::Prepared { input, .. } | RunEvent::SteeringAccepted { input, .. },
+            ) => self.inputs(&input),
             _ => {}
         }
     }
@@ -183,6 +186,7 @@ mod tests {
         sessions
             .create_session(CreateSession {
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: None,
@@ -309,6 +313,55 @@ mod tests {
             unknown,
             tools::ToolError::Content(tools::content::ContentError::UnknownHandle { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn detached_run_roots_the_result_then_registers_prepared_media() {
+        let run_id = RunId::new(1);
+        let payload = BlobRef::from_bytes(b"promise result");
+        let image = media(b"prepared", "chart.png");
+        let accepted = stored(CoreAgentEvent::Run(RunEvent::Accepted(AcceptedRunEvent {
+            run_id,
+            submission_id: None,
+            source: RunSource::DetachedPromise {
+                promise_id: harness::PromiseId::from_number(1),
+                status: harness::PromiseStatus::Resolved,
+                payload_ref: Some(payload.clone()),
+                error_ref: None,
+            },
+            run_config: Default::default(),
+            model_facts: Default::default(),
+            config_revision: 0,
+            notify_on_terminal: Vec::new(),
+            requested_by: None,
+        })));
+        let prepared = stored(CoreAgentEvent::Run(RunEvent::Prepared {
+            run_id,
+            input: vec![image.context_entry()],
+            model_facts: Default::default(),
+        }));
+        assert!(
+            harness::storage::event_blob_roots(&accepted.event)
+                .unwrap()
+                .contains(&payload)
+        );
+        assert!(
+            harness::storage::event_blob_roots(&prepared.event)
+                .unwrap()
+                .contains(&image.content_ref)
+        );
+        let (sessions, session_id) = history(vec![
+            accepted,
+            stored(CoreAgentEvent::Run(RunEvent::Started { run_id })),
+            prepared,
+        ])
+        .await;
+        assert_eq!(
+            recorded_content_attachments(&sessions, &session_id)
+                .await
+                .unwrap(),
+            vec![Attachment::Media(image)]
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

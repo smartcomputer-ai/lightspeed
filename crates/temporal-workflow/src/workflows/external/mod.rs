@@ -147,6 +147,10 @@ pub(crate) struct Snapshot {
     progress: RunProgress,
     interactions: BTreeMap<String, PendingInteraction>,
     steers: BTreeMap<u64, steering::Pending>,
+    /// Only explicit ACP refusals authorize another attempt. Losing this
+    /// protocol state on a log-only rebuild leaves the original dispatch fenced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    answer_attempts: BTreeMap<String, u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ending: Option<steering::Ending>,
     finished: VecDeque<AgentFinishedRunSummary>,
@@ -157,6 +161,13 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    fn record_finished(&mut self, summary: AgentFinishedRunSummary) {
+        self.finished.push_back(summary);
+        if self.finished.len() > MAX_RETAINED_SUMMARIES {
+            self.finished.pop_front();
+        }
+    }
+
     fn active_run(&self) -> Option<u64> {
         self.log.active.as_ref().map(|run| run.id)
     }
@@ -418,6 +429,11 @@ async fn append(
     }
     for (entry, event) in result.entries.iter().zip(&events) {
         s.log.apply(&entry.position, event);
+        if let ExternalEvent::InteractionResponded { interaction_id, .. }
+        | ExternalEvent::InteractionExpired { interaction_id, .. } = event
+        {
+            s.answer_attempts.remove(interaction_id);
+        }
     }
     Ok(())
 }
@@ -520,15 +536,12 @@ async fn finish(
     if s.log.active.is_none() {
         s.progress = RunProgress::default();
     }
-    s.finished.push_back(AgentFinishedRunSummary {
+    s.record_finished(AgentFinishedRunSummary {
         run_id: id,
         status,
         submission_id: run.submission_id,
         output: output.clone(),
     });
-    if s.finished.len() > MAX_RETAINED_SUMMARIES {
-        s.finished.pop_front();
-    }
     for intent in run.notify {
         let envelope = harness::EmissionEnvelope::run_terminal(
             args.universe_id,

@@ -1114,6 +1114,15 @@ pub struct SessionListResponse {
     pub next_cursor: Option<String>,
 }
 
+/// Who chose the session's current display name, independent of its creator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DisplayNameSource {
+    User,
+    Agent,
+    System,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummaryView {
@@ -1127,6 +1136,9 @@ pub struct SessionSummaryView {
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Absent when the session is unnamed or the name's origin is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<DisplayNameSource>,
     /// Descriptive key/value metadata; empty when none was set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -1234,7 +1246,7 @@ pub enum SessionLifecycleStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRenameParams {
     pub session_id: SessionId,
     /// New display name; absent clears it. Cannot contain NUL.
@@ -1632,6 +1644,11 @@ pub enum SessionEventKindView {
     RunStarted {
         run_id: RunId,
     },
+    /// A detached result has been materialized as input for the running model.
+    RunPrepared {
+        run_id: RunId,
+        input: Vec<ContextEntryInputView>,
+    },
     RunSteeringAccepted {
         run_id: RunId,
         steering_id: String,
@@ -1986,7 +2003,13 @@ pub enum RunFailureKindView {
     rename_all_fields = "camelCase"
 )]
 pub enum RunAcceptedSourceView {
-    Input { entries: Vec<ContextEntryInputView> },
+    /// A detached result, before the run has prepared its input.
+    DetachedPromise {
+        promise_id: String,
+    },
+    Input {
+        entries: Vec<ContextEntryInputView>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

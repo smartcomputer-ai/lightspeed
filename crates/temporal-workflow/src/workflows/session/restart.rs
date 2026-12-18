@@ -52,11 +52,13 @@ pub(super) async fn recover_interrupted_work(
     Ok(())
 }
 
-/// The active run, unless it is parked. A parked run is waiting on an approval, a
-/// promise or a workflow it does not run itself, with nothing of its own in flight, so
-/// it can go on waiting on the new execution.
-fn interrupted_run(state: &CoreAgentState) -> Option<RunId> {
+/// A parked run can keep waiting. A detached run still carrying its source
+/// has never reached a model or tool dispatch, so preparation is safe to retry.
+pub(super) fn interrupted_run(state: &CoreAgentState) -> Option<RunId> {
     let run = state.runs.active.as_ref()?;
+    if matches!(run.source, harness::RunSource::DetachedPromise { .. }) {
+        return None;
+    }
     let parked = run.status == RunStatus::Parked
         || (run.status == RunStatus::Running && run.parked_tool_batch.is_some());
     (!parked).then_some(run.run_id)

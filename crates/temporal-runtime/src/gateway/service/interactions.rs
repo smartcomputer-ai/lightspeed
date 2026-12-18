@@ -181,26 +181,39 @@ fn settled_kind(
     }
 }
 
-/// The run that received a delivery: the run it started, or the active run it
-/// steered.
-fn delivered_run(state: &harness::CoreAgentState, submission_id: &SubmissionId) -> Option<RunId> {
-    let runs = &state.runs;
-    if let Some(active) = runs.active.as_ref()
-        && (active.submission_id.as_ref() == Some(submission_id)
-            || active.steering_for_submission(submission_id).is_some())
-    {
-        return Some(active.run_id);
-    }
-    runs.queued
-        .iter()
-        .find(|run| run.submission_id.as_ref() == Some(submission_id))
-        .map(|run| run.run_id)
-        .or_else(|| {
-            runs.finished
-                .iter()
-                .find(|run| run.submission_id.as_ref() == Some(submission_id))
-                .map(|run| run.run_id)
-        })
+/// A completed run no longer holds its steering batches, and even the
+/// terminal run record can be pruned. Read the admission once settlement
+/// is visible. A concurrent answer shares the ID but may have other input.
+async fn settled_answer(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    action: harness::InteractionAction,
+    delivery: &harness::InteractionDelivery,
+) -> Result<InteractionResponseOutcome, AgentApiError> {
+    use harness::{CoreAgentEvent::Run, RunEvent};
+    let receipt = store
+        .native_submission_event(session_id, &delivery.submission_id)
+        .await
+        .map_err(map_session_store_error)?;
+    let delivered_to = match receipt.map(|entry| entry.event) {
+        Some(Run(RunEvent::Accepted(run)))
+            if matches!(&run.source, harness::RunSource::Input { input } if input == &delivery.input)
+                && run.run_config == delivery.run_config =>
+        {
+            Some(run.run_id)
+        }
+        Some(Run(RunEvent::SteeringAccepted { run_id, input, .. })) if input == delivery.input => {
+            Some(run_id)
+        }
+        // A decline has no delivery once the originating run has ended.
+        None if action == harness::InteractionAction::Decline => None,
+        _ => {
+            return Ok(InteractionResponseOutcome::Settled(
+                InteractionResponseFailureKind::AlreadySettled,
+            ));
+        }
+    };
+    Ok(InteractionResponseOutcome::Responded { delivered_to })
 }
 
 impl GatewayAgentApi {
@@ -320,9 +333,6 @@ impl GatewayAgentApi {
                     run_config: api_config::run_config_for_start(&session_config, None)?,
                 })
             };
-            let submission = delivery
-                .as_ref()
-                .map(|delivery| delivery.submission_id.clone());
             let token = self
                 .submit_core_command(
                     &session_id,
@@ -333,7 +343,7 @@ impl GatewayAgentApi {
                         note: input.note,
                         responded_by: responded_by.clone(),
                         response,
-                        delivery,
+                        delivery: delivery.clone(),
                     }),
                 )
                 .await;
@@ -343,7 +353,7 @@ impl GatewayAgentApi {
                         &session_id,
                         &id,
                         action,
-                        submission.as_ref(),
+                        delivery.as_ref(),
                         &token,
                         started,
                     )
@@ -428,7 +438,7 @@ impl GatewayAgentApi {
         session_id: &SessionId,
         interaction_id: &harness::InteractionId,
         action: harness::InteractionAction,
-        delivery: Option<&SubmissionId>,
+        delivery: Option<&harness::InteractionDelivery>,
         correlation_token: &str,
         started: Instant,
     ) -> Result<InteractionResponseOutcome, AgentApiError> {
@@ -470,10 +480,10 @@ impl GatewayAgentApi {
                         .unwrap_or(InteractionResponseFailureKind::AlreadySettled),
                 ));
             }
-            if let Some(run) = delivery.and_then(|submission| delivered_run(state, submission)) {
-                return Ok(InteractionResponseOutcome::Responded {
-                    delivered_to: Some(run),
-                });
+            if let Some(delivery) = delivery
+                && harness::open_interaction(state, interaction_id).is_none()
+            {
+                return settled_answer(self.store.as_ref(), session_id, action, delivery).await;
             }
             let blocking = state
                 .runs
@@ -496,11 +506,7 @@ impl GatewayAgentApi {
                         InteractionResponseFailureKind::AlreadySettled,
                     ));
                 }
-                // An accepted answer is confirmed by its delivery; anything
-                // else is settled once the interaction is no longer open.
-                None if harness::open_interaction(state, interaction_id).is_none()
-                    && (delivery.is_none() || action == harness::InteractionAction::Decline) =>
-                {
+                None if harness::open_interaction(state, interaction_id).is_none() => {
                     return Ok(InteractionResponseOutcome::Responded { delivered_to: None });
                 }
                 None => {}
@@ -720,6 +726,143 @@ fn external_interaction_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_submission_ids_cannot_claim_internal_delivery_receipts() {
+        let interaction = harness::InteractionId::new("interaction_42");
+        for id in [
+            answer_submission_id(&interaction),
+            harness::PromiseId::from_number(42).followup_submission_id(),
+        ] {
+            assert_eq!(
+                caller_submission_id(id.to_string()).unwrap_err().kind,
+                AgentApiErrorKind::InvalidRequest
+            );
+        }
+        assert!(caller_submission_id("answer-42".into()).is_ok());
+        assert!(caller_submission_id("client:detached_promise_42".into()).is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_answer_receipts_outlive_the_run_and_identify_the_winning_input() {
+        use harness::{
+            CoreAgentCodec, CoreAgentEvent, RunEvent, UncommittedCoreAgentEvent,
+            storage::{AppendSessionEvents, CreateSession, InMemorySessionStore},
+        };
+        let store = InMemorySessionStore::new();
+        let session = SessionId::new("answers");
+        store
+            .create_session(CreateSession {
+                session_id: session.clone(),
+                metadata: Default::default(),
+                display_name: None,
+                display_name_source: None,
+                origin: None,
+                delete_after_close_ms: None,
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        let accept = harness::InteractionAction::Accept;
+        let run_id = RunId::new(1);
+        let mut delivery = harness::InteractionDelivery {
+            submission_id: answer_submission_id(&harness::InteractionId::new("interaction_1")),
+            input: vec![ContextEntryInput {
+                kind: ContextEntryKind::Message {
+                    role: ContextMessageRole::User,
+                },
+                content: harness::ContentRef::text(BlobRef::from_bytes(b"answer")),
+                origin: None,
+                provenance_ref: None,
+                preview: None,
+                token_estimate: None,
+            }],
+            run_config: Default::default(),
+        };
+        let encode = |event| {
+            let submission_id = match &event {
+                RunEvent::Accepted(run) => run.submission_id.clone(),
+                RunEvent::SteeringAccepted { submission_id, .. } => Some(submission_id.clone()),
+                _ => None,
+            };
+            CoreAgentCodec
+                .encode_uncommitted(&UncommittedCoreAgentEvent {
+                    observed_at_ms: 2,
+                    joins: harness::CoreAgentJoins {
+                        run_id: Some(run_id),
+                        submission_id,
+                        ..Default::default()
+                    },
+                    event: CoreAgentEvent::Run(event),
+                })
+                .unwrap()
+        };
+        let mut start = delivery.clone();
+        start.submission_id = answer_submission_id(&harness::InteractionId::new("interaction_2"));
+        store
+            .append(AppendSessionEvents {
+                session_id: session.clone(),
+                expected_head: None,
+                events: vec![
+                    encode(RunEvent::Accepted(harness::AcceptedRunEvent {
+                        run_id,
+                        submission_id: Some(start.submission_id.clone()),
+                        source: harness::RunSource::Input {
+                            input: start.input.clone(),
+                        },
+                        run_config: Default::default(),
+                        model_facts: Default::default(),
+                        config_revision: 0,
+                        notify_on_terminal: Vec::new(),
+                        requested_by: None,
+                    })),
+                    encode(RunEvent::Started { run_id }),
+                    encode(RunEvent::SteeringAccepted {
+                        run_id,
+                        steering_id: harness::SteeringId::new(1),
+                        submission_id: delivery.submission_id.clone(),
+                        input: delivery.input.clone(),
+                        requested_by: None,
+                    }),
+                    encode(RunEvent::Completed {
+                        run_id,
+                        output: None,
+                    }),
+                ],
+            })
+            .await
+            .unwrap();
+        for answer in [&delivery, &start] {
+            assert_eq!(
+                settled_answer(&store, &session, accept, answer)
+                    .await
+                    .unwrap(),
+                InteractionResponseOutcome::Responded {
+                    delivered_to: Some(run_id)
+                }
+            );
+        }
+        delivery.input[0].content = harness::ContentRef::text(BlobRef::from_bytes(b"other"));
+        assert_eq!(
+            settled_answer(&store, &session, accept, &delivery)
+                .await
+                .unwrap(),
+            InteractionResponseOutcome::Settled(InteractionResponseFailureKind::AlreadySettled)
+        );
+        delivery.submission_id =
+            answer_submission_id(&harness::InteractionId::new("interaction_3"));
+        assert_eq!(
+            settled_answer(
+                &store,
+                &session,
+                harness::InteractionAction::Decline,
+                &delivery
+            )
+            .await
+            .unwrap(),
+            InteractionResponseOutcome::Responded { delivered_to: None }
+        );
+    }
 
     #[test]
     fn detached_answer_requires_its_own_delivery_receipt() {

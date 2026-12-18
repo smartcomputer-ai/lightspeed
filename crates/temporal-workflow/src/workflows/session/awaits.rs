@@ -24,18 +24,23 @@ pub(super) fn parked_tool_batch(core_state: &CoreAgentState) -> Option<ParkedBat
     })
 }
 
-pub(super) fn has_satisfied_await(state: &AgentSessionWorkflow) -> bool {
+fn claimable_batch(state: &AgentSessionWorkflow) -> Option<ParkedBatchView> {
     if code_tools::blocks_parent_unpark(state) {
-        return false;
+        return None;
     }
+    let parked = parked_tool_batch(&state.core_state)?;
     if state
         .pending_tool_batch_unparks
         .iter()
-        .any(|unpark| Some(unpark.batch_id) == parked_tool_batch_batch_id(&state.core_state))
+        .any(|unpark| unpark.batch_id == parked.batch_id)
     {
-        return false;
+        return None;
     }
-    let Some(parked) = parked_tool_batch(&state.core_state) else {
+    Some(parked)
+}
+
+pub(super) fn has_satisfied_await(state: &AgentSessionWorkflow) -> bool {
+    let Some(parked) = claimable_batch(state) else {
         return false;
     };
     let non_timeout_ms = parked
@@ -45,8 +50,16 @@ pub(super) fn has_satisfied_await(state: &AgentSessionWorkflow) -> bool {
     harness::await_wake(&state.core_state, non_timeout_ms).is_some()
 }
 
-fn parked_tool_batch_batch_id(core_state: &CoreAgentState) -> Option<harness::ToolBatchId> {
-    parked_tool_batch(core_state).map(|parked| parked.batch_id)
+// Capture the wake and its snapshot together before yielding to the materializer.
+// An interruption observes the same promise state as a timeout.
+pub(super) fn await_snapshot(
+    state: &AgentSessionWorkflow,
+    now: u64,
+) -> Option<(ParkedBatchView, AwaitMaterializationRequest)> {
+    let parked = claimable_batch(state)?;
+    let outcome = harness::await_wake(&state.core_state, now)?;
+    let results = promise_snapshot(parked.spec(), &state.core_state);
+    Some((parked, AwaitMaterializationRequest { outcome, results }))
 }
 
 pub(super) fn nearest_await_wake_ms(state: &AgentSessionWorkflow) -> Option<u64> {
@@ -62,39 +75,21 @@ pub(super) fn nearest_await_wake_ms(state: &AgentSessionWorkflow) -> Option<u64>
 pub(super) async fn process_satisfied_await(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
 ) -> anyhow::Result<()> {
-    if ctx.state(code_tools::blocks_parent_unpark) {
-        return Ok(());
-    }
     let now = workflow_time_ms(ctx);
-    let resolved = ctx.state(|state| {
-        let parked = parked_tool_batch(&state.core_state)?;
-        if state
-            .pending_tool_batch_unparks
-            .iter()
-            .any(|unpark| unpark.batch_id == parked.batch_id)
-        {
-            return None;
-        }
-        let claim = harness::await_wake(&state.core_state, now)?;
-        let results = promise_snapshot(parked.spec(), &state.core_state);
-        Some((parked, claim, results))
-    });
-    let Some((parked, claim, results)) = resolved else {
+    let Some((parked, request)) = ctx.state(|state| await_snapshot(state, now)) else {
         return Ok(());
     };
+    let claim = request.outcome;
 
     // The runtime prepares what the resolved payloads supply beside the
     // results (a sub-agent's linked images, for example); the harness only
     // records and sequences those entries.
-    let has_resolved_payload = results
+    let has_resolved_payload = request
+        .results
         .iter()
         .any(|result| result.status == "resolved" && result.payload_ref.is_some());
     let unpark_output = match &parked.suspension {
         harness::ToolBatchSuspension::AwaitTool { .. } => {
-            let request = AwaitMaterializationRequest {
-                outcome: claim,
-                results,
-            };
             let materialized = ctx
                 .execute_activity(
                     WorkflowActivities::materialize_await_result,
@@ -113,7 +108,9 @@ pub(super) async fn process_satisfied_await(
             let additional_context = if has_resolved_payload {
                 ctx.execute_activity(
                     WorkflowActivities::prepare_joined_context,
-                    JoinedContextPreparationRequest { results },
+                    JoinedContextPreparationRequest {
+                        results: request.results,
+                    },
                     activity_options(),
                 )
                 .await

@@ -1,6 +1,8 @@
 //! Live coverage for run execution, retries, tool batches, cancellation,
 //! steering, queueing, and long drive sequences.
 
+#[path = "runs_live/queued_steering.rs"]
+mod queued_steering;
 mod support;
 
 use std::time::Duration;
@@ -507,19 +509,20 @@ async fn run_steering_live_client(
     )
     .await?;
 
-    let steered = api
-        .steer_run(RunSteerParams {
-            submission_id: None,
-            session_id: session_id.as_str().to_owned(),
-            run_id: run.id.clone(),
-            items: vec![InputItem::Text {
-                provenance_ref: None,
-                origin: None,
-                text: "also mention the moon".to_owned(),
-            }],
-        })
-        .await?;
-    assert_eq!(steered.steering_id, "steering_1");
+    let request = RunSteerParams {
+        queued_run_id: None,
+        enqueue_if_finished: true,
+        submission_id: Some("during".to_owned()),
+        session_id: session_id.as_str().to_owned(),
+        run_id: run.id.clone(),
+        items: vec![InputItem::Text {
+            provenance_ref: None,
+            origin: None,
+            text: "also mention the moon".to_owned(),
+        }],
+    };
+    let steered = api.steer_run(request.clone()).await?;
+    assert_eq!(steered.steering_id.as_deref(), Some("steering_1"));
     assert_eq!(steered.run.status, api::RunStatus::Running);
     // Admitted while the first generation was still in flight.
     assert_eq!(counters.generations_completed(), 0);
@@ -543,6 +546,8 @@ async fn run_steering_live_client(
 
     let late = api
         .steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             submission_id: None,
             session_id: session_id.as_str().to_owned(),
             run_id: run.id.clone(),
@@ -555,6 +560,69 @@ async fn run_steering_live_client(
         .await
         .expect_err("steering a finished run is rejected");
     assert_eq!(late.kind, AgentApiErrorKind::Rejected);
+
+    // A lost response recovered after completion still names the original
+    // batch. A fresh late submission competes for exactly one queued run.
+    let retry = api.steer_run(request.clone()).await?;
+    assert_eq!(retry.steering_id, steered.steering_id);
+    assert_eq!(retry.run.id, run.id);
+    let ordinary_start = |id: &str| RunStartParams {
+        session_id: request.session_id.clone(),
+        source: RunStartSource::Input {
+            items: request.items.clone(),
+        },
+        submission_id: Some(id.to_owned()),
+        config: None,
+        notify_on_terminal: None,
+    };
+    let conflict = api
+        .start_run(ordinary_start("during"))
+        .await
+        .expect_err("ordinary starts cannot reuse a committed steer");
+    assert_eq!(conflict.kind, AgentApiErrorKind::Rejected);
+    let fallback_as_start = ordinary_start("late");
+    let successor = api.start_run(ordinary_start("successor")).await?.run;
+    let conflict = api
+        .steer_run(RunSteerParams {
+            submission_id: Some("successor".to_owned()),
+            ..request.clone()
+        })
+        .await
+        .expect_err("an ordinary start is not a fallback for this target");
+    assert_eq!(conflict.kind, AgentApiErrorKind::Rejected);
+    let late = RunSteerParams {
+        submission_id: Some("late".to_owned()),
+        ..request
+    };
+    let (a, b) = tokio::try_join!(api.steer_run(late.clone()), api.steer_run(late.clone()),)?;
+    assert_eq!(a.steering_id, None);
+    assert_eq!(b.steering_id, None);
+    assert_eq!(a.run.id, b.run.id);
+    assert_ne!(a.run.id, successor.id);
+    assert_eq!(a.run.status, api::RunStatus::Queued);
+    let conflict = api
+        .start_run(fallback_as_start)
+        .await
+        .expect_err("fallback identity includes the original target");
+    assert_eq!(conflict.kind, AgentApiErrorKind::Rejected);
+    let changed = api
+        .steer_run(RunSteerParams {
+            run_id: successor.id.clone(),
+            ..late.clone()
+        })
+        .await
+        .expect_err("the submission still names the original target");
+    assert_eq!(changed.kind, AgentApiErrorKind::Rejected);
+    let successor =
+        wait_for_terminal_run_with_timeout(&api, &session_id, &successor.id, 40).await?;
+    assert!(!successor.entries.iter().any(|entry| matches!(
+        entry.source,
+        Some(api::ContextEntrySourceView::Steering { .. })
+    )));
+    wait_for_terminal_run_with_timeout(&api, &session_id, &a.run.id, 40).await?;
+    let retry = api.steer_run(late).await?;
+    assert_eq!(retry.steering_id, None);
+    assert_eq!(retry.run.id, a.run.id);
 
     terminate_live_session(&client, &session_id, "steering live test cleanup").await;
     Ok(())
@@ -622,6 +690,8 @@ async fn run_oversized_text_live_client(
     .await?;
     let refused = api
         .steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             submission_id: None,
             session_id: session_id.as_str().to_owned(),
             run_id: run.id.clone(),
@@ -674,6 +744,8 @@ async fn run_command_waits_live_client(
 
     let steer = |submission_id: &str, text: &str| {
         api.steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             submission_id: Some(submission_id.to_owned()),
             session_id: session_id.as_str().to_owned(),
             run_id: run.id.clone(),
@@ -736,6 +808,8 @@ async fn run_steering_final_turn_live_client(
     .await?;
     let steered = api
         .steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             submission_id: None,
             session_id: session_id.as_str().to_owned(),
             run_id: run.id.clone(),
@@ -843,6 +917,8 @@ async fn run_queue_live_client(
     // Steering a queued run is rejected; it has no turn yet.
     let steer_queued = api
         .steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: true,
             submission_id: None,
             session_id: session_id.as_str().to_owned(),
             run_id: second.id.clone(),

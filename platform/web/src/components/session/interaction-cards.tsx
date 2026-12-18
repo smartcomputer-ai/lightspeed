@@ -7,6 +7,7 @@ import type {
 } from "@lightspeed-ai/sdk";
 import { ApprovalIcon, ApproveIcon, DismissIcon, LoadingIcon, QuestionIcon, RejectIcon, SelectedIcon, SubmitIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
+import { CodeBlock } from "@/components/ui/code-block";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -82,9 +83,7 @@ function ApprovalCard({ interaction }: { interaction: InteractionView }) {
               <span className="font-medium text-foreground">{subject.toolName}</span>
               {` on ${subject.serverLabel}`}
             </p>
-            <pre className="mt-3 max-h-48 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted/70 p-3 font-mono text-xs">
-              {subject.argumentsPreview}
-            </pre>
+            <CodeBlock language="Arguments preview" code={subject.argumentsPreview} wrap className="mt-3 max-h-48" />
           </> : subject.kind === "externalAgent" ? <>
             <p className="text-sm font-medium">{subject.title}</p>
             <p className="mt-1 text-xs text-muted-foreground">{subject.options.join(" / ")}</p>

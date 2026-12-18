@@ -1,20 +1,12 @@
+import { HelpMenu } from "@/components/ui/help-menu";
+import { helpTarget } from "@/components/ui/help-target";
 import { platformApi, useOrganizations } from "@/lib/platform-api";
 import { useActionPermissions, useDeploymentPermissions } from "@/lib/permissions";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 import { api, type Universe } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -44,6 +36,7 @@ import { organizationAdminPath } from "@/lib/admin-access";
 /// A universe's own settings, each edited where it is shown, with its
 /// lifecycle in the danger zone at the end.
 export function UniverseGeneralSettingsPage() {
+  const scope = useRef<HTMLDivElement>(null);
   const { universe, handle, isLoading } = useActiveUniverse();
   const permissions = useActionPermissions(universe?.id);
 
@@ -56,8 +49,12 @@ export function UniverseGeneralSettingsPage() {
 
   return (
     <>
-      <PageHeader title="General" description={`Name, handle, features and lifecycle of ${universe.name}.`} />
-      <div className="grid gap-6">
+      <PageHeader
+        title="General"
+        description={`Name, handle, features and lifecycle of ${universe.name}.`}
+        actions={<HelpMenu scope={scope} manualTitle="Universe settings" />}
+      />
+      <div ref={scope} className="grid gap-6">
         <RenameCard universe={universe} />
         <HandleCard
           key={`${universe.id}/${universe.handle}`}
@@ -88,7 +85,10 @@ function FeaturesCard({ universe }: { universe: Universe }) {
   });
   return (
     <Card>
-      <CardHeader>
+      <CardHeader {...helpTarget({
+        title: "Check feature dependencies",
+        content: "Changes here affect everyone in the universe. Check the requirements next to each feature. To stop a running bot, pause or close it separately.",
+      })}>
         <CardTitle>Features</CardTitle>
         <CardDescription>
           These settings apply to everyone in this universe. Running bots
@@ -152,7 +152,10 @@ export function HandleCard({ universe }: { universe: Universe }) {
   const valid = universeHandleSchema.safeParse(handle.trim()).success;
   return (
     <Card>
-      <CardHeader>
+      <CardHeader {...helpTarget({
+        title: "Keep links working",
+        content: "Rename the display name above if you only want a new label. Changing the handle changes the URL. Update saved links and clients that use the previous handle.",
+      })}>
         <CardTitle>Handle</CardTitle>
         <CardDescription>
           The universe's unique name in this deployment, used in its URL and by
@@ -264,7 +267,10 @@ function RenameCard({ universe }: { universe: Universe }) {
 function IdentifiersCard({ universe }: { universe: Universe }) {
   return (
     <Card>
-      <CardHeader>
+      <CardHeader {...helpTarget({
+        title: "Find identifiers for integrations",
+        content: "The handle is part of links and can change. Use the Lightspeed universe ID when a client asks for the underlying universe identifier.",
+      })}>
         <CardTitle>Identifiers</CardTitle>
       </CardHeader>
       <CardContent className="grid gap-3 text-sm">
@@ -294,6 +300,7 @@ function DangerZone({ universe }: { universe: Universe }) {
   const archived = universe.status === "archived";
   const mayPurge = useDeploymentPermissions().can("purgeSessions");
   const [deletedSessionsOpen, setDeletedSessionsOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
 
   const setStatus = useMutation({
     mutationFn: (status: "active" | "archived") =>
@@ -311,7 +318,10 @@ function DangerZone({ universe }: { universe: Universe }) {
 
   return (
     <Card className="border-destructive/40">
-      <CardHeader>
+      <CardHeader {...helpTarget({
+        title: "Understand what archiving does",
+        content: "Archiving hides the universe from the switcher. Existing access continues and bots can keep running. Permanent deletion removes the universe and its data.",
+      })}>
         <CardTitle className="text-destructive">Danger zone</CardTitle>
         <CardDescription>
           Archiving hides this universe from the switcher and keeps everything; bots, chats and API access keep
@@ -324,39 +334,26 @@ function DangerZone({ universe }: { universe: Universe }) {
             Restore universe
           </Button>
         ) : (
-          <AlertDialog>
-            <AlertDialogTrigger render={<Button variant="outline" className="text-destructive" />}>
-              Archive universe
-            </AlertDialogTrigger>
-            <AlertDialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto">
-              <AlertDialogHeader>
-                <AlertDialogTitle>Archive {universe.name}?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  The universe will be hidden from the switcher. This does not
-                  stop bots or chats, or block existing access.
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction
-                  className="bg-destructive text-white hover:bg-destructive/90"
-                  disabled={setStatus.isPending}
-                  onClick={() => setStatus.mutate("archived")}
-                >
-                  Archive
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          <Button variant="outline" className="text-destructive" onClick={() => setArchiveOpen(true)}>
+            Archive universe
+          </Button>
         )}
+        <ConfirmDialog
+          open={archiveOpen}
+          onOpenChange={setArchiveOpen}
+          title={<>Archive {universe.name}?</>}
+          description="The universe will be hidden from the switcher. This does not stop bots or chats, or block existing access."
+          confirmLabel="Archive"
+          onConfirm={() => setStatus.mutateAsync("archived")}
+        />
         <DeleteUniverseDialog name={universe.name} handle={universe.handle} protected={universe.protected}
-          pending={remove.isPending} onDelete={() => remove.mutate()} />
+          pending={remove.isPending} onDelete={() => remove.mutateAsync()} />
         {mayPurge && (
           <Button variant="ghost" onClick={() => setDeletedSessionsOpen(true)}>Deleted sessions</Button>
         )}
-        {[setStatus.error, remove.error].filter(Boolean).map((error, index) => (
-          <p key={index} role="alert" className="basis-full text-sm text-destructive">{error?.message}</p>
-        ))}
+        {setStatus.variables === "active" && setStatus.error && (
+          <p role="alert" className="basis-full text-sm text-destructive">{setStatus.error.message}</p>
+        )}
       </CardFooter>
       {mayPurge && <DeletedSessionsDialog universe={deletedSessionsOpen ? universe : null} onClose={() => setDeletedSessionsOpen(false)} />}
     </Card>
@@ -379,7 +376,10 @@ function ProtectionCard({ universe }: { universe: Universe }) {
   });
   return (
     <Card>
-      <CardHeader>
+      <CardHeader {...helpTarget({
+        title: "Prevent accidental deletion",
+        content: "Deletion protection and automatic expiry are mutually exclusive. An organization or platform admin has to clear protection separately before deletion.",
+      })}>
         <CardTitle>Deletion protection and expiry</CardTitle>
         <CardDescription>
           Protected universes cannot be deleted. Clearing protection requires an

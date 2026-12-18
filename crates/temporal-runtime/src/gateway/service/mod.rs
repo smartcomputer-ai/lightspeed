@@ -36,6 +36,7 @@ mod session_jobs;
 mod session_lifecycle;
 pub(crate) mod session_preparation;
 mod skills;
+mod steering;
 mod vfs_api;
 mod workflow;
 
@@ -97,8 +98,8 @@ use std::{
 use api::*;
 use api_projection::{
     CoreAgentProjector, ProjectRun, ProjectSession, api_kind_from_str, api_run_id, api_steering_id,
-    core_run_status_to_api_status, decode_stored_entry, event_cursor, event_page_limit,
-    map_session_store_error, parse_api_run_id, project_context_entry_inputs,
+    core_run_status_to_api_status, event_cursor, event_page_limit, map_session_store_error,
+    parse_api_run_id, project_context_entry_inputs,
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -169,7 +170,6 @@ const DEFAULT_SESSION_LIST_LIMIT: usize = 50;
 const MAX_SESSION_LIST_LIMIT: usize = 200;
 const DEFAULT_RUN_SUMMARY_LIMIT: usize = 20;
 const MAX_RUN_SUMMARY_LIMIT: usize = 100;
-const MAX_RUN_DETAIL_LIMIT: usize = 512;
 /// The most of a run's own events one `session/runs/read` projects, past its opening.
 const MAX_RUN_DETAIL_EVENTS: usize = 20_000;
 /// Resource bound for the opaque lifecycle-controller run terminal token.
@@ -226,6 +226,9 @@ pub(super) fn session_summary_view(
         access,
         id: record.session_id.as_str().to_owned(),
         display_name: record.display_name,
+        display_name_source: record
+            .display_name_source
+            .map(api_projection::display_name_source_to_api),
         metadata: record.metadata,
         lifecycle_status: match record.lifecycle_status {
             harness::storage::SessionLifecycleStatus::New => SessionLifecycleStatus::New,
@@ -379,7 +382,8 @@ fn existing_run_submission(
         .filter(|run| run.submission_id.as_ref() == Some(submission_id))
     {
         return Some(
-            if active.source.matches_request(source)
+            if state.runs.prepared_submission_digest.is_none()
+                && active.source.matches_request(source)
                 && &active.run_config == run_config
                 && active.notify_on_terminal == notify_on_terminal
             {
@@ -403,7 +407,9 @@ fn existing_run_submission(
         {
             return Some(ExistingRunSubmission::Reject);
         }
-        return None;
+        return Some(ExistingRunSubmission::ReturnRun {
+            run_id: queued.run_id,
+        });
     }
     if let Some(completed) = state
         .runs
@@ -421,6 +427,25 @@ fn existing_run_submission(
         });
     }
     None
+}
+
+/// Internal deliveries share the session's receipt index with caller work.
+/// Keep deterministic workflow and queued steering IDs out of caller control.
+fn caller_submission_id(value: String) -> Result<SubmissionId, AgentApiError> {
+    let id = SubmissionId::try_new(value).map_err(|error| {
+        AgentApiError::invalid_request(format!("invalid submission id: {error}"))
+    })?;
+    if id.as_str().starts_with("detached_promise_")
+        || id.as_str().starts_with("answer-interaction_")
+        || id
+            .as_str()
+            .starts_with(harness::QUEUED_STEERING_SUBMISSION_PREFIX)
+    {
+        return Err(AgentApiError::invalid_request(
+            "submission id uses a reserved internal delivery prefix",
+        ));
+    }
+    Ok(id)
 }
 
 fn duplicate_submission_error(submission_id: &SubmissionId) -> AgentApiError {
@@ -880,15 +905,43 @@ impl GatewayAgentApi {
                     notify_on_terminal: None,
                 },
                 Some(notify_on_terminal),
+                None,
             )
             .await?;
         Ok(response.run.id)
+    }
+
+    async fn native_run_receipt(
+        &self,
+        session_id: &SessionId,
+        submission_id: &SubmissionId,
+        request: &harness::RunRequestCommand,
+    ) -> Result<Option<RunId>, AgentApiError> {
+        let Some(entry) = self
+            .store
+            .native_submission_event(session_id, submission_id)
+            .await
+            .map_err(map_session_store_error)?
+        else {
+            return Ok(None);
+        };
+        match entry.event {
+            harness::CoreAgentEvent::Run(harness::RunEvent::Accepted(run))
+                if run.source.matches_request(&request.source)
+                    && run.run_config == request.run_config
+                    && run.notify_on_terminal == request.notify_on_terminal =>
+            {
+                Ok(Some(run.run_id))
+            }
+            _ => Err(duplicate_submission_error(submission_id)),
+        }
     }
 
     async fn start_run_internal(
         &self,
         params: RunStartParams,
         assignment_notifications: Option<Vec<harness::RunTerminalNotifyIntent>>,
+        steering_target: Option<RunId>,
     ) -> Result<RunStartResponse, AgentApiError> {
         self.authorize_method(
             METHOD_SESSION_RUNS_START,
@@ -928,15 +981,14 @@ impl GatewayAgentApi {
             assignment_notifications.unwrap_or_default(),
         )?;
         let submission_id = match submission_id {
-            Some(submission_id) => SubmissionId::try_new(submission_id).map_err(|error| {
-                AgentApiError::invalid_request(format!("invalid submission id: {error}"))
-            })?,
+            Some(submission_id) => caller_submission_id(submission_id)?,
             None => self.allocate_submission_id(),
         };
         let session_config = loaded.state.lifecycle.config.as_ref().ok_or_else(|| {
             AgentApiError::invalid_request(format!("session is not open: {session_id}"))
         })?;
-        let run_config = api_config::run_config_for_start(session_config, config)?;
+        let mut run_config = api_config::run_config_for_start(session_config, config)?;
+        run_config.steering_target = steering_target;
         let RunStartSource::Input { items } = source;
         let input = run_input_from_api(self.store.as_ref(), &items).await?;
         let source = harness::RunRequestSource::Input { input };
@@ -949,36 +1001,56 @@ impl GatewayAgentApi {
         ) {
             return match existing {
                 ExistingRunSubmission::ReturnRun { run_id } => {
-                    let run = self.project_run_summary_by_id(&session_id, run_id).await?;
+                    let run = self.project_native_run_summary(&loaded, run_id).await?;
                     Ok(RunStartResponse { run })
                 }
                 ExistingRunSubmission::Reject => Err(duplicate_submission_error(&submission_id)),
             };
+        }
+        let request = harness::RunRequestCommand {
+            notify_on_terminal,
+            requested_by: self.requested_by()?,
+            submission_id: Some(submission_id.clone()),
+            source,
+            run_config,
+            model_facts: Default::default(),
+        };
+        if loaded
+            .state
+            .runs
+            .active
+            .as_ref()
+            .and_then(|run| run.steering_for_submission(&submission_id))
+            .is_some()
+        {
+            return Err(duplicate_submission_error(&submission_id));
+        }
+        if temporal_workflow::native_history_needed(&loaded.state)
+            && let Some(run_id) = self
+                .native_run_receipt(&session_id, &submission_id, &request)
+                .await?
+        {
+            let run = self.project_run_summary_by_id(&session_id, run_id).await?;
+            return Ok(RunStartResponse { run });
         }
         if loaded.state.lifecycle.status != CoreAgentStatus::Open {
             return Err(AgentApiError::rejected(format!(
                 "session is not open: {session_id}"
             )));
         }
-        self.admit_run_model(session_config, &run_config).await?;
-        let harness::RunRequestSource::Input { input } = &source;
-        self.refuse_input_that_cannot_fit(session_config, &run_config, input)
+        self.admit_run_model(session_config, &request.run_config)
             .await?;
+        self.refuse_input_that_cannot_fit(
+            session_config,
+            &request.run_config,
+            request.source.input(),
+        )
+        .await?;
         let correlation_token = self
-            .submit_core_command(
-                &session_id,
-                CoreAgentCommand::RequestRun(harness::RunRequestCommand {
-                    notify_on_terminal,
-                    requested_by: self.requested_by()?,
-                    submission_id: Some(submission_id.clone()),
-                    source,
-                    run_config,
-                    model_facts: Default::default(),
-                }),
-            )
+            .submit_core_command(&session_id, CoreAgentCommand::RequestRun(request.clone()))
             .await?;
         let run = self
-            .wait_for_run_accepted(&session_id, &submission_id, &correlation_token)
+            .wait_for_run_accepted(&session_id, &submission_id, &correlation_token, &request)
             .await?;
         Ok(RunStartResponse { run })
     }
@@ -1177,7 +1249,15 @@ impl GatewayAgentApi {
                 .await;
         }
         let loaded = self.load_core_state(record).await?;
-        let pruned = self.pruned_run_record(&loaded, run_id).await?;
+        self.project_native_run_summary(&loaded, run_id).await
+    }
+
+    async fn project_native_run_summary(
+        &self,
+        loaded: &LoadedSession,
+        run_id: RunId,
+    ) -> Result<RunSummaryView, AgentApiError> {
+        let pruned = self.pruned_run_record(loaded, run_id).await?;
         self.projector()
             .project_run_summary(&loaded.state, pruned.as_ref(), run_id)
             .await?
@@ -2304,9 +2384,10 @@ impl AgentApiService for GatewayAgentApi {
         if let Some(display_name) = &params.display_name {
             input::reject_nul("displayName", display_name)?;
         }
+        let source = authorization::session_name_source(params.display_name.as_deref());
         let record = self
             .store
-            .set_session_display_name(&session_id, params.display_name)
+            .set_session_display_name(&session_id, params.display_name, source)
             .await
             .map_err(map_session_store_error)?;
         let root = self.load_retention_root(&record).await?;
@@ -3021,7 +3102,7 @@ impl AgentApiService for GatewayAgentApi {
     }
 
     async fn start_run(&self, params: RunStartParams) -> Result<RunStartResponse, AgentApiError> {
-        self.start_run_internal(params, None).await
+        self.start_run_internal(params, None, None).await
     }
 
     async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse, AgentApiError> {
@@ -3181,126 +3262,50 @@ impl AgentApiService for GatewayAgentApi {
         self.respond_interactions_in(params).await
     }
 
-    /// Steer the active run. The steering is admitted against the
-    /// live drive — between drive actions or while a model/tool activity is
-    /// in flight — and materializes at the run's next turn boundary. A
-    /// parked run accepts steering without waking.
     async fn steer_run(&self, params: RunSteerParams) -> Result<RunSteerResponse, AgentApiError> {
         self.authorize_method(
             METHOD_SESSION_RUNS_STEER,
             Some(ResourceRef::Session(params.session_id.clone())),
         )
         .await?;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
+        let session_id = SessionId::try_new(params.session_id.clone()).map_err(|error| {
             AgentApiError::invalid_request(format!("invalid session id: {error}"))
         })?;
         let requested_run_id = parse_api_run_id(&params.run_id)?;
-        if params.items.is_empty() {
-            return Err(AgentApiError::invalid_request(
-                "session/runs/steer requires at least one input item",
-            ));
-        }
-        let submission_id = match params.submission_id {
-            Some(submission_id) => SubmissionId::try_new(submission_id).map_err(|error| {
-                AgentApiError::invalid_request(format!("invalid submission id: {error}"))
-            })?,
-            None => self.allocate_submission_id(),
+        let queued_run_id = steering::queued_source(&params, requested_run_id)?;
+        let submission_id = if let Some(queued_run_id) = queued_run_id {
+            self.authorize_method(
+                METHOD_SESSION_RUNS_CANCEL,
+                Some(ResourceRef::Session(params.session_id.clone())),
+            )
+            .await?;
+            harness::queued_steering_submission_id(queued_run_id)
+        } else {
+            match params.submission_id.clone() {
+                Some(submission_id) => caller_submission_id(submission_id)?,
+                None => self.allocate_submission_id(),
+            }
         };
         let record = self.load_session_record(&session_id).await?;
         if record.engine == harness::storage::SessionEngine::External {
             return self
-                .steer_external_run(&record, requested_run_id, &params.items, submission_id)
+                .steer_external_run(
+                    &record,
+                    requested_run_id,
+                    &params,
+                    submission_id,
+                    queued_run_id,
+                )
                 .await;
         }
-        let loaded = self.load_core_state(record).await?;
-        if loaded.state.lifecycle.status != CoreAgentStatus::Open {
-            return Err(AgentApiError::rejected(format!(
-                "session is not open: {session_id}"
-            )));
-        }
-        match loaded.state.runs.active.as_ref() {
-            Some(active)
-                if active.run_id == requested_run_id
-                    && matches!(active.status, RunStatus::Running | RunStatus::Parked) => {}
-            Some(active) if active.run_id == requested_run_id => {
-                return Err(AgentApiError::rejected(format!(
-                    "run is not accepting steering: {}",
-                    params.run_id
-                )));
-            }
-            _ if loaded
-                .state
-                .runs
-                .queued
-                .iter()
-                .any(|run| run.run_id == requested_run_id) =>
-            {
-                return Err(AgentApiError::rejected(format!(
-                    "run is queued and cannot be steered yet: {}",
-                    params.run_id
-                )));
-            }
-            _ if loaded
-                .state
-                .runs
-                .finished
-                .iter()
-                .any(|run| run.run_id == requested_run_id)
-                || loaded.state.runs.is_pruned(requested_run_id) =>
-            {
-                return Err(AgentApiError::rejected(format!(
-                    "run is already terminal: {}",
-                    params.run_id
-                )));
-            }
-            _ => {
-                return Err(AgentApiError::not_found(format!(
-                    "run not found: {}",
-                    params.run_id
-                )));
-            }
-        }
-        let input = run_input_from_api(self.store.as_ref(), &params.items).await?;
-        if let (Some(config), Some(active)) = (
-            loaded.state.lifecycle.config.as_ref(),
-            loaded.state.runs.active.as_ref(),
-        ) {
-            self.refuse_input_that_cannot_fit(config, &active.run_config, &input)
-                .await?;
-        }
-        let signalled_after = loaded
-            .record
-            .head
-            .as_ref()
-            .map_or(harness::EventSeq::new(0), |head| head.seq);
-        let correlation_token = self
-            .submit_core_command(
-                &session_id,
-                CoreAgentCommand::RequestRunSteering {
-                    run_id: requested_run_id,
-                    submission_id: submission_id.clone(),
-                    input: input.clone(),
-                    requested_by: self.requested_by()?,
-                },
-            )
-            .await?;
-        let steering_id = self
-            .wait_for_steering_accepted(
-                &session_id,
-                requested_run_id,
-                &submission_id,
-                &input,
-                signalled_after,
-                &correlation_token,
-            )
-            .await?;
-        let run = self
-            .project_run_summary_by_id(&session_id, requested_run_id)
-            .await?;
-        Ok(RunSteerResponse {
-            steering_id: api_steering_id(steering_id),
-            run,
-        })
+        self.steer_native_run(
+            record,
+            requested_run_id,
+            params,
+            submission_id,
+            queued_run_id,
+        )
+        .await
     }
 
     async fn list_skills(

@@ -329,9 +329,6 @@ export function ModelApiKeyDetails({
           providerId={provider.providerId}
         />
       )}
-      {remove.error && (
-        <p className="text-sm text-destructive">{remove.error.message}</p>
-      )}
       {writable && (
         <ResourceActions>
           <ConfirmDangerButton
@@ -348,7 +345,7 @@ export function ModelApiKeyDetails({
               </>
             )}
             pending={remove.isPending}
-            onConfirm={() => remove.mutate()}
+            onConfirm={() => remove.mutateAsync()}
           />
           <Button className="ml-auto" size="sm" onClick={() => setReplacing(true)}>{needsKey ? "Set key" : store.kind === "vault" ? "Edit provider" : "Replace key"}</Button>
         </ResourceActions>
@@ -641,9 +638,6 @@ export function OpenAiCompatibleDetails({
           providerId={provider.providerId}
         />
       )}
-      {remove.error && (
-        <p className="text-sm text-destructive">{remove.error.message}</p>
-      )}
       {writable && (
         <ResourceActions>
           <ConfirmDangerButton
@@ -651,7 +645,7 @@ export function OpenAiCompatibleDetails({
             title="Remove this model provider?"
             description={store.kind === "vault" ? SHARED_REMOVAL_NOTE : "New calls using this provider ID will fail immediately."}
             pending={remove.isPending}
-            onConfirm={() => remove.mutate()}
+            onConfirm={() => remove.mutateAsync()}
           />
           {endpoint && <Button className="ml-auto" size="sm" onClick={() => setEditing(true)}>{modelProviderNeedsKey(provider) ? "Set key" : "Edit provider"}</Button>}
         </ResourceActions>

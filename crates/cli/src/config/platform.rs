@@ -28,6 +28,7 @@ use crate::connection::{DeploymentAction, ResolvedConnection};
 #[derive(Debug, Default)]
 pub(crate) struct Declared {
     pub organizations: BTreeSet<String>,
+    pub personal: PersonalOrganizations,
     /// Service user names, by organization handle.
     pub service_users: BTreeMap<String, BTreeSet<String>>,
     /// The entries of each vault document, by vault handle.
@@ -62,6 +63,39 @@ impl DeclaredVault {
 }
 
 impl Declared {
+    /// Resolve an organization in a distribution rule using the same ID
+    /// as a universe document, including a personal declaration's alias.
+    pub(super) fn rule_organization<'a>(
+        &'a self,
+        name: &str,
+        known: &'a BTreeMap<String, String>,
+    ) -> Option<&'a String> {
+        match self.personal.get(name) {
+            Some(org) => org.id.as_ref(),
+            None => known.get(name),
+        }
+    }
+
+    /// Declared rules are also evaluated locally, against the canonical
+    /// handle and ID returned by the Platform for an existing organization.
+    fn resolve_personal_rules(&mut self, alias: &str, id: &str) {
+        let resolve = |reference: &mut Option<String>| {
+            if reference.as_deref() == Some(alias) {
+                *reference = Some(id.to_owned());
+            }
+        };
+        for rule in self
+            .vaults
+            .values_mut()
+            .flat_map(|v| v.rules.iter_mut().flatten())
+        {
+            resolve(&mut rule.organization);
+        }
+        for rule in self.templates.values_mut().flatten().flatten() {
+            resolve(&mut rule.organization);
+        }
+    }
+
     pub(crate) fn of(documents: &[super::document::LoadedDocument]) -> Self {
         let mut declared = Self::default();
         for loaded in documents {
@@ -100,6 +134,10 @@ impl Declared {
 /// A Platform write, carried out when `apply` reaches its step.
 #[derive(Clone, Debug)]
 pub(crate) enum PlatformWork {
+    EnsurePersonal {
+        handle: String,
+        personal: Value,
+    },
     PutOrganizationApp {
         organization: String,
         params: Value,
@@ -271,10 +309,100 @@ pub(super) fn lacks(base: &ResolvedConnection, action: DeploymentAction, what: &
 /// only vault and template documents.
 pub(super) const WORKLOAD_HAS_NO_ORGANIZATION: &str = "a deployment workload has no organization or universe access and applies only vault and template documents; apply this document with a credential of the organization, or leave it out";
 
-/// What a deployment workload that manages personal universes is told of an
-/// organization document: it administers personal organizations, which
-/// documents do not configure, and nothing else.
-pub(super) const WORKLOAD_CONFIGURES_NO_ORGANIZATION: &str = "a deployment workload configures no organization: it applies universe documents of personal organizations, which documents do not configure; leave this document out";
+pub(super) const WORKLOAD_NO_SHARED_ORGANIZATION: &str = "a deployment workload cannot configure shared organizations; declare a personal owner or leave this document out";
+
+/// The document's handle is local to the run when the person's organization
+/// already has another handle. Carry the ID from preview or creation through
+/// to every dependent write, even if first sign-in races the apply.
+pub(super) type PersonalOrganizations = BTreeMap<String, UniverseOrganization>;
+
+// Different kinds of reference (such as user ID and email) can identify
+// the same person. Check again at creation when preview had no ID yet.
+fn check_personal_id(organizations: &PersonalOrganizations, handle: &str, id: &str) -> Result<()> {
+    if let Some((other, _)) = organizations
+        .iter()
+        .find(|(_, org)| org.id.as_deref() == Some(id))
+    {
+        bail!("the same personal organization is declared as both {other} and {handle}");
+    }
+    Ok(())
+}
+
+const ENSURE_PERSONAL: &str = "platform/organizations/ensure-personal";
+
+async fn plan_personal(
+    base: &ResolvedConnection,
+    target: &Target,
+    subject: &str,
+    handle: &str,
+    personal: &super::document::PersonalOwner,
+    declared: &mut Declared,
+) -> Result<Step> {
+    let conflict = |message: String| {
+        Step::new(subject, "organization", handle, Action::Conflict).with_message(message)
+    };
+    if !base.holds(DeploymentAction::PersonalUniverses) {
+        return Ok(conflict(lacks(
+            base,
+            DeploymentAction::PersonalUniverses,
+            "a personal organization",
+        )));
+    }
+    let preview = match target
+        .api
+        .call_platform(
+            ENSURE_PERSONAL,
+            json!({ "handle": handle, "personal": personal, "dryRun": true }),
+        )
+        .await
+    {
+        Ok(preview) => preview,
+        Err(error)
+            if matches!(
+                error.kind,
+                api::AgentApiErrorKind::Conflict
+                    | api::AgentApiErrorKind::Rejected
+                    | api::AgentApiErrorKind::InvalidRequest
+                    | api::AgentApiErrorKind::NotFound
+                    | api::AgentApiErrorKind::Forbidden
+            ) =>
+        {
+            return Ok(conflict(error.message));
+        }
+        Err(error) => bail!("{ENSURE_PERSONAL}: {error}"),
+    };
+    let actual = preview["handle"]
+        .as_str()
+        .context("missing personal organization handle")?;
+    let id = preview["organizationId"].as_str().map(str::to_owned);
+    let action = match (preview["created"].as_bool(), &id) {
+        (Some(true), None) if preview.get("organizationId") == Some(&Value::Null) => Action::Create,
+        (Some(false), Some(_)) => Action::Unchanged,
+        _ => bail!("invalid personal organization preview"),
+    };
+    let mut step = Step::new(subject, "organization", handle, action);
+    if action == Action::Create {
+        step.work = Some(Work::Platform(PlatformWork::EnsurePersonal {
+            handle: handle.to_owned(),
+            personal: serde_json::to_value(personal)?,
+        }));
+    }
+    if let Some(id) = &id {
+        check_personal_id(&declared.personal, handle, id)?;
+        if actual != handle {
+            declared.resolve_personal_rules(handle, id);
+        }
+    }
+    declared.personal.insert(
+        handle.to_owned(),
+        UniverseOrganization {
+            id,
+            handle: Some(actual.to_owned()),
+            personal: true,
+        },
+    );
+    Ok(step)
+}
 
 /// The steps of an organization document.
 pub(crate) async fn plan_organization(
@@ -283,8 +411,14 @@ pub(crate) async fn plan_organization(
     subject: &str,
     document: &OrganizationDocument,
     directory: &std::path::Path,
+    declared: &mut Declared,
 ) -> Result<Vec<Step>> {
     require_platform(base, subject)?;
+    if let Some(personal) = &document.personal {
+        return Ok(vec![
+            plan_personal(base, target, subject, &document.handle, personal, declared).await?,
+        ]);
+    }
     // Every key's secret is read before anything is, so a missing one fails
     // the document at once.
     let mut credentials: BTreeMap<(String, String), Value> = BTreeMap::new();
@@ -404,8 +538,9 @@ pub(crate) async fn plan_organization(
         Some(live) => {
             if live["personal"] == true {
                 steps.push(
-                    Step::new(subject, "organization", handle, Action::Conflict)
-                        .with_message("a personal organization is not configured by documents"),
+                    Step::new(subject, "organization", handle, Action::Conflict).with_message(
+                        "personal organizations require a personal owner declaration",
+                    ),
                 );
                 return Ok(steps);
             }
@@ -652,6 +787,8 @@ pub(crate) async fn plan_organization(
 /// Where a universe document's universe is, or will be created.
 #[derive(Clone, Debug)]
 pub(crate) enum Home {
+    /// The user's organization, resolved by a personal declaration.
+    Personal(UniverseOrganization),
     /// The universe exists, in this organization.
     Existing(String),
     /// It will be created in the organization with this handle, which exists
@@ -669,6 +806,7 @@ pub(crate) async fn check_home(
     handle: Option<&str>,
     declared: &Declared,
 ) -> Result<(Option<Home>, Option<Step>)> {
+    let personal = handle.and_then(|handle| declared.personal.get(handle));
     if let Some(universe) = target.universe_id.as_deref() {
         let read = call(
             target,
@@ -681,19 +819,28 @@ pub(crate) async fn check_home(
             .context("server did not return the universe's organization")?
             .to_owned();
         if let Some(handle) = handle {
-            let expected = organization(target, handle).await?;
-            if expected
-                .as_ref()
-                .and_then(|organization| organization["id"].as_str())
-                != Some(organization_id.as_str())
-            {
+            let matches = if let Some(personal) = personal {
+                personal.id.as_ref() == Some(&organization_id)
+            } else {
+                organization(target, handle)
+                    .await?
+                    .is_some_and(|org| org["id"] == organization_id)
+            };
+            if !matches {
                 let step = Step::new(subject, "universe", handle, Action::Conflict).with_message(format!(
                     "the universe is in another organization than {handle}; universes do not move between organizations"
                 ));
                 return Ok((Some(Home::Existing(organization_id)), Some(step)));
             }
         }
-        return Ok((Some(Home::Existing(organization_id)), None));
+        let home = match personal {
+            Some(org) => Home::Personal(org.clone()),
+            None => Home::Existing(organization_id),
+        };
+        return Ok((Some(home), None));
+    }
+    if let Some(personal) = personal {
+        return Ok((Some(Home::Personal(personal.clone())), None));
     }
     match handle {
         Some(handle) => {
@@ -768,6 +915,7 @@ pub(crate) async fn plan_access(
     };
     // The service users of the universe's organization, if it exists yet.
     let (organization_id, organization_handle) = match home {
+        Some(Home::Personal(org)) => (org.id.clone(), org.handle.clone()),
         Some(Home::Existing(id)) | Some(Home::Selected(id)) => (Some(id.clone()), None),
         Some(Home::Handle(handle)) => (
             organization(target, handle)
@@ -836,8 +984,7 @@ pub(crate) async fn plan_access(
 }
 
 /// The organization a universe is in, or will be created in, as far as it
-/// is known. One that a document of the run creates has no id yet and is
-/// never personal.
+/// is known. One that a document of the run creates has no id yet.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UniverseOrganization {
     pub id: Option<String>,
@@ -898,15 +1045,16 @@ pub(crate) async fn universe_organization(
     let Some(home) = home else {
         return Ok(None);
     };
+    let (named, reference) = match home {
+        Home::Personal(org) => return Ok(Some(org.clone())),
+        Home::Existing(id) | Home::Selected(id) => (None, id),
+        Home::Handle(handle) => (Some(handle.clone()), handle),
+    };
     let listed = call(target, "platform/organizations/list", json!({})).await?;
     let organizations = listed["organizations"]
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let (named, reference) = match home {
-        Home::Existing(id) | Home::Selected(id) => (None, id),
-        Home::Handle(handle) => (Some(handle.clone()), handle),
-    };
     let found = organizations.iter().find(|organization| {
         organization["id"] == reference.as_str() || organization["handle"] == reference.as_str()
     });
@@ -1032,7 +1180,7 @@ pub(crate) async fn plan_vault_rules(
     for rule in wanted {
         let id = match &rule.organization {
             None => None,
-            Some(name) => match organization_ids.get(name) {
+            Some(name) => match declared.rule_organization(name, &organization_ids) {
                 Some(id) => Some(id.clone()),
                 None if declared.organizations.contains(name) => None,
                 None => {
@@ -1295,8 +1443,53 @@ pub(crate) async fn export_vault_rules(
 }
 
 /// Carry out one Platform step.
-pub(crate) async fn run(target: &Target, work: PlatformWork) -> Result<()> {
+pub(crate) async fn run(
+    target: &Target,
+    mut work: PlatformWork,
+    personal: &mut PersonalOrganizations,
+) -> Result<()> {
+    if let PlatformWork::PutVaultRules { rules, .. }
+    | PlatformWork::PutTemplate {
+        rules: Some(rules), ..
+    }
+    | PlatformWork::PutEnvironmentProviderRules { rules, .. } = &mut work
+    {
+        for rule in rules
+            .as_array_mut()
+            .context("expected distribution rules")?
+        {
+            if let Some(org) = rule["organization"]
+                .as_str()
+                .and_then(|name| personal.get(name))
+            {
+                rule["organization"] = json!(
+                    org.id
+                        .as_ref()
+                        .context("personal organization has not been created")?
+                );
+            }
+        }
+    }
     match work {
+        PlatformWork::EnsurePersonal {
+            handle,
+            personal: owner,
+        } => {
+            let result = call(
+                target,
+                ENSURE_PERSONAL,
+                json!({"handle": handle, "personal": owner}),
+            )
+            .await?;
+            let id = result["organizationId"]
+                .as_str()
+                .context("missing personal organization ID")?;
+            check_personal_id(personal, &handle, id)?;
+            personal
+                .get_mut(&handle)
+                .context("missing personal organization preview")?
+                .id = Some(id.to_owned());
+        }
         work @ (PlatformWork::PutEnvironmentProviderRules { .. }
         | PlatformWork::PutUniverseEnvironmentProviders { .. }) => {
             super::environment_providers::run(target, work).await?;
@@ -1574,7 +1767,7 @@ pub(crate) async fn export_organization(
         })?;
     anyhow::ensure!(
         live["personal"] != true,
-        "a personal organization is not configured by documents"
+        "export of personal organization declarations is not supported"
     );
     let policy = live
         .get("membershipPolicy")
@@ -1602,6 +1795,7 @@ pub(crate) async fn export_organization(
     Ok(OrganizationDocument {
         schema_version: super::document::SCHEMA_VERSION,
         kind: super::document::Kind::Organization,
+        personal: None,
         handle: live["handle"].as_str().unwrap_or_default().to_owned(),
         display_name: live["name"].as_str().map(str::to_owned),
         base_universe_role: Some(live["baseUniverseRole"].clone()),

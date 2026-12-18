@@ -19,6 +19,9 @@ pub struct SessionView {
     pub id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Absent when the session is unnamed or the name's origin is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<DisplayNameSource>,
     /// Descriptive key/value metadata; empty when none was set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -131,6 +134,8 @@ pub struct RunFailureView {
     rename_all_fields = "camelCase"
 )]
 pub enum RunSummarySourceView {
+    /// A detached result, before the run has prepared its input.
+    DetachedPromise { promise_id: String },
     Input {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blob_ref: Option<String>,
@@ -467,7 +472,13 @@ pub struct LlmUsageView {
     rename_all_fields = "camelCase"
 )]
 pub enum RunViewSource {
-    Input { items: Vec<InputItem> },
+    /// A detached result, before the run has prepared its input.
+    DetachedPromise {
+        promise_id: String,
+    },
+    Input {
+        items: Vec<InputItem>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

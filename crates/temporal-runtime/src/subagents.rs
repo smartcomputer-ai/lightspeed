@@ -16,8 +16,9 @@ use harness::{
     BlobRef, PromiseResolution, RunStatus, RunTerminalNotifyIntent, SessionId, SubmissionId,
     media::MediaDescriptor,
     storage::{
-        BlobGraphStore, BlobStore, CreateSession, SessionEngine, SessionOrigin, SessionOriginKind,
-        SessionOriginLimit, SessionStore, SessionStoreError, SubagentOriginAgent,
+        BlobGraphStore, BlobStore, CreateSession, DisplayNameSource, SessionEngine, SessionOrigin,
+        SessionOriginKind, SessionOriginLimit, SessionStore, SessionStoreError,
+        SubagentOriginAgent,
     },
 };
 use temporal_workflow::{
@@ -431,6 +432,12 @@ impl SubagentService {
                     )
                     .await;
             }
+            // Do not reserve (and potentially rename) a child still opening.
+            if existing && prior.head.is_none() {
+                return Err(AgentApiError::operation_pending(
+                    "child session is still opening",
+                ));
+            }
         } else if existing {
             return self
                 .rejected("child is not an owned delegate".to_owned())
@@ -484,13 +491,25 @@ impl SubagentService {
             agent: pin,
             limits,
         };
+        // A missing label on reuse preserves both the name and its provenance.
+        // Reservation applies an explicit label once, even on activity retries.
+        let (display_name, display_name_source) = match args.label {
+            Some(label) => (Some(label), Some(DisplayNameSource::Agent)),
+            None if existing => (None, None),
+            None => (
+                Some(
+                    profile
+                        .as_ref()
+                        .and_then(|p| p.display_name.clone())
+                        .unwrap_or_else(|| delegate.clone()),
+                ),
+                Some(DisplayNameSource::System),
+            ),
+        };
         let create = CreateSession {
             session_id: child_session_id.clone(),
-            display_name: args
-                .label
-                .clone()
-                .or_else(|| profile.as_ref().and_then(|p| p.display_name.clone()))
-                .or_else(|| Some(delegate.clone())),
+            display_name,
+            display_name_source,
             metadata: parent.metadata.clone(),
             origin: Some(origin.clone()),
             delete_after_close_ms: None,
@@ -520,11 +539,6 @@ impl SubagentService {
                                 .to_owned(),
                         )
                         .await;
-                }
-                if existing && record.head.is_none() {
-                    return Err(AgentApiError::operation_pending(
-                        "child session is still opening",
-                    ));
                 }
             }
             Err(SessionStoreError::SubagentAssignmentConflict { .. }) => {
@@ -882,18 +896,127 @@ impl SubagentService {
         Ok(())
     }
 
-    /// Ask whether the child's session workflow is still there to finish its run.
-    /// An error says nothing about the child; the caller asks again later.
+    /// A child can commit its terminal and lose the notification, then keep
+    /// running other assignments or stop. Prefer that commit in either case.
     pub async fn liveness(
         &self,
         session_id: &str,
+        run_id: Option<u64>,
     ) -> Result<SubagentLivenessActivityResult, AgentApiError> {
         let session_id = SessionId::try_new(session_id.to_owned())
             .map_err(|error| AgentApiError::internal(format!("invalid child id: {error}")))?;
-        Ok(match self.runtime.stopped_reason(&session_id).await? {
+        // Sample the workflow first so a terminal committed just before it
+        // stopped isn't mistaken for a lost run. A durable result wins even
+        // when Temporal couldn't answer the liveness query.
+        let stopped = self.runtime.stopped_reason(&session_id).await;
+        if let Some(run_id) = run_id
+            && let Some(terminal) = self.assigned_terminal(&session_id, run_id).await?
+        {
+            return Ok(SubagentLivenessActivityResult::Finished { terminal });
+        }
+        Ok(match stopped? {
             Some(reason) => SubagentLivenessActivityResult::Stopped { reason },
             None => SubagentLivenessActivityResult::Running,
         })
+    }
+
+    async fn assigned_terminal(
+        &self,
+        session_id: &SessionId,
+        run_id: u64,
+    ) -> Result<Option<SubagentTerminal>, AgentApiError> {
+        use harness::{
+            CoreAgentEvent, RunEvent, event_kind as core,
+            external::{ExternalCodec, ExternalEvent, kind as external},
+            storage::ReadRunRecordEntries,
+        };
+
+        // The indexed range is [before - limit, before).
+        let before = run_id
+            .checked_add(1)
+            .ok_or_else(|| AgentApiError::internal("child run ID overflow"))?;
+        let entries = match self
+            .sessions
+            .read_run_record_entries(ReadRunRecordEntries {
+                session_id: session_id.clone(),
+                before: harness::RunId::new(before),
+                limit: 1,
+            })
+            .await
+        {
+            Ok(entries) => entries,
+            Err(SessionStoreError::SessionNotFound { .. }) => return Ok(None),
+            Err(error) => return Err(api_projection::map_session_store_error(error)),
+        };
+
+        // Mirror the two workflows' terminal emissions. In particular, external
+        // failures have an inline reason but no failure message blob.
+        for entry in entries.iter().rev() {
+            let (id, status, output, failure_message_ref) = match entry.event.kind.as_str() {
+                core::RUN_COMPLETED
+                | core::RUN_FAILED
+                | core::RUN_CANCELLED
+                | core::RUN_FORCE_CANCELLED
+                | core::RUN_QUEUED_CANCELLED => {
+                    let CoreAgentEvent::Run(event) =
+                        api_projection::decode_stored_entry(&harness::CoreAgentCodec, entry)?.event
+                    else {
+                        continue;
+                    };
+                    match event {
+                        RunEvent::Completed { run_id, output } => {
+                            (run_id.as_u64(), RunStatus::Completed, output, None)
+                        }
+                        RunEvent::Failed { run_id, failure } => (
+                            run_id.as_u64(),
+                            RunStatus::Failed,
+                            None,
+                            failure.message_ref,
+                        ),
+                        RunEvent::Cancelled { run_id }
+                        | RunEvent::ForceCancelled { run_id }
+                        | RunEvent::QueuedCancelled { run_id, .. } => {
+                            (run_id.as_u64(), RunStatus::Cancelled, None, None)
+                        }
+                        _ => continue,
+                    }
+                }
+                external::RUN_COMPLETED
+                | external::RUN_FAILED
+                | external::RUN_INTERRUPTED
+                | external::RUN_CANCELLED => {
+                    match ExternalCodec.decode_event(&entry.event).map_err(|error| {
+                        AgentApiError::internal(format!("decode external child terminal: {error}"))
+                    })? {
+                        ExternalEvent::RunCompleted {
+                            run_id, output_ref, ..
+                        } => (
+                            run_id,
+                            RunStatus::Completed,
+                            output_ref.map(harness::ContentRef::text),
+                            None,
+                        ),
+                        ExternalEvent::RunFailed { run_id, .. }
+                        | ExternalEvent::RunInterrupted { run_id, .. } => {
+                            (run_id, RunStatus::Failed, None, None)
+                        }
+                        ExternalEvent::RunCancelled { run_id } => {
+                            (run_id, RunStatus::Cancelled, None, None)
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            if id == run_id {
+                return Ok(Some(SubagentTerminal::Run {
+                    status,
+                    output,
+                    failure_message_ref,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// Retire the child. Force close may discard a reservation that never
@@ -1368,6 +1491,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("parent"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -1521,17 +1645,191 @@ mod tests {
         }
     }
 
+    fn finished(
+        status: RunStatus,
+        output: Option<harness::ContentRef>,
+        failure_message_ref: Option<BlobRef>,
+    ) -> SubagentLivenessActivityResult {
+        SubagentLivenessActivityResult::Finished {
+            terminal: SubagentTerminal::Run {
+                status,
+                output,
+                failure_message_ref,
+            },
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn liveness_recovers_the_assigned_native_run_even_when_temporal_is_unavailable() {
+        use harness::{
+            CoreAgentCodec, CoreAgentEvent, RunEvent, RunFailure, RunFailureKind,
+            storage::UncommittedStoredEvent,
+        };
+
+        let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+        let start = reusable_start(&h, "wte:a", None, None).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        let id = child.session_id.as_str();
+        append_lifecycle(&h.sessions, id, vec![opened_event()]).await;
+        let output = harness::ContentRef {
+            content_ref: BlobRef::from_bytes(b"provider response"),
+            media_type: Some("application/json".into()),
+            provider_kind: Some("openai".into()),
+        };
+        let failure = BlobRef::from_bytes(b"request rejected");
+        let events = [
+            RunEvent::Completed {
+                run_id: RunId::new(1),
+                output: Some(output.clone()),
+            },
+            RunEvent::Failed {
+                run_id: RunId::new(2),
+                failure: RunFailure {
+                    kind: RunFailureKind::RequestRejected,
+                    message_ref: Some(failure.clone()),
+                    entry_ids: vec![],
+                },
+            },
+            RunEvent::Cancelled {
+                run_id: RunId::new(3),
+            },
+            RunEvent::ForceCancelled {
+                run_id: RunId::new(4),
+            },
+            RunEvent::QueuedCancelled {
+                run_id: RunId::new(5),
+                requested_by: None,
+            },
+            RunEvent::Started {
+                run_id: RunId::new(6),
+            },
+        ];
+        let session_id = SessionId::new(id);
+        h.sessions
+            .append(AppendSessionEvents {
+                expected_head: h.sessions.head(&session_id).await.unwrap(),
+                session_id,
+                events: (1..)
+                    .zip(events)
+                    .map(|(id, event)| UncommittedStoredEvent {
+                        observed_at_ms: 102,
+                        joins: [("run_id".to_owned(), id.to_string())].into(),
+                        event: CoreAgentCodec
+                            .encode_event(&CoreAgentEvent::Run(event))
+                            .unwrap(),
+                    })
+                    .collect(),
+            })
+            .await
+            .unwrap();
+
+        *h.runtime.liveness_error.lock().unwrap() = Some(AgentApiError::internal("unavailable"));
+        assert_eq!(
+            h.service.liveness(id, Some(1)).await.unwrap(),
+            finished(RunStatus::Completed, Some(output), None)
+        );
+        assert_eq!(
+            h.service.liveness(id, Some(2)).await.unwrap(),
+            finished(RunStatus::Failed, None, Some(failure))
+        );
+        for run_id in 3..=5 {
+            assert_eq!(
+                h.service.liveness(id, Some(run_id)).await.unwrap(),
+                finished(RunStatus::Cancelled, None, None)
+            );
+        }
+        *h.runtime.liveness_error.lock().unwrap() = None;
+        for run_id in [None, Some(6), Some(7)] {
+            assert_eq!(
+                h.service.liveness(id, run_id).await.unwrap(),
+                SubagentLivenessActivityResult::Running
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn liveness_recovers_external_text_and_terminals_even_after_the_workflow_stops() {
+        use harness::external::{ExternalEvent, ExternalRunFailure};
+
+        let h = harness(Arc::new(FakeChildRuntime::default())).await;
+        let start = reusable_start(&h, "wte:a", None, Some(("local", "codex"))).await;
+        let (child, _) = prepared(h.service.prepare(start, 100).await.unwrap());
+        let id = child.session_id.as_str();
+        let session_id = SessionId::new(id);
+        let output = BlobRef::from_bytes(b"final answer");
+        let events = [
+            ExternalEvent::RunCompleted {
+                run_id: 1,
+                output_ref: Some(output.clone()),
+                stop_reason: "done".into(),
+            },
+            ExternalEvent::RunFailed {
+                run_id: 2,
+                reason: "inline only".into(),
+                failure: ExternalRunFailure::Agent,
+            },
+            ExternalEvent::RunInterrupted {
+                run_id: 3,
+                reason: "disconnected".into(),
+            },
+            ExternalEvent::RunCancelled { run_id: 4 },
+            ExternalEvent::RunStarted { run_id: 5 },
+        ];
+        h.sessions
+            .append(AppendSessionEvents {
+                expected_head: h.sessions.head(&session_id).await.unwrap(),
+                session_id,
+                events: events
+                    .iter()
+                    .map(|event| event.uncommitted(101).unwrap())
+                    .collect(),
+            })
+            .await
+            .unwrap();
+        *h.runtime.stopped_reason.lock().unwrap() = Some("stopped".into());
+        assert_eq!(
+            h.service.liveness(id, Some(1)).await.unwrap(),
+            finished(
+                RunStatus::Completed,
+                Some(harness::ContentRef::text(output)),
+                None
+            )
+        );
+        for run_id in [2, 3] {
+            assert_eq!(
+                h.service.liveness(id, Some(run_id)).await.unwrap(),
+                finished(RunStatus::Failed, None, None)
+            );
+        }
+        assert_eq!(
+            h.service.liveness(id, Some(4)).await.unwrap(),
+            finished(RunStatus::Cancelled, None, None)
+        );
+        assert_eq!(
+            h.service.liveness(id, Some(5)).await.unwrap(),
+            SubagentLivenessActivityResult::Stopped {
+                reason: "stopped".into()
+            }
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn liveness_reports_a_stopped_child_and_passes_errors_up() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
         let h = harness(runtime.clone()).await;
         assert_eq!(
-            h.service.liveness("agent_child").await.expect("liveness"),
+            h.service
+                .liveness("agent_child", None)
+                .await
+                .expect("liveness"),
             SubagentLivenessActivityResult::Running
         );
         *runtime.stopped_reason.lock().unwrap() = Some("it stopped".to_owned());
         assert_eq!(
-            h.service.liveness("agent_child").await.expect("liveness"),
+            h.service
+                .liveness("agent_child", None)
+                .await
+                .expect("liveness"),
             SubagentLivenessActivityResult::Stopped {
                 reason: "it stopped".to_owned()
             }
@@ -1540,7 +1838,7 @@ mod tests {
         *runtime.liveness_error.lock().unwrap() = Some(AgentApiError::internal("blip"));
         assert_eq!(
             h.service
-                .liveness("agent_child")
+                .liveness("agent_child", None)
                 .await
                 .expect_err("the blip is passed up")
                 .kind,
@@ -1663,6 +1961,7 @@ mod tests {
             .expect("load")
             .expect("child row reserved");
         assert_eq!(record.display_name.as_deref(), Some("reviewer: change"));
+        assert_eq!(record.display_name_source, Some(DisplayNameSource::Agent));
         let origin = record.origin.expect("origin");
         assert_eq!(origin.kind, SessionOriginKind::Subagent);
         assert_eq!(origin.parent_session_id.as_str(), "parent");
@@ -1771,6 +2070,92 @@ mod tests {
         start
     }
 
+    async fn set_label(h: &Harness, start: &mut WorkflowToolStartArgs, label: Option<&str>) {
+        let mut args: AgentCallArgs = h
+            .service
+            .read_json(&start.invocation.arguments_ref)
+            .await
+            .unwrap();
+        args.label = label.map(str::to_owned);
+        start.invocation.arguments_ref = h
+            .blobs
+            .put_bytes(serde_json::to_vec(&args).unwrap())
+            .await
+            .unwrap();
+    }
+
+    async fn assert_name(h: &Harness, id: &SessionId, name: &str, source: DisplayNameSource) {
+        let record = h.sessions.load_session(id).await.unwrap().unwrap();
+        assert_eq!(record.display_name.as_deref(), Some(name));
+        assert_eq!(record.display_name_source, Some(source));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn busy_child_relabels_once_per_assignment_and_preserves_a_newer_user_name() {
+        for external in [None, Some(("local", "codex"))] {
+            let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
+            let mut start = reusable_start(&h, "wte:a", None, external).await;
+            set_label(&h, &mut start, None).await;
+            let (child, _) = prepared(h.service.prepare(start.clone(), 100).await.unwrap());
+            let id = SessionId::new(&child.session_id);
+            let default = if external.is_some() {
+                "codex"
+            } else {
+                "Reviewer"
+            };
+            assert_name(&h, &id, default, DisplayNameSource::System).await;
+
+            let mut relabel = reusable_start(&h, "wte:b", Some(&child.session_id), external).await;
+            set_label(&h, &mut relabel, Some("Rollback review")).await;
+            if external.is_none() {
+                // The native fake leaves the opening event to the test.
+                assert!(matches!(
+                    h.service.prepare(relabel.clone(), 101).await,
+                    Err(error) if error.kind == AgentApiErrorKind::OperationPending
+                ));
+                assert!(
+                    h.sessions
+                        .subagent_assignment_child("wte:b")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_name(&h, &id, default, DisplayNameSource::System).await;
+                append_lifecycle(&h.sessions, &child.session_id, vec![opened_event()]).await;
+            }
+            prepared(h.service.prepare(relabel.clone(), 102).await.unwrap());
+            assert_name(&h, &id, "Rollback review", DisplayNameSource::Agent).await;
+            h.sessions
+                .set_session_display_name(
+                    &id,
+                    Some("User choice".into()),
+                    Some(DisplayNameSource::User),
+                )
+                .await
+                .unwrap();
+            let reuse = reusable_start(&h, "wte:c", Some(&child.session_id), external).await;
+            for request in [relabel.clone(), start, reuse] {
+                prepared(h.service.prepare(request, 103).await.unwrap());
+                assert_name(&h, &id, "User choice", DisplayNameSource::User).await;
+            }
+            // A late retry after release is rejected before it can restore its label.
+            h.sessions
+                .release_subagent_assignment("wte:b", &SessionId::new("parent"))
+                .await
+                .unwrap();
+            assert!(matches!(
+                h.service.prepare(relabel, 104).await.unwrap(),
+                SubagentPrepareActivityResult::Rejected { .. }
+            ));
+            assert_name(&h, &id, "User choice", DisplayNameSource::User).await;
+
+            let mut next = reusable_start(&h, "wte:d", Some(&child.session_id), external).await;
+            set_label(&h, &mut next, Some("Final review")).await;
+            prepared(h.service.prepare(next, 105).await.unwrap());
+            assert_name(&h, &id, "Final review", DisplayNameSource::Agent).await;
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_later_assignment_reuses_the_child_and_cancels_only_its_submission() {
         let h = harness(FakeChildRuntime::with_profile("reviewer", 1)).await;
@@ -1843,13 +2228,21 @@ mod tests {
         let (resumed, _) = prepared(h.service.prepare(first, 200).await.unwrap());
         assert_eq!(resumed.session_id, child.session_id);
         for binding in [("local", "claude"), ("other", "codex")] {
-            let remapped =
+            let mut remapped =
                 reusable_start(&h, "wte:c", Some(&child.session_id), Some(binding)).await;
+            set_label(&h, &mut remapped, Some("Wrong binding")).await;
             assert!(matches!(
                 h.service.prepare(remapped, 300).await.unwrap(),
                 SubagentPrepareActivityResult::Rejected { .. }
             ));
         }
+        assert_name(
+            &h,
+            &SessionId::new(&child.session_id),
+            "reviewer: change",
+            DisplayNameSource::Agent,
+        )
+        .await;
         assert_eq!(h.runtime.started_runs.lock().unwrap().len(), 2);
         assert!(h.runtime.closed.lock().unwrap().is_empty());
     }
@@ -2019,6 +2412,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("root"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2030,6 +2424,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("mid"),
                 display_name: None,
+                display_name_source: None,
                 origin: Some(SessionOrigin {
                     kind: SessionOriginKind::Subagent,
                     parent_session_id: SessionId::new("root"),
@@ -2414,6 +2809,7 @@ mod tests {
                 session_id: child_id.clone(),
                 metadata: Default::default(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2712,6 +3108,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: child_session_id("wte:a"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,

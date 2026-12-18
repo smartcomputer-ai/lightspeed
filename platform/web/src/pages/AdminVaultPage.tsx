@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { useDistributionFields } from "@/components/settings/distribution-fields";
 import { TableCell } from "@/components/ui/table";
 import { ConfirmDangerButton } from "@/components/confirm-danger-button";
@@ -228,7 +229,6 @@ function VaultCredentials({ store }: { store: CredentialStore }) {
               <ResourceDetail label="Created">{resourceTimestamp(selected.createdAtMs)}</ResourceDetail>
               <ResourceDetail label="Updated">{resourceTimestamp(selected.updatedAtMs)}</ResourceDetail>
             </ResourceDetailsGrid>
-            {revoke.error && <p role="alert" className="text-sm text-destructive">{revoke.error.message}</p>}
             {selected.status !== "revoked" && (
               <ResourceActions>
                 <ConfirmDangerButton
@@ -236,7 +236,7 @@ function VaultCredentials({ store }: { store: CredentialStore }) {
                   title="Revoke this credential?"
                   description={<>Every universe that uses <span className="font-mono text-xs">{selected.credentialId}</span> from this vault stops receiving its token. This cannot be undone.</>}
                   pending={revoke.isPending}
-                  onConfirm={() => revoke.mutate(selected.credentialId)}
+                  onConfirm={() => revoke.mutateAsync(selected.credentialId)}
                 />
                 {isReplaceable(selected) && (
                   <Button className="ml-auto" size="sm" onClick={() => setReplacing(selected)}>{valueActionLabel(selected)}</Button>
@@ -267,7 +267,7 @@ function VaultRules({ vaultId }: { vaultId: string }) {
   const save = usePutVaultRules(vaultId);
   const [position, setPosition] = useState("");
   const current = sortVaultRules(rules.data ?? []);
-  const parsedPosition = position.trim() === "" ? undefined : Number(position);
+  const parsedPosition = position.trim() === "" ? undefined : parseNumberDraft(position);
   // Only a required rule has a position; the field is hidden otherwise.
   const positionValid = mode !== "required" || parsedPosition === undefined
     || (Number.isInteger(parsedPosition) && parsedPosition >= 0 && parsedPosition <= 1000);
@@ -329,8 +329,8 @@ function VaultRules({ vaultId }: { vaultId: string }) {
               {mode === "required" && (
                 <Field className="w-36">
                   <FieldLabel htmlFor="vault-rule-position">Position (optional)</FieldLabel>
-                  <Input id="vault-rule-position" type="number" min={0} max={1000} step={1} value={position}
-                    onChange={(event) => setPosition(event.target.value)} placeholder={String(keptPosition ?? 0)} />
+                  <NumberInput id="vault-rule-position" integer min={0} max={1000} value={position}
+                    onDraftChange={setPosition} aria-invalid={!positionValid || undefined} placeholder={String(keptPosition ?? 0)} />
                 </Field>
               )}
               <Button type="submit" variant="outline" disabled={!ready || save.isPending}>
@@ -443,9 +443,8 @@ function DeleteCard({ vault }: { vault: Vault }) {
           title={`Delete ${vaultName(vault)}?`}
           description="Its model providers, credentials and rules are deleted with it, and no universe uses it any more. This cannot be undone."
           pending={remove.isPending}
-          onConfirm={() => remove.mutate()}
+          onConfirm={() => remove.mutateAsync()}
         />
-        {remove.error && <p role="alert" className="basis-full text-sm text-destructive">{remove.error.message}</p>}
       </CardFooter>
     </Card>
   );

@@ -232,6 +232,7 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
             writer
                 .create_session(CreateSession {
                     session_id: SessionId::new(id),
+                    display_name_source: None,
                     display_name: None,
                     metadata: Default::default(),
                     origin: None,
@@ -251,6 +252,7 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
         writer
             .create_session(CreateSession {
                 session_id: SessionId::new("child"),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: Some(harness::storage::SessionOrigin {
@@ -280,7 +282,7 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
         .await?;
         for id in ["own", "private", "shared", "child"] {
             writer
-                .set_session_display_name(&SessionId::new(id), Some("Renamed".into()))
+                .set_session_display_name(&SessionId::new(id), Some("Renamed".into()), None)
                 .await?;
         }
         let first = sessions.method("session/changed").await?;
@@ -392,6 +394,7 @@ async fn session_follow(endpoint: &str, universe: Uuid, writer: &PgStore) -> any
     writer
         .create_session(CreateSession {
             session_id: session_id.clone(),
+            display_name_source: None,
             display_name: None,
             metadata: Default::default(),
             origin: None,

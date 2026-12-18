@@ -3,4 +3,4 @@ name: lightspeed-kubernetes-operator
 description: Lightspeed environment provider for a dedicated Kubernetes workload namespace
 type: application
 version: 0.0.0
-appVersion: "0.15.0"
+appVersion: "0.16.0"

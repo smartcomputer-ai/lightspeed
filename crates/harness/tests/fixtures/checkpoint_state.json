@@ -901,6 +901,7 @@
           "parallel_tool_use": false,
           "processing_tier": "flex",
           "reasoning_effort": "low",
+          "steering_target": 8,
           "tool_choice": "required_any"
         },
         "run_id": 9,

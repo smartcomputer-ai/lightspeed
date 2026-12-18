@@ -31,7 +31,7 @@ pub struct AgentCloseOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         AGENT_CLOSE_TOOL_NAME,
-        "Close one of your direct children once you no longer need it, together with its own children. Its conversation stays readable but it cannot take further assignments. A child with an outstanding assignment cannot be closed: await or cancel that assignment first. Closing an already closed child succeeds.",
+        "Retire a direct child and its descendants. Await or cancel outstanding assignments first. Closed conversations remain readable but cannot resume.",
         json!({
             "type": "object",
             "properties": {

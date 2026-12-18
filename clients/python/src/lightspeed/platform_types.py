@@ -1260,6 +1260,19 @@ class Members1(TypedDict):
     role: Literal['member', 'creator', 'admin']
 
 
+class Members2(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['member', 'creator', 'admin']
+
+
+class Members3(TypedDict):
+    userId: str
+    role: Literal['member', 'creator', 'admin']
+
+
 class DirectoryGroupMapping(TypedDict):
     issuer: str
     group: str
@@ -1267,7 +1280,7 @@ class DirectoryGroupMapping(TypedDict):
 
 
 class MembershipPolicy(TypedDict):
-    members: NotRequired[list[Members | Members1]]
+    members: NotRequired[list[Members | Members1 | Members2 | Members3]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
@@ -1374,19 +1387,32 @@ class PlatformOrganizationsCreateParams(TypedDict):
     requireProtected: NotRequired[bool]
 
 
-class Members2(TypedDict):
+class Members4(TypedDict):
     email: str
     role: Literal['member', 'creator', 'admin']
 
 
-class Members3(TypedDict):
+class Members5(TypedDict):
     issuer: str
     subject: str
     role: Literal['member', 'creator', 'admin']
 
 
+class Members6(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['member', 'creator', 'admin']
+
+
+class Members7(TypedDict):
+    userId: str
+    role: Literal['member', 'creator', 'admin']
+
+
 class MembershipPolicy1(TypedDict):
-    members: NotRequired[list[Members2 | Members3]]
+    members: NotRequired[list[Members4 | Members5 | Members6 | Members7]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
@@ -1446,23 +1472,120 @@ class PlatformOrganizationsCreateResult(TypedDict):
     organization: Organization1
 
 
+class Personal(TypedDict):
+    """
+    Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+    """
+
+    userId: str
+
+
+class Personal1(TypedDict):
+    """
+    Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+    """
+
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+
+
+class Personal2(TypedDict):
+    """
+    Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+    """
+
+    issuer: str
+    subject: str
+
+
+class Identity8(TypedDict):
+    """
+    Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+    """
+
+    issuer: str
+    subject: str
+
+
+class Personal3(TypedDict):
+    """
+    Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+    """
+
+    email: str
+    name: NotRequired[str]
+    externalId: NotRequired[str]
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    identity: NotRequired[Identity8]
+    """
+    Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+    """
+
+
+class PlatformOrganizationsEnsurePersonalParams(TypedDict):
+    handle: str
+    """
+    Handle for a new personal organization. An existing personal organization keeps its handle.
+    """
+    personal: Personal | Personal1 | Personal2 | Personal3
+    """
+    Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+    """
+    dryRun: NotRequired[bool]
+    """
+    Preview without creating a user, organization or membership.
+    """
+
+
+class PlatformOrganizationsEnsurePersonalResult(TypedDict):
+    organizationId: str | None
+    """
+    Null only when previewing a new organization.
+    """
+    handle: str
+    """
+    The organization's actual handle, which may differ from the requested handle.
+    """
+    created: bool
+    """
+    Whether this call created the organization or would create it in a dry run.
+    """
+
+
 class PlatformOrganizationsReadParams(TypedDict):
     organizationId: str
 
 
-class Members4(TypedDict):
+class Members8(TypedDict):
     email: str
     role: Literal['member', 'creator', 'admin']
 
 
-class Members5(TypedDict):
+class Members9(TypedDict):
     issuer: str
     subject: str
     role: Literal['member', 'creator', 'admin']
 
 
+class Members10(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['member', 'creator', 'admin']
+
+
+class Members11(TypedDict):
+    userId: str
+    role: Literal['member', 'creator', 'admin']
+
+
 class MembershipPolicy2(TypedDict):
-    members: NotRequired[list[Members4 | Members5]]
+    members: NotRequired[list[Members8 | Members9 | Members10 | Members11]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
@@ -1522,19 +1645,32 @@ class PlatformOrganizationsReadResult(TypedDict):
     organization: Organization2
 
 
-class Members6(TypedDict):
+class Members12(TypedDict):
     email: str
     role: Literal['member', 'creator', 'admin']
 
 
-class Members7(TypedDict):
+class Members13(TypedDict):
     issuer: str
     subject: str
     role: Literal['member', 'creator', 'admin']
 
 
+class Members14(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['member', 'creator', 'admin']
+
+
+class Members15(TypedDict):
+    userId: str
+    role: Literal['member', 'creator', 'admin']
+
+
 class MembershipPolicy3(TypedDict):
-    members: NotRequired[list[Members6 | Members7]]
+    members: NotRequired[list[Members12 | Members13 | Members14 | Members15]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
@@ -1553,19 +1689,32 @@ class PlatformOrganizationsUpdateParams(TypedDict):
     organizationId: str
 
 
-class Members8(TypedDict):
+class Members16(TypedDict):
     email: str
     role: Literal['member', 'creator', 'admin']
 
 
-class Members9(TypedDict):
+class Members17(TypedDict):
     issuer: str
     subject: str
     role: Literal['member', 'creator', 'admin']
 
 
+class Members18(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['member', 'creator', 'admin']
+
+
+class Members19(TypedDict):
+    userId: str
+    role: Literal['member', 'creator', 'admin']
+
+
 class MembershipPolicy4(TypedDict):
-    members: NotRequired[list[Members8 | Members9]]
+    members: NotRequired[list[Members16 | Members17 | Members18 | Members19]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping]]
 
 
@@ -2020,14 +2169,27 @@ class PlatformUniversesAccessPolicyReadParams(TypedDict):
     universe: str
 
 
-class Members10(TypedDict):
+class Members20(TypedDict):
     email: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
-class Members11(TypedDict):
+class Members21(TypedDict):
     issuer: str
     subject: str
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
+class Members22(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
+class Members23(TypedDict):
+    userId: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
@@ -2038,7 +2200,7 @@ class DirectoryGroupMapping5(TypedDict):
 
 
 class Policy(TypedDict):
-    members: NotRequired[list[Members10 | Members11]]
+    members: NotRequired[list[Members20 | Members21 | Members22 | Members23]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping5]]
 
 
@@ -2046,19 +2208,32 @@ class PlatformUniversesAccessPolicyReadResult(TypedDict):
     policy: Policy
 
 
-class Members12(TypedDict):
+class Members24(TypedDict):
     email: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
-class Members13(TypedDict):
+class Members25(TypedDict):
     issuer: str
     subject: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
+class Members26(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
+class Members27(TypedDict):
+    userId: str
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
 class Policy1(TypedDict):
-    members: NotRequired[list[Members12 | Members13]]
+    members: NotRequired[list[Members24 | Members25 | Members26 | Members27]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping5]]
 
 
@@ -2067,19 +2242,32 @@ class PlatformUniversesAccessPolicyPutParams(TypedDict):
     policy: Policy1
 
 
-class Members14(TypedDict):
+class Members28(TypedDict):
     email: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
-class Members15(TypedDict):
+class Members29(TypedDict):
     issuer: str
     subject: str
     role: Literal['viewer', 'contributor', 'operator', 'owner']
 
 
+class Members30(TypedDict):
+    externalId: str
+    """
+    Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+    """
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
+class Members31(TypedDict):
+    userId: str
+    role: Literal['viewer', 'contributor', 'operator', 'owner']
+
+
 class Policy2(TypedDict):
-    members: NotRequired[list[Members14 | Members15]]
+    members: NotRequired[list[Members28 | Members29 | Members30 | Members31]]
     directoryGroupMappings: NotRequired[list[DirectoryGroupMapping5]]
 
 

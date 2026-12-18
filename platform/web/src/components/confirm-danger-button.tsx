@@ -1,19 +1,9 @@
-import type { ReactNode } from "react";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 
-/// Destructive action with a confirmation step, shared by model provider and
-/// GitHub App details.
+/// Destructive action in a resource's details. Return the mutation's
+/// promise so the confirmation owns progress, failures and retries.
 export function ConfirmDangerButton({
   label,
   title,
@@ -25,28 +15,24 @@ export function ConfirmDangerButton({
   title: string;
   description: ReactNode;
   pending?: boolean;
-  onConfirm: () => void;
+  onConfirm: () => Promise<unknown>;
 }) {
+  const [open, setOpen] = useState(false);
   return (
-    <AlertDialog>
-      <AlertDialogTrigger render={<Button variant="outline" size="sm" className="text-destructive" disabled={pending} />}>
+    <>
+      <Button variant="outline" size="sm" className="text-destructive" disabled={pending}
+        aria-haspopup="dialog" onClick={() => setOpen(true)}>
         {label}
-      </AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            className="bg-destructive text-white hover:bg-destructive/90"
-            onClick={onConfirm}
-          >
-            {label}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+      </Button>
+      <ConfirmDialog
+        open={open}
+        onOpenChange={setOpen}
+        title={title}
+        description={description}
+        confirmLabel={label}
+        confirmDisabled={pending}
+        onConfirm={onConfirm}
+      />
+    </>
   );
 }

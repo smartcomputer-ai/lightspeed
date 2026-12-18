@@ -90,7 +90,31 @@ impl GatewayAgentApi {
         session_id: &SessionId,
         admissions: Vec<AgentAdmission>,
     ) -> Result<(), AgentApiError> {
+        enum Pending {
+            Start(SubmissionId),
+            Steer(RunId, SubmissionId),
+            FromQueue(RunId, RunId),
+        }
         self.refresh_input_blob_grace(&admissions).await?;
+        let uncertain = match admissions.as_slice() {
+            [admission] => match &admission.command {
+                CoreAgentCommand::RequestRunSteering {
+                    run_id,
+                    submission_id,
+                    ..
+                } => Some(Pending::Steer(*run_id, submission_id.clone())),
+                CoreAgentCommand::SteerFromQueue {
+                    run_id,
+                    queued_run_id,
+                    ..
+                } => Some(Pending::FromQueue(*run_id, *queued_run_id)),
+                CoreAgentCommand::RequestRun(request) => {
+                    request.submission_id.clone().map(Pending::Start)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         match self
             .workflow_handle(session_id)
             .signal(
@@ -104,6 +128,19 @@ impl GatewayAgentApi {
             Err(WorkflowInteractionError::NotFound(_)) => Err(self
                 .classify_workflow_interaction_not_found(session_id)
                 .await),
+            // The server may have received the signal before the connection failed.
+            Err(
+                error @ (WorkflowInteractionError::Rpc(_) | WorkflowInteractionError::Other(_)),
+            ) => match uncertain {
+                Some(Pending::Start(submission_id)) => Err(run_start_pending_error(&submission_id)),
+                Some(Pending::FromQueue(run_id, queued_run_id)) => {
+                    Err(queued_steering_pending_error(run_id, queued_run_id))
+                }
+                Some(Pending::Steer(run_id, submission_id)) => {
+                    Err(steering_pending_error(run_id, &submission_id))
+                }
+                None => Err(map_workflow_interaction_error(error)),
+            },
             Err(error) => Err(map_workflow_interaction_error(error)),
         }
     }
@@ -358,6 +395,7 @@ impl GatewayAgentApi {
         session_id: &SessionId,
         submission_id: &SubmissionId,
         correlation_token: &str,
+        request: &harness::RunRequestCommand,
     ) -> Result<RunSummaryView, AgentApiError> {
         let started = Instant::now();
         let mut changes = self.store.changes().subscribe(
@@ -369,102 +407,54 @@ impl GatewayAgentApi {
             if started.elapsed() > self.operation_timeout {
                 return Err(run_start_pending_error(submission_id));
             }
-            let Some(status) = self.query_status_optional(session_id).await? else {
-                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
-                continue;
-            };
-            check_command_status(&status, correlation_token)?;
-            if let Some(run_id) = accepted_run_for_submission(&status, submission_id) {
-                return self
-                    .project_run_summary_by_id(session_id, RunId::new(run_id))
-                    .await;
-            }
-            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
-        }
-    }
-
-    /// Waits for this submission's steering batch. Only its own input counts: the same
-    /// id with other input is on its way to a rejection under `correlation_token`. If
-    /// the run leaves the active slot first, the log since `signalled_after` tells
-    /// whether the batch reached the model. One that did not never will, so the caller
-    /// is free to deliver it another way.
-    pub(super) async fn wait_for_steering_accepted(
-        &self,
-        session_id: &SessionId,
-        run_id: RunId,
-        submission_id: &SubmissionId,
-        input: &[ContextEntryInput],
-        signalled_after: harness::EventSeq,
-        correlation_token: &str,
-    ) -> Result<harness::SteeringId, AgentApiError> {
-        let started = Instant::now();
-        let mut changes = self.store.changes().subscribe(
-            self.universe_id(),
-            store_pg::changes::ChangeKind::Session,
-            session_id.as_str(),
-        );
-        loop {
-            if started.elapsed() > self.operation_timeout {
-                return Err(steering_pending_error(run_id, submission_id));
-            }
-            if let Some(status) = self.query_status_optional(session_id).await? {
-                check_command_status(&status, correlation_token)?;
-            }
-            let loaded = self.load_session_state(session_id).await?;
-            match loaded.state.runs.active.as_ref() {
-                Some(active) if active.run_id == run_id => {
-                    if let Some(batch) = active
-                        .steering_for_submission(submission_id)
-                        .filter(|batch| batch.input == input)
+            let status = self.query_status_optional(session_id).await;
+            if let Ok(Some(status)) = &status {
+                if let Err(error) = check_command_status(status, correlation_token) {
+                    // A concurrent append can win even if this particular
+                    // attempt was refused while preparing or closing.
+                    if let Some(run_id) = self
+                        .native_run_receipt(session_id, submission_id, request)
+                        .await?
                     {
-                        return Ok(batch.steering_id);
+                        return self.project_run_summary_by_id(session_id, run_id).await;
+                    }
+                    return Err(error);
+                }
+                if status.pending_submission_ids.contains(submission_id) {
+                    store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+                    continue;
+                }
+                if accepted_run_for_submission(status, submission_id).is_some() {
+                    // A concurrent signal may have won the key with other input.
+                    // Verify against the state we already need for projection.
+                    let loaded = self.load_session_state(session_id).await?;
+                    match existing_run_submission(
+                        &loaded.state,
+                        submission_id,
+                        &request.source,
+                        &request.run_config,
+                        &request.notify_on_terminal,
+                    ) {
+                        Some(ExistingRunSubmission::ReturnRun { run_id }) => {
+                            return self.project_native_run_summary(&loaded, run_id).await;
+                        }
+                        Some(ExistingRunSubmission::Reject) => {
+                            return Err(duplicate_submission_error(submission_id));
+                        }
+                        None => {}
                     }
                 }
-                _ => {
-                    let entries = self
-                        .read_session_entries_since(&loaded.record, signalled_after)
-                        .await?;
-                    return materialized_steering(&entries, submission_id).ok_or_else(|| {
-                        AgentApiError::rejected(format!(
-                            "run ended before steering reached it: {}",
-                            api_run_id(run_id)
-                        ))
-                    });
-                }
             }
+            // Status can lose a completed run to pruning, or disappear entirely
+            // after a stop. A signal acknowledgement alone proves nothing.
+            if let Some(run_id) = self
+                .native_run_receipt(session_id, submission_id, request)
+                .await?
+            {
+                return self.project_run_summary_by_id(session_id, run_id).await;
+            }
+            status?;
             store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
-        }
-    }
-
-    async fn read_session_entries_since(
-        &self,
-        record: &harness::storage::SessionRecord,
-        after: harness::EventSeq,
-    ) -> Result<Vec<harness::CoreAgentEntry>, AgentApiError> {
-        let Some(through) = record.head.as_ref().map(|head| head.seq) else {
-            return Ok(Vec::new());
-        };
-        let codec = harness::CoreAgentCodec;
-        let mut after = after;
-        let mut entries = Vec::new();
-        loop {
-            let page = self
-                .store
-                .read_range(harness::storage::ReadSessionEventRange {
-                    session_id: record.session_id.clone(),
-                    after,
-                    through,
-                    limit: MAX_RUN_DETAIL_LIMIT,
-                })
-                .await
-                .map_err(map_session_store_error)?;
-            for entry in &page.entries {
-                entries.push(decode_stored_entry(&codec, entry)?);
-            }
-            match page.next_after {
-                Some(next_after) if !page.complete => after = next_after,
-                _ => return Ok(entries),
-            }
         }
     }
 
@@ -872,6 +862,25 @@ pub(super) fn check_command_status(
     }
 }
 
+/// A steer processed after completion may find no active run, or a
+/// successor. Only a terminal log record makes either refusal recoverable.
+pub(super) fn check_steering_status(
+    status: &AgentSessionStatus,
+    token: &str,
+    terminal: bool,
+) -> Result<(), AgentApiError> {
+    use harness::CommandRejectionKind::{MissingActiveRun, UnknownReference};
+    if terminal
+        && status.fatal_error.is_none()
+        && admission_failure(status, token)
+            .and_then(|failure| failure.rejection.as_ref())
+            .is_some_and(|rejection| matches!(rejection.kind, MissingActiveRun | UnknownReference))
+    {
+        return Ok(());
+    }
+    check_command_status(status, token)
+}
+
 /// The run a submission landed as, once nothing the workflow holds could still refuse
 /// that submission. A resubmission with other input is only refused when it is
 /// processed, so a match with it still pending proves nothing. Commands other than
@@ -907,13 +916,10 @@ fn accepted_run_for_submission(
         .next()
 }
 
-/// The expired wait of a run start. The signal is still queued, and the run lands when
-/// the session gets to it, so a retry has to name the same submission.
-fn run_start_pending_error(submission_id: &SubmissionId) -> AgentApiError {
+/// A lost signal response or an expired wait leaves admission uncertain.
+pub(super) fn run_start_pending_error(submission_id: &SubmissionId) -> AgentApiError {
     pending_submission_error(
-        format!(
-            "the session has not accepted this run yet and can still start it; retry with submission id {submission_id}"
-        ),
+        format!("run admission is uncertain, retry with submission id {submission_id}"),
         submission_id,
     )
 }
@@ -929,41 +935,18 @@ pub(super) fn steering_pending_error(run_id: RunId, submission_id: &SubmissionId
     )
 }
 
+pub(super) fn queued_steering_pending_error(run_id: RunId, queued_run_id: RunId) -> AgentApiError {
+    AgentApiError::operation_pending(format!(
+        "queued steering is uncertain, retry with runId {} and queuedRunId {}",
+        api_run_id(run_id),
+        api_run_id(queued_run_id)
+    ))
+}
+
 fn pending_submission_error(message: String, submission_id: &SubmissionId) -> AgentApiError {
     let mut error = AgentApiError::operation_pending(message);
     error.submission_id = Some(submission_id.as_str().to_owned());
     error
-}
-
-/// The batch this submission named, if it reached the run's context. A batch accepted
-/// and never written down was dropped by the run's cancellation.
-fn materialized_steering(
-    entries: &[harness::CoreAgentEntry],
-    submission_id: &SubmissionId,
-) -> Option<harness::SteeringId> {
-    let steering_id = entries.iter().find_map(|entry| match &entry.event {
-        harness::CoreAgentEvent::Run(harness::RunEvent::SteeringAccepted {
-            steering_id,
-            submission_id: accepted,
-            ..
-        }) if accepted == submission_id => Some(*steering_id),
-        _ => None,
-    })?;
-    entries
-        .iter()
-        .any(|entry| match &entry.event {
-            harness::CoreAgentEvent::Context(harness::ContextEvent::EntriesApplied {
-                entries,
-                ..
-            }) => entries.iter().any(|applied| {
-                matches!(
-                    applied.source,
-                    harness::ContextEntrySource::Steering { steering_id: id, .. } if id == steering_id
-                )
-            }),
-            _ => false,
-        })
-        .then_some(steering_id)
 }
 
 /// What the Temporal server knows about a session's workflow execution, by
@@ -1236,6 +1219,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_proven_missed_target_can_override_a_steer_refusal() {
+        use harness::CommandRejectionKind::*;
+        let mut status = empty_status();
+        for kind in [MissingActiveRun, UnknownReference] {
+            status.admission_failures = vec![refused("token", "delivery", kind)];
+            assert!(check_steering_status(&status, "token", false).is_err());
+            assert_eq!(check_steering_status(&status, "token", true), Ok(()));
+        }
+        for kind in [ActiveWork, InputTypeUnsupported, DuplicateSubmission] {
+            status.admission_failures = vec![refused("token", "delivery", kind)];
+            assert!(check_steering_status(&status, "token", true).is_err());
+        }
+    }
+
+    #[test]
     fn a_waiter_only_hears_the_refusal_of_its_own_token() {
         use harness::CommandRejectionKind::{ActiveWork, Refused};
         let mut status = empty_status();
@@ -1298,73 +1296,6 @@ mod tests {
             assert_eq!(error.kind, AgentApiErrorKind::OperationPending);
             assert_eq!(error.submission_id.as_deref(), Some("submission"));
         }
-    }
-
-    #[test]
-    fn steering_counts_as_landed_only_once_it_reached_context() {
-        let submission = SubmissionId::new("delivery");
-        let run_id = RunId::new(1);
-        let steering_id = harness::SteeringId::new(4);
-        let accepted = |seq, submission_id: &SubmissionId| harness::CoreAgentEntry {
-            position: harness::session::SessionPosition {
-                seq: harness::EventSeq::new(seq),
-            },
-            observed_at_ms: 1,
-            joins: Default::default(),
-            event: harness::CoreAgentEvent::Run(harness::RunEvent::SteeringAccepted {
-                run_id,
-                steering_id,
-                submission_id: submission_id.clone(),
-                input: Vec::new(),
-                requested_by: None,
-            }),
-        };
-        let written = harness::CoreAgentEntry {
-            event: harness::CoreAgentEvent::Context(harness::ContextEvent::EntriesApplied {
-                retain_catalog_history: false,
-                base_revision: 0,
-                entries: vec![ContextEntry {
-                    entry_id: harness::ContextEntryId::new(1),
-                    key: None,
-                    kind: ContextEntryKind::Message {
-                        role: harness::ContextMessageRole::User,
-                    },
-                    source: harness::ContextEntrySource::Steering {
-                        run_id,
-                        steering_id,
-                        input_index: 0,
-                    },
-                    content: harness::ContentRef {
-                        content_ref: BlobRef::from_bytes(b"steer"),
-                        media_type: None,
-                        provider_kind: None,
-                    },
-                    preview: None,
-                    origin: None,
-                    provenance_ref: None,
-                    token_estimate: None,
-                    supersedes: None,
-                }],
-            }),
-            ..accepted(2, &submission)
-        };
-        assert_eq!(materialized_steering(&[], &submission), None);
-        assert_eq!(
-            materialized_steering(&[accepted(1, &submission)], &submission),
-            None,
-            "a cancelled run drops what it accepted"
-        );
-        assert_eq!(
-            materialized_steering(&[accepted(1, &submission), written.clone()], &submission),
-            Some(steering_id)
-        );
-        assert_eq!(
-            materialized_steering(
-                &[accepted(1, &SubmissionId::new("another")), written],
-                &submission
-            ),
-            None
-        );
     }
 
     #[test]

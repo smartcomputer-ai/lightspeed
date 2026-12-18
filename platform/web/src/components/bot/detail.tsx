@@ -8,16 +8,7 @@ import { MetaToolbar } from "@/components/meta-toolbar";
 import { botMetaItems } from "./bot-meta";
 import { compactSessionId, sessionName } from "@/components/session/session-meta";
 import { api, botLabel, type BotControllerSnapshot, type BotEventListResponse, type BotStateView, type BotView, type SessionView } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { SessionActionsMenu } from "@/components/session/session-actions-menu";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { foldActivity } from "@/components/activity-dot";
@@ -200,6 +191,7 @@ export function BotDetail({
             title: <ConversationSwitcher state={state} currentId={selected} href={sessionHref} bot={botLabel(bot)} />,
             actions: (
               <ConversationMenu
+                key={selected}
                 universeId={universeId}
                 handle={handle}
                 bot={bot}
@@ -225,6 +217,7 @@ export function BotDetail({
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         title={`Bot Settings (${botLabel(bot)})`}
+        manualTitle="Bot settings"
         description="Identity, job, triggers, session profile, collaborators, guardrails, and lifecycle."
         contentClassName="sm:max-w-4xl"
       >
@@ -263,6 +256,7 @@ function ConversationMenu({
   const queryClient = useQueryClient();
   const [resetOpen, setResetOpen] = useState(false);
   const managedHere = (controller.sessions ?? []).some((entry) => entry.sessionId === sessionId);
+  const canReset = manage && managedHere && bot.closedAtMs == null;
   const session = useQuery({
     queryKey: ["session", universeId, sessionId],
     queryFn: () =>
@@ -279,10 +273,7 @@ function ConversationMenu({
         "POST",
         `/api/ui/universes/${universeId}/bots/${bot.botId}/sessions/${encodeURIComponent(sessionId)}/rotate`,
       ),
-    onSuccess: () => {
-      setResetOpen(false);
-      return queryClient.invalidateQueries({ queryKey: ["bot-state", universeId, bot.botId] });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["bot-state", universeId, bot.botId] }),
   });
   return (
     <>
@@ -298,36 +289,21 @@ function ConversationMenu({
           href: `/u/${handle}/sessions/${encodeURIComponent(sessionId)}`,
           icon: <GoToIcon />,
         }}
-        lifecycle={manage && managedHere && bot.closedAtMs == null ? (
+        lifecycle={canReset ? (
           <DropdownMenuItem disabled={reset.isPending} onClick={() => setResetOpen(true)}>
             <ResetIcon /> Reset {label}…
           </DropdownMenuItem>
         ) : undefined}
       />
-      <AlertDialog
-        open={resetOpen && manage}
-        onOpenChange={(open) => {
-          setResetOpen(open);
-          if (open) reset.reset();
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Reset {label}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              The conversation and its open sub-agents close, and the bot continues in a fresh one
-              with no prior history. Active work finishes first; events already admitted stay queued.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {reset.error && <p className="text-sm text-destructive">{reset.error.message}</p>}
-          <AlertDialogFooter>
-            <AlertDialogCancel>Keep</AlertDialogCancel>
-            <AlertDialogAction disabled={!manage || reset.isPending} onClick={() => manage && reset.mutate()}>
-              {reset.isPending ? "Resetting…" : "Reset"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={resetOpen && canReset}
+        onOpenChange={setResetOpen}
+        title={<>Reset {label}?</>}
+        description="The conversation and its open sub-agents close, and the bot continues in a fresh one with no prior history. Active work finishes first. Events already admitted stay queued."
+        cancelLabel="Keep"
+        confirmLabel="Reset"
+        onConfirm={() => reset.mutateAsync()}
+      />
     </>
   );
 }

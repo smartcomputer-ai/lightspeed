@@ -1,4 +1,5 @@
 //! Gateway operations shared by sessions whose agent is supervised by envd.
+use super::steering::SteeringInput;
 use super::*;
 use api_projection::external::{ExternalRun, external_runs};
 use harness::external::{ExternalCodec, ExternalConfigValue, ExternalEvent};
@@ -111,6 +112,89 @@ pub(super) fn mutation_view(record: &SessionRecord) -> SessionMutationView {
             .map_or(0, |config| config.revision),
         context_revision: 0,
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalReceipt {
+    Dispatched,
+    Acknowledged,
+    Enqueued(RunId),
+}
+
+fn steering_receipt(
+    event: &ExternalEvent,
+    target: RunId,
+    input: &SteeringInput,
+    submission: &SubmissionId,
+) -> Result<ExternalReceipt, AgentApiError> {
+    // A queued request carries only the run IDs. Its reserved key identifies
+    // the immutable source even after the queue entry has been consumed.
+    let matches = |run_id: u64, key: &SubmissionId, original: &[ContextEntryInput]| {
+        run_id == target.as_u64()
+            && key == submission
+            && match input {
+                SteeringInput::Queued(id) => key == &harness::queued_steering_submission_id(*id),
+                SteeringInput::Items(items) => items == original,
+            }
+    };
+    match event {
+        ExternalEvent::SteeringAccepted {
+            run_id,
+            submission_id,
+            input: original,
+            ..
+        } if matches(*run_id, submission_id, original) => Ok(ExternalReceipt::Acknowledged),
+        ExternalEvent::CommandDispatched {
+            run_id: Some(run_id),
+            submission_id: Some(key),
+            steering_input: Some(original),
+            ..
+        } if matches(*run_id, key, original) => Ok(ExternalReceipt::Dispatched),
+        ExternalEvent::RunAccepted {
+            steering_target: Some(original),
+            run_id,
+            source: harness::RunSource::Input { input: accepted },
+            notify_on_terminal,
+            ..
+        } if *original == target
+            && matches!(input, SteeringInput::Items(items) if accepted == items)
+            && notify_on_terminal.is_empty() =>
+        {
+            Ok(ExternalReceipt::Enqueued(RunId::new(*run_id)))
+        }
+        _ => Err(duplicate_submission_error(submission)),
+    }
+}
+
+fn unconfirmed_conversion(target: RunId, source: RunId) -> AgentApiError {
+    // The UI retries OperationPending. Once an injection may have reached
+    // the agent we can neither repeat it nor promise that it will settle.
+    AgentApiError::conflict(format!(
+        "The external agent did not confirm steering {} with {}. Delivery is unknown. The queued message may still run separately.",
+        api_run_id(target),
+        api_run_id(source)
+    ))
+}
+
+fn queued_dispatch_failure(
+    failures: &[AgentAdmissionFailure],
+    submission: &SubmissionId,
+    target: RunId,
+    source: RunId,
+) -> Option<AgentApiError> {
+    // The workflow keys only post-dispatch outcomes by submission. Earlier
+    // refusals are token-only, so a retry can recover the driver's answer
+    // even if its own signal has not been processed or it sent none.
+    let failure = failures
+        .iter()
+        .rev()
+        .find(|failure| failure.submission_id.as_ref() == Some(submission))?;
+    let error = failure.api_error();
+    Some(if error.kind == AgentApiErrorKind::OperationPending {
+        unconfirmed_conversion(target, source)
+    } else {
+        error
+    })
 }
 
 impl GatewayAgentApi {
@@ -553,6 +637,9 @@ impl GatewayAgentApi {
             supports_steering: record.summary.external_supports_steering,
             id: mutation.id,
             display_name: record.display_name,
+            display_name_source: record
+                .display_name_source
+                .map(api_projection::display_name_source_to_api),
             metadata: record.metadata,
             lifecycle_status: mutation.lifecycle_status,
             execution_failure: None,
@@ -632,64 +719,102 @@ impl GatewayAgentApi {
             assignment_notifications.unwrap_or_default(),
         )?;
         let submission = match submission {
-            Some(value) => SubmissionId::try_new(value)
-                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?,
+            Some(value) => caller_submission_id(value)?,
             None => self.allocate_submission_id(),
         };
-        // A retry can outlive the workflow's bounded status response.
-        if let Some(entry) = self
-            .store
-            .external_run_submission(&record.session_id, &submission)
-            .await
-            .map_err(map_session_store_error)?
-        {
-            let ExternalEvent::RunAccepted {
-                run_id,
-                source: original,
-                notify_on_terminal,
-                ..
-            } = ExternalCodec
-                .decode_event(&entry.event)
-                .map_err(|e| AgentApiError::internal(e.to_string()))?
-            else {
-                return Err(AgentApiError::internal(
-                    "external submission index returned a different event",
-                ));
-            };
-            if !original.matches_request(&source) || notify_on_terminal != notify {
-                return Err(duplicate_submission_error(&submission));
-            }
-            return Ok(RunStartResponse {
-                run: self
-                    .project_run_summary_by_id(&record.session_id, RunId::new(run_id))
-                    .await?,
-            });
-        }
-        if record.lifecycle_status != harness::storage::SessionLifecycleStatus::Open {
-            return Err(AgentApiError::rejected("external session is closed"));
-        }
-        if delegated_assignment {
-            let origin = record
-                .origin
-                .as_ref()
-                .ok_or_else(|| AgentApiError::conflict("missing external child reservation"))?;
-            self.require_current_delegation_grant(origin).await?;
-        }
-        let command = CoreAgentCommand::RequestRun(harness::RunRequestCommand {
+        let request = harness::RunRequestCommand {
             submission_id: Some(submission.clone()),
             source,
             run_config: RunConfig::default(),
             model_facts: Default::default(),
             notify_on_terminal: notify,
             requested_by: self.requested_by()?,
-        });
-        let token = self
-            .submit_core_command(&record.session_id, command)
-            .await?;
+        };
         let run = self
-            .wait_for_run_accepted(&record.session_id, &submission, &token)
+            .admit_external_run(record, submission, request, delegated_assignment)
             .await?;
         Ok(RunStartResponse { run })
+    }
+
+    async fn admit_external_run(
+        &self,
+        record: &SessionRecord,
+        submission: SubmissionId,
+        request: harness::RunRequestCommand,
+        delegated_assignment: bool,
+    ) -> Result<RunSummaryView, AgentApiError> {
+        let session_id = &record.session_id;
+        let mut changes = self.store.changes().subscribe(
+            self.universe_id(),
+            store_pg::changes::ChangeKind::Session,
+            session_id.as_str(),
+        );
+        let mut signal: Option<(String, Instant)> = None;
+        loop {
+            // Validate even after signalling. A concurrent submission with the
+            // same ID can win before this command reaches the workflow.
+            if let Some((event, _)) = self.external_submission(session_id, &submission).await? {
+                let ExternalEvent::RunAccepted {
+                    run_id,
+                    source,
+                    notify_on_terminal,
+                    steering_target,
+                    ..
+                } = event
+                else {
+                    return Err(duplicate_submission_error(&submission));
+                };
+                if !source.matches_request(&request.source)
+                    || notify_on_terminal != request.notify_on_terminal
+                    || steering_target != request.run_config.steering_target
+                {
+                    return Err(duplicate_submission_error(&submission));
+                }
+                return self
+                    .project_run_summary_by_id(session_id, RunId::new(run_id))
+                    .await;
+            }
+            if let Some((token, started)) = &signal {
+                if started.elapsed() >= self.operation_timeout {
+                    return Err(workflow::run_start_pending_error(&submission));
+                }
+                if let Some(status) = self.query_status_optional(session_id).await? {
+                    workflow::check_command_status(&status, token)?;
+                }
+                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+            } else {
+                require_open(record)?;
+                if delegated_assignment {
+                    let origin = record.origin.as_ref().ok_or_else(|| {
+                        AgentApiError::conflict("missing external child reservation")
+                    })?;
+                    self.require_current_delegation_grant(origin).await?;
+                }
+                let token = self
+                    .submit_core_command(session_id, CoreAgentCommand::RequestRun(request.clone()))
+                    .await?;
+                signal = Some((token, Instant::now()));
+            }
+        }
+    }
+
+    async fn external_submission(
+        &self,
+        session_id: &SessionId,
+        submission: &SubmissionId,
+    ) -> Result<Option<(ExternalEvent, harness::EventSeq)>, AgentApiError> {
+        let Some(entry) = self
+            .store
+            .external_submission_event(session_id, submission)
+            .await
+            .map_err(map_session_store_error)?
+        else {
+            return Ok(None);
+        };
+        let event = ExternalCodec
+            .decode_event(&entry.event)
+            .map_err(|e| AgentApiError::internal(e.to_string()))?;
+        Ok(Some((event, entry.position.seq)))
     }
 
     async fn external_text_input(
@@ -712,112 +837,173 @@ impl GatewayAgentApi {
         &self,
         record: &SessionRecord,
         run_id: RunId,
-        items: &[InputItem],
+        params: &RunSteerParams,
         submission_id: SubmissionId,
+        queued_run_id: Option<RunId>,
     ) -> Result<RunSteerResponse, AgentApiError> {
         let session_id = &record.session_id;
-        let run = self.external_run(record, run_id).await?;
-        let input = self.external_text_input(items).await?;
-        if let Some(receipt) = self
-            .external_steering_receipt(session_id, run_id, &submission_id, &input)
-            .await?
-        {
-            return Ok(receipt);
-        }
-        require_open(record)?;
-        if !matches!(run.status, api::RunStatus::Running | api::RunStatus::Parked)
-            || record.summary.active_external_run_id != Some(run_id.as_u64())
-        {
-            return Err(AgentApiError::rejected(format!(
-                "external run is not active for steering: {}",
-                api_run_id(run_id)
-            )));
-        }
-        if !record.summary.external_supports_steering {
-            return Err(AgentApiError::new(
-                AgentApiErrorKind::SessionCapabilityUnavailable,
-                "this external agent does not advertise live steering",
-            ));
-        }
-        let token = self
-            .submit_core_command(
-                session_id,
-                CoreAgentCommand::RequestRunSteering {
-                    run_id,
-                    submission_id: submission_id.clone(),
-                    input: input.clone(),
-                    requested_by: self.requested_by()?,
-                },
-            )
-            .await?;
-        let deadline = Instant::now() + self.operation_timeout;
+        let input = match queued_run_id {
+            Some(id) => SteeringInput::Queued(id),
+            None => SteeringInput::Items(self.external_text_input(&params.items).await?),
+        };
         let mut changes = self.store.changes().subscribe(
             self.universe_id(),
             store_pg::changes::ChangeKind::Session,
             session_id.as_str(),
         );
+        let mut current = record.clone();
+        let mut run = self.external_run(record, run_id).await?;
+        let mut token: Option<String> = None;
+        let mut waiting_for_ack = false;
+        let deadline = Instant::now() + self.operation_timeout;
         loop {
-            let current = self.load_session_record(session_id).await?;
-            let status = self.query_status_optional(session_id).await;
-            // A concurrent retry can reach the workflow after this submission
-            // landed and its run finished. The durable receipt takes precedence.
-            if let Some(receipt) = self
-                .external_steering_receipt(session_id, run_id, &submission_id, &input)
-                .await?
+            let query = token.is_some() || (waiting_for_ack && queued_run_id.is_some());
+            let status = if query {
+                self.query_status_optional(session_id).await
+            } else {
+                Ok(None)
+            };
+            if token.is_some() || waiting_for_ack {
+                current = self.load_session_record(session_id).await?;
+                if current.summary.active_external_run_id != Some(run_id.as_u64()) {
+                    run = self.external_run(&current, run_id).await?;
+                }
+            }
+            // Once the log proves the target finished, no new dispatch can
+            // land on it. Check for a racing dispatch or ack *after* that read.
+            let terminal = matches!(
+                run.status,
+                api::RunStatus::Completed | api::RunStatus::Failed | api::RunStatus::Cancelled
+            );
+            if let Some((event, seq)) = self.external_submission(session_id, &submission_id).await?
             {
-                return Ok(receipt);
+                match steering_receipt(&event, run_id, &input, &submission_id)? {
+                    ExternalReceipt::Acknowledged => {
+                        return Ok(RunSteerResponse {
+                            steering_id: Some(api_steering_id(harness::SteeringId::new(
+                                seq.as_u64(),
+                            ))),
+                            run: self.project_run_summary_by_id(session_id, run_id).await?,
+                        });
+                    }
+                    ExternalReceipt::Enqueued(accepted) => {
+                        return Ok(RunSteerResponse {
+                            steering_id: None,
+                            run: self.project_run_summary_by_id(session_id, accepted).await?,
+                        });
+                    }
+                    ExternalReceipt::Dispatched => waiting_for_ack = true,
+                }
             }
-            if let Some(status) = status? {
-                workflow::check_command_status(&status, &token)?;
+            if waiting_for_ack && let Some(source) = queued_run_id {
+                if !query {
+                    // A retry found the dispatch. Query once before classifying it,
+                    // then check the log again in case an ACK raced the query.
+                    continue;
+                }
+                if let Ok(Some(status)) = &status
+                    && let Some(error) = queued_dispatch_failure(
+                        &status.admission_failures,
+                        &submission_id,
+                        run_id,
+                        source,
+                    )
+                {
+                    return Err(error);
+                }
+                if terminal
+                    || current.lifecycle_status != harness::storage::SessionLifecycleStatus::Open
+                    || Instant::now() >= deadline
+                    || matches!(&status, Ok(Some(status)) if status.fatal_error.is_some())
+                {
+                    return Err(unconfirmed_conversion(run_id, source));
+                }
+                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+                continue;
             }
-            if current.summary.active_external_run_id != Some(run_id.as_u64()) {
-                // A lost agent may have received the request before it disconnected.
+            if token.is_some() || waiting_for_ack {
+                if Instant::now() >= deadline {
+                    return Err(input.pending_error(run_id, &submission_id));
+                }
+                if let Some(token) = &token {
+                    match status {
+                        Ok(Some(status)) => {
+                            workflow::check_steering_status(&status, token, terminal)?
+                        }
+                        Ok(None) => {}
+                        Err(error) if error.kind == AgentApiErrorKind::Internal => {
+                            return Err(input.pending_error(run_id, &submission_id));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            if waiting_for_ack {
+                // A retry can observe the dispatch before the agent responds.
+                // Wait for that response without signalling a second injection.
+                if terminal
+                    || current.lifecycle_status != harness::storage::SessionLifecycleStatus::Open
+                {
+                    let mut error = AgentApiError::operation_pending(format!(
+                        "external steering delivery to {} is unconfirmed; retry with submission id {submission_id}",
+                        api_run_id(run_id)
+                    ));
+                    error.submission_id = Some(submission_id.as_str().to_owned());
+                    return Err(error);
+                }
+                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+                continue;
+            }
+            require_open(&current)?;
+            if terminal
+                && params.enqueue_if_finished
+                && let SteeringInput::Items(input) = input
+            {
+                let request = harness::RunRequestCommand {
+                    submission_id: Some(submission_id.clone()),
+                    source: harness::RunRequestSource::Input { input },
+                    run_config: RunConfig {
+                        steering_target: Some(run_id),
+                        ..Default::default()
+                    },
+                    model_facts: Default::default(),
+                    notify_on_terminal: vec![],
+                    requested_by: self.requested_by()?,
+                };
+                let run = self
+                    .admit_external_run(&current, submission_id, request, false)
+                    .await?;
+                return Ok(RunSteerResponse {
+                    steering_id: None,
+                    run,
+                });
+            }
+            if !matches!(run.status, api::RunStatus::Running | api::RunStatus::Parked)
+                || current.summary.active_external_run_id != Some(run_id.as_u64())
+            {
                 return Err(AgentApiError::rejected(format!(
-                    "external run ended without a confirmed steering result: {}",
+                    "external run is not active for steering: {}",
                     api_run_id(run_id)
                 )));
             }
-            if Instant::now() >= deadline {
-                return Err(workflow::steering_pending_error(run_id, &submission_id));
+            if token.is_some() {
+                store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
+            } else {
+                if !current.summary.external_supports_steering {
+                    return Err(AgentApiError::new(
+                        AgentApiErrorKind::SessionCapabilityUnavailable,
+                        "this external agent does not advertise live steering",
+                    ));
+                }
+                token = Some(
+                    self.submit_core_command(
+                        session_id,
+                        input.command(run_id, &submission_id, self.requested_by()?),
+                    )
+                    .await?,
+                );
             }
-            store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
         }
-    }
-
-    async fn external_steering_receipt(
-        &self,
-        session_id: &SessionId,
-        run_id: RunId,
-        submission_id: &SubmissionId,
-        input: &[ContextEntryInput],
-    ) -> Result<Option<RunSteerResponse>, AgentApiError> {
-        let Some(entry) = self
-            .store
-            .external_submission_event(session_id, submission_id, Some(run_id))
-            .await
-            .map_err(map_session_store_error)?
-        else {
-            return Ok(None);
-        };
-        let ExternalEvent::SteeringAccepted {
-            input: original, ..
-        } = ExternalCodec
-            .decode_event(&entry.event)
-            .map_err(|e| AgentApiError::internal(e.to_string()))?
-        else {
-            return Err(AgentApiError::internal(
-                "unexpected external steering receipt",
-            ));
-        };
-        if original != input {
-            return Err(AgentApiError::conflict(
-                "submission ID already belongs to different steering input",
-            ));
-        }
-        Ok(Some(RunSteerResponse {
-            steering_id: api_steering_id(harness::SteeringId::new(entry.position.seq.as_u64())),
-            run: self.project_run_summary_by_id(session_id, run_id).await?,
-        }))
     }
 
     pub(super) async fn cancel_external_run(
@@ -832,6 +1018,7 @@ impl GatewayAgentApi {
         ) {
             return Err(AgentApiError::rejected("run is already terminal"));
         }
+        let was_queued = run.status == api::RunStatus::Queued;
         let token = self
             .submit_core_command(
                 &record.session_id,
@@ -852,6 +1039,23 @@ impl GatewayAgentApi {
                 workflow::check_command_status(&status, &token)?;
             }
             let run = self.external_run(record, run_id).await?;
+            // The conversion itself cancels the queued source in the ACK
+            // append. That cancellation cannot confirm this competing request.
+            if was_queued
+                && run.status == api::RunStatus::Cancelled
+                && matches!(
+                    self.external_submission(
+                        &record.session_id,
+                        &harness::queued_steering_submission_id(run_id)
+                    )
+                    .await?,
+                    Some((ExternalEvent::SteeringAccepted { .. }, _))
+                )
+            {
+                return Err(AgentApiError::conflict(
+                    "queued run was consumed by steering",
+                ));
+            }
             if matches!(
                 run.status,
                 api::RunStatus::Cancelling
@@ -1148,6 +1352,139 @@ impl GatewayAgentApi {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn steering_receipts_require_the_same_target_and_distinguish_dispatch_from_acceptance() {
+        let submission = SubmissionId::new("message");
+        let target = RunId::new(1);
+        let input = SteeringInput::Items(vec![]);
+        let dispatch = ExternalEvent::CommandDispatched {
+            run_id: Some(1),
+            submission_id: Some(submission.clone()),
+            steering_input: Some(vec![]),
+            operation_id: "steer".into(),
+            instance_id: "peer".into(),
+            agent_messages: None,
+        };
+        let accepted = ExternalEvent::SteeringAccepted {
+            run_id: 1,
+            submission_id: submission.clone(),
+            input: vec![],
+            requested_by: None,
+        };
+        let start = |steering_target| ExternalEvent::RunAccepted {
+            run_id: 3,
+            steering_target,
+            submission_id: Some(submission.clone()),
+            source: harness::RunSource::Input { input: vec![] },
+            notify_on_terminal: vec![],
+            requested_by: None,
+        };
+        for (event, expected) in [
+            (dispatch, ExternalReceipt::Dispatched),
+            (accepted, ExternalReceipt::Acknowledged),
+            (
+                start(Some(target)),
+                ExternalReceipt::Enqueued(RunId::new(3)),
+            ),
+        ] {
+            assert_eq!(
+                steering_receipt(&event, target, &input, &submission).unwrap(),
+                expected
+            );
+            assert_eq!(
+                steering_receipt(&event, RunId::new(2), &input, &submission)
+                    .unwrap_err()
+                    .kind,
+                AgentApiErrorKind::Rejected
+            );
+        }
+        assert_eq!(
+            steering_receipt(&start(None), target, &input, &submission)
+                .unwrap_err()
+                .kind,
+            AgentApiErrorKind::Rejected
+        );
+    }
+
+    #[test]
+    fn queued_steering_uses_only_the_two_ids_and_recovers_the_ack() {
+        let target = RunId::new(1);
+        let source = RunId::new(3);
+        let key = harness::queued_steering_submission_id(source);
+        let input = SteeringInput::Queued(source);
+        assert!(matches!(input.command(target, &key, None),
+            CoreAgentCommand::SteerFromQueue { run_id, queued_run_id, .. }
+                if run_id == target && queued_run_id == source));
+        let original = vec![input::user_message_input(BlobRef::from_bytes(b"stored"))];
+        let dispatch = ExternalEvent::CommandDispatched {
+            run_id: Some(1),
+            submission_id: Some(key.clone()),
+            steering_input: Some(original.clone()),
+            operation_id: "steer".into(),
+            instance_id: "peer".into(),
+            agent_messages: None,
+        };
+        let ack = ExternalEvent::SteeringAccepted {
+            run_id: 1,
+            submission_id: key.clone(),
+            input: original,
+            requested_by: None,
+        };
+        for (event, expected) in [
+            (dispatch, ExternalReceipt::Dispatched),
+            (ack, ExternalReceipt::Acknowledged),
+        ] {
+            assert_eq!(steering_receipt(&event, target, &input, &key), Ok(expected));
+            assert!(steering_receipt(&event, RunId::new(2), &input, &key).is_err());
+            assert!(
+                steering_receipt(&event, target, &SteeringInput::Queued(RunId::new(4)), &key)
+                    .is_err()
+            );
+        }
+        let fallback = ExternalEvent::RunAccepted {
+            run_id: 5,
+            steering_target: Some(target),
+            submission_id: Some(key.clone()),
+            source: harness::RunSource::Input { input: vec![] },
+            notify_on_terminal: vec![],
+            requested_by: None,
+        };
+        assert!(steering_receipt(&fallback, target, &input, &key).is_err());
+    }
+
+    #[test]
+    fn dispatched_queue_retries_report_refusal_or_unknown_delivery_without_looping() {
+        let target = RunId::new(1);
+        let source = RunId::new(3);
+        let key = harness::queued_steering_submission_id(source);
+        let failure = |error: AgentApiError| AgentAdmissionFailure {
+            submission_id: Some(key.clone()),
+            correlation_token: Some("first".into()),
+            kind: AgentAdmissionFailureKind::RejectedCommand,
+            message: error.message.clone(),
+            rejection: None,
+            preparation_error: Some(error),
+        };
+        let refused = AgentApiError::rejected("the agent declined the injection");
+        let mut unrelated = failure(AgentApiError::rejected("target no longer active"));
+        unrelated.submission_id = None;
+        let failures = [failure(refused.clone()), unrelated];
+        assert_eq!(
+            queued_dispatch_failure(&failures, &key, target, source),
+            Some(refused)
+        );
+        assert_eq!(
+            queued_dispatch_failure(&failures[1..], &key, target, source),
+            None
+        );
+        let lost = [failure(AgentApiError::operation_pending(
+            "delivery unknown",
+        ))];
+        let error = queued_dispatch_failure(&lost, &key, target, source).unwrap();
+        assert_eq!(error.kind, AgentApiErrorKind::Conflict);
+        assert!(error.submission_id.is_none());
+    }
 
     #[test]
     fn published_controls_preserve_driver_ids_grouping_and_current_values() {

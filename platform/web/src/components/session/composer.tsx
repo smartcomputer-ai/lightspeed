@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useRef, useState, type DragEvent, type KeyboardEvent, type ReactNode, type Ref } from "react";
+import { useEffect, useEffectEvent, useImperativeHandle, useRef, useState, type KeyboardEvent, type ReactNode, type Ref, type RefObject } from "react";
 import { AttachIcon, DismissIcon, DropdownCaretIcon, LoadingIcon, LockedIcon, QueueIcon, SteerIcon, StopIcon, SubmitIcon, WarningIcon } from "@/icons";
 import { attachmentAccept, attachmentSummary, type MessageRunOptions } from "@lightspeed-ai/platform-shared";
 import type { ModelApiKindView, ModelInputType, ModelOption } from "@/api";
@@ -59,6 +59,10 @@ const VOICE_BUSY = new Set(["requesting", "recording", "transcribing", "error"])
 export function SessionComposer({
   ref,
   draftKey,
+  newSession = false,
+  dropTarget,
+  submitting = false,
+  sendDisabled = false,
   dictation,
   attachments: attachmentOptions,
   model,
@@ -80,6 +84,15 @@ export function SessionComposer({
   ref?: Ref<ComposerHandle>;
   /// Stable universe + session storage key; also used as the React key.
   draftKey: string;
+  /// First send uses a snapshot. The page clears or transfers the draft
+  /// only after creation succeeds.
+  newSession?: boolean;
+  /// On the new-session page the surrounding pane accepts drops too.
+  dropTarget?: RefObject<HTMLElement | null>;
+  /// Keep the submitted draft visible but locked until creation resolves.
+  submitting?: boolean;
+  /// Allow composing while the setup is incomplete.
+  sendDisabled?: boolean;
   dictation?: { universeId: string; disabledReason?: string; settingsHref?: string };
   /// Enables images and documents. `apiKind` is the session's agent API,
   /// which decides some size limits; `inputTypes` are what the session's
@@ -93,10 +106,11 @@ export function SessionComposer({
     models?: readonly ModelOption[];
     /// Effort vocabularies per API kind, for models whose efforts are unknown.
     apiKinds?: readonly ModelApiKindView[];
-    canSaveDefault: boolean;
+  } & (
+    | { canSaveDefault: false; onSaveDefault?: undefined }
     /// Stores a complete session config with the pill's choice folded in.
-    onSaveDefault: (config: Record<string, unknown>) => Promise<void>;
-  };
+    | { canSaveDefault: boolean; onSaveDefault: (config: Record<string, unknown>) => Promise<void> }
+  );
   /// A run is running, cancelling, or queued: Enter queues, ⌘/Ctrl+Enter
   /// steers.
   runActive: boolean;
@@ -125,6 +139,7 @@ export function SessionComposer({
   // never moves the caret; it is read again when the composer mounts.
   const [text, setText] = useState(() => settings.get(SETTINGS.composerDraft(draftKey)));
   const textRef = useRef(text);
+  const capsule = useRef<HTMLDivElement>(null);
   const textarea = useRef<HTMLTextAreaElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   /// Where the caret was when the field last lost focus, so dictation lands
@@ -155,8 +170,14 @@ export function SessionComposer({
   const reader = modelChoice
     ? { inputTypes: modelChoice.inputTypes, label: modelChoice.modelLabel }
     : { inputTypes: attachmentOptions?.inputTypes, label: attachmentOptions?.modelLabel };
-  const files = useComposerAttachments(attachmentOptions?.universeId, attachmentOptions?.apiKind, draftKey, reader.inputTypes, reader.label);
+  const files = useComposerAttachments(attachmentOptions?.universeId, attachmentOptions?.apiKind ?? modelChoice?.route.apiKind, draftKey, reader.inputTypes, reader.label);
   const canAttach = Boolean(attachmentOptions) && !disabled;
+  const externalDraft = newSession && !attachmentOptions;
+  const attachmentProblem = externalDraft && files.items.length
+    ? "External agents cannot receive attachments. Remove the files or switch back to Lightspeed."
+    : files.unreadable;
+  useEffect(() => { setNotice(undefined); }, [externalDraft]);
+  const blocked = disabled || submitting || sendDisabled;
   const changeChoice = (next: RunChoice) => {
     const normalized = modelChoice ? normalizeRunChoice(next, modelChoice.session) : next;
     setStoredChoice(normalized);
@@ -208,7 +229,7 @@ export function SessionComposer({
 
   useImperativeHandle(ref, () => ({
     refill: (message) => {
-      if (disabled || hasContent) return false;
+      if (disabled || submitting || hasContent) return false;
       files.restore(message.attachments);
       const input = textarea.current;
       if (message.text === textRef.current) {
@@ -231,7 +252,7 @@ export function SessionComposer({
   };
 
   const submit = (steer: boolean) => {
-    if (disabled) return;
+    if (blocked || attachmentProblem) return;
     if (steer && runActive && !canSteer && (hasContent || voiceCanSubmit)) {
       setPendingSubmit(null);
       setNotice(`${steeringUnavailableReason ?? "There is no run to steer right now."} Press Enter to queue the message instead.`);
@@ -249,11 +270,6 @@ export function SessionComposer({
       setNotice("Remove or retry the attachments that failed to upload.");
       return;
     }
-    // The runtime would refuse the message; the notice above says why.
-    if (files.unreadable) {
-      setPendingSubmit(null);
-      return;
-    }
     if (files.uploading) {
       setPendingSubmit({ mode: steer ? "steer" : "send", waitingForTranscript: false });
       return;
@@ -262,20 +278,19 @@ export function SessionComposer({
     voice.cancel();
     setPendingSubmit(null);
     setNotice(undefined);
-    const attachments = files.take();
     onSend({
       text: text.trim(),
-      attachments,
+      attachments: newSession ? files.snapshot() : files.take(),
       ...(mode !== "steer" && modelChoice?.options ? { options: modelChoice.options } : {}),
     }, mode);
-    updateText("");
+    if (!newSession) updateText("");
   };
 
   // Wait for the requested transcript and uploads; cancellation or failure
   // must never send a partial draft.
   useEffect(() => {
     if (!pendingSubmit) return;
-    if (disabled || voice.phase === "error" || (pendingSubmit.waitingForTranscript && voice.phase === "idle")) {
+    if (blocked || attachmentProblem || voice.phase === "error" || (pendingSubmit.waitingForTranscript && voice.phase === "idle")) {
       setPendingSubmit(null);
       return;
     }
@@ -286,7 +301,7 @@ export function SessionComposer({
     }
     submit(pendingSubmit.mode === "steer");
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pendingSubmit, files.uploading, files.failed, voice.phase, disabled]);
+  }, [pendingSubmit, files.uploading, files.failed, voice.phase, blocked, attachmentProblem]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (event.key === "Escape" && VOICE_BUSY.has(voice.phase)) {
@@ -307,32 +322,44 @@ export function SessionComposer({
     void voice.start();
   };
 
-  const hasFiles = (event: DragEvent) => canAttach && [...event.dataTransfer.types].includes("Files");
-  const dropHandlers = {
-    onDragEnter: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      dragDepth.current += 1;
-      setDragging(true);
-    },
-    onDragOver: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      event.dataTransfer.dropEffect = "copy";
-    },
-    onDragLeave: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
+  const addFiles = (picked: File[]) => {
+    if (disabled || submitting) return;
+    if (canAttach) files.add(picked);
+    else if (externalDraft && !files.items.length) setNotice("External agents cannot receive attachments.");
+  };
+  // One drop target for either layout. Keep the current model and upload
+  // eligibility in scope without rebinding the listeners as the draft changes.
+  const onFileDrag = useEffectEvent((event: DragEvent) => {
+    if (event.type === "dragleave") {
       dragDepth.current = Math.max(0, dragDepth.current - 1);
       if (dragDepth.current === 0) setDragging(false);
-    },
-    onDrop: (event: DragEvent) => {
-      if (!hasFiles(event)) return;
+      return;
+    }
+    const transfer = event.dataTransfer;
+    if ((!canAttach && !newSession) || !transfer?.types.includes("Files")) return;
+    if (event.type === "dragenter") {
+      dragDepth.current += 1;
+      setDragging(true);
+    } else if (event.type === "dragover") {
+      event.preventDefault();
+      transfer.dropEffect = canAttach && !submitting ? "copy" : "none";
+    } else if (event.type === "drop") {
       event.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
-      files.add([...event.dataTransfer.files]);
+      addFiles([...transfer.files]);
       textarea.current?.focus();
-    },
-  };
+    }
+  });
+  useEffect(() => {
+    const target = dropTarget?.current ?? capsule.current;
+    if (!target) return;
+    const events = ["dragenter", "dragover", "dragleave", "drop"] as const;
+    for (const type of events) target.addEventListener(type, onFileDrag);
+    return () => {
+      for (const type of events) target.removeEventListener(type, onFileDrag);
+    };
+  }, [dropTarget]);
 
   // A disabled composer states its reason as text in the capsule, where the
   // toolbar would be; the banner states it instead when there is one.
@@ -357,18 +384,18 @@ export function SessionComposer({
     error ? { key: "error", tone: "error" as const, text: error, dismiss: onDismissError } : null,
     notice ? { key: "notice", tone: "warn" as const, text: notice, dismiss: () => setNotice(undefined) } : null,
     files.notice ? { key: "files", tone: "warn" as const, text: files.notice, dismiss: files.dismissNotice } : null,
-    files.unreadable ? { key: "unreadable", tone: "warn" as const, text: files.unreadable, dismiss: undefined } : null,
+    attachmentProblem ? { key: "unreadable", tone: "warn" as const, text: attachmentProblem, dismiss: undefined } : null,
   ].filter((value) => value !== null);
   const showToolbar = !disabled || (runActive && canStop) || Boolean(externalSettings);
 
   return (
-    <div className="shrink-0 pt-1 pb-3 md:pb-4">
-      <div className="mx-auto w-full max-w-5xl px-4 md:px-8">
+    <div className={cn("shrink-0", !newSession && "pt-1 pb-3 md:pb-4")}>
+      <div className={cn("mx-auto w-full", !newSession && "max-w-5xl px-4 md:px-8")}>
         {banner}
         <div
-          {...dropHandlers}
+          ref={capsule}
           className={cn(
-            "relative flex flex-col rounded-2xl border bg-background shadow-xs transition-[border-color,box-shadow] dark:bg-input/30",
+            "@container/composer relative flex flex-col rounded-2xl border bg-background shadow-xs transition-[border-color,box-shadow] dark:bg-input/30",
             !disabled && "focus-within:field-focus",
             disabled && "bg-muted/40 shadow-none dark:bg-input/10",
             flash && "field-focus",
@@ -390,10 +417,13 @@ export function SessionComposer({
               )}
             </div>
           ))}
-          <AttachmentStrip items={files.items} disabled={disabled} onRemove={files.remove} onRetry={files.retry} />
+          <AttachmentStrip items={files.items} disabled={disabled || submitting}
+            onRemove={(id) => { setPendingSubmit(null); files.remove(id); }} onRetry={canAttach ? files.retry : undefined} />
           <textarea
             ref={textarea}
+            autoFocus={newSession}
             disabled={disabled}
+            readOnly={submitting}
             value={text}
             onChange={(event) => updateText(event.target.value)}
             onKeyDown={onKeyDown}
@@ -401,13 +431,12 @@ export function SessionComposer({
               selection.current = { start: event.target.selectionStart, end: event.target.selectionEnd, text: event.target.value };
             }}
             onPaste={(event) => {
-              if (!canAttach) return;
               const pasted = [...event.clipboardData.files];
               // Rich copies often carry both text and an image of it; the
               // text is what was meant.
               if (!pasted.length || event.clipboardData.getData("text/plain")) return;
               event.preventDefault();
-              files.add(pasted);
+              addFiles(pasted);
             }}
             placeholder={placeholder}
             aria-label="Message"
@@ -415,12 +444,12 @@ export function SessionComposer({
             className="field-sizing-content max-h-52 min-h-11 w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed md:text-sm pointer-coarse:text-base"
           />
           {showToolbar && (
-            <div className="flex min-w-0 items-center gap-1 px-2 pb-2">
+            <div inert={submitting} className="flex min-w-0 items-center gap-1 px-2 pb-2">
               {canAttach && (
                 <>
                   <input ref={fileInput} type="file" multiple accept={attachmentAccept(reader.inputTypes)} className="hidden" tabIndex={-1} aria-hidden
                     onChange={(event) => {
-                      files.add([...(event.target.files ?? [])]);
+                      addFiles([...(event.target.files ?? [])]);
                       event.target.value = "";
                       textarea.current?.focus();
                     }} />
@@ -432,9 +461,10 @@ export function SessionComposer({
                 </>
               )}
               {modelChoice && model && !disabled && (
-                <ModelPicker choice={modelChoice} stored={storedChoice} runActive={runActive}
+                <ModelPicker choice={modelChoice} stored={storedChoice} runActive={runActive} newSession={newSession}
                   canSaveDefault={model.canSaveDefault} onChange={changeChoice}
                   onSaveDefault={async () => {
+                    if (!model.canSaveDefault) return;
                     await model.onSaveDefault(configWithRunChoice(
                       model.config && typeof model.config === "object" ? model.config as Record<string, unknown> : {},
                       modelChoice,
@@ -458,10 +488,10 @@ export function SessionComposer({
               {!disabled && (
                 <div className="flex shrink-0">
                   <Button type="button" size="icon-sm" onClick={() => submit(false)}
-                    disabled={!hasContent && !voiceCanSubmit}
+                    disabled={blocked || Boolean(attachmentProblem) || (!hasContent && !voiceCanSubmit)}
                     aria-label={sendLabel} title={sendTitle}
                     className={cn(showSendMenu && "rounded-r-none")}>
-                    {pendingSubmit ? <LoadingIcon className="animate-spin" /> : <SubmitIcon />}
+                    {pendingSubmit || submitting ? <LoadingIcon className="animate-spin" /> : <SubmitIcon />}
                   </Button>
                   {showSendMenu && (
                     <DropdownMenu>
@@ -502,11 +532,12 @@ export function SessionComposer({
           )}
           {dragging && (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-[inherit] border-2 border-dashed border-ring bg-background/85 text-sm font-medium text-foreground backdrop-blur-sm">
-              Drop {dropLabel(reader.inputTypes)}
+              {canAttach && !submitting ? `Drop ${dropLabel(reader.inputTypes)}` : "Attachments unavailable"}
             </div>
           )}
           <span role="status" aria-live="polite" className="sr-only">
-            {voice.phase === "recording" ? "Recording. Enter sends after transcription; Stop inserts the text; Escape discards."
+            {submitting ? "Starting session…"
+              : voice.phase === "recording" ? "Recording. Enter sends after transcription; Stop inserts the text; Escape discards."
               : voice.phase === "requesting" ? "Waiting for microphone permission…"
               : voice.phase === "transcribing" ? pendingSubmit?.waitingForTranscript ? "Transcribing… Your message will send when ready." : "Transcribing… You can keep editing."
               : announcement ?? ""}

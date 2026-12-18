@@ -52,6 +52,7 @@ export const {
   DocumentIcon, UnknownFileIcon, FilePdfIcon, FileDocIcon, FileXlsIcon, FilePptIcon, FileTxtIcon, FileMdIcon, FileCsvIcon, FilePngIcon, FileJpgIcon, FileSvgIcon, FileTsIcon, FileTsxIcon, FileJsIcon, FileJsxIcon, FilePyIcon, FileRsIcon, FileCIcon, FileCppIcon, FileCSharpIcon, FileCssIcon, FileHtmlIcon, FileVueIcon, FileSqlIcon, FileIniIcon, FileZipIcon, FileCodeIcon, FileImageIcon, FileAudioIcon, FileVideoIcon, FileArchiveIcon,
   ImageUnavailableIcon, CheckedIcon, FieldCaretIcon, SelectTriggerIcon, ScrollUpIcon,
   ScrollDownIcon, SubmenuIcon, DialogCloseIcon, ClearFieldIcon, ChipRemoveIcon, SidebarToggleIcon,
-  ScrollToBottomIcon, DebugIcon, FeedbackIcon, DesignIcon, ExportCodeIcon, NotificationIcon, EmailIcon, ThemesSameIcon,
+  ScrollToBottomIcon, HelpIcon, HelpManualIcon, HelpTourIcon, HelpShowMeIcon, PreviousStepIcon, NextStepIcon,
+  DebugIcon, FeedbackIcon, DesignIcon, ExportCodeIcon, NotificationIcon, EmailIcon, ThemesSameIcon,
   ThemesDifferIcon,
 } = icons;

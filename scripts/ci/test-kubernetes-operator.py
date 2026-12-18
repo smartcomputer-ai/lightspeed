@@ -301,7 +301,7 @@ class ChartRelease(unittest.TestCase):
         self.version = "1.2.3"
         self.archive = self.root / "dist/charts" / f"{CHART.name}-{self.version}.tgz"
         self.output = self.root / "github-env"
-        self.registry = "ghcr.io/example/lightspeed-internal"
+        self.registry = "ghcr.io/example/snapshot-builds"
         self.image = self.registry + "/provider-kubernetes@sha256:" + "b" * 64
         self.env = os.environ | {
             "GHCR_ROOT": self.registry, "STAGING_TAG": "staging-123-1",

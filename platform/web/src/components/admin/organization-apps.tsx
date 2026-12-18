@@ -6,15 +6,14 @@ import { useUniverses } from "@/lib/universes";
 import type { ResourceStatusInfo } from "@/lib/resource-status";
 import { APPLICATIONS_QUERY_KEY } from "@/lib/applications";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { SaveButton } from "@/components/ui/save-button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { ConfirmDangerButton } from "@/components/confirm-danger-button";
 import { ResourceActions, ResourceDetail, ResourceDetailsDialog, ResourceDetailsGrid } from "@/components/resource-details-dialog";
 import { ResourceStatus } from "@/components/resource-table";
@@ -247,7 +246,7 @@ export function AppSecretDialog({ secret, close }: { secret: AppSecret | null; c
     ["PKCE", "S256, required"],
   ];
   const copy = async (text: string, what: "secret" | "all") => {
-    try { await navigator.clipboard.writeText(text); setCopied(what); } catch { setCopied("failed"); }
+    try { await copyText(text); setCopied(what); } catch { setCopied("failed"); }
   };
   return (
     <Dialog open onOpenChange={(open) => { if (!open) { setCopied(null); close(); } }}>
@@ -353,37 +352,34 @@ export function AppDetails({ organizationId, app, onSecret, onDeleted, lockedUni
         <AppFields organizationId={organizationId} draft={draft} onChange={setDraft} lockedUniverseId={lockedUniverseId} />
         {widens && <p role="status" className="text-sm text-muted-foreground">{SIGN_OUT_WARNING}</p>}
         {submitted && values.problem && <p role="alert" className="text-sm text-destructive">{values.problem}</p>}
-        {save.error && <p role="alert" className="text-sm text-destructive">{save.error.message}</p>}
+        {!confirming && save.error && <p role="alert" className="text-sm text-destructive">{save.error.message}</p>}
       </form>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Save {app.name}?</AlertDialogTitle>
-            <AlertDialogDescription>{SIGN_OUT_WARNING}</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { setConfirming(false); save.mutate(); }}>Save</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={<>Save {app.name}?</>}
+        description={SIGN_OUT_WARNING}
+        tone="primary"
+        confirmLabel="Save"
+        onConfirm={() => save.mutateAsync()}
+      />
       <ResourceActions>
-        {[setEnabled.error, rotate.error, remove.error].filter(Boolean).map((error, index) => (
-          <p key={index} role="alert" className="basis-full text-sm text-destructive">{error?.message}</p>
-        ))}
+        {setEnabled.variables && setEnabled.error && (
+          <p role="alert" className="basis-full text-sm text-destructive">{setEnabled.error.message}</p>
+        )}
         {app.enabled ? (
           <ConfirmDangerButton label="Disable" title={`Disable ${app.name}?`} pending={setEnabled.isPending}
             description={`${SIGN_OUT_WARNING} No one can sign in to it until you enable it again.`}
-            onConfirm={() => setEnabled.mutate(false)} />
+            onConfirm={() => setEnabled.mutateAsync(false)} />
         ) : (
           <Button variant="outline" size="sm" disabled={setEnabled.isPending} onClick={() => setEnabled.mutate(true)}>Enable</Button>
         )}
         <ConfirmDangerButton label="Rotate secret" title={`Rotate the secret of ${app.name}?`} pending={rotate.isPending}
           description="The current secret stops working at once. Give the app the new one."
-          onConfirm={() => rotate.mutate()} />
+          onConfirm={() => rotate.mutateAsync()} />
         <ConfirmDangerButton label="Delete" title={`Delete ${app.name}?`} pending={remove.isPending}
           description={deleteDescription ?? "No one can sign in to it any more, and everyone signed in to it is signed out. This cannot be undone."}
-          onConfirm={() => remove.mutate()} />
+          onConfirm={() => remove.mutateAsync()} />
         <SaveButton type="submit" form={formId} size="sm" className="ml-auto"
           dirty={dirty} saving={save.isPending} error={save.isError} />
       </ResourceActions>

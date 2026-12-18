@@ -58,7 +58,7 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
     let Some(active_run) = state.runs.active.as_ref() else {
         return Ok(Vec::new());
     };
-    if active_run.active_tool_batch_id.is_some() {
+    if active_run.needs_preparation() || active_run.active_tool_batch_id.is_some() {
         return Ok(Vec::new());
     }
 
@@ -337,9 +337,9 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
             }
             {
                 let active_run = crate::core::components::run::active_run_mut(state, *run_id)?;
-                if active_run.status != RunStatus::Running {
+                if active_run.status != RunStatus::Running || active_run.needs_preparation() {
                     return Err(DomainError::InvariantViolation(
-                        "turns can only start for running runs".into(),
+                        "turns can only start for prepared running runs".into(),
                     ));
                 }
                 if active_run.active_turn_id.is_some() {

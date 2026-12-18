@@ -219,6 +219,7 @@ async fn temporal_live_force_close_discards_a_session_that_never_opened() -> any
                 .create_session(CreateSession {
                     metadata: Default::default(),
                     session_id: session_id.clone(),
+                    display_name_source: None,
                     display_name: None,
                     origin: None,
                     delete_after_close_ms: None,
@@ -436,7 +437,7 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             || user_text.starts_with("MESSAGE_TESTER ")
             || user_text.starts_with("START_ENV_REVIEW ")
             || user_text.starts_with("USE_CHILD ")
-            || user_text == "DELEGATE_ENV_HOLD"
+            || matches!(user_text.as_str(), "DELEGATE_ENV_HOLD" | "DETACH_ENV_HOLD")
         {
             return external::generate_peer_exchange(self, &request, &user_text).await;
         }
@@ -805,10 +806,16 @@ where
     .await
 }
 
+enum WorkerHook {
+    Messages(Arc<tokio::sync::Notify>),
+    #[cfg(unix)]
+    LostTerminal(external::LostTerminal),
+}
+
 async fn run_with_subagent_gateway<F, Fut>(
     wait: SubagentWaitPolicy,
     gateway: Option<temporal_runtime::environments::gateway::EnvironmentGatewayClientConfig>,
-    message_test_gate: Option<Arc<tokio::sync::Notify>>,
+    hook: Option<WorkerHook>,
     budget: Duration,
     run_client: F,
 ) -> anyhow::Result<()>
@@ -841,7 +848,10 @@ where
     let blobs_for_worker: Arc<dyn BlobStore> = store.clone();
     let llm = Arc::new(SubagentScriptedLlm {
         blobs: blobs_for_worker.clone(),
-        message_test_gate,
+        message_test_gate: match &hook {
+            Some(WorkerHook::Messages(gate)) => Some(gate.clone()),
+            _ => None,
+        },
     }) as Arc<dyn CoreAgentLlm>;
     let hosted = Arc::new(SessionTools::from_pg_store(store.clone()));
     let tools = hosted.clone() as Arc<dyn CoreAgentTools>;
@@ -854,7 +864,20 @@ where
         state = state.with_environment_gateway(config);
     }
     let activities = WorkerActivities::for_universe(store.config().universe_id, state);
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue.clone(), activities)?;
+    let mut worker = match hook {
+        #[cfg(unix)]
+        Some(WorkerHook::LostTerminal(interceptor)) => {
+            let options = temporalio_sdk::WorkerOptions::new(task_queue)
+                .register_workflow::<AgentSessionWorkflow>()?
+                .register_workflow::<temporal_workflow::ExternalSessionWorkflow>()?
+                .register_workflow::<temporal_workflow::SubagentExecutionWorkflow>()?
+                .register_activities(activities)
+                .activity_inbound_interceptor(interceptor)
+                .build();
+            temporalio_sdk::Worker::new(&runtime, client.clone(), options)?
+        }
+        _ => sessions_worker(&runtime, client.clone(), task_queue, activities)?,
+    };
     let shutdown_worker = worker.shutdown_handle();
     let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
     tokio::pin!(worker_future);

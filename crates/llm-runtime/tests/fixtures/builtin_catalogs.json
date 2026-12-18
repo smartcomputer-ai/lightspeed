@@ -2753,22 +2753,42 @@
       "tool_choice": "auto",
       "tools": [
         {
-          "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
+          "description": "Retire a direct child and its descendants. Await or cancel outstanding assignments first. Closed conversations remain readable but cannot resume.",
+          "name": "agent_close",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "child_session_id": {
+                "description": "Session ID of your direct child to close.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "child_session_id"
+            ],
+            "type": "object"
+          },
+          "strict": false,
+          "type": "function"
+        },
+        {
+          "description": "Assign work and keep going. Reuse the returned session_id as child_session_id for repeated assignments in the same conversation. Await the promise for the result or setup failure. Detach pending work before ending your run or it is cancelled.",
           "name": "agent_delegate",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
-                "description": "Session ID of your existing child to receive another assignment.",
+                "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                 "type": "string"
               },
               "environment_agent": {
                 "additionalProperties": false,
-                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "description": "New external child: copy an advertised environment_id and agent_id pair.",
                 "properties": {
                   "agent_id": {
                     "type": "string"
@@ -2784,11 +2804,12 @@
                 "type": "object"
               },
               "input": {
-                "description": "The brief for this assignment. Include context the child needs.",
+                "description": "Give the child a self-contained brief with the context and expected result.",
                 "type": "string"
               },
               "label": {
-                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                "minLength": 1,
                 "type": "string"
               }
             },
@@ -2801,7 +2822,7 @@
           "type": "function"
         },
         {
-          "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+          "description": "List open parent, child and sibling sessions with IDs, labels, who chose them and current activity. Only direct children can take assignments from you.",
           "name": "agent_list",
           "parameters": {
             "additionalProperties": false,
@@ -2817,18 +2838,18 @@
           "type": "function"
         },
         {
-          "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+          "description": "Leave a note without starting work or interrupting a wait. Native agents read it at their next model step; external agents on their next explicit prompt, subject to input limits.",
           "name": "agent_message",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "text": {
-                "description": "The message to add to the recipient's context.",
+                "description": "Note for the recipient.",
                 "minLength": 1,
                 "type": "string"
               },
               "to": {
-                "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                "description": "Use `parent` or a direct child or sibling session ID from agent_list.",
                 "minLength": 1,
                 "type": "string"
               }
@@ -2843,22 +2864,22 @@
           "type": "function"
         },
         {
-          "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+          "description": "Assign work to a child and wait for its result. Multiple calls in one turn run in parallel and return together.",
           "name": "agent_run",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
-                "description": "Session ID of your existing child to receive another assignment.",
+                "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                 "type": "string"
               },
               "environment_agent": {
                 "additionalProperties": false,
-                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "description": "New external child: copy an advertised environment_id and agent_id pair.",
                 "properties": {
                   "agent_id": {
                     "type": "string"
@@ -2874,11 +2895,12 @@
                 "type": "object"
               },
               "input": {
-                "description": "The brief for this assignment. Include context the child needs.",
+                "description": "Give the child a self-contained brief with the context and expected result.",
                 "type": "string"
               },
               "label": {
-                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                "minLength": 1,
                 "type": "string"
               }
             },
@@ -2891,14 +2913,14 @@
           "type": "function"
         },
         {
-          "description": "Park this run until the listed promises settle. Timeout returns a partial snapshot; remaining promises stay pending and re-awaitable.",
+          "description": "Wait for results. Timeout or steering (`interrupted`) returns a snapshot; await pending work again as needed. Call await on its own, not alongside blocking tools.",
           "name": "await",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "mode": {
                 "default": "all",
-                "description": "all waits for every promise; any wakes on the first terminal one.",
+                "description": "all waits for every result; any returns on the first. Failure and cancellation count.",
                 "enum": [
                   "all",
                   "any"
@@ -2906,16 +2928,16 @@
                 "type": "string"
               },
               "promises": {
-                "description": "Promise ids to park on.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
+                  "description": "Returned promise ID, e.g. promise_1, not a session or job ID.",
                   "type": "string"
                 },
                 "maxItems": 32,
+                "minItems": 1,
                 "type": "array"
               },
               "timeout_ms": {
-                "description": "Optional timeout in milliseconds. On timeout the call returns a partial snapshot and the remaining promises stay pending and re-awaitable. Omit for an indefinite wait.",
+                "description": "Milliseconds to wait. Use 0 to poll; omit for no deadline.",
                 "minimum": 0,
                 "type": [
                   "integer",
@@ -3124,15 +3146,14 @@
           "type": "function"
         },
         {
-          "description": "Revoke pending promises held by this run. Cancellation is best-effort at the source and late source completions become no-ops.",
+          "description": "Cancel pending promises. Stopping the underlying work is best-effort; completed effects are not undone.",
           "name": "cancel",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "promises": {
-                "description": "Promise ids to cancel.",
+                "description": "Promise IDs to cancel.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) to revoke.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -3149,15 +3170,14 @@
           "type": "function"
         },
         {
-          "description": "Promote pending promises held by this run to session scope so they survive this run's terminal state.",
+          "description": "Keep pending work alive after this run. Each success or failure queues a follow-up run unless an active await covers it. If already finished, use await instead.",
           "name": "detach",
           "parameters": {
             "additionalProperties": false,
             "properties": {
               "promises": {
-                "description": "Promise ids to promote to session scope.",
+                "description": "Pending promise IDs from this run.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) to detach.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -3174,7 +3194,7 @@
           "type": "function"
         },
         {
-          "description": "Run one durable environment job from argv, with no implicit shell, and wait for its terminal readable result. Use job_submit for dependency groups, longer work, or explicit Promise control. Operates only in the active environment; attached VFS files are not implicitly available.",
+          "description": "Run one job from argv without an implicit shell and wait for its result. Use job_submit for dependencies or background work. Operates only in the active environment; attached VFS files are not implicitly available.",
           "name": "job_run",
           "parameters": {
             "additionalProperties": false,
@@ -3237,7 +3257,7 @@
           "type": "function"
         },
         {
-          "description": "Start one or more durable environment jobs asynchronously from argv, with no implicit shell. Returns one Promise per job; use await, cancel, or detach when appropriate. Operates only in the active environment; attached VFS files are not implicitly available.",
+          "description": "Start jobs from argv without an implicit shell. Returns promises keyed by job_id. Await the handles for results or detach them before ending this run. Operates only in the active environment; attached VFS files are not implicitly available.",
           "name": "job_submit",
           "parameters": {
             "additionalProperties": false,
@@ -3343,7 +3363,27 @@
           "type": "function"
         },
         {
-          "description": "Create a timer promise that resolves after the requested delay. Use await to park on the returned promise.",
+          "description": "Give this session a short, descriptive name. If it has no name, set one once its purpose is clear. Keep a user-assigned name unless there is a compelling reason to change it. The session ID and conversation stay the same.",
+          "name": "session_rename",
+          "parameters": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "description": "New display name for this session, at most 200 bytes.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "strict": false,
+          "type": "function"
+        },
+        {
+          "description": "Return a timer promise immediately. Use await to pause this run or detach for a later follow-up.",
           "name": "sleep",
           "parameters": {
             "additionalProperties": false,
@@ -6251,21 +6291,39 @@
       },
       "tools": [
         {
-          "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
+          "description": "Retire a direct child and its descendants. Await or cancel outstanding assignments first. Closed conversations remain readable but cannot resume.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "child_session_id": {
+                "description": "Session ID of your direct child to close.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "child_session_id"
+            ],
+            "type": "object"
+          },
+          "name": "agent_close"
+        },
+        {
+          "description": "Assign work and keep going. Reuse the returned session_id as child_session_id for repeated assignments in the same conversation. Await the promise for the result or setup failure. Detach pending work before ending your run or it is cancelled.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
-                "description": "Session ID of your existing child to receive another assignment.",
+                "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                 "type": "string"
               },
               "environment_agent": {
                 "additionalProperties": false,
-                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "description": "New external child: copy an advertised environment_id and agent_id pair.",
                 "properties": {
                   "agent_id": {
                     "type": "string"
@@ -6281,11 +6339,12 @@
                 "type": "object"
               },
               "input": {
-                "description": "The brief for this assignment. Include context the child needs.",
+                "description": "Give the child a self-contained brief with the context and expected result.",
                 "type": "string"
               },
               "label": {
-                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                "minLength": 1,
                 "type": "string"
               }
             },
@@ -6297,7 +6356,7 @@
           "name": "agent_delegate"
         },
         {
-          "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+          "description": "List open parent, child and sibling sessions with IDs, labels, who chose them and current activity. Only direct children can take assignments from you.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -6311,17 +6370,17 @@
           "name": "agent_list"
         },
         {
-          "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+          "description": "Leave a note without starting work or interrupting a wait. Native agents read it at their next model step; external agents on their next explicit prompt, subject to input limits.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "text": {
-                "description": "The message to add to the recipient's context.",
+                "description": "Note for the recipient.",
                 "minLength": 1,
                 "type": "string"
               },
               "to": {
-                "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                "description": "Use `parent` or a direct child or sibling session ID from agent_list.",
                 "minLength": 1,
                 "type": "string"
               }
@@ -6335,21 +6394,21 @@
           "name": "agent_message"
         },
         {
-          "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+          "description": "Assign work to a child and wait for its result. Multiple calls in one turn run in parallel and return together.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "agent": {
-                "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                 "type": "string"
               },
               "child_session_id": {
-                "description": "Session ID of your existing child to receive another assignment.",
+                "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                 "type": "string"
               },
               "environment_agent": {
                 "additionalProperties": false,
-                "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                "description": "New external child: copy an advertised environment_id and agent_id pair.",
                 "properties": {
                   "agent_id": {
                     "type": "string"
@@ -6365,11 +6424,12 @@
                 "type": "object"
               },
               "input": {
-                "description": "The brief for this assignment. Include context the child needs.",
+                "description": "Give the child a self-contained brief with the context and expected result.",
                 "type": "string"
               },
               "label": {
-                "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                "minLength": 1,
                 "type": "string"
               }
             },
@@ -6381,13 +6441,13 @@
           "name": "agent_run"
         },
         {
-          "description": "Park this run until the listed promises settle. Timeout returns a partial snapshot; remaining promises stay pending and re-awaitable.",
+          "description": "Wait for results. Timeout or steering (`interrupted`) returns a snapshot; await pending work again as needed. Call await on its own, not alongside blocking tools.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "mode": {
                 "default": "all",
-                "description": "all waits for every promise; any wakes on the first terminal one.",
+                "description": "all waits for every result; any returns on the first. Failure and cancellation count.",
                 "enum": [
                   "all",
                   "any"
@@ -6395,16 +6455,16 @@
                 "type": "string"
               },
               "promises": {
-                "description": "Promise ids to park on.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
+                  "description": "Returned promise ID, e.g. promise_1, not a session or job ID.",
                   "type": "string"
                 },
                 "maxItems": 32,
+                "minItems": 1,
                 "type": "array"
               },
               "timeout_ms": {
-                "description": "Optional timeout in milliseconds. On timeout the call returns a partial snapshot and the remaining promises stay pending and re-awaitable. Omit for an indefinite wait.",
+                "description": "Milliseconds to wait. Use 0 to poll; omit for no deadline.",
                 "minimum": 0,
                 "type": [
                   "integer",
@@ -6606,14 +6666,13 @@
           "name": "blob_read"
         },
         {
-          "description": "Revoke pending promises held by this run. Cancellation is best-effort at the source and late source completions become no-ops.",
+          "description": "Cancel pending promises. Stopping the underlying work is best-effort; completed effects are not undone.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "promises": {
-                "description": "Promise ids to cancel.",
+                "description": "Promise IDs to cancel.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) to revoke.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -6629,14 +6688,13 @@
           "name": "cancel"
         },
         {
-          "description": "Promote pending promises held by this run to session scope so they survive this run's terminal state.",
+          "description": "Keep pending work alive after this run. Each success or failure queues a follow-up run unless an active await covers it. If already finished, use await instead.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
               "promises": {
-                "description": "Promise ids to promote to session scope.",
+                "description": "Pending promise IDs from this run.",
                 "items": {
-                  "description": "Promise handle (promise_<n>) to detach.",
                   "type": "string"
                 },
                 "maxItems": 32,
@@ -6652,7 +6710,7 @@
           "name": "detach"
         },
         {
-          "description": "Run one durable environment job from argv, with no implicit shell, and wait for its terminal readable result. Use job_submit for dependency groups, longer work, or explicit Promise control. Operates only in the active environment; attached VFS files are not implicitly available.",
+          "description": "Run one job from argv without an implicit shell and wait for its result. Use job_submit for dependencies or background work. Operates only in the active environment; attached VFS files are not implicitly available.",
           "input_schema": {
             "additionalProperties": false,
             "description": "job_run",
@@ -6713,7 +6771,7 @@
           "name": "job_run"
         },
         {
-          "description": "Start one or more durable environment jobs asynchronously from argv, with no implicit shell. Returns one Promise per job; use await, cancel, or detach when appropriate. Operates only in the active environment; attached VFS files are not implicitly available.",
+          "description": "Start jobs from argv without an implicit shell. Returns promises keyed by job_id. Await the handles for results or detach them before ending this run. Operates only in the active environment; attached VFS files are not implicitly available.",
           "input_schema": {
             "additionalProperties": false,
             "description": "job_submit",
@@ -6817,10 +6875,28 @@
           "name": "job_submit"
         },
         {
+          "description": "Give this session a short, descriptive name. If it has no name, set one once its purpose is clear. Keep a user-assigned name unless there is a compelling reason to change it. The session ID and conversation stay the same.",
+          "input_schema": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "description": "New display name for this session, at most 200 bytes.",
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "name"
+            ],
+            "type": "object"
+          },
+          "name": "session_rename"
+        },
+        {
           "cache_control": {
             "type": "ephemeral"
           },
-          "description": "Create a timer promise that resolves after the requested delay. Use await to park on the returned promise.",
+          "description": "Return a timer promise immediately. Use await to pause this run or detach for a later follow-up.",
           "input_schema": {
             "additionalProperties": false,
             "properties": {
@@ -9761,22 +9837,44 @@
       "tools": [
         {
           "function": {
-            "description": "Assign a brief to a new or existing child. Returns session_id and a promise immediately. A new child accepts follow-ups once it opens. Await the promise for the result or setup failure.",
+            "description": "Retire a direct child and its descendants. Await or cancel outstanding assignments first. Closed conversations remain readable but cannot resume.",
+            "name": "agent_close",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "child_session_id": {
+                  "description": "Session ID of your direct child to close.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "child_session_id"
+              ],
+              "type": "object"
+            },
+            "strict": false
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Assign work and keep going. Reuse the returned session_id as child_session_id for repeated assignments in the same conversation. Await the promise for the result or setup failure. Detach pending work before ending your run or it is cancelled.",
             "name": "agent_delegate",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "agent": {
-                  "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                  "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                   "type": "string"
                 },
                 "child_session_id": {
-                  "description": "Session ID of your existing child to receive another assignment.",
+                  "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                   "type": "string"
                 },
                 "environment_agent": {
                   "additionalProperties": false,
-                  "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                  "description": "New external child: copy an advertised environment_id and agent_id pair.",
                   "properties": {
                     "agent_id": {
                       "type": "string"
@@ -9792,11 +9890,12 @@
                   "type": "object"
                 },
                 "input": {
-                  "description": "The brief for this assignment. Include context the child needs.",
+                  "description": "Give the child a self-contained brief with the context and expected result.",
                   "type": "string"
                 },
                 "label": {
-                  "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                  "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                  "minLength": 1,
                   "type": "string"
                 }
               },
@@ -9811,7 +9910,7 @@
         },
         {
           "function": {
-            "description": "List reachable open parent, child and sibling sessions, including their session IDs and current activity. Only direct children can receive a new assignment from you. Pass next_after as after to read the next page.",
+            "description": "List open parent, child and sibling sessions with IDs, labels, who chose them and current activity. Only direct children can take assignments from you.",
             "name": "agent_list",
             "parameters": {
               "additionalProperties": false,
@@ -9829,18 +9928,18 @@
         },
         {
           "function": {
-            "description": "Record a note for your parent, direct child, or sibling without starting a run. A native recipient sees it at its next model step. An external recipient queues the note for its next explicitly started prompt, subject to the driver's input limit.",
+            "description": "Leave a note without starting work or interrupting a wait. Native agents read it at their next model step; external agents on their next explicit prompt, subject to input limits.",
             "name": "agent_message",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "text": {
-                  "description": "The message to add to the recipient's context.",
+                  "description": "Note for the recipient.",
                   "minLength": 1,
                   "type": "string"
                 },
                 "to": {
-                  "description": "Use parent to address your parent, or the session ID of a direct child or a sibling.",
+                  "description": "Use `parent` or a direct child or sibling session ID from agent_list.",
                   "minLength": 1,
                   "type": "string"
                 }
@@ -9857,22 +9956,22 @@
         },
         {
           "function": {
-            "description": "Assign a brief to a new or existing child and return this assignment’s terminal result. Several calls in one turn run concurrently and return together.",
+            "description": "Assign work to a child and wait for its result. Multiple calls in one turn run in parallel and return together.",
             "name": "agent_run",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "agent": {
-                  "description": "Native profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
+                  "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id.",
                   "type": "string"
                 },
                 "child_session_id": {
-                  "description": "Session ID of your existing child to receive another assignment.",
+                  "description": "Reuse an open direct child by session_id, preserving its conversation. Work queues if busy.",
                   "type": "string"
                 },
                 "environment_agent": {
                   "additionalProperties": false,
-                  "description": "Create a child using an environment and agent ID pair from the sub-agent catalog.",
+                  "description": "New external child: copy an advertised environment_id and agent_id pair.",
                   "properties": {
                     "agent_id": {
                       "type": "string"
@@ -9888,11 +9987,12 @@
                   "type": "object"
                 },
                 "input": {
-                  "description": "The brief for this assignment. Include context the child needs.",
+                  "description": "Give the child a self-contained brief with the context and expected result.",
                   "type": "string"
                 },
                 "label": {
-                  "description": "Optional name for a new child, shown in the sessions tree. Omit for follow-ups.",
+                  "description": "Set or replace the child's display name (up to 200 bytes) when assigned, even if queued. Omit to keep its current name. Keep a user-assigned name unless there is a compelling reason to change it.",
+                  "minLength": 1,
                   "type": "string"
                 }
               },
@@ -9907,14 +10007,14 @@
         },
         {
           "function": {
-            "description": "Park this run until the listed promises settle. Timeout returns a partial snapshot; remaining promises stay pending and re-awaitable.",
+            "description": "Wait for results. Timeout or steering (`interrupted`) returns a snapshot; await pending work again as needed. Call await on its own, not alongside blocking tools.",
             "name": "await",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "mode": {
                   "default": "all",
-                  "description": "all waits for every promise; any wakes on the first terminal one.",
+                  "description": "all waits for every result; any returns on the first. Failure and cancellation count.",
                   "enum": [
                     "all",
                     "any"
@@ -9922,16 +10022,16 @@
                   "type": "string"
                 },
                 "promises": {
-                  "description": "Promise ids to park on.",
                   "items": {
-                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep.",
+                    "description": "Returned promise ID, e.g. promise_1, not a session or job ID.",
                     "type": "string"
                   },
                   "maxItems": 32,
+                  "minItems": 1,
                   "type": "array"
                 },
                 "timeout_ms": {
-                  "description": "Optional timeout in milliseconds. On timeout the call returns a partial snapshot and the remaining promises stay pending and re-awaitable. Omit for an indefinite wait.",
+                  "description": "Milliseconds to wait. Use 0 to poll; omit for no deadline.",
                   "minimum": 0,
                   "type": [
                     "integer",
@@ -10148,15 +10248,14 @@
         },
         {
           "function": {
-            "description": "Revoke pending promises held by this run. Cancellation is best-effort at the source and late source completions become no-ops.",
+            "description": "Cancel pending promises. Stopping the underlying work is best-effort; completed effects are not undone.",
             "name": "cancel",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "promises": {
-                  "description": "Promise ids to cancel.",
+                  "description": "Promise IDs to cancel.",
                   "items": {
-                    "description": "Promise handle (promise_<n>) to revoke.",
                     "type": "string"
                   },
                   "maxItems": 32,
@@ -10175,15 +10274,14 @@
         },
         {
           "function": {
-            "description": "Promote pending promises held by this run to session scope so they survive this run's terminal state.",
+            "description": "Keep pending work alive after this run. Each success or failure queues a follow-up run unless an active await covers it. If already finished, use await instead.",
             "name": "detach",
             "parameters": {
               "additionalProperties": false,
               "properties": {
                 "promises": {
-                  "description": "Promise ids to promote to session scope.",
+                  "description": "Pending promise IDs from this run.",
                   "items": {
-                    "description": "Promise handle (promise_<n>) to detach.",
                     "type": "string"
                   },
                   "maxItems": 32,
@@ -10202,7 +10300,7 @@
         },
         {
           "function": {
-            "description": "Run one durable environment job from argv, with no implicit shell, and wait for its terminal readable result. Use job_submit for dependency groups, longer work, or explicit Promise control. Operates only in the active environment; attached VFS files are not implicitly available.",
+            "description": "Run one job from argv without an implicit shell and wait for its result. Use job_submit for dependencies or background work. Operates only in the active environment; attached VFS files are not implicitly available.",
             "name": "job_run",
             "parameters": {
               "additionalProperties": false,
@@ -10267,7 +10365,7 @@
         },
         {
           "function": {
-            "description": "Start one or more durable environment jobs asynchronously from argv, with no implicit shell. Returns one Promise per job; use await, cancel, or detach when appropriate. Operates only in the active environment; attached VFS files are not implicitly available.",
+            "description": "Start jobs from argv without an implicit shell. Returns promises keyed by job_id. Await the handles for results or detach them before ending this run. Operates only in the active environment; attached VFS files are not implicitly available.",
             "name": "job_submit",
             "parameters": {
               "additionalProperties": false,
@@ -10375,7 +10473,29 @@
         },
         {
           "function": {
-            "description": "Create a timer promise that resolves after the requested delay. Use await to park on the returned promise.",
+            "description": "Give this session a short, descriptive name. If it has no name, set one once its purpose is clear. Keep a user-assigned name unless there is a compelling reason to change it. The session ID and conversation stay the same.",
+            "name": "session_rename",
+            "parameters": {
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "description": "New display name for this session, at most 200 bytes.",
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            },
+            "strict": false
+          },
+          "type": "function"
+        },
+        {
+          "function": {
+            "description": "Return a timer promise immediately. Use await to pause this run or detach for a later follow-up.",
             "name": "sleep",
             "parameters": {
               "additionalProperties": false,

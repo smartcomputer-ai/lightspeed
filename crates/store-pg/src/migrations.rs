@@ -153,9 +153,19 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "explicit_provider_bindings",
         sql: include_str!("../migrations/016_explicit_provider_bindings.sql"),
     },
+    EmbeddedMigration {
+        version: 17,
+        name: "native_submission_receipts",
+        sql: include_str!("../migrations/017_native_submission_receipts.sql"),
+    },
+    EmbeddedMigration {
+        version: 18,
+        name: "session_display_name_source",
+        sql: include_str!("../migrations/018_session_display_name_source.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 16;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

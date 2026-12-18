@@ -33,6 +33,9 @@ function fixture(steeringError?: { type: string; title: string; status: number; 
     if (request.method === "session/runs/steer" && steeringError) {
       return problemResponse(steeringError);
     }
+    if (request.method === "session/runs/steer" && request.params.enqueueIfFinished) {
+      return Response.json({ run: { id: "run_2", status: "queued" } });
+    }
     const result = request.method === "session/config/put"
       ? { session: { id: "s1" } }
       : request.method === "blobs/put"
@@ -104,35 +107,55 @@ it("accepts an attachment-only message and sends no config without options", asy
   expect(params.config).toBeUndefined();
 });
 
+it("converts a queued message by ID without reconstructing or cancelling it", async () => {
+  const f = fixture();
+  const response = await f.call("/sessions/s1/runs/run_1/steer", { queuedRunId: "queued" });
+  expect(await response.json()).toEqual({ steeringId: "steer_1", run: { id: "run_1", status: "running" } });
+  expect(f.requests).toEqual([{ method: "session/runs/steer",
+    params: { sessionId: "s1", runId: "run_1", queuedRunId: "queued" } }]);
+});
+
+it.each([{ text: "replacement" }, { attachments: [pdf] }, { submissionId: "mine" },
+  { enqueueIfFinished: false }, { queuedRunId: " " }, { queuedRunId: null, text: "replacement" }])(
+  "rejects malformed or mixed queued steering: %j", async extra => {
+    const f = fixture();
+    const response = await f.call("/sessions/s1/runs/run_1/steer", { queuedRunId: "queued", ...extra });
+    expect(response.status).toBe(400);
+    expect(f.requests).toEqual([]);
+  },
+);
+
 it("steers with attachments", async () => {
   const f = fixture();
   const response = await f.call("/sessions/s1/runs/run_1/steer", { text: "Also this", attachments: [pdf] });
   expect(await response.json()).toMatchObject({ steeringId: "steer_1" });
+  expect(f.requests[0]!.params).not.toHaveProperty("enqueueIfFinished");
   expect(f.requests[0]!.params).toMatchObject({ items: [
     { type: "media", origin: "user:member", ...pdf },
     { type: "text", origin: "user:member", text: "Also this" },
   ] });
 });
 
-it.each([
-  "run is already terminal: run_1",
-  "run is not accepting steering: run_1",
-])("identifies steering refused before submission: %s", async (message) => {
-  const f = fixture({ type: "about:blank", title: message, detail: message, status: 422, kind: "rejected" });
-  const response = await f.call("/sessions/s1/runs/run_1/steer", { text: "Follow up" });
-  expect(response.status).toBe(409);
-  expect(await response.json()).toEqual({ error: message, kind: "steering_not_submitted" });
+it("forwards the steering opt-in and returns the actual follow-up without a steering id", async () => {
+  const f = fixture();
+  const response = await f.call("/sessions/s1/runs/run_1/steer", {
+    text: "Also this", submissionId: "sub", enqueueIfFinished: true,
+  });
+  expect(f.requests[0]!.params).toMatchObject({ runId: "run_1", submissionId: "sub", enqueueIfFinished: true });
+  expect(await response.json()).toEqual({ run: { id: "run_2", status: "queued" } });
 });
 
 it.each([
-  { type: "about:blank", title: "run ended before steering reached it: run_1", detail: "run ended before steering reached it: run_1", status: 422, kind: "rejected" },
-  { type: "about:blank", title: "steering has not been admitted yet and can still land on run_1", detail: "steering has not been admitted yet and can still land on run_1", status: 409, kind: "operationPending" },
-  { type: "about:blank", title: "run is already terminal: run_1", detail: "run is already terminal: run_1", status: 409, kind: "conflict" },
-])("does not label an uncertain steering outcome as unsubmitted: %j", async (error) => {
-  const f = fixture(error);
-  const response = await f.call("/sessions/s1/runs/run_1/steer", { text: "Follow up" });
-  expect(response.status).toBeGreaterThanOrEqual(400);
-  expect(await response.json()).not.toHaveProperty("kind", "steering_not_submitted");
+  { kind: "rejected", status: 422, detail: "run is already terminal: run_1" },
+  { kind: "operationPending", status: 409, detail: "Steering is pending" },
+])("passes queued steering errors through the standard handler: $kind", async error => {
+  const f = fixture({ type: "about:blank", title: error.detail, ...error });
+  const response = await f.call("/sessions/s1/runs/run_1/steer", { queuedRunId: "queued" });
+  expect(response.status).toBe(409);
+  expect(await response.json()).toEqual({
+    error: error.detail, ...(error.kind === "operationPending" ? { kind: error.kind } : {}),
+  });
+  expect(f.requests).toHaveLength(1);
 });
 
 it.each([

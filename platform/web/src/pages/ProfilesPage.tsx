@@ -1,24 +1,17 @@
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { DropdownMenuWithHelp } from "@/components/ui/help-menu";
+import { helpTarget } from "@/components/ui/help-target";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import { useDocumentTitle } from "@/lib/document-title";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { slugify } from "@lightspeed-ai/platform-shared";
-import { AddIcon, CopyIcon, DefaultIcon, DeleteIcon, FormViewIcon, JsonViewIcon, ProfileIcon, TemplateIcon } from "@/icons";
+import { AddIcon, CopyIcon, DefaultIcon, DeleteIcon, FormViewIcon, HelpIcon, JsonViewIcon, MoreIcon, ProfileIcon, TemplateIcon } from "@/icons";
 import {
   api,
   type ProfileDocument,
   type ProfileSummary,
 } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button, useInButtonGroup } from "@/components/ui/button";
 import {
   MetadataMapEditor,
@@ -61,7 +54,12 @@ import {
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
   DropdownMenuGroup,
+  DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { WithTooltip } from "@/components/ui/tooltip";
@@ -234,6 +232,7 @@ function ProfileEditor({
   const canCopy = permissions.can("createProfile");
   const { universe } = useActiveUniverse();
   const profileDefaults = useDefaultSessionProfile(universe);
+  const scope = useRef<HTMLDivElement>(null);
   const [, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -307,7 +306,6 @@ function ProfileEditor({
       void queryClient.invalidateQueries({ queryKey: ["profiles", universeId] });
       navigate(`/u/${handle}/profiles`);
     },
-    onError: (err) => setError(err.message),
   });
 
   const submit = () => {
@@ -384,6 +382,7 @@ function ProfileEditor({
       <DetailHeader
         back={{ to: `/u/${handle}/profiles`, label: "Back to profiles" }}
         title={(draft.displayName as string) || profileId}
+        titleHint={`${profileId} · revision ${draft.revision ?? "unknown"}`}
         // Its id and revision as meta tags beside the title, as the other
         // pages show theirs.
         tags={
@@ -409,7 +408,7 @@ function ProfileEditor({
             place="header"
             full
             label="Profile details"
-            className="grow"
+            className="hidden grow @3xl/detail-header:flex"
           />
         }
         subtools={[
@@ -427,62 +426,43 @@ function ProfileEditor({
           },
         ]}
         tools={[
-          {
-            kind: "custom" as const,
-            key: "default",
-            node: <DefaultProfileMenu profileId={profileId} defaults={profileDefaults} onError={setError} />,
-          },
-          ...(canCopy
-            ? [{
-                key: "copy",
-                label: "Copy as new profile",
-                icon: <CopyIcon />,
-                onSelect: () => setSearchParams({ new: "profile", from: profileId }),
-              }]
-            : []),
           ...(manage
-          ? [
-              {
+            ? [{
                 kind: "save" as const,
                 key: "save",
                 label: "Save",
                 dirty,
                 saving: save.isPending,
-                // A failed save, while its changes are still unsaved.
                 error: save.isError && dirty,
                 onSave: submit,
-              },
-              {
-                key: "delete",
-                label: "Delete profile",
-                icon: <DeleteIcon />,
-                destructive: true,
-                onSelect: () => setDeleteOpen(true),
-              },
-            ]
-          : []),
+              }]
+            : []),
+          {
+            kind: "custom",
+            key: "default",
+            node: <DefaultProfileMenu profileId={profileId} defaults={profileDefaults} onError={setError} />,
+          },
+          {
+            kind: "custom",
+            key: "profile-actions",
+            node: (
+              <ProfileActionsMenu
+                scope={scope}
+                onCopy={canCopy ? () => setSearchParams({ new: "profile", from: profileId }) : undefined}
+                onDelete={manage ? () => setDeleteOpen(true) : undefined}
+              />
+            ),
+          },
         ]}
       />
-      <AlertDialog open={deleteOpen && manage} onOpenChange={setDeleteOpen}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete profile {profileId}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Bots referencing this profile id fall back to the default
-              configuration.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
-              className="bg-destructive text-white hover:bg-destructive/90"
-              onClick={() => remove.mutate()}
-            >
-              Delete
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={deleteOpen && manage}
+        onOpenChange={setDeleteOpen}
+        title={<>Delete profile {profileId}?</>}
+        description="Bots referencing this profile id fall back to the default configuration."
+        confirmLabel="Delete profile"
+        onConfirm={() => remove.mutateAsync()}
+      />
       {!manage && !owner && (
         <p className="border-b px-4 py-2 text-xs text-muted-foreground">
           Read only — you can view this profile, but cannot change it.
@@ -490,12 +470,16 @@ function ProfileEditor({
       )}
       {owner && <div className="border-b px-4 py-2"><TemplateOwnedNote owner={owner} /></div>}
       {error && <p className="border-b px-4 py-2 text-sm text-destructive">{error}</p>}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scope} className="min-h-0 flex-1 overflow-y-auto">
         {tab === "json" ? (
           <textarea
             className="block h-full w-full resize-none bg-transparent p-4 font-mono text-xs outline-none"
             readOnly={!manage}
             aria-label="Profile JSON"
+            {...helpTarget({
+              title: "Inspect the profile document",
+              content: "Form and JSON show the same draft. Use JSON to inspect nested options and references. Fix any syntax errors before switching back to Form or saving.",
+            })}
             value={jsonText}
             onChange={(e) => setJsonText(e.target.value)}
             spellCheck={false}
@@ -516,6 +500,51 @@ function ProfileEditor({
         )}
       </div>
     </>
+  );
+}
+
+function ProfileActionsMenu({ scope, onCopy, onDelete }: {
+  scope: RefObject<Element | null>;
+  onCopy?: () => void;
+  onDelete?: () => void;
+}) {
+  const label = "Profile actions";
+  return (
+    <DropdownMenuWithHelp scope={scope} manualTitle="Session profiles">
+      {({ trigger, items }) => (
+        <>
+          <WithTooltip content={label}>
+            <DropdownMenuTrigger ref={trigger} render={<Button size="icon-sm" aria-label={label} />}>
+              <MoreIcon />
+            </DropdownMenuTrigger>
+          </WithTooltip>
+          <DropdownMenuContent notch align="end" className="min-w-56">
+            {onCopy && (
+              <DropdownMenuItem onClick={onCopy}>
+                <CopyIcon />
+                Copy as new profile
+              </DropdownMenuItem>
+            )}
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <HelpIcon />
+                Help
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="min-w-48">{items}</DropdownMenuSubContent>
+            </DropdownMenuSub>
+            {onDelete && (
+              <>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem variant="destructive" onClick={onDelete}>
+                  <DeleteIcon />
+                  Delete profile
+                </DropdownMenuItem>
+              </>
+            )}
+          </DropdownMenuContent>
+        </>
+      )}
+    </DropdownMenuWithHelp>
   );
 }
 
@@ -578,20 +607,35 @@ function DefaultProfileMenu({
   );
 }
 
+const profileHelp = {
+  General: {
+    title: "Identify this profile",
+    content: "The display name and description help people choose a profile. Bots and integrations refer to its stable ID. Use the default profile menu to choose which profile new sessions start with.",
+  },
+  Instructions: {
+    title: "Set the starting instructions",
+    content: "Use the profile for guidance that sessions should share, such as how to review a change. Use a bot’s brief for the job specific to that bot.",
+  },
+  "Model configuration": {
+    title: "Choose a model or inherit the default",
+    content: "Choose a specific model for a predictable setup or inherit the universe default when a session starts. Check the model’s capabilities before enabling tools.",
+  },
+};
+
 function Section({
   title,
   description,
   actions,
   children,
 }: {
-  title: string;
+  title: keyof typeof profileHelp;
   description?: string;
   actions?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section className="grid gap-3">
-      <div className="flex items-end justify-between gap-3">
+      <div className="flex items-end justify-between gap-3" {...helpTarget(profileHelp[title])}>
         <div className="grid gap-0.5">
           <h2 className="text-sm font-semibold">{title}</h2>
           {description && <p className="text-xs text-muted-foreground">{description}</p>}

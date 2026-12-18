@@ -1393,6 +1393,7 @@ mod tests {
         store
             .create_session(harness::storage::CreateSession {
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: None,
@@ -1661,6 +1662,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn direct_timer_repair_leaves_one_recoverable_run_and_receipt() {
+        let store = harness::storage::InMemorySessionStore::new();
+        let session =
+            stored_session(&store, "timer", vec![opened_event(), timer_event(1, 5)]).await;
+        let workflows = FakeWorkflows::default();
+        let mut signalled = SignalledRepairs::default();
+        let first = reap(&store, &workflows, &mut signalled, 10).await;
+        assert_eq!(first.holder_repairs_appended, 1);
+        let second = reap(&store, &workflows, &mut signalled, 11).await;
+        assert_eq!(second.holder_repairs_appended, 0);
+
+        let state = current_state(&store, &session).await;
+        let [queued] = state.runs.queued.as_slice() else {
+            panic!("expected exactly one queued timer result");
+        };
+        let promise = PromiseId::from_number(1);
+        let receipt = store
+            .native_submission_event(&session, &promise.followup_submission_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let CoreAgentEvent::Run(harness::RunEvent::Accepted(run)) = receipt.event else {
+            panic!("expected a run admission receipt");
+        };
+        assert_eq!(run.run_id, queued.run_id);
+        assert_eq!(run.source, queued.source);
+        assert!(matches!(
+            run.source,
+            harness::RunSource::DetachedPromise {
+                promise_id,
+                status: PromiseStatus::Resolved,
+                ..
+            } if promise_id == promise
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn external_sessions_are_not_replayed_by_the_promise_reaper() {
         let store = harness::storage::InMemorySessionStore::new();
         let session_id = SessionId::new("external");
@@ -1668,6 +1706,7 @@ mod tests {
             .create_session_with_engine(
                 harness::storage::CreateSession {
                     session_id: session_id.clone(),
+                    display_name_source: None,
                     display_name: None,
                     metadata: Default::default(),
                     origin: None,
@@ -2066,6 +2105,7 @@ mod tests {
         store
             .create_session(harness::storage::CreateSession {
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: None,
@@ -2107,6 +2147,7 @@ mod tests {
         store
             .create_session(harness::storage::CreateSession {
                 session_id: SessionId::new(id),
+                display_name_source: None,
                 display_name: None,
                 metadata: Default::default(),
                 origin: Some(harness::storage::SessionOrigin {

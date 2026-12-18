@@ -9,6 +9,7 @@ import { ButtonGroup } from "@/components/ui/button-group";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { SaveButton } from "@/components/ui/save-button";
 import { Switch } from "@/components/ui/switch";
 import { InfoBox, type InfoBoxTone } from "@/components/ui/info-box";
@@ -88,8 +89,8 @@ function UniversesCard({ organization }: { organization: Organization }) {
   const kind = organization.personal ? "personal" : "shared";
   const [quota, setQuota] = useState(String(organization.universeQuota));
   const update = useOrganizationUpdate(organization);
-  const value = Number(quota);
-  const valid = quota !== "" && Number.isInteger(value) && value >= 0 && value <= 100000;
+  const value = parseNumberDraft(quota);
+  const valid = Number.isInteger(value) && value >= 0 && value <= 100000;
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (valid && value !== organization.universeQuota) update.mutate({ universeQuota: value });
@@ -109,8 +110,8 @@ function UniversesCard({ organization }: { organization: Organization }) {
           <form onSubmit={submit} className="flex max-w-md flex-wrap items-end gap-3">
             <Field className="flex-1">
               <FieldLabel htmlFor="organization-quota">Universe limit</FieldLabel>
-              <Input id="organization-quota" type="number" min={0} max={100000} step={1} value={quota}
-                onChange={(event) => setQuota(event.target.value)} required />
+              <NumberInput id="organization-quota" integer min={0} max={100000} value={quota}
+                onDraftChange={setQuota} aria-invalid={!valid || undefined} required />
             </Field>
             <SaveButton type="submit" dirty={valid && value !== organization.universeQuota} saving={update.isPending} error={update.isError} />
           </form>

@@ -11,7 +11,7 @@ from contextlib import aclosing, asynccontextmanager
 from copy import deepcopy
 from urllib.parse import quote, urlencode
 from types import TracebackType
-from typing import Any, Self, TypedDict, cast
+from typing import Any, Self, TypedDict, cast, overload
 from uuid import uuid4
 
 import httpx
@@ -577,6 +577,7 @@ class AsyncLightspeedClient(GeneratedClient):
             params["notifyOnTerminal"] = notify_on_terminal
         return await self.call("session/runs/start", params, headers=headers)
 
+    @overload
     async def steer_run(
         self,
         session_id: str,
@@ -584,15 +585,47 @@ class AsyncLightspeedClient(GeneratedClient):
         input: str | list[InputItem],
         *,
         submission_id: str | None | Unset = UNSET,
+        enqueue_if_finished: bool | Unset = UNSET,
+        headers: HeadersInput | None = None,
+    ) -> RunSteerResponse: ...
+
+    @overload
+    async def steer_run(
+        self,
+        session_id: str,
+        run_id: str,
+        *,
+        queued_run_id: str,
+        headers: HeadersInput | None = None,
+    ) -> RunSteerResponse: ...
+
+    async def steer_run(
+        self,
+        session_id: str,
+        run_id: str,
+        input: str | list[InputItem] | Unset = UNSET,
+        *,
+        queued_run_id: str | Unset = UNSET,
+        submission_id: str | None | Unset = UNSET,
+        enqueue_if_finished: bool | Unset = UNSET,
         headers: HeadersInput | None = None,
     ) -> RunSteerResponse:
-        """Send input to a run in progress, which its next model turn receives."""
-        params: RunSteerParams = {
-            "sessionId": session_id,
-            "runId": run_id,
-            "items": _input_items(input),
-            "submissionId": generate_submission_id() if isinstance(submission_id, Unset) else submission_id,
-        }
+        """Send new input to an active run or use a queued user message as steering.
+
+        For queued steering, pass only queued_run_id and retry with the same run IDs.
+        """
+        params: RunSteerParams = {"sessionId": session_id, "runId": run_id}
+        if not isinstance(queued_run_id, Unset):
+            if not all(isinstance(value, Unset) for value in (input, submission_id, enqueue_if_finished)):
+                raise ValueError("queued_run_id cannot be combined with input, submission_id or enqueue_if_finished")
+            params["queuedRunId"] = queued_run_id
+        else:
+            if isinstance(input, Unset):
+                raise ValueError("Provide input or queued_run_id")
+            params["items"] = _input_items(input)
+            params["submissionId"] = generate_submission_id() if isinstance(submission_id, Unset) else submission_id
+            if not isinstance(enqueue_if_finished, Unset):
+                params["enqueueIfFinished"] = enqueue_if_finished
         return await self.call("session/runs/steer", params, headers=headers)
 
     async def read_events(

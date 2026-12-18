@@ -4,6 +4,7 @@ import { APPLICATION_ACCESS_OPERATION } from "@lightspeed-ai/platform-shared";
 import { useOrganizations } from "@/lib/platform-api";
 import { useUniverses } from "@/lib/universes";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -104,7 +105,7 @@ function CreateApiKeyForm({ owner, close }: { owner: ManagedApiKeyOwner; close: 
         {copied === "failed" && <p role="alert" className="text-sm text-destructive">Could not copy the key. Select and copy it manually.</p>}
         <DialogFooter>
           <Button variant="outline" onClick={async () => {
-            try { await navigator.clipboard.writeText(secret); setCopied("yes"); } catch { setCopied("failed"); }
+            try { await copyText(secret); setCopied("yes"); } catch { setCopied("failed"); }
           }}>{copied === "yes" ? "Copied" : "Copy key"}</Button>
           <Button onClick={close}>Done</Button>
         </DialogFooter>

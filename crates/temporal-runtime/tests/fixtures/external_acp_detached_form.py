@@ -17,7 +17,7 @@ def message(text):
 conversation = "detached-form-test"
 restored = False
 prompt_id = None
-refused = False
+refusals = 0
 for line in sys.stdin:
     frame = json.loads(line)
     method = frame.get("method")
@@ -63,9 +63,9 @@ for line in sys.stdin:
         assert prompt_id is not None and params["sessionId"] == conversation
         assert params["_meta"]["steering"]["idleBehavior"] == "promptRequired"
         text = params["prompt"][0]["text"]
-        if not refused:
+        if refusals < 2:
             assert text == "> What should we call the project?\n\nCedar"
-            refused = True
+            refusals += 1
             send(id=frame["id"], error={"code": -32000, "message": "scripted steering refusal"})
         else:
             assert text == "> What should we call the project?\n\nOrchid"

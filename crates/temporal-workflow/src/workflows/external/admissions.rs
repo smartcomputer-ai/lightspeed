@@ -86,6 +86,7 @@ pub(super) async fn admit(
                 args,
                 s,
                 steering::Pending {
+                    queued_run_id: None,
                     run_id,
                     submission_id,
                     input,
@@ -96,12 +97,36 @@ pub(super) async fn admit(
             )
             .await?;
         }
+        CoreAgentCommand::SteerFromQueue {
+            run_id,
+            queued_run_id,
+            requested_by,
+        } => {
+            match steering::Pending::from_queue(
+                s,
+                run_id,
+                queued_run_id,
+                requested_by,
+                token.clone(),
+            ) {
+                Ok(pending) => steering::admit(ctx, args, s, pending).await?,
+                Err(error) => reject(s, None, error),
+            }
+        }
         CoreAgentCommand::CancelRun {
             run_id,
             requested_by,
         } => {
             let id = run_id.as_u64();
-            if s.log.queued.iter().any(|r| r.id == id) {
+            if steering::conversion_in_flight(s, run_id) {
+                reject(
+                    s,
+                    None,
+                    api::AgentApiError::conflict(
+                        "queued run is awaiting acknowledgment of steering",
+                    ),
+                );
+            } else if s.log.queued.iter().any(|r| r.id == id) {
                 append(
                     ctx,
                     args,
@@ -133,7 +158,7 @@ pub(super) async fn admit(
                     let transition = s.driver.cancel().map_err(instance::generation_error)?;
                     instance::expire(ctx, args, s, transition.facts).await?;
                     for command in transition.commands {
-                        instance::send(ctx, args, s, command, None, None).await?;
+                        instance::send(ctx, args, s, command, None, None, None).await?;
                     }
                 } else {
                     instance::cancel_and_stop(ctx, args, s).await?;
@@ -196,6 +221,7 @@ async fn admit_run(
     let source = RunSource::Input { input };
     if let Some(id) = &r.submission_id {
         let request = crate::ExternalSubmissionRequest {
+            steering_target: r.run_config.steering_target,
             session_id: args.session_id.clone(),
             submission_id: id.clone(),
             source: source.clone(),
@@ -221,6 +247,20 @@ async fn admit_run(
             return Ok(());
         }
     }
+    // External run IDs are contiguous. Only a terminal event removes an
+    // admitted run from the queued and active sets.
+    if let Some(target) = r.run_config.steering_target
+        && (target.as_u64() == 0
+            || target.as_u64() > s.log.next_run
+            || s.log.run(target.as_u64()).is_some())
+    {
+        reject(
+            s,
+            r.submission_id,
+            api::AgentApiError::rejected("steering target has not finished"),
+        );
+        return Ok(());
+    }
     if let Some(reason) = &s.log.conversation_lost {
         let error = instance::conversation_lost_api_error(reason);
         reject(s, r.submission_id, error);
@@ -235,6 +275,7 @@ async fn admit_run(
         *delivered_to = Some(run_id);
     }
     let mut events = vec![ExternalEvent::RunAccepted {
+        steering_target: r.run_config.steering_target,
         run_id,
         submission_id: r.submission_id.clone(),
         source,
@@ -382,7 +423,7 @@ async fn respond(
     s.interactions.remove(key);
     let settled = response_event(run_id, d, option_id, None, token);
     append(ctx, args, s, vec![settled]).await?;
-    instance::send(ctx, args, s, reply, None, None).await
+    instance::send(ctx, args, s, reply, None, None, None).await
 }
 
 /// A detached form can outlive both its origin run and agent process. Its
@@ -406,7 +447,14 @@ async fn respond_detached(
         );
         return Ok(());
     }
-    let delivery = d.delivery.take();
+    let mut delivery = d.delivery.take();
+    // Reuse this attempt across both steering and ordinary run admission.
+    if let Some(delivery) = &mut delivery
+        && let Some(attempt) = s.answer_attempts.get(d.interaction_id.as_str())
+    {
+        delivery.submission_id =
+            SubmissionId::new(format!("{}:{attempt}", delivery.submission_id.as_str()));
+    }
     let action = d.action;
     let requested_by = d.responded_by.clone();
     let steering_run = s
@@ -428,6 +476,7 @@ async fn respond_detached(
                 args,
                 s,
                 steering::Pending {
+                    queued_run_id: None,
                     run_id,
                     submission_id: delivery.submission_id,
                     input: delivery.input,

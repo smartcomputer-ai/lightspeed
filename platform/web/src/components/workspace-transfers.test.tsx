@@ -886,7 +886,7 @@ it("reports download failures in a dialog", async () => {
   );
   await menu("File actions: docs/a #?.txt");
   await click(item("Download"));
-  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(
     "404",
   );
   expect(container.querySelector('[role="status"]')).toBeNull();
@@ -942,10 +942,8 @@ it("rechecks collisions after a concurrent edit instead of silently overwriting"
     return tree(failed ? 4 : 3);
   });
   await select([new File(["new"], "new.txt")]);
-  await waitForUi(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain("Workspace changed"));
-  expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-    "Workspace changed",
-  );
+  await waitForUi(() => expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Workspace changed"));
+  expect(button("Replace and upload")).toBeUndefined();
   await click(button("Retry"));
   expect(writes()).toHaveLength(1);
   await waitForUi(() => expect(document.body.textContent).toContain("Replace existing files?"));
@@ -1652,7 +1650,8 @@ it("reports move collisions and server conflicts without relocating the editor",
   await entryDrag("dragstart", treeEntry("docs/a #?.txt"), transfer);
   await entryDrag("drop", target, transfer);
   expect(writes()).toEqual([]);
-  expect(document.body.textContent).toContain("already exists");
+  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("already exists");
+  expect(button("Retry")).toBeUndefined();
   await click(button("Close"));
   delete entries["a #?.txt"];
   mocks.api.mockImplementation(async (method: string) => {

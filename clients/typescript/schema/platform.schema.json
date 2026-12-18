@@ -4120,6 +4120,7 @@
                               "properties": {
                                 "email": {
                                   "type": "string",
+                                  "maxLength": 320,
                                   "format": "email",
                                   "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                                 },
@@ -4147,7 +4148,9 @@
                                 },
                                 "subject": {
                                   "type": "string",
-                                  "minLength": 1
+                                  "minLength": 1,
+                                  "maxLength": 1024,
+                                  "pattern": "^[^\\0]+$"
                                 },
                                 "role": {
                                   "type": "string",
@@ -4161,6 +4164,55 @@
                               "required": [
                                 "issuer",
                                 "subject",
+                                "role"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "externalId": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1024,
+                                  "pattern": "^[^\\0]+$",
+                                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                                },
+                                "role": {
+                                  "type": "string",
+                                  "enum": [
+                                    "member",
+                                    "creator",
+                                    "admin"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "externalId",
+                                "role"
+                              ],
+                              "additionalProperties": false
+                            },
+                            {
+                              "type": "object",
+                              "properties": {
+                                "userId": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 1024,
+                                  "pattern": "^[^\\0]+$"
+                                },
+                                "role": {
+                                  "type": "string",
+                                  "enum": [
+                                    "member",
+                                    "creator",
+                                    "admin"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "userId",
                                 "role"
                               ],
                               "additionalProperties": false
@@ -4498,6 +4550,7 @@
                         "properties": {
                           "email": {
                             "type": "string",
+                            "maxLength": 320,
                             "format": "email",
                             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                           },
@@ -4525,7 +4578,9 @@
                           },
                           "subject": {
                             "type": "string",
-                            "minLength": 1
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
                           },
                           "role": {
                             "type": "string",
@@ -4539,6 +4594,55 @@
                         "required": [
                           "issuer",
                           "subject",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "externalId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$",
+                            "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "externalId",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "userId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "userId",
                           "role"
                         ],
                         "additionalProperties": false
@@ -4629,6 +4733,162 @@
       },
       "required": [
         "organization"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsEnsurePersonalParams": {
+      "type": "object",
+      "properties": {
+        "handle": {
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+          "description": "Handle for a new personal organization. An existing personal organization keeps its handle."
+        },
+        "personal": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "userId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$"
+                }
+              },
+              "required": [
+                "userId"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "externalId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                }
+              },
+              "required": [
+                "externalId"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "issuer": {
+                  "type": "string",
+                  "format": "uri"
+                },
+                "subject": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$"
+                }
+              },
+              "required": [
+                "issuer",
+                "subject"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "email": {
+                  "type": "string",
+                  "maxLength": 320,
+                  "format": "email",
+                  "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
+                },
+                "name": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\0]+$"
+                },
+                "externalId": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024,
+                  "pattern": "^[^\\0]+$",
+                  "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                },
+                "identity": {
+                  "description": "Pre-bind the exact company issuer and subject instead of waiting for a matching first login.",
+                  "type": "object",
+                  "properties": {
+                    "issuer": {
+                      "type": "string",
+                      "format": "uri"
+                    },
+                    "subject": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 1024,
+                      "pattern": "^[^\\0]+$"
+                    }
+                  },
+                  "required": [
+                    "issuer",
+                    "subject"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "email"
+              ],
+              "additionalProperties": false
+            }
+          ],
+          "description": "Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in."
+        },
+        "dryRun": {
+          "description": "Preview without creating a user, organization or membership.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "handle",
+        "personal"
+      ],
+      "additionalProperties": false
+    },
+    "PlatformOrganizationsEnsurePersonalResult": {
+      "type": "object",
+      "properties": {
+        "organizationId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Null only when previewing a new organization."
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The organization's actual handle, which may differ from the requested handle."
+        },
+        "created": {
+          "type": "boolean",
+          "description": "Whether this call created the organization or would create it in a dry run."
+        }
+      },
+      "required": [
+        "organizationId",
+        "handle",
+        "created"
       ],
       "additionalProperties": false
     },
@@ -4761,6 +5021,7 @@
                         "properties": {
                           "email": {
                             "type": "string",
+                            "maxLength": 320,
                             "format": "email",
                             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                           },
@@ -4788,7 +5049,9 @@
                           },
                           "subject": {
                             "type": "string",
-                            "minLength": 1
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
                           },
                           "role": {
                             "type": "string",
@@ -4802,6 +5065,55 @@
                         "required": [
                           "issuer",
                           "subject",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "externalId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$",
+                            "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "externalId",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "userId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "userId",
                           "role"
                         ],
                         "additionalProperties": false
@@ -4951,6 +5263,7 @@
                     "properties": {
                       "email": {
                         "type": "string",
+                        "maxLength": 320,
                         "format": "email",
                         "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                       },
@@ -4978,7 +5291,9 @@
                       },
                       "subject": {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
                       },
                       "role": {
                         "type": "string",
@@ -4992,6 +5307,55 @@
                     "required": [
                       "issuer",
                       "subject",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "externalId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$",
+                        "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "member",
+                          "creator",
+                          "admin"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "externalId",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "member",
+                          "creator",
+                          "admin"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "userId",
                       "role"
                     ],
                     "additionalProperties": false
@@ -5159,6 +5523,7 @@
                         "properties": {
                           "email": {
                             "type": "string",
+                            "maxLength": 320,
                             "format": "email",
                             "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                           },
@@ -5186,7 +5551,9 @@
                           },
                           "subject": {
                             "type": "string",
-                            "minLength": 1
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
                           },
                           "role": {
                             "type": "string",
@@ -5200,6 +5567,55 @@
                         "required": [
                           "issuer",
                           "subject",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "externalId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$",
+                            "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "externalId",
+                          "role"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "userId": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1024,
+                            "pattern": "^[^\\0]+$"
+                          },
+                          "role": {
+                            "type": "string",
+                            "enum": [
+                              "member",
+                              "creator",
+                              "admin"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "userId",
                           "role"
                         ],
                         "additionalProperties": false
@@ -7309,6 +7725,7 @@
                     "properties": {
                       "email": {
                         "type": "string",
+                        "maxLength": 320,
                         "format": "email",
                         "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                       },
@@ -7337,7 +7754,9 @@
                       },
                       "subject": {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
                       },
                       "role": {
                         "type": "string",
@@ -7352,6 +7771,57 @@
                     "required": [
                       "issuer",
                       "subject",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "externalId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$",
+                        "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "externalId",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "userId",
                       "role"
                     ],
                     "additionalProperties": false
@@ -7420,6 +7890,7 @@
                     "properties": {
                       "email": {
                         "type": "string",
+                        "maxLength": 320,
                         "format": "email",
                         "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                       },
@@ -7448,7 +7919,9 @@
                       },
                       "subject": {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
                       },
                       "role": {
                         "type": "string",
@@ -7463,6 +7936,57 @@
                     "required": [
                       "issuer",
                       "subject",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "externalId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$",
+                        "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "externalId",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "userId",
                       "role"
                     ],
                     "additionalProperties": false
@@ -7528,6 +8052,7 @@
                     "properties": {
                       "email": {
                         "type": "string",
+                        "maxLength": 320,
                         "format": "email",
                         "pattern": "^(?:[A-Za-z0-9_'+\\-]+\\.)*[A-Za-z0-9_'+\\-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9\\-]*\\.)+[A-Za-z]{2,}$"
                       },
@@ -7556,7 +8081,9 @@
                       },
                       "subject": {
                         "type": "string",
-                        "minLength": 1
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
                       },
                       "role": {
                         "type": "string",
@@ -7571,6 +8098,57 @@
                     "required": [
                       "issuer",
                       "subject",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "externalId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$",
+                        "description": "Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name."
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "externalId",
+                      "role"
+                    ],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "userId": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1024,
+                        "pattern": "^[^\\0]+$"
+                      },
+                      "role": {
+                        "type": "string",
+                        "enum": [
+                          "viewer",
+                          "contributor",
+                          "operator",
+                          "owner"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "userId",
                       "role"
                     ],
                     "additionalProperties": false

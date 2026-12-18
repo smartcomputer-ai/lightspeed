@@ -66,6 +66,14 @@ fn status_names_the_submissions_still_pending() {
         input: Vec::new(),
         requested_by: None,
     }));
+    let queued_run_id = harness::RunId::new(2);
+    let conversion = CoreAgentCommand::SteerFromQueue {
+        run_id: harness::RunId::new(1),
+        queued_run_id,
+        requested_by: None,
+    };
+    assert!(admissions::admissible_during_turn(&conversion));
+    workflow.queue_admission(admission(conversion));
     workflow.queue_admission(admission(CoreAgentCommand::CompactContext));
 
     assert_eq!(
@@ -73,6 +81,7 @@ fn status_names_the_submissions_still_pending() {
         [
             SubmissionId::new("submit_queued"),
             SubmissionId::new("steer_queued"),
+            harness::queued_steering_submission_id(queued_run_id),
         ]
     );
 }
@@ -140,6 +149,8 @@ fn source_resolution_emission_queues_pending_resolution_with_producer() {
 fn duplicate_source_resolution_delivery_is_an_end_to_end_noop() {
     let mut workflow = AgentSessionWorkflow::default();
     workflow.core_state.lifecycle.status = CoreAgentStatus::Open;
+    workflow.core_state.lifecycle.config =
+        Some(agent_session_args_with_close_on_terminal(false).session_config);
     workflow.core_state.promises.promises.insert(
         harness::PromiseId::new("promise_1"),
         promise("promise_1", PromiseStatus::Pending),
@@ -176,12 +187,12 @@ fn duplicate_source_resolution_delivery_is_an_end_to_end_noop() {
         })
         .collect();
     assert_eq!(admissions.len(), 2);
-    let mut appended = 0u64;
     for (index, admission) in admissions.into_iter().enumerate() {
         let proposals =
             harness::admit_command(&workflow.core_state, admission.command, index as u64 + 1)
                 .expect("admit duplicate emission");
-        appended += proposals.len() as u64;
+        // Settlement and run admission are inseparable. Redelivery appends neither.
+        assert_eq!(proposals.len(), if index == 0 { 2 } else { 0 });
         for proposal in proposals {
             let seq = workflow
                 .core_state
@@ -203,7 +214,7 @@ fn duplicate_source_resolution_delivery_is_an_end_to_end_noop() {
         }
     }
 
-    assert_eq!(appended, 1);
+    assert_eq!(workflow.core_state.runs.queued.len(), 1);
     let promise = workflow
         .core_state
         .promises
@@ -908,6 +919,7 @@ fn agent_session_args_with_close_on_terminal(close_on_terminal: bool) -> AgentSe
         metadata: Default::default(),
         universe_id: test_universe(),
         session_id: SessionId::new("session_test"),
+        display_name_source: None,
         display_name: None,
         delete_after_close_ms: None,
         session_config: crate::default_session_config(harness::ModelSelection {
@@ -2156,6 +2168,51 @@ fn workflow_await_resolves_any_mode_on_first_terminal_promise() {
 }
 
 #[test]
+fn workflow_await_steering_wakes_once_with_the_timeout_snapshot() {
+    let mut workflow = workflow_with_parked_tool_batch(await_spec(
+        &["promise_1", "promise_2"],
+        harness::AwaitMode::All,
+        Some(1_000),
+    ));
+    add_promises(
+        &mut workflow,
+        vec![
+            promise("promise_1", PromiseStatus::Resolved),
+            promise("promise_2", PromiseStatus::Pending),
+        ],
+    );
+    assert!(!awaits::has_satisfied_await(&workflow));
+    let (_, timeout) = awaits::await_snapshot(&workflow, 1_000).unwrap();
+    assert_eq!(timeout.outcome, harness::AwaitOutcome::Timeout);
+    workflow
+        .core_state
+        .runs
+        .active
+        .as_mut()
+        .unwrap()
+        .steering
+        .push(harness::SteeringBatch {
+            steering_id: harness::SteeringId::new(1),
+            submission_id: SubmissionId::new("steer"),
+            input: user_input(harness::BlobRef::from_bytes(b"change direction")),
+            entry_ids: Vec::new(),
+            consumed_by_turn_id: None,
+            delivered: false,
+        });
+    assert!(wait_loop::workflow_state_has_immediate_work(&workflow));
+    assert!(awaits::has_satisfied_await(&workflow));
+    let (_, interrupted) = awaits::await_snapshot(&workflow, 999).unwrap();
+    assert_eq!(interrupted.outcome, harness::AwaitOutcome::Interrupted);
+    assert_eq!(interrupted.results, timeout.results);
+    let mut pending = pending_unpark(1);
+    pending.command.claim = interrupted.outcome;
+    pending.command.claim_observed_at_ms = 999;
+    workflow.pending_tool_batch_unparks.push(pending);
+    assert!(!awaits::has_satisfied_await(&workflow));
+    assert!(awaits::await_snapshot(&workflow, 999).is_none());
+}
+
+#[test]
 fn workflow_await_deadline_uses_timer_not_state_condition() {
     let mut workflow = workflow_with_parked_tool_batch(await_spec(
         &["promise_1"],
@@ -3235,3 +3292,5 @@ fn a_query_does_not_read_a_scope_never_opened_as_closed() {
     let error = code_tools::report(&workflow, "execution").expect_err("unknown");
     assert_eq!(error.kind, crate::CodeToolRejectionKind::UnknownScope);
 }
+
+mod detached_runs;

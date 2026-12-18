@@ -36,6 +36,20 @@ it("updates membership and ordering using the existing list filters and rejects 
   expect(client.getQueryData(["sessions", "other"])).toEqual(pages(row("a")));
 });
 
+it("updates the open session's name and source together on live changes", () => {
+  const detail = ["session", "u", "a"];
+  client.setQueryData(detail, row("a", 1, { displayName: "Review", displayNameSource: "system" }));
+
+  cache.receive(changed(row("a", 2, { displayName: "Release review", displayNameSource: "agent" })));
+  expect(client.getQueryData(detail)).toMatchObject({ displayName: "Release review", displayNameSource: "agent" });
+
+  cache.receive(changed(row("a", 3, { displayName: "Release review", displayNameSource: "user" })));
+  expect(client.getQueryData(detail)).toMatchObject({ displayName: "Release review", displayNameSource: "user" });
+
+  cache.receive(changed(row("a", 4)));
+  expect(client.getQueryData(detail)).toMatchObject({ displayName: undefined, displayNameSource: undefined });
+});
+
 it("keeps the loaded tail and cursor when a new session enters a paginated range", () => {
   client.setQueryData(key, { pages: [{ sessions: [row("a", 10)], nextCursor: "one" }, { sessions: [row("b", 5)], nextCursor: "two" }], pageParams: [null, "one"] });
   cache.receive(changed(row("c", 20)));

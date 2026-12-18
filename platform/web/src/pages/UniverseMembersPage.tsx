@@ -165,8 +165,7 @@ function GrantDetails({ universeId, grant, saved, removed }: { universeId: strin
           description={grant.principal.kind === "serviceUser"
             ? "The service user loses access to this universe."
             : "They keep the organization's default access."}
-          onConfirm={() => remove.mutate()} />
-        {remove.error && <p role="alert" className="text-sm text-destructive">{remove.error.message}</p>}
+          onConfirm={() => remove.mutateAsync()} />
       </ResourceActions>
     </>
   );

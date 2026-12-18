@@ -15,6 +15,8 @@ from lightspeed.types import (
 
 
 async def use_client(client: AsyncLightspeedClient) -> None:
+    assert_type(await client.steer_run("s", "1", "more", enqueue_if_finished=True), Api.RunSteerResponse)
+    assert_type(await client.steer_run("s", "1", queued_run_id="2"), Api.RunSteerResponse)
     assert_type(await client.start_session(display_name="SDK", delete_after_close_ms=None), SessionStartResponse)
     assert_type(await client.call("session/runs/read", {"sessionId": "s", "runId": "r"}), RunReadResponse)
 

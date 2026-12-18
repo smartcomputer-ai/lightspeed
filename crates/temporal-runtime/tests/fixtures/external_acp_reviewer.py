@@ -22,7 +22,11 @@ for line in sys.stdin:
     elif method == "session/prompt":
         assert params["sessionId"] == conversation
         brief = Path(conversation)
-        prompt = "\n".join(block["text"] for block in params["prompt"])
+        blocks = [block["text"] for block in params["prompt"]]
+        if blocks[-1].startswith("Session identity:\n"):
+            identity = blocks.pop()
+            assert "Parent session ID:" in identity
+        prompt = "\n".join(blocks)
         if prompt == "CHECK_PRIOR_REVIEW":
             answer = "previous brief: " + brief.read_text()
         elif prompt == "HOLD_PROMPT":

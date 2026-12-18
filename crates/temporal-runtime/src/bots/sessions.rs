@@ -715,6 +715,8 @@ pub async fn steer_run(
     let run_id = active.id.clone();
     match api
         .steer_run(RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             session_id: request.session_id,
             run_id: run_id.clone(),
             items: steer_input_items(&request.events),
@@ -978,6 +980,7 @@ mod tests {
             metadata: Default::default(),
             id: "bot:v1:triage".to_owned(),
             display_name: None,
+            display_name_source: None,
             lifecycle_status,
             activity,
             lifecycle_controlled: true,

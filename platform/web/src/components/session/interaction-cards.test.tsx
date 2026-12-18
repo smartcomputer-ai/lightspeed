@@ -86,10 +86,13 @@ async function click(element: HTMLElement) {
 
 describe("approval cards", () => {
   it("preserves pending approval details without offering decisions to readers", () => {
-    const html = renderToString(createElement(InteractionCards, { interactions: [approval] }));
-    expect(html).toContain("read_report");
-    expect(html).toContain("Waiting for the session controller to decide.");
-    expect(html).not.toContain("<button");
+    const card = document.createElement("div");
+    card.innerHTML = renderToString(createElement(InteractionCards, { interactions: [approval] }));
+    expect(card.textContent).toContain("read_report");
+    expect(card.textContent).toContain("Waiting for the session controller to decide.");
+    expect(card.textContent).toContain("Arguments preview");
+    expect(card.querySelector("pre code")?.textContent).toBe('{"query":"report"}');
+    expect([...card.querySelectorAll("button")].map((button) => button.getAttribute("aria-label"))).toEqual(["Copy"]);
   });
 
   it("shows a harness permission and its advertised options", () => {

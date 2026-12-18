@@ -1,6 +1,7 @@
 import { useEffect, useState, type RefObject } from "react";
 import { CopiedIcon, CopyIcon, DropdownCaretIcon, WarningIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { replyFormatted, replyMarkdown } from "./reply-copy";
 
@@ -30,7 +31,7 @@ export function ReplyCopyMenu({ contentRef, text, citations }: {
           "text/plain": new Blob([plain], { type: "text/plain" }),
         })]);
       } else {
-        await navigator.clipboard.writeText(replyMarkdown(text, content, citations));
+        await copyText(replyMarkdown(text, content, citations));
       }
       setFeedback("Copied");
     } catch (error) {

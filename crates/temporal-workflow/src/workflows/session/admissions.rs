@@ -42,11 +42,22 @@ pub(super) async fn admit_admissions(
         };
         let correlation_token = admission.correlation_token.clone();
         let command = admission.command;
-        let mut deferred_tools = None;
-        if drive.state().lifecycle.status == CoreAgentStatus::Open
-            && matches!(command, CoreAgentCommand::RequestRun(_))
-            && !preparation::known_submission(drive.state(), &command)
+        // A historical match consumes the submission without publishing
+        // tools, refreshing context, or assigning a second run ID.
+        let new_run = matches!(command, CoreAgentCommand::RequestRun(_))
+            && !preparation::known_submission(drive.state(), &command);
+        if new_run
+            && observed_tools.is_none()
+            && let Some(result) =
+                receipts::check(ctx, drive, &command, correlation_token.as_deref(), true).await?
         {
+            if let CommandAdmissionResult::Rejected(failure) = result {
+                record_admission_failure(ctx, failure);
+            }
+            continue;
+        }
+        let mut deferred_tools = None;
+        if new_run && drive.state().lifecycle.status == CoreAgentStatus::Open {
             if !ctx.state(|state| state.ready) {
                 let error = ctx
                     .state(|state| state.setup_error.clone())
@@ -237,6 +248,7 @@ pub(super) fn admissible_during_turn(command: &CoreAgentCommand) -> bool {
             | CoreAgentCommand::CancelRun { .. }
             | CoreAgentCommand::ForceCancelRun { .. }
             | CoreAgentCommand::RequestRunSteering { .. }
+            | CoreAgentCommand::SteerFromQueue { .. }
             | CoreAgentCommand::RespondInteraction(_)
             | CoreAgentCommand::RequestRun(_)
             | CoreAgentCommand::ResolvePromise { .. }

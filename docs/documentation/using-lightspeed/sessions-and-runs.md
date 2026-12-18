@@ -19,18 +19,31 @@ If you haven't completed a task yet, start with
 
 ## Start and continue a session
 
-Open **Sessions → New session**, enter a **Name**, and select an existing
-**Profile** or **No profile (universe default)**. Choose **Create**. The profile
-is resolved at creation; later profile edits do not change this session.
-Contributors use these prepared choices without configuration overrides.
+Open **Sessions → New session** and start typing. The first time you press
+**Enter** or choose **Send message**, Lightspeed creates the session and
+starts a run. You can leave an unsent draft and return to **New session**
+in the same browser. Each universe keeps one such draft per user.
 
-Operators and Owners can choose **Customize setup…** to change the setup for
-this session without saving those changes back to the profile. After
-customizing, choose **Create session**. They can also customize a session
-that starts without a profile.
+The profile picker below the message box starts with your personal default,
+then the universe default if you haven't chosen one. Choose another profile
+or **No profile** for this session. To use that choice next time, select
+**Make this my default**.
 
-Send a task in the composer. For the release editor from the first-agent
-walkthrough, try:
+Operators and Owners can open **Session settings** in the upper right,
+adjust the setup, and choose **Apply setup**. This changes only the draft.
+Once the session starts, later edits to the profile leave the session's
+setup unchanged.
+
+To include a file, drop it in the session pane, paste it, or choose
+**Attach files**. Uploads start immediately. If you send while a file is
+uploading, the composer waits for it to finish. Only completed uploads
+stay with the draft when you leave. If an upload fails, retry it or remove
+the file before sending. The browser saves a reference to the uploaded file.
+If you return after the [storage grace period](../deployment/operations.md#manage-retention-and-blob-collection)
+(seven days by default), you may need to attach the file again.
+
+For example, choose the **Release editor** profile from the first-agent
+walkthrough and send this task.
 
 ```text
 Read /workspace/changes.md and /workspace/release-notes.md.
@@ -55,11 +68,19 @@ An Owner can enable **External sessions** for the web session creator under
 **Settings → General → Features**. The switch defaults off. Existing external
 sessions remain available in the session list regardless of this setting.
 
-With the switch enabled, an Operator or Owner can open
-**Sessions → New session → External Agent**. Choose an environment and an
-agent, then select **Create**. Looking up agents can wake a powered-down
-provisioned environment. Send follow-ups and answer the agent's permission
-requests in the session transcript.
+With the feature enabled, an Operator or Owner can open **Sessions → New
+session** and turn on **External agent** below the message box. Choose an
+environment and an agent. Selecting a sleeping environment can wake it to
+look up its agents.
+
+![New session composer with External agent on and the CI runner environment and Echo agent selected.](../images/external-session.png)
+
+*The demo shows the environment and agent pickers below the message box.*
+
+To set a working directory, open **Session settings**, enter an absolute
+path on that environment and choose **Apply setup**. Send a text message
+to start the session. External agents cannot receive file attachments.
+Send follow-ups and answer permission requests in the session transcript.
 
 From the CLI, list the agents on your environment and use one of the
 returned IDs to start a chat.
@@ -355,9 +376,11 @@ Open **Filter sessions** in the session list. Under **Include**, select
 those conversations. **Metadata filters** accept `key=value` pairs, and
 **Metadata keys to show** adds useful values to the list.
 
-To rename a session, including an external one, open **Session actions** and
-choose **Rename…**; an empty name shows the session by its id. Contributors
-and Operators can rename their own and shared sessions, and Owners any session.
+An unnamed session appears as **New session** until it receives a name.
+A Lightspeed agent can name its session as it works. To pick a name yourself, open
+**Session actions** and choose **Rename…**. Leave the field empty to clear
+the name. Contributors and Operators can rename their own and shared
+sessions, and Owners can rename any session.
 
 Metadata is a descriptive map, for example `project=acorn` and
 `purpose=release-review`. It does not grant access or instruct the model.
@@ -484,8 +507,12 @@ and works even when the session's workflow has stopped. When you close an
 external session, Lightspeed asks the daemon to stop the agent. If the daemon
 is unreachable, the process can run until its
 [lease expires](../reference/environment-protocol.md#instance-lifetime).
-A session whose setup fails when you create it leaves nothing live: an ID the server
-chose is closed, and retrying an ID you chose reports the error again.
+
+If setup fails after you send the first message in the web app, the draft
+stays available. Retry the unchanged draft to continue the same attempt.
+If the session already opened but sending the message failed, retry from
+that session's message box. You may see a session in the list even if
+setup failed. You can close it if you no longer need it.
 
 Deleting a closed session in Platform **soft-deletes** it: it disappears from
 ordinary session views for everyone, including Owners, while its history remains stored.

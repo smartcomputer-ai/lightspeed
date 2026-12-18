@@ -36,8 +36,9 @@ pub use context::{
     ContextRemovalReason, ContextSnapshot, ContextState, ContextUsageObservation,
     ENTRY_COUNT_COMPACTION_TRIGGER, ENTRY_GUARD_LIMIT, EffectiveCompaction,
     ManualCompactionOutcome, OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND,
-    OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, STANDALONE_COMPACTION_SOURCE, TokenEstimate,
-    TokenEstimateQuality, compaction_input_limit_tokens, current_catalog_inputs,
+    OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, SESSION_IDENTITY_CONTEXT_KEY,
+    STANDALONE_COMPACTION_SOURCE, TokenEstimate, TokenEstimateQuality,
+    compaction_input_limit_tokens, context_entry_input_from_active, current_catalog_inputs,
     current_context_entry, effective_compaction_policy, is_supersedable_catalog_kind,
     is_superseded_context_entry, validate_external_context_key,
 };

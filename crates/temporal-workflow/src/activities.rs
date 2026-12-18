@@ -34,6 +34,7 @@ pub const ACTIVITY_PUT_BLOB: &str = "WorkflowActivities::put_blob";
 pub const ACTIVITY_READ_BLOB: &str = "WorkflowActivities::read_blob";
 pub const ACTIVITY_MATERIALIZE_AWAIT_RESULT: &str = "WorkflowActivities::materialize_await_result";
 pub const ACTIVITY_PREPARE_JOINED_CONTEXT: &str = "WorkflowActivities::prepare_joined_context";
+pub const ACTIVITY_NATIVE_SUBMISSION: &str = "WorkflowActivities::native_submission";
 pub const ACTIVITY_APPEND_EVENTS: &str = "WorkflowActivities::append_events";
 pub const ACTIVITY_LLM_GENERATE: &str = "WorkflowActivities::llm_generate";
 pub const ACTIVITY_CONTEXT_COMPACT: &str = "WorkflowActivities::context_compact";
@@ -43,6 +44,7 @@ pub const ACTIVITY_CODE_TOOL_INVOKE: &str = "WorkflowActivities::code_tool_invok
 pub const ACTIVITY_CODE_TOOL_PREPARE_SCOPE: &str = "WorkflowActivities::code_tool_prepare_scope";
 pub const ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS: &str =
     "WorkflowActivities::tool_prepare_promise_controls";
+pub const ACTIVITY_REFRESH_SESSION_IDENTITY: &str = "WorkflowActivities::refresh_session_identity";
 pub const ACTIVITY_RUNTIME_PROJECTION_REFRESH: &str =
     "WorkflowActivities::runtime_projection_refresh";
 pub const ACTIVITY_ENVIRONMENT_JOB_START: &str = "WorkflowActivities::environment_job_start";
@@ -211,6 +213,14 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
+    #[activity(name = ACTIVITY_NATIVE_SUBMISSION)]
+    pub async fn native_submission(
+        _ctx: ActivityContext,
+        _request: crate::NativeSubmissionRequest,
+    ) -> Result<Option<crate::NativeSubmissionReceipt>, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
     #[activity(name = ACTIVITY_APPEND_EVENTS)]
     pub async fn append_events(
         _ctx: ActivityContext,
@@ -302,6 +312,14 @@ impl WorkflowActivities {
         _ctx: ActivityContext,
         _request: crate::SessionProfilePreparationRequest,
     ) -> Result<Result<crate::SessionProfilePreparation, api::AgentApiError>, ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
+    #[activity(name = ACTIVITY_REFRESH_SESSION_IDENTITY)]
+    pub async fn refresh_session_identity(
+        _ctx: ActivityContext,
+        _request: crate::RefreshSessionIdentityRequest,
+    ) -> Result<Option<harness::CoreAgentCommand>, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 

@@ -60,14 +60,13 @@ export function EnvironmentApplication({ universeId, environment, environmentNam
               description={application.clientId
                 ? "Its address stops working. Publishing again gives it a new address."
                 : "Its address stops working and the application is removed. Publishing again gives it a new address."}
-              onConfirm={() => unpublish.mutate()} />
+              onConfirm={() => unpublish.mutateAsync()} />
           )}
           {!application && canPublish && (
             <Button size="sm" onClick={() => setPublishing(true)}>Publish application…</Button>
           )}
         </div>
       </div>
-      {unpublish.error && <p role="alert" className="mt-2 text-xs text-destructive">{unpublish.error.message}</p>}
       {publishing && list.data && (
         <PublishApplicationDialog scope={scope} list={list.data}
           environment={{ environmentId: environment.environmentId, name: environmentName }}

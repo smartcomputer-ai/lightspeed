@@ -46,6 +46,7 @@ import {
   type ListSelectionAction,
 } from "@/components/list-pane";
 import { WithTooltip } from "@/components/ui/tooltip";
+import { ErrorDialog } from "@/components/ui/error-dialog";
 import { Input } from "@/components/ui/input";
 import {
   Dialog,
@@ -69,8 +70,7 @@ import { cn } from "@/lib/utils";
 type UploadReview = {
   entries: UploadEntry[];
   conflicts: string[];
-  revision?: number;
-  error?: string;
+  revision: number;
 };
 type DeleteReview = {
   path: string;
@@ -210,7 +210,14 @@ export function WorkspaceTransfers({
   } | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{
+    title: string;
+    message: string;
+    retryUpload?: UploadEntry[];
+    dismissed?: boolean;
+  } | null>(null);
+  const errorOpen = !!error && !error.dismissed;
+  const retryEntries = error?.retryUpload;
   const [downloading, setDownloading] = useState(false);
   const activeUpload = useRef<AbortController | null>(null);
   const [uploadPanel, setUploadPanel] = useState(false);
@@ -325,10 +332,11 @@ export function WorkspaceTransfers({
       setReview(null);
     } catch (error) {
       if ((error as Error).name !== "AbortError") {
-        setReview({
-          entries,
-          conflicts: [],
-          error:
+        setReview(null);
+        setError({
+          title: "Upload couldn’t finish",
+          ...(entries.length ? { retryUpload: entries } : {}),
+          message:
             error instanceof ApiError && error.status === 409 && !templateLockRefusal(error)
               ? `${error.message} Retry to check the latest files before continuing.`
               : (error as Error).message,
@@ -378,7 +386,7 @@ export function WorkspaceTransfers({
       ?.dataset.workspaceFolder ?? "";
   const canDrag =
     canUpload && !busy && !review && !deletion && !folder && !bulkDeletion &&
-    !bulkMove && !renaming && !workspaceDeletion && !workspaceRenaming && !error;
+    !bulkMove && !renaming && !workspaceDeletion && !workspaceRenaming && !errorOpen;
   // The ticked entries still in the workspace, and what a batch acts on:
   // those not inside another ticked folder.
   const rootEntries = tree.data?.manifest.root.entries;
@@ -457,7 +465,7 @@ export function WorkspaceTransfers({
       );
       applyRelocation(snapshot, result.workspace, manifest, [{ from: path, to: destination }]);
     } catch (error) {
-      setError(`Move failed: ${(error as Error).message}`);
+      setError({ title: "Move failed", message: (error as Error).message });
     } finally {
       if (attempted) await invalidate();
       uploadLock.current = false;
@@ -474,7 +482,7 @@ export function WorkspaceTransfers({
     if (internalDrag(event)) {
       if (source?.batch)
         void moveSelection(source.paths, path, source.snapshot).then((failure) => {
-          if (failure) setError(`Move failed: ${failure}`);
+          if (failure) setError({ title: "Move failed", message: failure });
         });
       else if (source) void move({ path: source.paths[0]!, snapshot: source.snapshot }, path);
       return;
@@ -817,7 +825,7 @@ export function WorkspaceTransfers({
       }
       await saveDownload(url, `${path.split("/").at(-1) || workspaceId}${directory ? ".zip" : ""}`);
     } catch (error) {
-      setError(`Download failed: ${(error as Error).message}`);
+      setError({ title: "Download failed", message: (error as Error).message });
     } finally {
       setDownloading(false);
     }
@@ -1123,22 +1131,21 @@ export function WorkspaceTransfers({
             </form>
           </DialogContent>
         </Dialog>
-        <Dialog
-          open={!!error}
+        <ErrorDialog
+          open={errorOpen}
           onOpenChange={(open) => {
-            if (!open) setError(null);
+            // Keep the message for the fade, but release any files immediately.
+            if (!open && error) setError({ title: error.title, message: error.message, dismissed: true });
           }}
-        >
-          <DialogContent>
-            <DialogHeader>
-              <DialogTitle>Workspace action couldn’t finish</DialogTitle>
-              <DialogDescription>{error}</DialogDescription>
-            </DialogHeader>
-            <DialogFooter>
-              <Button onClick={() => setError(null)}>Close</Button>
-            </DialogFooter>
-          </DialogContent>
-        </Dialog>
+          title={error?.title}
+          message={error?.message}
+          actions={retryEntries && (
+            // Retry from the original files, never from an old approval to replace.
+            <Button disabled={busy || !canUpload} onClick={() => void upload(async () => retryEntries)}>
+              Retry
+            </Button>
+          )}
+        />
         <Dialog
           open={!!review}
           onOpenChange={(open) => {
@@ -1147,69 +1154,34 @@ export function WorkspaceTransfers({
         >
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>
-                {review?.conflicts.length
-                  ? "Replace existing files?"
-                  : "Upload couldn’t finish"}
-              </DialogTitle>
+              <DialogTitle>Replace existing files?</DialogTitle>
               <DialogDescription>
-                {review?.conflicts.length
-                  ? `${review.conflicts.length} ${review.conflicts.length === 1 ? "file already exists" : "files already exist"}. Replace them, or skip them and upload the remaining items. Nothing has been uploaded yet.`
-                  : "Review the error before trying again. Retrying checks the latest workspace contents first."}
+                {review && `${review.conflicts.length} ${review.conflicts.length === 1 ? "file already exists" : "files already exist"}. Replace them, or skip them and upload the remaining items. Nothing has been uploaded yet.`}
               </DialogDescription>
             </DialogHeader>
-            {!!review?.conflicts.length && (
-              <ul className="max-h-48 overflow-auto break-all text-sm">
-                {review.conflicts.map((path) => (
-                  <li key={path}>{path}</li>
-                ))}
-              </ul>
-            )}
-            {review?.error && (
-              <p role="alert" className="text-sm text-destructive">
-                {review.error}
-              </p>
-            )}
+            <ul className="max-h-48 overflow-auto break-all text-sm">
+              {review?.conflicts.map((path) => <li key={path}>{path}</li>)}
+            </ul>
             <DialogFooter>
-              <Button
-                variant="outline"
-                disabled={busy}
-                onClick={() => setReview(null)}
-              >
-                {review?.error ? "Close" : "Cancel"}
-              </Button>
-              {!!review?.conflicts.length && (
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => {
-                    const paths = new Set(review.conflicts);
-                    const remaining = review.entries.filter(
-                      (entry) => !paths.has(entry.path),
-                    );
-                    setReview(null);
-                    if (remaining.length) void upload(async () => remaining);
-                  }}
-                >
-                  Skip existing
-                </Button>
-              )}
-              {!!review?.entries.length && (
-                <Button
-                  disabled={busy}
-                  onClick={() =>
-                    void upload(
-                      async () => review.entries,
-                      review.conflicts.length ? review.revision : undefined,
-                    )
-                  }
-                >
-                  {busy
-                    ? progress
-                    : review.conflicts.length
-                      ? "Replace and upload"
-                      : "Retry"}
-                </Button>
+              <Button variant="outline" disabled={busy} onClick={() => setReview(null)}>Cancel</Button>
+              {review && (
+                <>
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      const paths = new Set(review.conflicts);
+                      const remaining = review.entries.filter((entry) => !paths.has(entry.path));
+                      setReview(null);
+                      if (remaining.length) void upload(async () => remaining);
+                    }}
+                  >
+                    Skip existing
+                  </Button>
+                  <Button disabled={busy} onClick={() => void upload(async () => review.entries, review.revision)}>
+                    {busy ? progress : "Replace and upload"}
+                  </Button>
+                </>
               )}
             </DialogFooter>
           </DialogContent>

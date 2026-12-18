@@ -16,18 +16,19 @@ import { Input } from "@/components/ui/input";
 /// The longest name the Platform accepts, as for a new session.
 export const SESSION_NAME_MAX_LENGTH = 200;
 
-/// Renames a session, of any engine and in any state. Leaving the name
-/// empty clears it: the session is then shown by its id.
+/// Renames a session, of any engine and in any state.
 export function RenameSessionDialog({
   universeId,
   sessionId,
   currentName,
+  currentNameSource,
   open,
   onOpenChange,
 }: {
   universeId: string;
   sessionId: string;
   currentName: string | null | undefined;
+  currentNameSource?: SessionView["displayNameSource"];
   open: boolean;
   onOpenChange: (open: boolean) => void;
 }) {
@@ -42,7 +43,7 @@ export function RenameSessionDialog({
     onSuccess: async (session) => {
       onOpenChange(false);
       queryClient.setQueryData<SessionView>(["session", universeId, sessionId], (current) =>
-        current ? { ...current, displayName: session.displayName } : current);
+        current ? { ...current, displayName: session.displayName, displayNameSource: session.displayNameSource } : current);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] }),
         queryClient.invalidateQueries({ queryKey: ["sessions", universeId] }),
@@ -50,7 +51,8 @@ export function RenameSessionDialog({
     },
   });
   const trimmed = name.trim();
-  const unchanged = trimmed === (currentName ?? "");
+  // Confirming an existing label can make it a user choice.
+  const unchanged = trimmed === (currentName ?? "") && (!trimmed || currentNameSource === "user");
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (unchanged || rename.isPending) return;
@@ -68,7 +70,7 @@ export function RenameSessionDialog({
         <form onSubmit={submit} className="grid gap-4">
           <DialogHeader>
             <DialogTitle>Rename session</DialogTitle>
-            <DialogDescription>Leave the name empty to show the session by its id.</DialogDescription>
+          <DialogDescription>Leave the field empty to clear the session name.</DialogDescription>
           </DialogHeader>
           <Field>
             <FieldLabel htmlFor="rename-session-name">Name</FieldLabel>

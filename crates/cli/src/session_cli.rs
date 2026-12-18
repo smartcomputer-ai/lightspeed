@@ -870,6 +870,7 @@ mod tests {
             revision: 0,
             details: Default::default(),
             id: "s1".to_owned(),
+            display_name_source: None,
             display_name: None,
             metadata: BTreeMap::new(),
             lifecycle_status: api::SessionLifecycleStatus::Open,

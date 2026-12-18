@@ -53,6 +53,21 @@ async function personalOrganization() {
   await fixture.db.insert(schema.member).values({ id: "personal-other-owner", organizationId: "personal-other", userId: "other", role: "admin", createdAt: new Date() });
 }
 
+it("requires deployment-wide personal administration even to preview an owner", async () => {
+  await personalOrganization();
+  const ensure = () => fixture.request("/organizations/personal", "PUT", {
+    handle: "alias", personal: { userId: "other" }, dryRun: true,
+  });
+  await fixture.asUser("organization-admin");
+  expect((await ensure()).status).toBe(403);
+  const admin = await fixture.asUser("platform-admin", true);
+  expect(await (await ensure()).json()).toEqual({ organizationId: "personal-other", handle: "personal-other", created: false });
+  for (const restrictions of [{ organizationIds: ["personal-other"] }, { universeIds: ["work"] }, { readOnly: true }, { operations: ["platform/organizations/create"] }]) {
+    fixture.setSubject({ ...admin, credential: { id: "limited", kind: "personalKey", restrictions } });
+    expect((await ensure()).status).toBe(403);
+  }
+});
+
 it("keeps a personal organization to its owner while allowing their service users", async () => {
   await personalOrganization();
   await fixture.asUser("other");

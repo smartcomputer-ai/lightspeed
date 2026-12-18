@@ -16,6 +16,7 @@ import type {
   RunAcceptedSourceView,
   ResourceAccessSummary,
   RunFailureKindView,
+  RunStartSource,
   RunSummaryView,
   RunView,
   SessionEventKindView,
@@ -290,6 +291,7 @@ export interface NewSessionInit {
   metadata?: Record<string, string>;
   id?: string;
   displayName?: string | null;
+  displayNameSource?: SessionView["displayNameSource"];
   config?: Record<string, unknown>;
   lifecycleControlled?: boolean;
   integration?: SessionIntegration | null;
@@ -321,12 +323,13 @@ export function newSession(
   const view: SessionView = {
     id,
     ...(init.external ? {
-      engine: "external", externalAgentId: init.external.agentId,
+      engine: "external", externalAgentId: init.external.agentId, supportsSteering: init.external.agentId === "echo",
       ...(init.external.cwd ? { externalCwd: init.external.cwd } : {}),
     } : {}),
     access,
     activity: "idle",
     displayName: init.displayName ?? null,
+    ...(init.displayName && init.displayNameSource ? { displayNameSource: init.displayNameSource } : {}),
     metadata: init.metadata ?? {},
     createdAtMs: at,
     updatedAtMs: at,
@@ -360,6 +363,7 @@ export function newSession(
     submissions: new Map(),
     runs: new Map(),
     queue: [],
+    queuedSteering: new Map(),
     steering: [],
     timers: new Set(),
     waiters: new Set(),
@@ -439,7 +443,7 @@ export interface RunInput {
   submissionId?: string | null;
   /// Scripted turn; defaults to the session's or universe's responder.
   turn?: DemoTurn;
-  source?: RunView["source"];
+  source?: RunStartSource;
   /// Called once the run reaches a terminal state.
   onFinished?: (run: RunView) => void;
   /// Plays the first turn at once, without timers: for seeding a run that
@@ -507,9 +511,10 @@ export function startRun(
       const echoReply: Step = {
         delayMs: 500,
         apply: (at) => {
-          const reply = contextMessage(`${session.view.id}-${session.turns}-text`, "assistant", input.text,
+          const text = [input.text, ...session.steering.map(item => item.text)].join("\n");
+          const reply = contextMessage(`${session.view.id}-${session.turns}-text`, "assistant", text,
             { type: "externalAgent", runId: run.id });
-          reply.content = { ...reply.content, blobRef: store.putText(input.text) };
+          reply.content = { ...reply.content, blobRef: store.putText(text) };
           commitExternalEntries(session, [reply], joins, at);
         },
       };
@@ -530,7 +535,7 @@ export function startRun(
     playTurn(store, universe, session, run, turn, 1, input.onFinished, input.instant);
   };
   if (activeRun(session)) {
-    session.queue.push({ runId: run.id, begin });
+    session.queue.push({ runId: run.id, begin, input });
   } else {
     begin();
   }
@@ -831,6 +836,8 @@ export function finishRun(
   run.finishedAtMs = at;
   expireBlockingInteractions(session, run, at);
   session.parked?.delete(run.id);
+  // Pending steering belongs only to the run that accepted it.
+  session.steering.length = 0;
   const joins = { runId: run.id };
   if (status === "completed") {
     completeRunOutput(session, run, at);
@@ -881,6 +888,29 @@ export function cancelRun(session: SessionRecord, runId: string): RunView | null
   return run;
 }
 
+/// Validate both runs before consuming the queued input. The entire change
+/// happens synchronously so a queued run cannot start between the two events.
+export function steerQueuedRun(
+  store: DemoStore, universe: UniverseState, session: SessionRecord, runId: string, queuedRunId: string,
+) {
+  const target = findRun(session, runId);
+  if (!target) return null;
+  const prior = session.queuedSteering.get(queuedRunId);
+  if (prior) return prior.runId === runId ? { run: target, steeringId: prior.steeringId } : null;
+  const queued = session.queue.find(entry => entry.runId === queuedRunId);
+  if (!queued || findRun(session, queuedRunId)?.status !== "queued" || target.status !== "running") return null;
+  const { text, origin, media = [] } = queued.input;
+  if (origin === EVENT_ORIGIN || origin?.startsWith("interaction:") || (!text.trim() && !media.length)) return null;
+  if (session.view.engine === "external") {
+    if (!session.view.supportsSteering || media.length) return null;
+  } else if (unsupportedInputRefusal(universe, modelOf(session.view.config), media)) return null;
+  cancelRun(session, queuedRunId);
+  const result = acceptSteering(store, session, target, text, origin, media,
+    `internal:queued-steer:${queuedRunId}`, { kind: "actor", id: store.currentUser.id });
+  session.queuedSteering.set(queuedRunId, { runId, steeringId: result.steeringId });
+  return result;
+}
+
 /// `session/runs/steer`: admitted now, materializes at the next turn boundary.
 export function steerRun(
   store: DemoStore,
@@ -893,6 +923,15 @@ export function steerRun(
 ): { steeringId: string; run: RunView } | null {
   const run = findRun(session, runId);
   if (!run || run.status !== "running") return null;
+  if (session.view.engine === "external" && (!session.view.supportsSteering || media.length)) return null;
+  return acceptSteering(store, session, run, text, origin, media, submissionId, requesterOf(origin));
+}
+
+function acceptSteering(
+  store: DemoStore, session: SessionRecord, run: RunView, text: string, origin: string | undefined,
+  media: MessageAttachment[], submissionId: string | undefined, requestedBy: Attribution | null,
+) {
+  const runId = run.id;
   const steeringId = store.nextId("steer");
   session.steering.push({ text, steeringId, origin, media });
   pushEvent(
@@ -901,7 +940,7 @@ export function steerRun(
       type: "runSteeringAccepted",
       runId,
       steeringId,
-      requestedBy: requesterOf(origin),
+      requestedBy,
       input: [
         ...media.map((attachment) => {
           const entry = contextMedia("", attachment, undefined, origin);
@@ -914,6 +953,10 @@ export function steerRun(
     },
     { runId, ...(submissionId ? { submissionId } : {}) },
   );
+  if (session.view.engine === "external") {
+    commitExternalEntries(session, inputEntries(store, text, media,
+      { type: "steering", runId, steeringId, inputIndex: 0 }, origin), { runId });
+  }
   return { steeringId, run };
 }
 

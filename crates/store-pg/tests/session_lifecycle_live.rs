@@ -25,6 +25,7 @@ async fn pg_live_lifecycle_projection_rejects_controlled_branches() {
             metadata: Default::default(),
             session_id: parent.clone(),
             display_name: Some("Lifecycle parent".to_owned()),
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -132,6 +133,7 @@ async fn pg_live_lifecycle_projection_rejects_controlled_branches() {
             metadata: Default::default(),
             session_id: tool_only.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 30,
@@ -200,6 +202,7 @@ async fn pg_live_delete_is_closed_only_and_preserves_fork_history() {
             metadata: Default::default(),
             session_id: parent.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -288,6 +291,7 @@ async fn pg_live_retention_deadline_follows_close_time_and_policy() {
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: Some(100),
             created_at_ms: 1,
@@ -454,6 +458,7 @@ async fn permanent_delete_checks_lifecycle_and_removes_retained_descendants() {
     let create = CreateSession {
         session_id: root.clone(),
         display_name: None,
+        display_name_source: None,
         metadata: Default::default(),
         origin: None,
         delete_after_close_ms: None,
@@ -587,6 +592,7 @@ async fn soft_delete_hides_history_until_explicit_permanent_deletion() {
     let create = CreateSession {
         session_id: root.clone(),
         display_name: None,
+        display_name_source: None,
         metadata: Default::default(),
         origin: None,
         delete_after_close_ms: Some(100),
@@ -704,7 +710,7 @@ async fn soft_delete_hides_history_until_explicit_permanent_deletion() {
         );
         assert!(matches!(
             store
-                .set_session_display_name(id, Some("resurrect".into()))
+                .set_session_display_name(id, Some("resurrect".into()), None)
                 .await,
             Err(SessionStoreError::SessionNotFound { .. })
         ));

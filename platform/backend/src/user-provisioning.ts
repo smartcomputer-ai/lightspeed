@@ -69,6 +69,22 @@ async function linkAccount(tx: Tx, env: AppContext["env"], row: User) {
   }
 }
 
+/** Insert only. A concurrent writer may have claimed an identifier, in
+ * which case the caller must resolve the existing record under lock. */
+export async function insertCompanyUser(tx: Tx, env: AppContext["env"], auth: AuthContext,
+  input: Pick<Put, "name" | "email" | "identity"> & { externalId?: string }) {
+  const [created] = await tx.insert(user).values({
+    id: crypto.randomUUID(), name: input.name, email: input.email.toLowerCase(), externalId: input.externalId,
+    identitySource: "company", role: "user", provisionedAt: new Date(), provisioningRevision: 1,
+    ...binding(env, input.identity),
+  }).onConflictDoNothing().returning();
+  if (created) {
+    await linkAccount(tx, env, created);
+    await auditAsSubject(tx, auth, { action: "user.provision", targetId: created.id, details: { revision: "1" } });
+  }
+  return created;
+}
+
 async function put(tx: Tx, env: AppContext["env"], auth: AuthContext, input: Put) {
   const { externalId, name, identity, adoptUserId, expectedRevision } = input;
   const email = input.email.toLowerCase();
@@ -80,17 +96,8 @@ async function put(tx: Tx, env: AppContext["env"], auth: AuthContext, input: Put
     throw new GateRefusal(409, "Email already assigned");
   }
   if (!adoptUserId && expectedRevision === undefined) {
-    // Let the unique index arbitrate simultaneous creates. A losing writer
-    // reads the winner under lock and applies the ordinary retry checks.
-    const [created] = await tx.insert(user).values({
-      id: crypto.randomUUID(), name, email, externalId, identitySource: "company", role: "user",
-      provisionedAt: new Date(), provisioningRevision: 1, ...binding(env, identity),
-    }).onConflictDoNothing().returning();
-    if (created) {
-      await linkAccount(tx, env, created);
-      await auditAsSubject(tx, auth, { action: "user.provision", targetId: created.id, details: { revision: "1" } });
-      return { user: view(created), created: true };
-    }
+    const created = await insertCompanyUser(tx, env, auth, input);
+    if (created) return { user: view(created), created: true };
   }
 
   const [row] = await tx.select().from(user).where(adoptUserId

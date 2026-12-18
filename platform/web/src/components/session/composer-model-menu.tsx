@@ -54,11 +54,11 @@ export function ComposerModelMenu({ open, onOpenChange, ariaLabel, label, effort
         <Button type="button" variant="ghost" size="sm" disabled={disabled} aria-label={ariaLabel}
           className="relative h-8 max-w-full min-w-0 shrink gap-1.5 px-2 text-xs font-medium" />
       }>
-        <ModelIcon className="hidden size-3.5 text-muted-foreground sm:block" aria-hidden />
-        <span className="min-w-0 max-w-28 truncate sm:max-w-48">{label}</span>
+        <ModelIcon className="hidden size-3.5 text-muted-foreground @sm/composer:block" aria-hidden />
+        <span className="min-w-0 max-w-28 truncate @sm/composer:max-w-48">{label}</span>
         {effortLabel && <>
-          <span className="hidden text-muted-foreground/50 sm:inline" aria-hidden>·</span>
-          <span className="hidden max-w-24 truncate text-muted-foreground sm:inline">{effortLabel}</span>
+          <span className="hidden text-muted-foreground/50 @sm/composer:inline" aria-hidden>·</span>
+          <span className="hidden max-w-24 truncate text-muted-foreground @sm/composer:inline">{effortLabel}</span>
         </>}
         <DropdownCaretIcon className="size-3 text-muted-foreground" aria-hidden />
         {overridden && <span className="absolute top-1 right-1 size-1.5 rounded-full bg-primary" aria-hidden />}

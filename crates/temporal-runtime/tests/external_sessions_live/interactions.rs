@@ -138,18 +138,22 @@ async fn a_refused_steer_leaves_a_detached_question_open_for_retry() -> anyhow::
         };
         ensure!(!question.blocking);
 
-        let refused = answer_project_name(ctx, question, "Cedar").await?;
-        ensure!(
-            refused.status == api::InteractionResponseStatus::Failed,
-            "{refused:?}"
-        );
-        let failure = refused.failure.context("steering refusal was missing")?;
-        ensure!(failure.kind == api::InteractionResponseFailureKind::Rejected);
-        ensure!(
-            failure.message.contains("scripted steering refusal"),
-            "{failure:?}"
-        );
-        assert_eq!(read_session_view(api, id).await?.pending_interactions, open);
+        // Retrying identical input is allowed after an explicit refusal, as is
+        // correcting it after the agent refuses a second time.
+        for _ in 0..2 {
+            let refused = answer_project_name(ctx, question, "Cedar").await?;
+            ensure!(
+                refused.status == api::InteractionResponseStatus::Failed,
+                "{refused:?}"
+            );
+            let failure = refused.failure.context("steering refusal was missing")?;
+            ensure!(failure.kind == api::InteractionResponseFailureKind::Rejected);
+            ensure!(
+                failure.message.contains("scripted steering refusal"),
+                "{failure:?}"
+            );
+            assert_eq!(read_session_view(api, id).await?.pending_interactions, open);
+        }
 
         let accepted = answer_project_name(ctx, question, "Orchid").await?;
         ensure!(

@@ -40,3 +40,10 @@ it("names attachments a newly chosen model cannot read", () => {
   expect(unreadableAttachmentsNotice(items, undefined, "Flash")).toBeUndefined();
   expect(unreadableAttachmentsNotice(items.slice(2), ["text"], "Flash")).toBeUndefined();
 });
+
+it("rechecks size limits when changing a draft's provider", () => {
+  const image = [{ name: "diagram.png", mime: "image/png", size: 6 * 1024 * 1024 }];
+  expect(unreadableAttachmentsNotice(image, ["image"], "Gateway", "openai:responses")).toBeUndefined();
+  expect(unreadableAttachmentsNotice(image, ["image"], "Other model", "anthropic:messages"))
+    .toBe("Remove diagram.png or change the model. Other model accepts PNG files up to 5.0 MB.");
+});

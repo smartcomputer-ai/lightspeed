@@ -104,7 +104,41 @@ describe("demo router", () => {
     expect((await call("GET", "/api/ui/admin/audit?limit=2")).status).toBe(403);
   });
 
-  it("lets the UI read, cancel, and steer a queued message with attachments", async () => {
+  it("converts native queued input once, preserving its author and media", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store, call } = await boot();
+      const universe = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!;
+      const session = universe.sessions.get("session-flaky-scheduler")!;
+      const active = startRun(store, universe, session, { text: "Working" });
+      const media = [{ blobRef: store.putText("notes"), mime: "application/pdf", kind: "document" as const, name: "notes.pdf" }];
+      const input = { text: "Check notes", media, origin: "user:original" };
+      const queued = startRun(store, universe, session, input);
+      const next = startRun(store, universe, session, { text: "Later" });
+      const convert = (target: string) => call("POST",
+        `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/sessions/${session.view.id}/runs/${target}/steer`,
+        { queuedRunId: queued.id });
+      expect((await convert(next.id)).status).toBe(409);
+      expect(queued.status).toBe("queued");
+      expect(session.steering).toHaveLength(0);
+      const accepted = await convert(active.id);
+      expect(accepted.json).toEqual({ steeringId: expect.any(String), run: { id: active.id, status: "running" } });
+      expect(queued.status).toBe("cancelled");
+      expect(session.queue.map(entry => entry.runId)).toEqual([next.id]);
+      expect((await convert(active.id)).json).toEqual(accepted.json);
+      expect(session.steering).toMatchObject([input]);
+      expect(session.events.slice(-2).map(event => event.kind.type)).toEqual(["runCancelled", "runSteeringAccepted"]);
+      expect(session.events.at(-1)?.kind).toMatchObject({ requestedBy: { kind: "actor", id: store.currentUser.id } });
+      await vi.runAllTimersAsync();
+      expect((await convert(next.id)).status).toBe(409);
+      expect(session.events.filter(event => event.kind.type === "runSteeringAccepted" && event.kind.runId === active.id)).toHaveLength(1);
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads and cancels queued input and admits ordinary steering with attachments", async () => {
     vi.useFakeTimers();
     try {
       const { store, call } = await boot();
@@ -130,7 +164,34 @@ describe("demo router", () => {
       await vi.runAllTimersAsync();
       const rejected = await call("POST", `${path}/runs/${active.id}/steer`, { text: "Too late" });
       expect(rejected.status).toBe(409);
-      expect(rejected.json).toMatchObject({ kind: "steering_not_submitted" });
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+    }
+  });
+
+  it("retries admitted steering and enqueues fresh input only after the target finishes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store, call } = await boot();
+      const universe = store.universe(SOFTWARE_FACTORY_UNIVERSE_ID)!;
+      const session = universe.sessions.get("session-flaky-scheduler")!;
+      const active = startRun(store, universe, session, { text: "Work on this" });
+      const steer = (id: string, submissionId: string) => call("POST",
+        `/api/ui/universes/${SOFTWARE_FACTORY_UNIVERSE_ID}/sessions/${session.view.id}/runs/${id}/steer`,
+        { text: "Follow up", submissionId, enqueueIfFinished: true });
+      const admitted = await steer(active.id, "first");
+      const queued = startRun(store, universe, session, { text: "Next" });
+      expect((await steer(queued.id, "early")).status).toBe(409);
+      await vi.runAllTimersAsync();
+      expect((await steer(active.id, "first")).json).toMatchObject({
+        steeringId: (admitted.json as { steeringId: string }).steeringId, run: { id: active.id },
+      });
+      const next = await steer(active.id, "second");
+      const run = session.submissions.get("second")!;
+      expect(run.id).not.toBe(active.id);
+      expect(next.json).toEqual({ run: { id: run.id, status: "running" } });
+      expect((await steer(active.id, "second")).json).toEqual(next.json);
     } finally {
       vi.clearAllTimers();
       vi.useRealTimers();

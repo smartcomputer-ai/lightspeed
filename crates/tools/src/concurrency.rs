@@ -87,8 +87,8 @@ pub struct AwaitOutput {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AwaitPromiseOutput {
     pub promise_id: String,
-    /// pending, resolved, failed, cancelled, or unknown. A timeout may leave
-    /// pending promises that can be awaited again.
+    /// pending, resolved, failed, cancelled, or unknown. After timeout or
+    /// interruption, pending promises can be awaited again.
     pub status: String,
     /// Resolved producer payload as JSON, text, or an opaque artifact reference.
     /// Its tool-specific shape is determined by the promise's producer.
@@ -363,7 +363,7 @@ pub fn detach_promises_model_visible_text(output: &DetachOutput) -> String {
 
 pub fn sleep_model_visible_text(output: &SleepOutput, ms: u64) -> String {
     format!(
-        "Timer scheduled for {ms} ms (promise {}). Await it with the await tool.",
+        "Timer scheduled for {ms} ms (promise {}). Use await to wait or detach for a later follow-up.",
         output.promise
     )
 }
@@ -377,24 +377,24 @@ pub fn concurrency_tool_definitions(
     let mut definitions = vec![
         function_definition(
             AWAIT_TOOL_NAME,
-            "Park this run until the listed promises settle. Timeout returns a partial snapshot; remaining promises stay pending and re-awaitable.",
+            "Wait for results. Timeout or steering (`interrupted`) returns a snapshot; await pending work again as needed. Call await on its own, not alongside blocking tools.",
             await_input_schema(),
         )?,
         function_definition(
             CANCEL_TOOL_NAME,
-            "Revoke pending promises held by this run. Cancellation is best-effort at the source and late source completions become no-ops.",
+            "Cancel pending promises. Stopping the underlying work is best-effort; completed effects are not undone.",
             promise_cancel_input_schema(),
         )?,
         function_definition(
             DETACH_TOOL_NAME,
-            "Promote pending promises held by this run to session scope so they survive this run's terminal state.",
+            "Keep pending work alive after this run. Each success or failure queues a follow-up run unless an active await covers it. If already finished, use await instead.",
             promise_detach_input_schema(),
         )?,
     ];
     if config.timer {
         definitions.push(function_definition(
             SLEEP_TOOL_NAME,
-            "Create a timer promise that resolves after the requested delay. Use await to park on the returned promise.",
+            "Return a timer promise immediately. Use await to pause this run or detach for a later follow-up.",
             sleep_input_schema(),
         )?);
     }
@@ -468,23 +468,23 @@ fn await_input_schema() -> Value {
         "properties": {
             "promises": {
                 "type": "array",
+                "minItems": 1,
                 "maxItems": MAX_AWAIT_PROMISES,
                 "items": {
                     "type": "string",
-                    "description": "Promise handle (promise_<n>) returned by a promise-creating tool such as agent_delegate, job_submit, or sleep."
-                },
-                "description": "Promise ids to park on."
+                    "description": "Returned promise ID, e.g. promise_1, not a session or job ID."
+                }
             },
             "mode": {
                 "type": "string",
                 "enum": ["all", "any"],
                 "default": "all",
-                "description": "all waits for every promise; any wakes on the first terminal one."
+                "description": "all waits for every result; any returns on the first. Failure and cancellation count."
             },
             "timeout_ms": {
                 "type": ["integer", "null"],
                 "minimum": 0,
-                "description": "Optional timeout in milliseconds. On timeout the call returns a partial snapshot and the remaining promises stay pending and re-awaitable. Omit for an indefinite wait."
+                "description": "Milliseconds to wait. Use 0 to poll; omit for no deadline."
             }
         },
         "required": ["promises"],
@@ -500,11 +500,8 @@ fn promise_cancel_input_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_CANCEL_PROMISES,
-                "items": {
-                    "type": "string",
-                    "description": "Promise handle (promise_<n>) to revoke."
-                },
-                "description": "Promise ids to cancel."
+                "items": { "type": "string" },
+                "description": "Promise IDs to cancel."
             }
         },
         "required": ["promises"],
@@ -520,11 +517,8 @@ fn promise_detach_input_schema() -> Value {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_DETACH_PROMISES,
-                "items": {
-                    "type": "string",
-                    "description": "Promise handle (promise_<n>) to detach."
-                },
-                "description": "Promise ids to promote to session scope."
+                "items": { "type": "string" },
+                "description": "Pending promise IDs from this run."
             }
         },
         "required": ["promises"],

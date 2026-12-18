@@ -210,20 +210,26 @@ pub enum InteractionResponseFailureKind {
 #[serde(rename_all = "camelCase")]
 pub struct RunSteerParams {
     pub session_id: SessionId,
-    /// The run to steer. Must be the session's current active run, running or
-    /// parked; a queued, finished or cancelling run is rejected so a late steer
-    /// never lands on the next run.
+    /// Target only this run, never a later one.
     pub run_id: RunId,
-    /// Steering input, same vocabulary as run input. Delivered to the model
-    /// at the next turn boundary of the run; it does not interrupt the
-    /// in-flight turn or wake a parked run. If the run fails before that
-    /// boundary, the input still enters context and the next run sees it as
-    /// history. Cancelling the run drops it. External agents that advertise
-    /// steering accept user text and acknowledge injection into the active prompt.
+    /// If the target has finished without accepting this input, start an ordinary
+    /// run instead. Defaults to false. An uncertain outcome is never a fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enqueue_if_finished: bool,
+    /// Instead of items, use this queued user message to steer runId. Requires
+    /// stop and control permissions. Omit submissionId and enqueueIfFinished;
+    /// retry with the same run IDs. Native conversion is atomic. External agents
+    /// must acknowledge steering before the message leaves the queue. If the
+    /// acknowledgement is lost, the message may run even if the agent saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_run_id: Option<RunId>,
+    /// Explicit steering interrupts a native `await` without cancelling its
+    /// promises. Joined calls and blocking interactions still wait. External
+    /// agents that support steering inject text into the active prompt.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<InputItem>,
-    /// Client-supplied idempotency key. Retrying with the same id and the same items
-    /// lands the steering once and returns its original id; reusing the id with other
-    /// items is rejected. The run recognizes it among its most recent steering batches.
+    /// Retry the same target and input with this ID to recover the original
+    /// disposition. Reusing the ID for a different request is a conflict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<String>,
 }
@@ -231,7 +237,9 @@ pub struct RunSteerParams {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunSteerResponse {
-    /// Identifier of the accepted steering batch within the session.
-    pub steering_id: String,
+    /// Steering batch ID. Omitted when the input started a new run instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_id: Option<String>,
+    /// The run that accepted the input, including a queued fallback run.
     pub run: RunSummaryView,
 }

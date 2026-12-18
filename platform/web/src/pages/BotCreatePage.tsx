@@ -39,6 +39,7 @@ import { SessionConfigEditor } from "@/components/session/session-config-editor"
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
@@ -179,6 +180,7 @@ function Wizard({
   const [baseInstructions, setBaseInstructions] = useState("");
   const [metadata, setMetadata] = useState<Record<string, string> | undefined>();
   const [runsPerDay, setRunsPerDay] = useState("50");
+  const runLimit = runsPerDay.trim() ? parseNumberDraft(runsPerDay) : null;
   const [selfConfig, setSelfConfig] = useState(true);
   const [emit, setEmit] = useState(false);
   // The inbox is a trigger draft like any other, but it is driven from the
@@ -340,8 +342,10 @@ function Wizard({
           untilChecked: true,
         }]
       : []),
-    ...(runsPerDay.trim() && !(Number(runsPerDay) >= 1)
+    ...(runLimit !== null && !(runLimit >= 1)
       ? [{ step: "guardrails" as const, field: "new-bot-runs", text: "The daily run limit is at least 1." }]
+      : runLimit !== null && !Number.isSafeInteger(runLimit)
+      ? [{ step: "guardrails" as const, field: "new-bot-runs", text: "The daily run limit must be a whole number." }]
       : []),
   ];
   // Steps the person has left or tried to leave. A missing value is only
@@ -387,7 +391,7 @@ function Wizard({
             ...(description.trim() ? { description: description.trim() } : {}),
             profileId,
             ...(brief.trim() ? { brief: brief.trim() } : {}),
-            ...(runsPerDay.trim() ? { runsPerDay: Number(runsPerDay) } : {}),
+            ...(runLimit !== null ? { runsPerDay: runLimit } : {}),
             selfConfig,
             emit,
           },
@@ -814,12 +818,12 @@ function Wizard({
                 </header>
                 <Field className="sm:w-64">
                   <FieldLabel htmlFor="new-bot-runs">Daily run limit</FieldLabel>
-                  <Input
+                  <NumberInput
                     id="new-bot-runs"
-                    type="number"
+                    integer
                     min={1}
                     value={runsPerDay}
-                    onChange={(event) => setRunsPerDay(event.target.value)}
+                    onDraftChange={setRunsPerDay}
                     placeholder="No limit"
                     aria-invalid={fieldProblem("new-bot-runs") ? true : undefined}
                   />

@@ -524,6 +524,44 @@ fn stateful(state: &mut State, method: &str, path: &str, body: &Value) -> Option
             200,
             json!({"organizations": state.organizations, "canCreate": true}),
         )),
+        ("PUT", ["platform", "organizations", "personal"]) => {
+            let handle = body["handle"].as_str()?;
+            if body["personal"]["userId"] == "existing"
+                || body["personal"]["externalId"] == "directory-existing"
+            {
+                return Some((
+                    200,
+                    json!({"organizationId":"org-original", "handle":"personal-original", "created":false}),
+                ));
+            }
+            if let Some(existing) = state
+                .organizations
+                .iter()
+                .find(|org| org["handle"] == handle || org["person"] == body["personal"])
+            {
+                if existing["person"] != body["personal"] {
+                    return Some((
+                        409,
+                        json!({"type":"about:blank","title":"Conflict","status":409,"kind":"conflict","detail":"personal owner mismatch"}),
+                    ));
+                }
+                return Some((
+                    200,
+                    json!({"organizationId":existing["id"], "handle":existing["handle"], "created":false}),
+                ));
+            }
+            let mut id = Value::Null;
+            if body["dryRun"] != true {
+                id = json!(format!("org-{handle}"));
+                state.organizations.push(
+                    json!({"id":id, "handle":handle, "personal":true, "person":body["personal"]}),
+                );
+            }
+            Some((
+                200,
+                json!({"organizationId":id,"handle":handle,"created":true}),
+            ))
+        }
         ("POST", ["platform", "organizations"]) => {
             let organization = json!({
                 "id": format!("org-{}", body["handle"].as_str().unwrap()), "handle": body["handle"], "name": body["name"], "personal": false,
@@ -2220,6 +2258,9 @@ displayName: Research
 baseUniverseRole: null
 universeQuota: 20
 membershipPolicy:
+  members:
+    - { externalId: Employee-1, role: member }
+    - { userId: user-2, role: creator }
   directoryGroupMappings:
     - { issuer: \"https://id.example\", group: research, role: member }
 serviceUsers:
@@ -2240,6 +2281,9 @@ kind: universe
 handle: declared-work
 organization: research
 access:
+  members:
+    - { externalId: Employee-1, role: operator }
+    - { userId: user-2, role: contributor }
   directoryGroupMappings:
     - { issuer: \"https://id.example\", group: research-ops, role: operator }
   serviceUsers:
@@ -2301,6 +2345,18 @@ access:
         "research"
     );
     assert_eq!(writes[2].2, json!({"name": "deployer", "role": "creator"}));
+    assert_eq!(
+        writes[1].2["membershipPolicy"]["members"],
+        json!([
+            {"externalId":"Employee-1","role":"member"}, {"userId":"user-2","role":"creator"}
+        ])
+    );
+    assert_eq!(
+        writes[4].2["policy"]["members"],
+        json!([
+            {"externalId":"Employee-1","role":"operator"}, {"userId":"user-2","role":"contributor"}
+        ])
+    );
     assert_eq!(
         writes[5].2,
         json!({"principal": {"kind": "serviceUser", "id": "su-deployer"}, "role": "owner"})
@@ -3574,9 +3630,259 @@ fn a_deployment_workload_applies_vault_and_template_documents() {
     );
 }
 
+const PERSONAL_ORGANIZATION: &str = "schemaVersion: 1
+kind: organization
+handle: office
+personal: {name: Alice, email: alice@example.test}
+";
+const PERSONAL_UNIVERSE: &str = "schemaVersion: 1
+kind: universe
+handle: declared-office
+organization: office
+";
+
 #[test]
-fn a_deployment_workload_that_manages_personal_universes_applies_universe_documents_and_no_organization_document()
- {
+fn personal_organization_precedes_its_universe_and_reapplication_is_a_no_op() {
+    let platform =
+        Platform::deployment_workload(&["managePersonalUniverses", "provisionCompanyUsers"]);
+    let documents = write_documents(
+        &platform,
+        &[
+            (
+                "a.yaml",
+                &format!("{PERSONAL_UNIVERSE}environmentProviders: [{{providerId: incus}}]\n"),
+            ),
+            ("b.yaml", PERSONAL_ORGANIZATION),
+        ],
+    );
+    let diff = platform.run(&["config", "diff", "--json", "-f", &documents]);
+    assert_eq!(
+        diff.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    assert!(writes(&platform).is_empty());
+    let report = String::from_utf8(diff.stdout).unwrap();
+    assert!(!report.contains("alice@example.test"), "{report}");
+    let apply = ["config", "apply", "--json", "-f", &documents];
+    platform.success(&apply);
+    let calls = writes(&platform);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[0].1, "/api/v1/platform/organizations/personal");
+    assert_eq!(
+        calls[0].2,
+        json!({"handle":"office","personal":{"name":"Alice","email":"alice@example.test"}})
+    );
+    assert_eq!(
+        calls[1].1,
+        "/api/v1/platform/organizations/org-office/universes"
+    );
+    assert!(calls[1].2.get("initialOwner").is_none());
+    let universe = calls[1].2["universeId"].as_str().unwrap();
+    assert_eq!(
+        calls[2].1,
+        format!("/api/v1/platform/universes/{universe}/environment-providers")
+    );
+    assert_eq!(calls[2].2, json!({"providerIds":["incus"]}));
+    let again: Vec<Value> = serde_json::from_str(&platform.success(&apply)).unwrap();
+    assert!(
+        again.iter().all(|step| step["action"] == "unchanged"),
+        "{again:?}"
+    );
+    assert_eq!(writes(&platform), calls);
+    // Replacing the person in a declaration must never update the universe.
+    write_documents(
+        &platform,
+        &[("b.yaml", &PERSONAL_ORGANIZATION.replace("alice@", "bob@"))],
+    );
+    let refused = platform.run(&apply);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("personal owner mismatch"),
+        "{refused:?}"
+    );
+    assert_eq!(writes(&platform), calls);
+}
+
+#[test]
+fn personal_document_alias_pins_the_existing_organization_across_applies() {
+    let platform = Platform::deployment_workload(&["managePersonalUniverses"]);
+    let documents = write_documents(
+        &platform,
+        &[
+            ("work.yaml", PERSONAL_UNIVERSE),
+            (
+                "person.yaml",
+                "schemaVersion: 1\nkind: organization\nhandle: office\npersonal: { userId: existing }\n",
+            ),
+        ],
+    );
+    let apply = ["config", "apply", "-f", &documents];
+    platform.success(&apply);
+    platform.success(&apply);
+    let calls = writes(&platform);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(
+        calls[0].1,
+        "/api/v1/platform/organizations/org-original/universes"
+    );
+    // The universe cannot silently move to a different home.
+    write_documents(&platform, &[("person.yaml", PERSONAL_ORGANIZATION)]);
+    let refused = platform.run(&apply);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("universes do not move"),
+        "{refused:?}"
+    );
+    assert_eq!(writes(&platform), calls);
+}
+
+#[test]
+fn different_personal_references_resolving_to_one_organization_stop_before_writes() {
+    let platform =
+        Platform::deployment_workload(&["managePersonalUniverses", "provisionCompanyUsers"]);
+    let documents = write_documents(
+        &platform,
+        &[
+            (
+                "one.yaml",
+                "schemaVersion: 1\nkind: organization\nhandle: office\npersonal: { userId: existing }\n",
+            ),
+            (
+                "two.yaml",
+                "schemaVersion: 1\nkind: organization\nhandle: home\npersonal: { externalId: directory-existing }\n",
+            ),
+            ("universe.yaml", PERSONAL_UNIVERSE),
+        ],
+    );
+    let refused = platform.run(&["config", "apply", "-f", &documents]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("same personal organization"),
+        "{refused:?}"
+    );
+    assert!(writes(&platform).is_empty());
+}
+
+#[test]
+fn personal_organizations_refuse_enrollment_and_an_initial_owner_override() {
+    let platform = Platform::with_platform_admin(true);
+    let documents = write_documents(
+        &platform,
+        &[
+            ("office.yaml", PERSONAL_ORGANIZATION),
+            ("universe.yaml", PERSONAL_UNIVERSE),
+        ],
+    );
+    let enrollment = platform.run(&["config", "apply", "--enroll", "-f", &documents]);
+    assert!(!enrollment.status.success());
+    assert!(platform.requests.lock().unwrap().is_empty());
+    let other = platform.run(&["config", "apply", "--owner-user", "other", "-f", &documents]);
+    assert!(!other.status.success());
+    assert!(
+        String::from_utf8_lossy(&other.stderr).contains("initial Owner"),
+        "{other:?}"
+    );
+    assert!(writes(&platform).is_empty());
+}
+
+#[test]
+fn personal_organizations_require_management_permission_before_preview() {
+    let platform = Platform::deployment_workload(&["provisionCompanyUsers"]);
+    let documents = write_documents(&platform, &[("office.yaml", PERSONAL_ORGANIZATION)]);
+    let result = platform.run(&["config", "apply", "-f", &documents]);
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stdout).contains("managePersonalUniverses"),
+        "{result:?}"
+    );
+    assert!(
+        !platform
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, path, _)| path.ends_with("/organizations/personal"))
+    );
+}
+
+#[test]
+fn personal_organization_rules_use_the_same_id_for_new_and_aliased_homes() {
+    let platform = Platform::with_platform_admin(true);
+    let template = "schemaVersion: 1\nkind: template\nhandle: assistant\nappliesTo: [{scope: organization, organization: office, mode: required}]\n";
+    let documents = write_documents(
+        &platform,
+        &[
+            ("office.yaml", PERSONAL_ORGANIZATION),
+            ("template.yaml", template),
+        ],
+    );
+    platform.success(&["config", "apply", "-f", &documents]);
+    let calls = writes(&platform);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[1].2["rules"][0]["organization"], "org-office");
+    // A new local handle for the same person still matches the existing
+    // rule, and the universe sees that rule under the new handle.
+    write_documents(
+        &platform,
+        &[
+            (
+                "office.yaml",
+                &PERSONAL_ORGANIZATION.replace("office", "alias"),
+            ),
+            ("template.yaml", &template.replace("office", "alias")),
+            (
+                "universe.yaml",
+                &format!(
+                    "{}templates: [assistant]\n",
+                    PERSONAL_UNIVERSE.replace("organization: office", "organization: alias")
+                ),
+            ),
+        ],
+    );
+    let report = platform.success(&["config", "apply", "-f", &documents]);
+    assert!(
+        report.contains("assistant is required for declared-office"),
+        "{report}"
+    );
+    let after = writes(&platform);
+    assert_eq!(after.len(), 3, "{after:?}");
+    assert_eq!(
+        after[2].1,
+        "/api/v1/platform/organizations/org-office/universes"
+    );
+}
+
+#[test]
+fn a_new_personal_universe_sees_same_run_personal_template_rules() {
+    let platform = Platform::with_platform_admin(true);
+    let documents = write_documents(
+        &platform,
+        &[
+            ("office.yaml", PERSONAL_ORGANIZATION),
+            (
+                "template.yaml",
+                "schemaVersion: 1\nkind: template\nhandle: assistant\nappliesTo: [{scope: personalOrganizations, mode: required}]\n",
+            ),
+            (
+                "work.yaml",
+                &format!("{PERSONAL_UNIVERSE}templates: [assistant]\n"),
+            ),
+        ],
+    );
+    let diff = platform.run(&["config", "diff", "-f", &documents]);
+    assert_eq!(diff.status.code(), Some(2), "{diff:?}");
+    let report = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        report.contains("assistant is required for declared-office"),
+        "{report}"
+    );
+    assert!(writes(&platform).is_empty());
+}
+
+#[test]
+fn a_deployment_workload_that_manages_personal_universes_cannot_configure_shared_organizations() {
     let platform = Platform::deployment_workload(&["managePersonalUniverses"]);
     let universe = write_documents(
         &platform,
@@ -3616,7 +3922,7 @@ fn a_deployment_workload_that_manages_personal_universes_applies_universe_docume
     assert!(!result.status.success());
     let report = String::from_utf8_lossy(&result.stdout);
     assert!(
-        report.contains("  conflict    organization/research: a deployment workload configures no organization: it applies universe documents of personal organizations"),
+        report.contains("  conflict    organization/research: a deployment workload cannot configure shared organizations"),
         "{report}{}",
         String::from_utf8_lossy(&result.stderr)
     );

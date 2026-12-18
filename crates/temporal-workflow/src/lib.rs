@@ -23,6 +23,8 @@ mod mcp_approval;
 pub use mcp_approval::provider_mcp_approval_response;
 mod rehydrate;
 mod session_preparation;
+mod submission;
+pub use submission::{NativeSubmissionReceipt, NativeSubmissionRequest, native_history_needed};
 mod temporal_helpers;
 mod types;
 pub use activities::{ACTIVITY_CODE_TOOL_INVOKE, ACTIVITY_CODE_TOOL_PREPARE_SCOPE};
@@ -41,12 +43,12 @@ pub use activities::{
     ACTIVITY_CREATE_OR_LOAD_SESSION, ACTIVITY_ENVIRONMENT_JOB_CANCEL,
     ACTIVITY_ENVIRONMENT_JOB_POLL, ACTIVITY_ENVIRONMENT_JOB_PREPARE_WORKFLOW_TOOL,
     ACTIVITY_ENVIRONMENT_JOB_START, ACTIVITY_LLM_GENERATE, ACTIVITY_MATERIALIZE_AWAIT_RESULT,
-    ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB, ACTIVITY_READ_BLOB,
-    ACTIVITY_RUNTIME_PROJECTION_REFRESH, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION,
-    ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
-    ACTIVITY_SUBAGENT_RESOLVE, ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL,
-    ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS, ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY,
-    WorkflowActivities,
+    ACTIVITY_NATIVE_SUBMISSION, ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB,
+    ACTIVITY_READ_BLOB, ACTIVITY_REFRESH_SESSION_IDENTITY, ACTIVITY_RUNTIME_PROJECTION_REFRESH,
+    ACTIVITY_START_WORKFLOW_TOOL_EXECUTION, ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT,
+    ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE, ACTIVITY_SUBAGENT_RESOLVE,
+    ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL, ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS,
+    ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY, WorkflowActivities,
 };
 pub use code_execution::{
     CODE_EXECUTION_WORKFLOW_TYPE, CodeExecutionDescriptor, CodeExecutionInterruption,
@@ -94,11 +96,11 @@ pub use types::{
     LLM_PROVIDER_TRANSIENT_ERROR_TYPE, LLM_TRANSIENT_FAILURE_DETAILS_VERSION,
     LlmGenerateActivityRequest, LlmTransientFailureDetails, PendingEmission,
     PendingPromiseCancellation, PendingSourceResolution, PendingToolBatchUnpark, PromiseSourcePoll,
-    PutBlobRequest, ReadBlobRequest, ReadBlobResult, RuntimeProjectionRefreshActivityRequest,
-    RuntimeProjectionRefreshActivityResult, SESSION_DATA_REJECTED_ERROR_TYPE,
-    SessionBootstrapPayloadTooLarge, SubagentChildRef, SubagentExecutionInput,
-    SubagentExecutionPhase, SubagentExecutionResume, SubagentExecutionSnapshot,
-    SubagentFinishAssignmentRequest, SubagentLivenessActivityRequest,
+    PutBlobRequest, ReadBlobRequest, ReadBlobResult, RefreshSessionIdentityRequest,
+    RuntimeProjectionRefreshActivityRequest, RuntimeProjectionRefreshActivityResult,
+    SESSION_DATA_REJECTED_ERROR_TYPE, SessionBootstrapPayloadTooLarge, SubagentChildRef,
+    SubagentExecutionInput, SubagentExecutionPhase, SubagentExecutionResume,
+    SubagentExecutionSnapshot, SubagentFinishAssignmentRequest, SubagentLivenessActivityRequest,
     SubagentLivenessActivityResult, SubagentPrepareActivityRequest, SubagentPrepareActivityResult,
     SubagentResolveActivityRequest, SubagentTerminal, SubagentWaitPolicy,
     ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,

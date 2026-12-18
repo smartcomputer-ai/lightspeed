@@ -94,14 +94,19 @@ function refusalNotice(refusals: string[], inputTypes: readonly ModelInputType[]
 /// next message runs with (it was switched after they were added), or
 /// undefined when all of them can.
 export function unreadableAttachmentsNotice(
-  items: readonly Pick<ComposerAttachment, "mime" | "name">[],
+  items: readonly { mime: string; name: string; size?: number }[],
   inputTypes: readonly ModelInputType[] | undefined,
   modelLabel: string | undefined,
+  apiKind?: string,
 ): string | undefined {
   const nouns = new Set<string>();
   for (const item of items) {
     const type = attachmentType(item.mime, item.name);
-    if (type && !attachmentAllowed(type, inputTypes)) nouns.add(attachmentNoun(type));
+    if (!type) continue;
+    if (!attachmentAllowed(type, inputTypes)) nouns.add(attachmentNoun(type));
+    else if (item.size && item.size > attachmentLimit(type, apiKind)) {
+      return `Remove ${item.name} or change the model. ${modelLabel ?? "This model"} accepts ${type.label} files up to ${formatBytes(attachmentLimit(type, apiKind))}.`;
+    }
   }
   if (nouns.size === 0) return undefined;
   const order = ["images", "PDFs"];
@@ -207,18 +212,22 @@ export function useComposerAttachments(
     else remove(id);
   }, [upload, remove]);
 
-  /// Hands the ready attachments to a send and clears the composer without
-  /// revoking their previews, which now belong to the transcript echo.
-  const take = useCallback((): SentAttachment[] => {
-    const sent = itemsRef.current.flatMap((item): SentAttachment[] => item.status === "ready" && item.blobRef
-      ? [{ blobRef: item.blobRef, mime: item.mime, kind: item.kind, name: item.name, size: item.size, ...(item.previewUrl ? { previewUrl: item.previewUrl } : {}) }]
+  /// A new session submits a snapshot. The draft keeps its files and owns
+  /// the local preview URLs until the page navigates away.
+  const snapshot = (withPreviews = false): SentAttachment[] =>
+    itemsRef.current.flatMap((item): SentAttachment[] => item.status === "ready" && item.blobRef
+      ? [{ blobRef: item.blobRef, mime: item.mime, kind: item.kind, name: item.name, size: item.size, ...(withPreviews && item.previewUrl ? { previewUrl: item.previewUrl } : {}) }]
       : []);
+
+  /// In an open session the transcript echo takes ownership of the previews.
+  const take = () => {
+    const sent = snapshot(true);
     files.current.clear();
     itemsRef.current = [];
     setItems([]);
     setNotice(undefined);
     return sent;
-  }, []);
+  };
 
   /// Puts attachments that are already uploaded back into an empty composer,
   /// for a message sent before and now edited again. They have no thumbnail,
@@ -241,10 +250,11 @@ export function useComposerAttachments(
     remove,
     retry,
     take,
+    snapshot,
     restore,
     /// Set when an attachment is one the model cannot read; sending is
     /// blocked until it is removed or the model changes back.
-    unreadable: unreadableAttachmentsNotice(items, inputTypes, modelLabel),
+    unreadable: unreadableAttachmentsNotice(items, inputTypes, modelLabel, apiKind),
     uploading: items.some((item) => item.status === "uploading"),
     failed: items.some((item) => item.status === "failed"),
     ready: items.filter((item) => item.status === "ready").length,

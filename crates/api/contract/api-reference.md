@@ -449,14 +449,14 @@ Accepts or declines open approvals and questions, with values for a question's f
 
 **Steer the active run**
 
-A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.
+Steer only the named run. Native await returns early; joined calls and blocking interactions do not. For new input, retry with the same submissionId; enqueueIfFinished starts a follow-up if the target finished. Send queuedRunId instead of items to convert a queued message. External agents must acknowledge steering.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/runs/{runId}/steer`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `sessionId` → `sessionId`, `runId` → `runId`
-- Request body: JSON object: `items`, `submissionId`
+- Request body: JSON object: `enqueueIfFinished`, `items`, `queuedRunId`, `submissionId`
 - Access: `{"action":"controlSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`

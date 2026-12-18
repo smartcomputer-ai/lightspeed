@@ -1116,6 +1116,34 @@ fn session_execution_failure_serializes_camel_case_and_is_omitted_when_absent() 
 }
 
 #[test]
+fn session_name_source_is_optional_and_read_only() {
+    let mut session = test_session("session_1".into(), SessionLifecycleStatus::Open);
+    session.display_name = Some("Review".into());
+    let legacy = serde_json::to_value(&session).unwrap();
+    assert!(legacy.get("displayNameSource").is_none());
+    assert_eq!(
+        serde_json::from_value::<SessionView>(legacy).unwrap(),
+        session
+    );
+    for (source, wire) in [
+        (DisplayNameSource::User, "user"),
+        (DisplayNameSource::Agent, "agent"),
+        (DisplayNameSource::System, "system"),
+    ] {
+        session.display_name_source = Some(source);
+        let value = serde_json::to_value(&session).unwrap();
+        assert_eq!(value["displayNameSource"], wire);
+        assert_eq!(
+            serde_json::from_value::<SessionView>(value).unwrap(),
+            session
+        );
+    }
+    let forged = json!({"sessionId":"session_1","displayName":"Review","displayNameSource":"user"});
+    assert!(serde_json::from_value::<SessionStartParams>(forged.clone()).is_err());
+    assert!(serde_json::from_value::<SessionRenameParams>(forged).is_err());
+}
+
+#[test]
 fn session_view_exposes_the_external_launch_when_known() {
     let session = test_session("session_1".to_owned(), SessionLifecycleStatus::Open);
     let core = serde_json::to_value(&session).unwrap();
@@ -1205,6 +1233,7 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
         metadata: Default::default(),
         id,
         display_name: Some("Test session".to_owned()),
+        display_name_source: None,
         lifecycle_status,
         closed_at_ms: None,
         retention,

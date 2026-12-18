@@ -85,7 +85,7 @@ function AppearanceCard() {
           <h3 id="starscape-label" className="text-sm font-medium">Starscape</h3>
           <label className="flex w-fit cursor-action items-center gap-2 text-sm text-muted-foreground">
             <Switch checked={starscape} onCheckedChange={setStarscape} />
-            Show the starscape in the sidebar and behind dialogs
+            Show the starscape in the sidebar, in the new session view, and behind dialogs
           </label>
         </section>
       </CardContent>

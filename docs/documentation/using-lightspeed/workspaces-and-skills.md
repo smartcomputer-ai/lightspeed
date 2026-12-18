@@ -298,8 +298,8 @@ configuration.
 
 ## Discover skills installed on a machine
 
-In the profile editor, new-session form, or session settings, attach the
-machine under **Environments** and set that attachment's **Working
+In the profile editor or **Session settings**, attach the machine under
+**Environments** and set that attachment's **Working
 directory**, then enable **Skill discovery** or **Prompt loading**
 independently. Any attachment grants the environment read tools the agent
 needs to read discovered skill documents. The working directory belongs to

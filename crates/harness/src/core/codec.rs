@@ -18,6 +18,7 @@ pub mod event_kind {
     pub const LIFECYCLE_CLOSED: &str = "lightspeed.core.lifecycle.closed";
 
     pub const RUN_ACCEPTED: &str = "lightspeed.core.run.accepted";
+    pub const RUN_PREPARED: &str = "lightspeed.core.run.prepared";
     pub const RUN_STARTED: &str = "lightspeed.core.run.started";
     pub const RUN_STEERING_ACCEPTED: &str = "lightspeed.core.run.steering_accepted";
     pub const RUN_CANCELLATION_REQUESTED: &str = "lightspeed.core.run.cancellation_requested";
@@ -27,9 +28,10 @@ pub mod event_kind {
     pub const RUN_FORCE_CANCELLED: &str = "lightspeed.core.run.force_cancelled";
     pub const RUN_QUEUED_CANCELLED: &str = "lightspeed.core.run.queued_cancelled";
     /// The events a pruned run's record can be rebuilt from.
-    pub const RUN_RECORD_KINDS: [&str; 7] = [
+    pub const RUN_RECORD_KINDS: [&str; 8] = [
         RUN_ACCEPTED,
         RUN_STARTED,
+        RUN_PREPARED,
         RUN_COMPLETED,
         RUN_FAILED,
         RUN_CANCELLED,
@@ -217,6 +219,7 @@ fn core_agent_event_envelope_kind(event: &CoreAgentEvent) -> &'static str {
         CoreAgentEvent::Run(event) => match event {
             RunEvent::Accepted(_) => event_kind::RUN_ACCEPTED,
             RunEvent::Started { .. } => event_kind::RUN_STARTED,
+            RunEvent::Prepared { .. } => event_kind::RUN_PREPARED,
             RunEvent::SteeringAccepted { .. } => event_kind::RUN_STEERING_ACCEPTED,
             RunEvent::CancellationRequested { .. } => event_kind::RUN_CANCELLATION_REQUESTED,
             RunEvent::Completed { .. } => event_kind::RUN_COMPLETED,
@@ -402,6 +405,7 @@ mod tests {
             event_kind::LIFECYCLE_CLOSED,
             event_kind::RUN_ACCEPTED,
             event_kind::RUN_STARTED,
+            event_kind::RUN_PREPARED,
             event_kind::RUN_STEERING_ACCEPTED,
             event_kind::RUN_CANCELLATION_REQUESTED,
             event_kind::RUN_COMPLETED,

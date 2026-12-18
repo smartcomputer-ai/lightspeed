@@ -10,7 +10,7 @@ export function AttachmentStrip({ items, disabled, onRemove, onRetry }: {
   items: ComposerAttachment[];
   disabled?: boolean;
   onRemove: (id: string) => void;
-  onRetry: (id: string) => void;
+  onRetry?: (id: string) => void;
 }) {
   if (!items.length) return null;
   return (
@@ -24,7 +24,7 @@ function AttachmentChip({ item, disabled, onRemove, onRetry }: {
   item: ComposerAttachment;
   disabled?: boolean;
   onRemove: (id: string) => void;
-  onRetry: (id: string) => void;
+  onRetry?: (id: string) => void;
 }) {
   const failed = item.status === "failed";
   const uploading = item.status === "uploading";
@@ -59,7 +59,7 @@ function AttachmentChip({ item, disabled, onRemove, onRetry }: {
         </span>
       </span>
       <span className="flex shrink-0 items-center">
-        {failed && (
+        {failed && onRetry && (
           <Button type="button" variant="ghost" size="icon-xs" aria-label={`Retry uploading ${item.name}`} title="Retry upload"
             disabled={disabled} onClick={() => onRetry(item.id)}>
             <RetryIcon />

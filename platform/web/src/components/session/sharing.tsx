@@ -2,16 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { PrivateIcon, SharedIcon } from "@/icons";
 import type { ResourceAccessSummary } from "@lightspeed-ai/sdk";
 import { api } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useActionPermissions, usePermissionIdentity } from "@/lib/permissions";
 
@@ -46,7 +37,7 @@ export function SharingMark({
       <TooltipContent>
         {shared
           ? "Shared — every member of the universe sees this"
-          : "Private — only its creator and admins see this"}
+          : "Private: only you can see this session"}
       </TooltipContent>
     </Tooltip>
   );
@@ -91,39 +82,21 @@ export function ShareSessionDialog({
   const queryClient = useQueryClient();
   const share = useMutation({
     mutationFn: () => api<{ access: ResourceAccessSummary }>("POST", `/api/ui/universes/${universeId}/sessions/${sessionId}/share`),
-    onSuccess: async () => {
-      onOpenChange(false);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["sessions", universeId] }),
-      ]);
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
     },
   });
   return (
-    <AlertDialog
+    <ConfirmDialog
       open={open}
-      onOpenChange={(next) => {
-        onOpenChange(next);
-        if (next) share.reset();
-      }}
-    >
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Share with the universe?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Every member will see this session and its sub-agents, and continue it according to their
-            role. You or an Owner can make it private again.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {share.error && <p className="text-sm text-destructive">{share.error.message}</p>}
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={share.isPending} onClick={() => share.mutate()}>
-            Share
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+      onOpenChange={onOpenChange}
+      tone="primary"
+      title="Share with the universe?"
+      description="Every member will see this session and its sub-agents, and continue it according to their role. You or an Owner can make it private again."
+      confirmLabel="Share"
+      onConfirm={() => share.mutateAsync()}
+    />
   );
 }
 
@@ -161,38 +134,20 @@ export function UnshareSessionDialog({
   const queryClient = useQueryClient();
   const unshare = useMutation({
     mutationFn: () => api<{ access: ResourceAccessSummary }>("POST", `/api/ui/universes/${universeId}/sessions/${sessionId}/unshare`),
-    onSuccess: async () => {
-      onOpenChange(false);
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] }),
-        queryClient.invalidateQueries({ queryKey: ["sessions", universeId] }),
-      ]);
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["session", universeId, sessionId] });
+      void queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
     },
   });
   return (
-    <AlertDialog
+    <ConfirmDialog
       open={open}
-      onOpenChange={(next) => {
-        onOpenChange(next);
-        if (next) unshare.reset();
-      }}
-    >
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Make this session private?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Only its creator and the universe Owners will see this session and its sub-agents.
-            Everyone else loses access, including people who wrote in it.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        {unshare.error && <p className="text-sm text-destructive">{unshare.error.message}</p>}
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction disabled={unshare.isPending} onClick={() => unshare.mutate()}>
-            Make private
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+      onOpenChange={onOpenChange}
+      tone="primary"
+      title="Make this session private?"
+      description="Only its creator and the universe Owners will see this session and its sub-agents. Everyone else loses access, including people who wrote in it."
+      confirmLabel="Make private"
+      onConfirm={() => unshare.mutateAsync()}
+    />
   );
 }

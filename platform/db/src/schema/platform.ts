@@ -1,3 +1,4 @@
+import type { UniverseAccessPolicy } from "@lightspeed-ai/platform-shared";
 import { relations, sql } from "drizzle-orm";
 import { boolean, check, index, integer, jsonb, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
 import { apikey, oauthClient, organization, session, user } from "./auth.js";
@@ -40,10 +41,7 @@ export const universes = pgTable("universes", {
   name: text("name").notNull(),
   handle: text("handle").notNull().unique(),
   createdBy: text("created_by"),
-  accessPolicy: jsonb("access_policy").$type<{
-    members?: { email?: string; issuer?: string; subject?: string; role: "owner" | "operator" | "contributor" | "viewer" }[];
-    directoryGroupMappings?: { issuer: string; group: string; role: "owner" | "operator" | "contributor" | "viewer" }[];
-  }>().default({}).notNull(),
+  accessPolicy: jsonb("access_policy").$type<UniverseAccessPolicy>().default({}).notNull(),
   /// Last successful Runtime projection; declarations never replace manual members.
   runtimeConfiguration: jsonb("runtime_configuration").$type<Record<string, unknown>>().default({}).notNull(),
   icon: text("icon").default("orbit").notNull(),

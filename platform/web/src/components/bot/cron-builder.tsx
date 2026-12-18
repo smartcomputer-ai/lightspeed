@@ -3,6 +3,7 @@ import { ConfigureIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
 import { Field, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput } from "@/components/ui/number-input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   Select,
@@ -204,26 +205,26 @@ function CronBuilderPanel({
       {draft.frequency === "minutes" && (
         <Field>
           <FieldLabel htmlFor="cron-builder-interval">Interval in minutes</FieldLabel>
-          <Input
+          <NumberInput
             id="cron-builder-interval"
-            type="number"
+            integer
             min={1}
             max={59}
             value={draft.interval}
-            onChange={(event) => setDraft({ ...draft, interval: Number(event.target.value) })}
+            onValueChange={(interval) => setDraft({ ...draft, interval })}
           />
         </Field>
       )}
       {draft.frequency === "hourly" && (
         <Field>
           <FieldLabel htmlFor="cron-builder-minute">Minute past the hour</FieldLabel>
-          <Input
+          <NumberInput
             id="cron-builder-minute"
-            type="number"
+            integer
             min={0}
             max={59}
             value={draft.minute}
-            onChange={(event) => setDraft({ ...draft, minute: Number(event.target.value) })}
+            onValueChange={(minute) => setDraft({ ...draft, minute })}
           />
         </Field>
       )}
@@ -251,13 +252,13 @@ function CronBuilderPanel({
         <div className="grid gap-3 sm:grid-cols-2">
           <Field>
             <FieldLabel htmlFor="cron-builder-monthday">Day of month</FieldLabel>
-            <Input
+            <NumberInput
               id="cron-builder-monthday"
-              type="number"
+              integer
               min={1}
               max={31}
               value={draft.monthday}
-              onChange={(event) => setDraft({ ...draft, monthday: Number(event.target.value) })}
+              onValueChange={(monthday) => setDraft({ ...draft, monthday })}
             />
           </Field>
           <TimeInput draft={draft} setDraft={setDraft} />

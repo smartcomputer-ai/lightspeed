@@ -149,6 +149,15 @@ it("links the template's admin page for someone who manages templates", async ()
   expect(badges()[0]!.getAttribute("href")).toBe("/admin/platform/templates/starter");
 });
 
+async function openProfileActions() {
+  await click(container.querySelector<HTMLButtonElement>('[aria-label="Profile actions"]'));
+  return waitForUi(() => {
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(items.length).toBeGreaterThan(0);
+    return items;
+  });
+}
+
 it("shows a managed profile read-only and offers to copy it as a new profile", async () => {
   await show(<Routes><Route path="/u/test/profiles/:profileId?" element={<ProfilesPage />} /></Routes>, "/u/test/profiles/starter");
   await waitForUi(() => expect(container.textContent).toContain("Managed by template Starter kitChange it in the template."));
@@ -158,20 +167,25 @@ it("shows a managed profile read-only and offers to copy it as a new profile", a
   expect(item("Starter").querySelector('[data-meta-item="managed"]')?.getAttribute("aria-label")).toBe("Managed by template Starter kit");
   expect(item("Mine").querySelector('[data-meta-item="managed"]')).toBeNull();
   expect(container.querySelector<HTMLInputElement>("#profile-display-name")?.readOnly).toBe(true);
-  expect(container.querySelector('[aria-label="Delete profile"]')).toBeNull();
+  expect(container.querySelector("[data-header-tools] [data-save-state]")).toBeNull();
   expect(container.textContent).not.toContain("Read only — you can view this profile");
-  await click(container.querySelector<HTMLElement>('[aria-label="Copy as new profile"]'));
-  const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
-  expect(dialog.textContent).toContain("New profile");
-  expect(dialog.textContent).toContain("Copies Starter");
+  const actions = await openProfileActions();
+  expect(actions.map((item) => item.textContent)).toEqual(["Copy as new profile", "Help"]);
+  await click(actions.find((item) => item.textContent === "Copy as new profile"));
+  await waitForUi(() => {
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]');
+    expect(dialog?.textContent).toContain("New profile");
+    expect(dialog?.textContent).toContain("Copies Starter");
+  });
 });
 
 it("keeps a profile no template manages editable", async () => {
   await show(<Routes><Route path="/u/test/profiles/:profileId?" element={<ProfilesPage />} /></Routes>, "/u/test/profiles/mine");
   await waitForUi(() => expect(container.querySelector("#profile-display-name")).toBeTruthy());
   expect(container.querySelector<HTMLInputElement>("#profile-display-name")?.readOnly).toBe(false);
-  expect(container.querySelector('[aria-label="Delete profile"]')).not.toBeNull();
   expect(container.textContent).not.toContain("Managed by template Starter kitChange it");
+  const actions = await openProfileActions();
+  expect(actions.map((item) => item.textContent)).toEqual(["Copy as new profile", "Help", "Delete profile"]);
 });
 
 it("keeps setting a managed credential's value but offers no revoke", async () => {

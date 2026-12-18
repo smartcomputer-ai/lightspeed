@@ -1475,16 +1475,15 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                   'transfer': 'json'},
  'session/runs/steer': {'access': {'action': 'controlSession',
                                    'kind': 'universe'},
-                        'description': 'A Lightspeed run receives steering at '
-                                       'its next turn boundary. A parked run '
-                                       'holds the instruction until it '
-                                       'resumes. An external agent that '
-                                       'supports steering can receive text '
-                                       'during its active prompt. Queued, '
-                                       'cancelling, and finished runs reject '
-                                       'steering. Retry with the same '
-                                       'submissionId. On operationPending, the '
-                                       'instruction may still arrive.',
+                        'description': 'Steer only the named run. Native await '
+                                       'returns early; joined calls and '
+                                       'blocking interactions do not. For new '
+                                       'input, retry with the same '
+                                       'submissionId; enqueueIfFinished starts '
+                                       'a follow-up if the target finished. '
+                                       'Send queuedRunId instead of items to '
+                                       'convert a queued message. External '
+                                       'agents must acknowledge steering.',
                         'events': None,
                         'group': 'session',
                         'method': 'POST',
@@ -1504,24 +1503,10 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                        {'in': 'path',
                                         'name': 'runId',
                                         'required': True,
-                                        'schema': {'description': 'The run to '
-                                                                  'steer. Must '
-                                                                  'be the '
-                                                                  "session's "
-                                                                  'current '
-                                                                  'active run, '
-                                                                  'running or\n'
-                                                                  'parked; a '
-                                                                  'queued, '
-                                                                  'finished or '
-                                                                  'cancelling '
-                                                                  'run is '
-                                                                  'rejected so '
-                                                                  'a late '
-                                                                  'steer\n'
-                                                                  'never lands '
-                                                                  'on the next '
-                                                                  'run.',
+                                        'schema': {'description': 'Target only '
+                                                                  'this run, '
+                                                                  'never a '
+                                                                  'later one.',
                                                    'type': 'string'}}],
                         'params': {'schema': {'$ref': 'api.schema.json#/definitions/RunSteerParams'},
                                    'type': 'RunSteerParams'},

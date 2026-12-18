@@ -59,6 +59,7 @@ async fn create(store: &PgStore, id: &str, parent: Option<&str>) {
         .create_session(CreateSession {
             session_id: SessionId::new(id),
             display_name: None,
+            display_name_source: None,
             metadata: Default::default(),
             origin: parent.map(|parent| SessionOrigin {
                 kind: SessionOriginKind::Subagent,

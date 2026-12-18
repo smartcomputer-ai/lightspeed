@@ -9,17 +9,7 @@ import { sortVaultRules } from "@/lib/admin-vaults";
 import { useDistributionFields } from "@/components/settings/distribution-fields";
 import { ProviderSync, providerSyncInterval, refreshProviders, useProviderChange } from "@/components/settings/provider-distribution";
 import { api } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -40,6 +30,7 @@ export function AdminEnvironmentProvidersPage() {
   const queryClient = useQueryClient();
   const [registerOpen, setRegisterOpen] = useState(false);
   const [editing, setEditing] = useState<Provider | null>(null);
+  const [deleting, setDeleting] = useState<Provider | null>(null);
   const providers = useQuery({
     queryKey: ["admin-environment-providers"],
     queryFn: () => api<Provider[]>("GET", "/api/ui/admin/environment-providers"),
@@ -94,8 +85,15 @@ export function AdminEnvironmentProvidersPage() {
       {universes.filter((u) => u.sync.status !== "synced").map((u) => (
         <p key={u.universeId} className="mb-3 text-sm"><strong>{u.handle}</strong> · <ProviderSync sync={u.sync} /></p>
       ))}
-      {removeProvider.error && (
-        <p className="mb-4 text-sm text-destructive">{removeProvider.error.message}</p>
+      {deleting && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => { if (!open) setDeleting(null); }}
+          title={<>Delete provider {deleting.displayName ?? deleting.providerId}?</>}
+          description="Remove distribution rules and close open environments on this provider before deleting it. Deleting the registration does not destroy provider machines."
+          confirmLabel="Delete provider"
+          onConfirm={() => removeProvider.mutateAsync(deleting.providerId)}
+        />
       )}
       {providers.data && rows.length === 0 && (
         <p className="rounded-xl border border-dashed p-6 text-sm text-muted-foreground">
@@ -138,40 +136,10 @@ export function AdminEnvironmentProvidersPage() {
                     <EditIcon data-icon="inline-start" />
                     Edit
                   </Button>
-                  <AlertDialog>
-                    <AlertDialogTrigger
-                      render={
-                        <Button
-                          variant="destructive"
-                          size="sm"
-                          disabled={removeProvider.isPending}
-                        />
-                      }
-                    >
-                      <DeleteIcon />
-                      Delete
-                    </AlertDialogTrigger>
-                    <AlertDialogContent className="max-h-[min(92dvh,800px)] overflow-y-auto">
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>
-                          Delete provider {provider.displayName ?? provider.providerId}?
-                        </AlertDialogTitle>
-                        <AlertDialogDescription>
-                          Remove distribution rules and close open environments on this provider before deleting it.
-                          Deleting the registration does not destroy provider machines.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction
-                          className="bg-destructive text-white hover:bg-destructive/90"
-                          onClick={() => removeProvider.mutate(provider.providerId)}
-                        >
-                          Delete provider
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
+                  <Button variant="destructive" size="sm" disabled={removeProvider.isPending} onClick={() => setDeleting(provider)}>
+                    <DeleteIcon />
+                    Delete
+                  </Button>
                 </div>
               </div>
               {distribution.isLoading && <LoadingNote />}

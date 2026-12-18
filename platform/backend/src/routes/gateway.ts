@@ -33,13 +33,14 @@ import {
   MAX_DICTATION_AUDIO_BYTES,
   attachmentUploadSchema,
   externalSessionEngineSchema,
+  firstSendIdSchema,
   chosenKeyIdSchema,
   keyIdConflictMessage,
   messageInputItems,
   messageRunConfig,
   modelDefaultsPutSchema,
   sessionMessageSchema,
-  sessionSteerSchema,
+  sessionSteerRequestSchema,
   slugify,
   transcriptionStartSchema,
   transcriptionUploadSchema,
@@ -108,6 +109,7 @@ const profileSourceSchema = z.discriminatedUnion("kind", [
 const metadataSchema = z.record(z.string().min(1).max(64), z.string().min(1).max(256));
 
 const sessionCreateFields = z.strictObject({
+  submissionId: firstSendIdSchema,
   displayName: z.string().trim().min(1).max(200).optional(),
   metadata: metadataSchema.optional(),
   deleteAfterCloseMs: z.number().int().positive().nullable().optional(),
@@ -729,7 +731,7 @@ export function gatewayRoutes(ctx: AppContext) {
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx, access.universe, access.caller);
-      const response = await client.call("session/start", {
+      const setup = {
         ...(input.displayName ? { displayName: input.displayName } : {}),
         ...(input.metadata && Object.keys(input.metadata).length > 0
           ? { metadata: input.metadata }
@@ -739,7 +741,9 @@ export function gatewayRoutes(ctx: AppContext) {
           : {}),
         ...("engine" in input ? { engine: input.engine } : { profile: input.profile as ProfileSource }),
         ...(input.access ? { access: input.access } : {}),
-      });
+      };
+      if (input.submissionId) return c.json(await client.startFirstSend(input.submissionId, setup));
+      const response = await client.call("session/start", setup);
       const current = await client.call("session/read", {
         sessionId: response.session.id,
       });
@@ -1039,43 +1043,32 @@ export function gatewayRoutes(ctx: AppContext) {
 
   /// Steer the active run: the text and attachments are admitted into the
   /// run and reach the model at its next turn boundary without interrupting
-  /// the in-flight turn. Rejected for queued, cancelling, or finished runs.
+  /// the in-flight turn. Finished targets can opt into a follow-up run.
   app.post("/:id/sessions/:sessionId/runs/:runId/steer", async (c) => {
     const access = await universeForRequest(ctx, c, c.req.param("id"));
     if (!access) {
       return c.json({ error: "not found" }, 404);
     }
-    const body = await parseBody(c, sessionSteerSchema);
+    const body = await parseBody(c, sessionSteerRequestSchema);
     if (!body.ok) {
       return body.response;
     }
     return withApiErrors(c, async () => {
       const client = universeClient(ctx, access.universe, access.caller);
-      const runId = c.req.param("runId");
-      try {
-        const response = await client.call("session/runs/steer", {
-          sessionId: c.req.param("sessionId"),
-          runId,
+      const response = await client.call("session/runs/steer", {
+        sessionId: c.req.param("sessionId"),
+        runId: c.req.param("runId"),
+        ...(body.data.queuedRunId !== undefined ? { queuedRunId: body.data.queuedRunId } : {
           items: messageInputItems(body.data.text, body.data.attachments, `user:${c.get("session").user.id}`),
+          ...(body.data.enqueueIfFinished ? { enqueueIfFinished: true } : {}),
           ...(body.data.submissionId ? { submissionId: body.data.submissionId } : {}),
-        });
-        const run = response.run;
-        return c.json({
-          steeringId: response.steeringId,
-          run: { id: run.id, status: run.status },
-        });
-      } catch (error) {
-        // The runtime has one rejection kind for both pre-submit checks and
-        // admission waits. Only these pre-submit failures prove no steering
-        // was sent. In particular, "run ended before steering reached it"
-        // can follow submission and must retain the uncertain-outcome UI.
-        if (error instanceof LightspeedApiError && error.kind === "rejected"
-          && (error.message === `run is already terminal: ${runId}`
-            || error.message === `run is not accepting steering: ${runId}`)) {
-          return c.json({ error: error.message, kind: "steering_not_submitted" }, 409);
-        }
-        throw error;
-      }
+        }),
+      });
+      const run = response.run;
+      return c.json({
+        ...(response.steeringId != null ? { steeringId: response.steeringId } : {}),
+        run: { id: run.id, status: run.status },
+      });
     });
   });
 

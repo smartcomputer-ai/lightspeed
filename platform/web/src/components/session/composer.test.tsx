@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
-import { act, createRef } from "react";
+import { act, createRef, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ModelOption } from "@/api";
 import { waitForUi } from "@/test/wait-for-ui";
 import { SessionComposer, type ComposerHandle } from "./composer";
-import { settings } from "@/lib/settings";
+import { SETTINGS, settings } from "@/lib/settings";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
 vi.mock("@/api", async (original) => ({ ...(await original<typeof import("@/api")>()), api: mocks.api }));
@@ -37,7 +37,7 @@ const models: ModelOption[] = ["gpt-6.2-sol", "gpt-6-cyber"].map((model) => ({
   capabilities: { reasoningEfforts: ["low", "medium", "high"] }, source: "provider", fetchedAtMs: 0,
 }));
 
-async function setup({ runActive = true, canSteer = true, steeringUnavailableReason = undefined as string | undefined, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}), options = models } = {}) {
+async function setup({ runActive = true, canSteer = true, steeringUnavailableReason = undefined as string | undefined, text = "  Change direction  ", onSaveDefault = vi.fn(async () => {}), options = models, newSession = false } = {}) {
   localStorage.setItem("composer-test", text);
   container = document.createElement("div");
   document.body.append(container);
@@ -45,11 +45,20 @@ async function setup({ runActive = true, canSteer = true, steeringUnavailableRea
   const onSend = vi.fn();
   const onDraftChange = vi.fn();
   const handle = createRef<ComposerHandle>();
-  await act(async () => root.render(<SessionComposer ref={handle} onDraftChange={onDraftChange} draftKey="composer-test" runActive={runActive}
-    canSteer={canSteer} steeringUnavailableReason={steeringUnavailableReason} error={null} onSend={onSend} onStop={vi.fn()}
-    attachments={{ universeId: "u1", apiKind: "anthropic:messages" }}
-    model={{ config, models: options, canSaveDefault: true, onSaveDefault }} />));
-  return { onSend, onSaveDefault, onDraftChange, handle };
+  const dropTarget = createRef<HTMLElement>();
+  const render = async (props: Partial<ComponentProps<typeof SessionComposer>> = {}) => {
+    await act(async () => root.render(
+      <section ref={dropTarget}>
+        <SessionComposer ref={handle} onDraftChange={onDraftChange} draftKey="composer-test" runActive={runActive}
+          canSteer={canSteer} steeringUnavailableReason={steeringUnavailableReason} error={null} onSend={onSend} onStop={vi.fn()}
+          attachments={{ universeId: "u1", apiKind: "anthropic:messages" }}
+          model={{ config, models: options, canSaveDefault: true, onSaveDefault }} newSession={newSession}
+          dropTarget={newSession ? dropTarget : undefined} {...props} />
+      </section>,
+    ));
+  };
+  await render();
+  return { onSend, onSaveDefault, onDraftChange, handle, render };
 }
 const button = (label: string) =>
   [...document.querySelectorAll("button")].find((node) => node.getAttribute("aria-label") === label || node.textContent === label)!;
@@ -63,6 +72,12 @@ async function attach(...files: File[]) {
   await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
 }
 const png = (name = "screen.png", size = 3) => new File([new Uint8Array(size)], name, { type: "image/png" });
+async function drag(target: Element, type: string, file = png()) {
+  const event = new Event(type, { bubbles: true, cancelable: true });
+  Object.defineProperty(event, "dataTransfer", { value: { types: ["Files"], files: [file] } });
+  await act(async () => target.dispatchEvent(event));
+  return event;
+}
 
 it.each([[true, true, "Queue message", "queue"], [false, false, "Send message", null]] as const)(
   "keeps the primary send action for runActive=%s", async (active, steerable, label, mode) => {
@@ -127,6 +142,89 @@ it("waits for uploads when Enter is pressed early, then sends", async () => {
   await waitForUi(() => expect(uploads).toHaveLength(1));
   await act(async () => uploads[0]!(`sha256:${"b".repeat(64)}`));
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ text: "", attachments: [expect.objectContaining({ name: "screen.png" })] }), null);
+});
+
+it("limits drag and drop to the capsule for existing sessions", async () => {
+  await setup();
+  expect((await drag(container.querySelector("section")!, "drop")).defaultPrevented).toBe(false);
+  expect(container.querySelector('[aria-label="Attachments"]')).toBeNull();
+  expect((await drag(textarea(), "drop")).defaultPrevented).toBe(true);
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+});
+
+it("accepts drops across the new session pane and keeps the first message available after creation fails", async () => {
+  const { onSend, render } = await setup({ newSession: true, runActive: false, canSteer: false });
+  expect(document.activeElement).toBe(textarea());
+  const pane = container.querySelector("section")!;
+  await drag(pane, "dragenter");
+  expect(container.textContent).toContain("Drop images");
+  expect((await drag(pane, "dragover")).defaultPrevented).toBe(true);
+  expect((await drag(pane, "drop")).defaultPrevented).toBe(true);
+  expect(container.textContent).not.toContain("Drop images");
+  await press("Enter");
+  expect(onSend).not.toHaveBeenCalled();
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+  const blobRef = `sha256:${"c".repeat(64)}`;
+  await act(async () => uploads[0]!(blobRef));
+  const message = {
+    text: "Change direction",
+    attachments: [{ name: "screen.png", mime: "image/png", kind: "image", size: 3, blobRef }],
+  };
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(message, null);
+  await render({ submitting: true });
+  expect(textarea().readOnly).toBe(true);
+  expect(button("Remove screen.png").disabled).toBe(true);
+  expect(button("Send message").disabled).toBe(true);
+  await drag(pane, "drop", png("extra.png"));
+  expect(container.textContent).not.toContain("extra.png");
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledTimes(1);
+  await render({ error: "Could not create the session." });
+  expect(textarea().value).toBe("  Change direction  ");
+  expect(textarea().readOnly).toBe(false);
+  expect(container.querySelector('[aria-label="Attachments"] img')).not.toBeNull();
+  await settings.flush();
+  expect(localStorage.getItem("composer-test")).toBe("  Change direction  ");
+  expect(JSON.parse(localStorage.getItem("composer-test:attachments")!)).toMatchObject([{ blobRef }]);
+  await act(async () => button("Send message").click());
+  expect(onSend).toHaveBeenNthCalledWith(2, message, null);
+  expect(mocks.api).toHaveBeenCalledTimes(1);
+});
+
+it("keeps composing while setup blocks submission and cancels an early send if setup becomes invalid", async () => {
+  const { onSend, render } = await setup({ newSession: true, runActive: false });
+  await attach(png());
+  await press("Enter");
+  await render({ sendDisabled: true });
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+  await act(async () => uploads[0]!(`sha256:${"c".repeat(64)}`));
+  await press("Enter");
+  expect(button("Send message").disabled).toBe(true);
+  expect(textarea().disabled).toBe(false);
+  await render();
+  expect(onSend).not.toHaveBeenCalled();
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledTimes(1);
+});
+
+it("blocks sending an existing attachment to an external agent without discarding it", async () => {
+  const { onSend, render } = await setup({ newSession: true, runActive: false, text: "" });
+  await attach(png());
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+  await render({ model: undefined, attachments: undefined });
+  expect((await drag(container.querySelector("section")!, "drop", png("extra.png"))).defaultPrevented).toBe(true);
+  expect(container.textContent).not.toContain("extra.png");
+  await act(async () => uploads[0]!(`sha256:${"d".repeat(64)}`));
+  expect(container.textContent).toContain("External agents cannot receive attachments");
+  expect(button("Attach files")).toBeUndefined();
+  await press("Enter");
+  expect(onSend).not.toHaveBeenCalled();
+  await render();
+  expect(container.textContent).not.toContain("External agents cannot receive attachments");
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    text: "", attachments: [expect.objectContaining({ name: "screen.png" })],
+  }), null);
 });
 
 it("refuses unsupported and oversized files at pick time", async () => {
@@ -271,6 +369,25 @@ it("blocks sending an attachment the newly chosen model cannot read", async () =
   expect(container.textContent).not.toContain("cannot read PDFs");
   await act(async () => button("Send message").click());
   expect(onSend).toHaveBeenCalledWith(expect.objectContaining({ attachments: [] }), null);
+});
+
+it("follows the profile's model when a first-message choice is reset without remounting", async () => {
+  const { onSend, render } = await setup({ newSession: true, runActive: false, options: readers });
+  await attach(pdf());
+  await waitForUi(() => expect(uploads).toHaveLength(1));
+  await act(async () => uploads[0]!(`sha256:${"e".repeat(64)}`));
+  await act(async () => button("gpt-6-cyber").click());
+  await press("Enter");
+  expect(onSend).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("cannot read PDFs.");
+  await act(async () => settings.reset(SETTINGS.composerRunChoice("composer-test")));
+  await render({ model: { config, models: readers, canSaveDefault: false } });
+  expect(container.textContent).not.toContain("cannot read PDFs.");
+  expect(button("Save as session default")).toBeUndefined();
+  await press("Enter");
+  expect(onSend).toHaveBeenCalledExactlyOnceWith({
+    text: "Change direction", attachments: [expect.objectContaining({ name: "offer.pdf" })],
+  }, null);
 });
 
 it("labels the model's default effort when nothing is chosen", async () => {

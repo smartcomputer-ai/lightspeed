@@ -1,3 +1,4 @@
+import { helpTarget } from "@/components/ui/help-target";
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { SessionConfigOption } from "@lightspeed-ai/sdk";
@@ -103,7 +104,10 @@ function LaunchFacts({ universeId, session }: { universeId: string; session: Ses
   const term = "shrink-0 text-xs text-muted-foreground";
   const detail = "min-w-0 wrap-anywhere text-right text-sm";
   return (
-    <dl aria-label="Launch" className="divide-y rounded-lg border px-3">
+    <dl aria-label="Launch" className="divide-y rounded-lg border px-3" {...helpTarget({
+      title: "Check where the agent runs",
+      content: "The launch settings come from session creation. Agent options can change while the session is idle. Loading live options may start the agent.",
+    })}>
       <div className={row}>
         <dt className={term}>Agent</dt>
         <dd className={detail}>
@@ -192,7 +196,10 @@ function SessionDataSection({ universeId, session, canConfigure }: {
 
   return (
     <SetupEditorSection title="Session data" description="Organize sessions with metadata and control how long retained data is kept.">
-      <div className="grid min-w-0 gap-2">
+      <div className="grid min-w-0 gap-2" {...helpTarget({
+        title: "Organize this session",
+        content: "Use metadata to find related sessions with the filters in the session list. Session data is saved separately from agent options.",
+      })}>
         <ExpandableSetupPanel title="Session metadata" description={SESSION_METADATA_DESCRIPTION} icon={MetadataIcon}>
           <MetadataEditor rows={data.metadataRows} onChange={data.setMetadataRows} disabled={disabled} />
         </ExpandableSetupPanel>

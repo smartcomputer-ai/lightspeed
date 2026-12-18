@@ -103,7 +103,8 @@ function patch(data: unknown, key: QueryKey, event: AgentNotification): unknown 
       if (key[0] !== "session") return updateSessionPages(data as Pages<SessionListPage>, key, id, row);
       if (!row) return data; // The detail read will return notFound.
       const old = data as SessionView;
-      return { ...old, access: row.access, activity: row.activity, displayName: row.displayName,
+      return { ...old, access: row.access, activity: row.activity,
+        displayName: row.displayName, displayNameSource: row.displayNameSource,
         metadata: row.metadata, closedAtMs: row.closedAtMs, lifecycleStatus: row.lifecycleStatus,
         retention: row.retention, lifecycleControlled: row.lifecycleControlled, origin: row.origin,
         updatedAtMs: Math.max(old.updatedAtMs, row.updatedAtMs), executionFailure: row.executionFailure ?? null,

@@ -7,6 +7,7 @@ import { api, type SessionView, type WorkspaceTree, type VfsTreeEntry } from "@/
 import { LoadingNote, UniverseNotFound } from "@/components/page";
 import { ReadError } from "@/components/read-error";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { MarkdownViewToggle } from "@/components/markdown-view-toggle";
 import { MarkdownContent } from "@/components/session/markdown-content";
 import { formatBytes } from "@/lib/composer-attachments";
@@ -175,16 +176,18 @@ function useObjectUrl(bytes: Uint8Array, mime: string | null): string | null {
 }
 
 function CopyLink() {
-  const [copied, setCopied] = useState(false);
+  const [feedback, setFeedback] = useState<"Copied" | "Copy failed">();
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(undefined), 1600);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
   return (
     <Button type="button" variant="ghost" size="sm" onClick={() => {
-      void navigator.clipboard?.writeText(window.location.href).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      });
+      void copyText(window.location.href).then(() => setFeedback("Copied"), () => setFeedback("Copy failed"));
     }}>
-      {copied ? <CopiedIcon data-icon="inline-start" /> : <CopyLinkIcon data-icon="inline-start" />}
-      {copied ? "Copied" : "Copy link"}
+      {feedback === "Copied" ? <CopiedIcon data-icon="inline-start" /> : <CopyLinkIcon data-icon="inline-start" />}
+      {feedback ?? "Copy link"}
     </Button>
   );
 }

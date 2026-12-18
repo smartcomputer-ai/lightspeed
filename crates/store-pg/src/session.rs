@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use harness::storage::{SessionActivity, SessionEngine};
+use harness::storage::{DisplayNameSource, SessionActivity, SessionEngine};
 use harness::{
     BlobRef, event_kind,
     session::{
@@ -35,6 +35,7 @@ const SESSION_COLUMNS: &str = r#"
     engine,
     revision,
     display_name,
+    display_name_source,
     metadata_json,
     lifecycle_status,
     closed_at_seq,
@@ -55,6 +56,28 @@ const SESSION_COLUMNS: &str = r#"
 
 const SESSION_SUMMARY: &str = "(SELECT to_jsonb(ss) FROM session_summary ss WHERE ss.universe_id = sessions.universe_id AND ss.session_id = sessions.session_id) AS summary_row";
 const NO_SUMMARY: &str = "NULL::jsonb AS summary_row";
+
+// Follow only inherited prefixes. A clone has no source_seq and a
+// fork cannot see submissions made on its source after the fork.
+const NATIVE_SUBMISSION_SQL: &str = r#"
+    WITH RECURSIVE lineage AS (
+        SELECT session_id, source_session_id, source_seq, head_seq AS through_seq
+        FROM sessions WHERE universe_id = $1 AND session_id = $2
+        UNION ALL
+        SELECT s.session_id, s.source_session_id, s.source_seq,
+               LEAST(l.through_seq, l.source_seq)
+        FROM lineage l JOIN sessions s
+          ON s.universe_id = $1 AND s.session_id = l.source_session_id
+        WHERE l.source_seq IS NOT NULL
+    )
+    SELECT e.entry_json FROM lineage l JOIN session_events e
+      ON e.universe_id = $1 AND e.session_id = l.session_id AND e.seq <= l.through_seq
+    WHERE e.event_kind IN ('lightspeed.core.run.accepted', 'lightspeed.core.run.steering_accepted')
+      AND COALESCE(e.entry_json #>> '{joins,submission_id}',
+                   e.entry_json #>> '{event,payload,run,steering_accepted,submission_id}',
+                   e.entry_json #>> '{event,payload,run,accepted,submission_id}') = $3
+    LIMIT 1
+"#;
 
 impl PgStore {
     /// Find a committed keyed append in the recipient's own event log, even
@@ -652,19 +675,16 @@ impl PgStore {
                 locked.push(id);
             }
             if let Some(claim) = assignment
-                && let Some(child) = self
-                    .reserve_existing_assignment(
-                        &mut tx,
-                        claim,
-                        &request.session_id,
-                        engine,
-                        origin,
-                    )
+                && let Some((child, renamed)) = self
+                    .reserve_existing_assignment(&mut tx, claim, &request, engine, origin)
                     .await?
             {
                 tx.commit()
                     .await
                     .map_err(|error| session_sql_error("commit assignment", error))?;
+                if renamed {
+                    self.publish_session(&child, None);
+                }
                 return Ok(child);
             }
         }
@@ -682,9 +702,9 @@ impl PgStore {
                 delete_after_close_ms,
                 created_at_ms,
                 updated_at_ms,
-                metadata_json,engine
+                metadata_json, engine, display_name_source
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9, $10, $11, $12)
             ON CONFLICT (universe_id, session_id) DO NOTHING
             RETURNING {SESSION_COLUMNS}, {SESSION_SUMMARY}
             "#,
@@ -704,6 +724,13 @@ impl PgStore {
             .bind(created_at_ms)
             .bind(metadata_json(&request.metadata)?)
             .bind(engine.as_str())
+            .bind(
+                request
+                    .display_name
+                    .as_ref()
+                    .and(request.display_name_source)
+                    .map(DisplayNameSource::as_str),
+            )
             .fetch_optional(&mut *tx)
             .await
             .map_err(|error| session_sql_error("create session", error))?;
@@ -743,10 +770,11 @@ impl PgStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         claim: AssignmentClaim<'_>,
-        child_id: &SessionId,
+        request: &CreateSession,
         engine: SessionEngine,
         origin: &SessionOrigin,
-    ) -> Result<Option<SessionRecord>, SessionStoreError> {
+    ) -> Result<Option<(SessionRecord, bool)>, SessionStoreError> {
+        let child_id = &request.session_id;
         let denied = || SessionStoreError::SubagentAssignmentConflict {
             session_id: child_id.clone(),
         };
@@ -772,16 +800,29 @@ impl PgStore {
         if !claim.existing && replay.is_none() {
             return Ok(None);
         }
-        let child =
+        let mut child =
             lock_session_catalog(tx, self.config.universe_id, child_id, "lock reusable child")
                 .await?;
         if !child.accepts_subagent_assignment(origin, engine) {
             return Err(denied());
         }
-        if replay.is_none() {
-            self.claim_assignment(tx, claim, origin, child_id).await?;
+        if replay.is_some() {
+            return Ok(Some((child, false)));
         }
-        Ok(Some(child))
+        self.claim_assignment(tx, claim, origin, child_id).await?;
+        let renamed = if let Some(label) = &request.display_name {
+            update_display_name(
+                tx,
+                self.config.universe_id,
+                &mut child,
+                Some(label.clone()),
+                Some(DisplayNameSource::Agent),
+            )
+            .await?
+        } else {
+            false
+        };
+        Ok(Some((child, renamed)))
     }
 
     async fn claim_assignment(
@@ -1016,6 +1057,7 @@ impl SessionStore for PgStore {
         &self,
         session_id: &SessionId,
         display_name: Option<String>,
+        display_name_source: Option<DisplayNameSource>,
     ) -> Result<SessionRecord, SessionStoreError> {
         let mut tx = self
             .pool
@@ -1029,14 +1071,17 @@ impl SessionStore for PgStore {
             "lock session for name",
         )
         .await?;
-        if record.display_name == display_name {
+        if !update_display_name(
+            &mut tx,
+            self.config.universe_id,
+            &mut record,
+            display_name,
+            display_name_source,
+        )
+        .await?
+        {
             return Ok(record);
         }
-        sqlx::query("UPDATE sessions SET display_name=$3, revision=revision+1 WHERE universe_id=$1 AND session_id=$2")
-            .bind(self.config.universe_id).bind(session_id.as_str()).bind(display_name.as_deref())
-            .execute(&mut *tx).await.map_err(|error| session_sql_error("set session name", error))?;
-        record.display_name = display_name;
-        record.revision += 1;
         tx.commit()
             .await
             .map_err(|error| session_sql_error("commit session name", error))?;
@@ -1568,32 +1613,35 @@ impl SessionStore for PgStore {
             SessionEngine::Core => event_kind::RUN_RECORD_KINDS.as_slice(),
             SessionEngine::External => harness::external::kind::RUN_RECORD_KINDS,
         };
+        // A generic prepared plan cannot prove ANY($5) implies the partial
+        // run-record index predicate. Only interpolate static codec constants.
+        let query = format!(
+            r#"
+            SELECT entry_json
+            FROM session_events
+            WHERE universe_id = $1
+              AND session_id = $2
+              AND seq > $3
+              AND seq <= $4
+              AND event_kind IN ('{}')
+              AND (entry_json #>> '{{joins,run_id}}')::bigint >= $5
+              AND (entry_json #>> '{{joins,run_id}}')::bigint < $6
+            ORDER BY seq
+            "#,
+            kinds.join("','"),
+        );
         let mut entries = Vec::new();
         for segment in self.resolve_segments(&request.session_id, through).await? {
-            let rows = sqlx::query(
-                r#"
-                SELECT entry_json
-                FROM session_events
-                WHERE universe_id = $1
-                  AND session_id = $2
-                  AND seq > $3
-                  AND seq <= $4
-                  AND event_kind = ANY($5)
-                  AND (entry_json #>> '{joins,run_id}')::bigint >= $6
-                  AND (entry_json #>> '{joins,run_id}')::bigint < $7
-                ORDER BY seq
-                "#,
-            )
-            .bind(self.config.universe_id)
-            .bind(segment.session_id.as_str())
-            .bind(u64_to_i64(segment.after, "run record read seq")?)
-            .bind(u64_to_i64(segment.through, "run record read seq")?)
-            .bind(kinds)
-            .bind(u64_to_i64(run_ids.start, "run record read run id")?)
-            .bind(u64_to_i64(run_ids.end, "run record read run id")?)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| session_sql_error("read run record entries", error))?;
+            let rows = sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+                .bind(self.config.universe_id)
+                .bind(segment.session_id.as_str())
+                .bind(u64_to_i64(segment.after, "run record read seq")?)
+                .bind(u64_to_i64(segment.through, "run record read seq")?)
+                .bind(u64_to_i64(run_ids.start, "run record read run id")?)
+                .bind(u64_to_i64(run_ids.end, "run record read run id")?)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|error| session_sql_error("read run record entries", error))?;
             for row in &rows {
                 entries.push(session_entry_from_row(row)?);
             }
@@ -1628,35 +1676,44 @@ impl SessionStore for PgStore {
         rows.iter().map(session_entry_from_row).collect()
     }
 
+    async fn native_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &harness::SubmissionId,
+    ) -> Result<Option<harness::CoreAgentEntry>, SessionStoreError> {
+        let row = sqlx::query(NATIVE_SUBMISSION_SQL)
+            .bind(self.config.universe_id)
+            .bind(session_id.as_str())
+            .bind(submission_id.as_str())
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|error| session_sql_error("read native submission receipt", error))?;
+        row.as_ref()
+            .map(|row| {
+                harness::CoreAgentCodec
+                    .decode_entry(&session_entry_from_row(row)?)
+                    .map_err(|error| SessionStoreError::Store {
+                        message: format!("decode native submission receipt: {error}"),
+                    })
+            })
+            .transpose()
+    }
+
     async fn external_submission_event(
         &self,
         session_id: &SessionId,
         submission_id: &harness::SubmissionId,
-        steer_run: Option<harness::RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
         self.load_session_required(session_id).await?;
-        let query = if let Some(run) = steer_run {
-            sqlx::query(
-                "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
-                 AND event_kind='lightspeed.external.run.steering_accepted'
-                 AND entry_json #>> '{event,payload,submission_id}' = $3
-                 AND entry_json #>> '{joins,run_id}' = $4 ORDER BY seq LIMIT 1",
-            )
+        let row = sqlx::query(
+            "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
+             AND event_kind IN ('lightspeed.external.run.accepted',
+                 'lightspeed.external.run.steering_accepted', 'lightspeed.external.command.dispatched')
+             AND entry_json #>> '{event,payload,submission_id}' = $3 ORDER BY seq DESC LIMIT 1",
+        )
             .bind(self.config.universe_id)
             .bind(session_id.as_str())
             .bind(submission_id.as_str())
-            .bind(run.as_u64().to_string())
-        } else {
-            sqlx::query(
-                "SELECT entry_json FROM session_events WHERE universe_id=$1 AND session_id=$2
-                 AND event_kind='lightspeed.external.run.accepted'
-                 AND entry_json #>> '{event,payload,submission_id}' = $3 ORDER BY seq LIMIT 1",
-            )
-            .bind(self.config.universe_id)
-            .bind(session_id.as_str())
-            .bind(submission_id.as_str())
-        };
-        let row = query
             .fetch_optional(&self.pool)
             .await
             .map_err(|error| session_sql_error("find external submission", error))?;
@@ -1914,6 +1971,20 @@ fn session_record_from_row(
     let display_name = row
         .try_get::<Option<String>, _>("display_name")
         .map_err(|error| session_sql_error("decode session display name", error))?;
+    let display_name_source = match row
+        .try_get::<Option<&str>, _>("display_name_source")
+        .map_err(|error| session_sql_error("decode session display name source", error))?
+    {
+        None => None,
+        Some("user") => Some(DisplayNameSource::User),
+        Some("agent") => Some(DisplayNameSource::Agent),
+        Some("system") => Some(DisplayNameSource::System),
+        Some(value) => {
+            return Err(SessionStoreError::Store {
+                message: format!("invalid session display name source: {value}"),
+            });
+        }
+    };
     let metadata = row
         .try_get::<serde_json::Value, _>("metadata_json")
         .map_err(|error| session_sql_error("decode session metadata", error))
@@ -2014,6 +2085,7 @@ fn session_record_from_row(
         summary,
         session_id,
         display_name,
+        display_name_source,
         metadata,
         lifecycle_status,
         closed_at_seq,
@@ -2196,6 +2268,31 @@ fn session_entry_from_row(
     })
 }
 
+async fn update_display_name(
+    tx: &mut Transaction<'_, Postgres>,
+    universe_id: Uuid,
+    record: &mut SessionRecord,
+    name: Option<String>,
+    source: Option<DisplayNameSource>,
+) -> Result<bool, SessionStoreError> {
+    let source = name.as_ref().and(source);
+    if record.display_name == name && record.display_name_source == source {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE sessions SET display_name=$3, display_name_source=$4, revision=revision+1 WHERE universe_id=$1 AND session_id=$2")
+        .bind(universe_id)
+        .bind(record.session_id.as_str())
+        .bind(name.as_deref())
+        .bind(source.map(DisplayNameSource::as_str))
+        .execute(&mut **tx)
+        .await
+        .map_err(|error| session_sql_error("set session name", error))?;
+    record.display_name = name;
+    record.display_name_source = source;
+    record.revision += 1;
+    Ok(true)
+}
+
 /// Lock the catalog first, then read the summary from a fresh statement snapshot.
 /// A SELECT FOR UPDATE can wait for a newer catalog row while its subqueries
 /// still see the old summary; using that pair would lose committed display state.
@@ -2266,6 +2363,23 @@ async fn append_events_in_tx(
     let mut embedded = EmbeddedBlobRefs::default();
     for event in events {
         record.engine.validate_event(&event)?;
+        // A fork's inherited events are indexed under the source, outside
+        // the local unique constraint. Its prefix is immutable.
+        if record.source_seq.is_some()
+            && let Some(id) = harness::storage::session::native_submission_key(&event)
+            && sqlx::query(NATIVE_SUBMISSION_SQL)
+                .bind(universe_id)
+                .bind(record.session_id.as_str())
+                .bind(id)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|error| session_sql_error("check fork submission", error))?
+                .is_some()
+        {
+            return Err(SessionStoreError::DataRejected {
+                message: "duplicate native submission ID".into(),
+            });
+        }
         if record.origin.is_some()
             && let Some(id) = harness::storage::accepted_submission(&event.event)?
         {
@@ -2316,7 +2430,17 @@ async fn append_events_in_tx(
         .bind(entry_json)
         .execute(&mut **tx)
         .await
-        .map_err(|error| session_sql_error("insert session event", error))?;
+        .map_err(|error| {
+            if error.as_database_error().and_then(|e| e.constraint())
+                == Some("session_events_native_submission_idx")
+            {
+                SessionStoreError::DataRejected {
+                    message: "duplicate native submission ID".into(),
+                }
+            } else {
+                session_sql_error("insert session event", error)
+            }
+        })?;
         crate::drafts::retire_on_commit(tx, universe_id, &record.session_id, &entry).await?;
         record.head = Some(position);
         record.updated_at_ms = entry.observed_at_ms;

@@ -125,8 +125,16 @@ export function runtimeHttpRoutes(ctx: AppContext) {
         if (vault !== undefined) upstreamPath = upstreamPath.replace("{vault}", encodeURIComponent(access.universe.lightspeedUniverseId));
         const client = universeClient(ctx, access.universe, access.caller);
         let body: string | undefined;
-        if (client.needsPolicyBody(spec.operationId)) {
+        // A credential can permit steering but exclude cancellation even when
+        // the member's role permits both. Only conversion requires both.
+        const operations = auth.credential.restrictions.operations;
+        const checkQueuedSteering = spec.operationId === "session/runs/steer"
+          && operations && !operations.includes("session/runs/cancel");
+        if (checkQueuedSteering || client.needsPolicyBody(spec.operationId)) {
           const parsed = await policyBody(c.req.raw, { operation: spec.operationId });
+          if (checkQueuedSteering && parsed.queuedRunId != null) {
+            enforceRestrictions(auth, { operation: "session/runs/cancel" });
+          }
           if (spec.pathFields.some(field => ownsField(parsed, field.field))) return problem(c, 400, "invalidRequest", "path-owned field must not appear in the body");
           // Path fields go into the parsed body, which may nest them (`server.serverId`).
           params = parsed;

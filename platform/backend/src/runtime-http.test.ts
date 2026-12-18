@@ -46,6 +46,23 @@ let audits: Array<Record<string, unknown>> = [];
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); audits = []; });
 
 describe("shared resource API admission", () => {
+  it("requires cancellation on the credential only for queued steering", async () => {
+    const calls = runtime();
+    const steer = (operations: string[], body: unknown) => {
+      const auth = userSubject("alice");
+      auth.credential = { kind: "personalKey", id: "key", restrictions: { operations } };
+      return app("owner", undefined, false, { auth }).request(path("/sessions/s/runs/active/steer"), {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+    };
+    const convert = { queuedRunId: "queued" };
+    expect((await steer(["session/runs/steer"], convert)).status).toBe(403);
+    expect((await steer(["session/runs/cancel"], convert)).status).toBe(403);
+    expect(calls.every(call => call.url.pathname.endsWith("/connection"))).toBe(true);
+    expect((await steer(["session/runs/steer"], { items: [{ type: "text", text: "Hello" }] })).status).toBe(200);
+    expect((await steer(["session/runs/steer", "session/runs/cancel"], convert)).status).toBe(200);
+  });
+
   it("classifies the complete current catalog explicitly, without overlapping admissions", () => {
     for (const spec of Object.values(HTTP_OPERATIONS)) {
       expect([MEMBER_OPERATIONS, ADMIN_OPERATIONS, NATIVE_OPERATIONS, DENIED_OPERATIONS].filter(set => set.has(spec.operationId)), spec.operationId).toHaveLength(1);

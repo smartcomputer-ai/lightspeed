@@ -14,6 +14,7 @@ pub(crate) mod external_log;
 pub mod gateway;
 pub mod roles;
 pub(crate) mod session_deletion;
+pub(crate) mod session_identity;
 pub mod subagents;
 pub mod universe;
 mod universe_deletion;

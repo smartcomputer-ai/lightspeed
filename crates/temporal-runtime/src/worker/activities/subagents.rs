@@ -92,7 +92,7 @@ pub(super) async fn liveness(
     let deps = deps
         .ok_or_else(|| activity_error(anyhow::anyhow!("subagent activities are not configured")))?;
     deps.service
-        .liveness(&request.session_id)
+        .liveness(&request.session_id, request.run_id)
         .await
         .map_err(subagent_failure)
 }

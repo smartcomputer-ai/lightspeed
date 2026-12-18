@@ -60,38 +60,40 @@ impl PreparationCandidate {
             .admit_command(command, now)
             .map_err(map_candidate_error)?
         {
-            CoreAgentAction::AppendEvents {
-                expected_head,
-                events,
-            } => {
-                let mut seq = expected_head.as_ref().map_or(0, |head| head.seq.as_u64());
-                let entries = events
-                    .iter()
-                    .map(|event| {
-                        seq = seq.checked_add(1).ok_or_else(|| {
-                            AgentApiError::internal("session event sequence exhausted")
-                        })?;
-                        Ok(StoredSessionEntry {
-                            position: SessionPosition {
-                                seq: harness::EventSeq::new(seq),
-                            },
-                            observed_at_ms: event.observed_at_ms,
-                            joins: event.joins.clone(),
-                            event: event.event.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>, AgentApiError>>()?;
-                self.drive
-                    .resume_appended(entries)
-                    .map_err(map_candidate_error)?;
-                self.events.extend(events);
-                Ok(())
-            }
+            CoreAgentAction::AppendEvents { events, .. } => self.stage(events),
             CoreAgentAction::Idle | CoreAgentAction::Closed => Ok(()),
             _ => Err(AgentApiError::internal(
                 "preparation command produced a runtime action",
             )),
         }
+    }
+
+    pub(super) fn stage(
+        &mut self,
+        events: Vec<UncommittedStoredEvent>,
+    ) -> Result<(), AgentApiError> {
+        let mut seq = self.drive.head().map_or(0, |head| head.seq.as_u64());
+        let entries = events
+            .iter()
+            .map(|event| {
+                seq = seq
+                    .checked_add(1)
+                    .ok_or_else(|| AgentApiError::internal("session event sequence exhausted"))?;
+                Ok(StoredSessionEntry {
+                    position: SessionPosition {
+                        seq: harness::EventSeq::new(seq),
+                    },
+                    observed_at_ms: event.observed_at_ms,
+                    joins: event.joins.clone(),
+                    event: event.event.clone(),
+                })
+            })
+            .collect::<Result<Vec<_>, AgentApiError>>()?;
+        self.drive
+            .resume_appended(entries)
+            .map_err(map_candidate_error)?;
+        self.events.extend(events);
+        Ok(())
     }
 
     pub(super) fn tools(

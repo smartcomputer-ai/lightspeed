@@ -25,6 +25,7 @@ fn create(id: &str) -> CreateSession {
     CreateSession {
         session_id: SessionId::new(id),
         display_name: None,
+        display_name_source: None,
         metadata: Default::default(),
         origin: None,
         delete_after_close_ms: None,
@@ -870,7 +871,7 @@ async fn catalog_changes_and_inherited_access_publish_visible_revisions() {
     assert!(!access.share_session(universe, "root").await.unwrap());
     assert!(!root_changes.has_changed().unwrap());
     assert!(!child_changes.has_changed().unwrap());
-    pg.set_session_display_name(&root.session_id, Some("renamed".into()))
+    pg.set_session_display_name(&root.session_id, Some("renamed".into()), None)
         .await
         .unwrap();
     assert!(root_changes.has_changed().unwrap());
@@ -890,7 +891,7 @@ async fn catalog_changes_and_inherited_access_publish_visible_revisions() {
     .await
     .unwrap();
     let renamed = pg
-        .set_session_display_name(&root.session_id, Some("renamed".into()))
+        .set_session_display_name(&root.session_id, Some("renamed".into()), None)
         .await
         .unwrap();
     let same = pg
@@ -992,7 +993,7 @@ async fn mutations_preserve_summary_committed_while_waiting_for_catalog_lock() {
                 }
                 "rename" => {
                     return writer
-                        .set_session_display_name(&target, Some("renamed".into()))
+                        .set_session_display_name(&target, Some("renamed".into()), None)
                         .await;
                 }
                 "metadata" => {
@@ -1233,6 +1234,7 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     );
     assert_eq!(pg.head(&session_id).await.unwrap(), None);
     let accepted = ExternalEvent::RunAccepted {
+        steering_target: None,
         run_id: 1,
         submission_id: Some(harness::SubmissionId::new("request-a")),
         source: RunSource::Input { input: vec![] },
@@ -1296,5 +1298,130 @@ async fn external_session_engine_catalog_and_import_roots_survive_reload() {
     let ref_count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM cas_session_roots WHERE universe_id=$1 AND session_id=$2 AND digest=$3")
         .bind(pg.config().universe_id).bind(session_id.as_str()).bind(root.as_str().strip_prefix("sha256:").unwrap()).fetch_one(pg.pool()).await.unwrap();
     assert_eq!(ref_count, 1);
+    cleanup(&pg).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL"]
+async fn native_receipts_share_a_key_across_run_and_legacy_steering_only_in_the_same_session() {
+    let pg = store().await;
+    let other = store().await;
+    let session = SessionId::new("one");
+    let sibling = SessionId::new("two");
+    let id = SubmissionId::new("delivery");
+    let run_id = RunId::new(1);
+    let mut run = event(
+        2,
+        CoreAgentEvent::Run(RunEvent::Accepted(AcceptedRunEvent {
+            run_id,
+            submission_id: Some(id.clone()),
+            source: RunSource::Input { input: Vec::new() },
+            run_config: Default::default(),
+            model_facts: Default::default(),
+            config_revision: 0,
+            notify_on_terminal: Vec::new(),
+            requested_by: None,
+        })),
+    );
+    run.joins.insert("submission_id".into(), id.to_string());
+    run.joins.insert("run_id".into(), "1".into());
+    let steer = event(
+        3,
+        CoreAgentEvent::Run(RunEvent::SteeringAccepted {
+            run_id,
+            steering_id: SteeringId::new(1),
+            submission_id: id.clone(),
+            input: Vec::new(),
+            requested_by: None,
+        }),
+    );
+    for (db, key, first, duplicate) in [
+        (&pg, &session, &run, &steer),
+        (&pg, &sibling, &steer, &run),
+        (&other, &session, &steer, &run),
+    ] {
+        db.create_session(create(key.as_str())).await.unwrap();
+        assert!(
+            db.native_submission_event(key, &id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let record = append(db, key, vec![first.clone()]).await;
+        for attempt in [duplicate, first] {
+            let error = db
+                .append(AppendSessionEvents {
+                    session_id: key.clone(),
+                    expected_head: record.head.clone(),
+                    events: vec![attempt.clone()],
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(error, SessionStoreError::DataRejected { .. }));
+        }
+        let receipt = db.native_submission_event(key, &id).await.unwrap().unwrap();
+        assert_eq!(
+            receipt.event,
+            CoreAgentCodec.decode_event(&first.event).unwrap()
+        );
+        assert_eq!(Some(receipt.position), record.head);
+    }
+    // A fork sees the immutable prefix but never the source's later work.
+    let mut cancelled = event(
+        4,
+        CoreAgentEvent::Run(RunEvent::QueuedCancelled {
+            run_id,
+            requested_by: None,
+        }),
+    );
+    cancelled.joins.insert("run_id".into(), "1".into());
+    append(&pg, &session, vec![cancelled]).await;
+    let fork = pg
+        .create_forked_session(CreateForkedSession {
+            session_id: SessionId::new("fork"),
+            source_session_id: session.clone(),
+            source_seq: EventSeq::new(2),
+            created_at_ms: 5,
+        })
+        .await
+        .unwrap();
+    assert!(
+        pg.native_submission_event(&fork.session_id, &id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let duplicate = pg
+        .append(AppendSessionEvents {
+            session_id: fork.session_id.clone(),
+            expected_head: fork.head,
+            events: vec![run],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(duplicate, SessionStoreError::DataRejected { .. }));
+    let later = SubmissionId::new("later");
+    append(
+        &pg,
+        &session,
+        vec![event(
+            6,
+            CoreAgentEvent::Run(RunEvent::SteeringAccepted {
+                run_id: RunId::new(2),
+                steering_id: SteeringId::new(2),
+                submission_id: later.clone(),
+                input: Vec::new(),
+                requested_by: None,
+            }),
+        )],
+    )
+    .await;
+    assert!(
+        pg.native_submission_event(&fork.session_id, &later)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cleanup(&other).await;
     cleanup(&pg).await;
 }

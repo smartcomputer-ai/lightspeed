@@ -18,8 +18,8 @@ Read only the material relevant to the change:
 - `platform/README.md` — TypeScript management server, web UI, demo backend,
   connectors, and Configurator MCP.
 - `crates/api/contract/api-reference.md` — generated public API reference.
-- `private/roadmap/` — detailed decisions and historical context. `private/`
-  exists only in the private development repository and is never published.
+- For issue and roadmap work, read any checkout-specific guidance found by
+  `git ls-files '*/AGENTS.local.md'`.
 
 When documentation disagrees with executable code or generated contracts,
 verify the intended behavior and propose the documentation fix as part of the
@@ -151,8 +151,7 @@ release boundary with `scripts/release/verify-metadata.sh`.
 - Never cite letter-P numeric roadmap identifiers in source comments, symbols,
   API documentation, test names/data, or durable documentation.
   Roadmap numbering is unstable; explain the current invariant or rationale in
-  self-contained domain language instead. Roadmap files may reference one
-  another inside `private/roadmap/`.
+  self-contained domain language instead.
 - Update the relevant design or roadmap document when a high-level architecture
   or public capability changes, but check with the user before changing any
   documentation: the user validates and quality-checks every documentation

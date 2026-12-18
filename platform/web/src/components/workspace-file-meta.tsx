@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { CopiedIcon, CopyIcon, ExecuteToolIcon, NewTabIcon } from "@/icons";
+import { ExecuteToolIcon, NewTabIcon } from "@/icons";
+import { CopyButton } from "@/components/ui/copy-button";
 import type { VfsFileEntry } from "@/api";
 import type { MetaItem } from "@/components/meta-toolbar";
 import {
@@ -152,14 +152,6 @@ function FileContentDetails({ blobRef, revision, blobViewerHref, unsaved }: {
   blobViewerHref: string | null;
   unsaved: boolean;
 }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => {
-    void navigator.clipboard.writeText(blobRef).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    });
-  };
-  const Copy = copied ? CopiedIcon : CopyIcon;
   return (
     <MetaDetails>
       <MetaDetailsHeading
@@ -171,16 +163,7 @@ function FileContentDetails({ blobRef, revision, blobViewerHref, unsaved }: {
           primary={blobRef}
           mono
           inset={false}
-          end={(
-            <button
-              type="button"
-              onClick={copy}
-              aria-label={copied ? "Copied" : "Copy content hash"}
-              className="cursor-action rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
-            >
-              <Copy className="size-3.5" />
-            </button>
-          )}
+          end={<CopyButton text={blobRef} label="Copy content hash" className="text-muted-foreground" />}
         />
       </MetaDetailsList>
       {blobViewerHref && (

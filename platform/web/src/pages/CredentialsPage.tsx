@@ -223,8 +223,8 @@ function CredentialList({ universeId, handle }: { universeId: string; handle: st
           <CredentialDetails key={selectedKey} store={store} credential={selected.credential} vault={selected.vault}
             owner={selected.vault ? undefined : ownership.owner("credential", selected.credential.credentialId)}
             usedBy={credentialUsers(selected.credential.credentialId, mcpServers.data ?? [], inventory.data)}
-            revoking={revokeCredential.isPending} revokeError={revokeCredential.error}
-            onRevoke={() => revokeCredential.mutate(selected.credential.credentialId, { onSuccess: () => setSelectedKey(null) })}
+            revoking={revokeCredential.isPending}
+            onRevoke={() => revokeCredential.mutateAsync(selected.credential.credentialId, { onSuccess: () => setSelectedKey(null) })}
             onChanged={() => void invalidate()} />
         )}
       </ResourceDetailsDialog>
@@ -319,15 +319,14 @@ function CredentialStatus({ credential }: { credential: SecretCredential }) {
 /// over this one. A credential a template manages is revoked by
 /// uninstalling the template; its value is still set and replaced here. A
 /// shared vault's credential is the Platform Admin's to change.
-function CredentialDetails({ store, credential, vault, owner, usedBy, revoking, revokeError, onRevoke, onChanged }: {
+function CredentialDetails({ store, credential, vault, owner, usedBy, revoking, onRevoke, onChanged }: {
   store: ReturnType<typeof universeStore>;
   credential: SecretCredential;
   vault: string | null;
   owner: TemplateOwnedResource | undefined;
   usedBy: string[];
   revoking: boolean;
-  revokeError: Error | null;
-  onRevoke: () => void;
+  onRevoke: () => Promise<unknown>;
   onChanged: () => void;
 }) {
   const [settingValue, setSettingValue] = useState(false);
@@ -355,9 +354,8 @@ function CredentialDetails({ store, credential, vault, owner, usedBy, revoking, 
         <ResourceDetail label="Updated">{formatTimestamp(credential.updatedAtMs)}</ResourceDetail>
         {usedBy.length > 0 && <ResourceDetail label="Used by">{usedBy.join(", ")}</ResourceDetail>}
       </ResourceDetailsGrid>
-      {(replaceable || revocable || revokeError) && (
+      {(replaceable || revocable) && (
         <ResourceActions>
-          {revokeError && <p role="alert" className="basis-full text-sm text-destructive">{revokeError.message}</p>}
           {revocable && (
             <ConfirmDangerButton label="Revoke credential" title="Revoke this credential?" pending={revoking}
               description={<>Anything referencing <span className="font-mono text-xs">{credential.credentialId}</span> will stop receiving its token. This cannot be undone.</>}

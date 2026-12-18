@@ -10,6 +10,7 @@ import { PermissionIdentityProvider } from "@/lib/permissions";
 import type { ModelDefaults } from "@/api";
 import { settleQueries } from "@/test/settle-queries";
 import { SETTINGS, settings } from "@/lib/settings";
+import { newSessionDraftKey } from "@/lib/sessions/draft";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn(), role: "contributor", externalSessions: false, defaultProfileId: null as string | null }));
 vi.mock("@/api", async (original) => ({ ...await original<typeof import("@/api")>(), api: mocks.api }));
@@ -42,6 +43,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("PointerEvent", MouseEvent);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   window.localStorage.clear();
   mocks.role = "contributor";
   mocks.externalSessions = false;
@@ -50,9 +52,13 @@ beforeEach(() => {
   mocks.api.mockReset().mockImplementation(async (method: string, path: string) => {
     if (path.includes("/sessions?")) return { sessions };
     if (path.endsWith("/models/defaults")) return defaults;
+    if (path.endsWith("/models")) return { models: [], apiKinds: [] };
+    if (path.includes("/environments?")) return { environments: [], nextAfter: null };
+    if (path.endsWith("/workspaces") || path.endsWith("/mcp-servers")) return [];
     if (path.endsWith("/profiles")) return [{ profileId: "custom", displayName: "Custom model" }];
     if (path.endsWith("/profiles/custom")) return { profileId: "custom", config: { model: { providerId: "anthropic", apiKind: "anthropic:messages", model: "profile-model" } } };
     if (method === "POST" && path.endsWith("/sessions")) return { id: "created" };
+    if (method === "POST" && path.endsWith("/sessions/created/messages")) return { run: { id: "first", status: "running" } };
     throw new Error(`Unexpected request: ${path}`);
   });
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
@@ -62,6 +68,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  await settings.flush();
   await settings.set(SETTINGS.defaultSessionProfile("universe"), null);
   client.clear();
   container.remove();
@@ -79,6 +86,7 @@ it("keeps the session list readable without showing create or bulk controls to a
   expect(container.textContent).toContain("own");
   expect(container.textContent).toContain("other");
   expect(container.querySelector('[aria-label="New session"]')).toBeNull();
+  expect(container.querySelector('[aria-label="New session composer"]')).toBeNull();
   expect(container.querySelector('[aria-label="Select sessions"]')).toBeNull();
 });
 it("leaves managed work to its manager unless asked", async () => {
@@ -101,85 +109,44 @@ it("offers contributor bulk close only for their unshared sessions", async () =>
   expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Close 1")).toBe(true);
 });
 
+const draftKey = newSessionDraftKey("universe", "user");
+const message = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+const send = () => container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]')!;
+const settingsButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="Session settings"]');
+const externalSwitch = () => container.querySelector<HTMLElement>('[aria-label="External agent"]');
+const button = (parent: HTMLElement, text: string) => [...parent.querySelectorAll("button")].find((item) => item.textContent === text)!;
+const posts = () => mocks.api.mock.calls.filter(([method]) => method === "POST");
+
 async function openCreate() {
   await show();
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="New session"]')!.click());
-  await settleQueries(client, { minSteps: 4 });
-  return document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+  await settleQueries(client);
+  const view = container.querySelector<HTMLElement>('[aria-label="New session composer"]');
+  expect(view).not.toBeNull();
+  return view!;
 }
 
-it("previews the universe route while leaving default resolution to session creation", async () => {
-  const dialog = await openCreate();
-  expect(dialog.textContent).toContain("Universe default: OpenAI · gpt-6-sol");
-  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!.click());
-  const created = mocks.api.mock.calls.find(([method]) => method === "POST");
-  expect(created?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
-});
-
-it("blocks creation without a default but allows a profile's own model", async () => {
-  defaults.agentRun = null;
-  const dialog = await openCreate();
-  const create = () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!;
-  expect(dialog.textContent).toContain("Universe default: Not selected");
-  expect(create().disabled).toBe(true);
+async function type(input: HTMLTextAreaElement | HTMLInputElement, text: string) {
   await act(async () => {
-    const select = dialog.querySelector("select")!;
-    select.value = "custom";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")!.set!.call(input, text);
+    input.dispatchEvent(new Event("input", { bubbles: true }));
   });
-  await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-  expect(dialog.textContent).toContain("Profile model: Anthropic · profile-model");
-  expect(create().disabled).toBe(false);
-  await act(async () => create().click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "named", profileId: "custom" } });
-});
+}
 
-it("starts from the universe's default profile and lets a member choose their own over it", async () => {
-  mocks.defaultProfileId = "custom";
-  const dialog = await openCreate();
-  const select = dialog.querySelector("select")!;
-  expect(select.value).toBe("custom");
-  expect(dialog.textContent).toContain("This universe's default for new sessions.");
-  await act(async () => {
-    select.value = "";
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Make this my default")!.click());
-  expect(settings.get(SETTINGS.defaultSessionProfile("universe"))).toEqual({ profileId: null });
-  expect(dialog.textContent).toContain("Your default for new sessions.");
-  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!.click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
-});
-
-it("starts without a profile when the default one was deleted", async () => {
-  mocks.defaultProfileId = "gone";
-  const dialog = await openCreate();
-  expect(dialog.querySelector("select")!.value).toBe("");
-  expect(dialog.textContent).not.toContain("default for new sessions");
-  await act(async () => [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!.click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
-});
-
-it("offers contributors only default or saved-profile creation", async () => {
-  mocks.externalSessions = true;
-  const dialog = await openCreate();
-  expect(dialog.textContent).toContain("choose an existing profile");
-  expect(dialog.textContent).not.toContain("Customize setup");
-  expect(dialog.textContent).not.toContain("External Agent");
-});
-
-it("offers operators native creation while external sessions are switched off", async () => {
-  mocks.role = "operator";
-  const dialog = await openCreate();
-  expect(dialog.textContent).toContain("Customize setup");
-  expect(dialog.querySelector('[aria-label="Session engine"]')).toBeNull();
-  expect(dialog.textContent).not.toContain("External Agent");
-  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/agents"))).toBe(false);
-  await act(async () => button(dialog, "Create").click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({ profile: { kind: "inline", profile: {} } });
-});
-
-const button = (dialog: HTMLElement, text: string) => [...dialog.querySelectorAll("button")].find((item) => item.textContent === text)!;
+async function submit(expectedSetup: object) {
+  const text = message().value;
+  expect(posts()).toHaveLength(0);
+  expect(send().disabled).toBe(false);
+  await act(async () => send().click());
+  await settleQueries(client);
+  const requests = posts();
+  const submissionId = requests[0]?.[2]?.submissionId;
+  expect(submissionId).toEqual(expect.any(String));
+  expect(requests).toEqual([
+    ["POST", "/api/ui/universes/universe/sessions", { ...expectedSetup, submissionId }],
+    ["POST", "/api/ui/universes/universe/sessions/created/messages", { text, submissionId }],
+  ]);
+}
 
 async function choose(select: HTMLSelectElement, value: string) {
   await act(async () => {
@@ -188,6 +155,142 @@ async function choose(select: HTMLSelectElement, value: string) {
   });
   await settleQueries(client);
 }
+
+async function openSettings() {
+  await act(async () => settingsButton()!.click());
+  await settleQueries(client);
+  const modal = document.body.querySelector<HTMLElement>('[role="dialog"]')!;
+  expect(modal.querySelector("h2")?.textContent).toBe("Session settings");
+  return modal;
+}
+
+async function toggleExternal() {
+  await act(async () => externalSwitch()!.click());
+  await settleQueries(client);
+}
+
+const noProfile = { profile: { kind: "inline", profile: {} } };
+
+it("previews the universe model and waits for the first message before creating a session", async () => {
+  const view = await openCreate();
+  expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  expect(container.querySelector('header [data-meta-item="sharing"]')?.getAttribute("aria-label")).toBe("Private");
+  expect(view.querySelector('input[type="text"]')).toBeNull();
+  expect(view.textContent).toContain("gpt-6-sol");
+  expect(send().disabled).toBe(true);
+  await type(message(), "Investigate the failing checks");
+  const draft = container.querySelector<HTMLAnchorElement>('li a[href$="?new=session"]')!;
+  expect(draft.textContent).toContain("New session");
+  expect(draft.textContent).toContain("Draft");
+  await act(async () => { draft.focus(); draft.click(); });
+  expect(document.activeElement).toBe(message());
+  expect(message().value).toBe("Investigate the failing checks");
+  await submit(noProfile);
+});
+
+it("uploads a drop anywhere in the pane and waits for it before starting a session from just the attachment", async () => {
+  const view = await openCreate();
+  const fallback = mocks.api.getMockImplementation()!;
+  let finish!: (value: unknown) => void;
+  mocks.api.mockImplementation(async (method: string, path: string, ...args) => {
+    if (method === "POST" && path.endsWith("/attachments")) return new Promise((resolve) => { finish = resolve; });
+    return fallback(method, path, ...args);
+  });
+  const file = new File(["draft"], "plan.md", { type: "text/markdown" });
+  const drop = new Event("drop", { bubbles: true, cancelable: true });
+  Object.defineProperty(drop, "dataTransfer", { value: { types: ["Files"], files: [file] } });
+  await act(async () => view.dispatchEvent(drop));
+  await settleQueries(client);
+  expect(drop.defaultPrevented).toBe(true);
+  expect(posts().map(([, path]) => path)).toEqual(["/api/ui/universes/universe/attachments"]);
+  await act(async () => message().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  expect(posts()).toHaveLength(1);
+  const blobRef = `sha256:${"f".repeat(64)}`;
+  await act(async () => finish({ blobs: [{ blobRef }] }));
+  await settleQueries(client);
+  const submissionId = posts()[1]?.[2]?.submissionId;
+  expect(submissionId).toEqual(expect.any(String));
+  expect(posts().slice(1)).toEqual([
+    ["POST", "/api/ui/universes/universe/sessions", { ...noProfile, submissionId }],
+    ["POST", "/api/ui/universes/universe/sessions/created/messages", {
+      text: "", submissionId, attachments: [{ blobRef, mime: "text/markdown", kind: "document", name: "plan.md" }],
+    }],
+  ]);
+  expect(settings.get(SETTINGS.composerAttachments(draftKey))).toEqual([]);
+});
+
+it("blocks creation without a default but allows a profile's own model", async () => {
+  defaults.agentRun = null;
+  const view = await openCreate();
+  await type(message(), "Review the report");
+  expect(send().disabled).toBe(true);
+  await choose(view.querySelector("select")!, "custom");
+  expect(view.textContent).toContain("profile-model");
+  await submit({ profile: { kind: "named", profileId: "custom" } });
+});
+
+it("starts from the universe's default profile and lets a member choose their own over it", async () => {
+  mocks.defaultProfileId = "custom";
+  const view = await openCreate();
+  const select = view.querySelector("select")!;
+  expect(select.value).toBe("custom");
+  expect(button(view, "Make this my default")).toBeUndefined();
+  await choose(select, "");
+  await act(async () => button(view, "Make this my default").click());
+  expect(settings.get(SETTINGS.defaultSessionProfile("universe"))).toEqual({ profileId: null });
+  expect(button(view, "Make this my default")).toBeUndefined();
+  await type(message(), "Hello");
+  await submit(noProfile);
+  await show(<div />);
+  expect((await openCreate()).querySelector("select")!.value).toBe("");
+});
+
+it("starts without a profile when the default one was deleted", async () => {
+  mocks.defaultProfileId = "gone";
+  const view = await openCreate();
+  expect(view.querySelector("select")!.value).toBe("");
+  await type(message(), "Hello");
+  await submit(noProfile);
+});
+
+it("offers contributors only default or saved-profile creation", async () => {
+  mocks.externalSessions = true;
+  const view = await openCreate();
+  expect(view.querySelector("select")).not.toBeNull();
+  expect(settingsButton()).toBeNull();
+  expect(externalSwitch()).toBeNull();
+});
+
+it("offers operators native creation while external sessions are switched off", async () => {
+  mocks.role = "operator";
+  await openCreate();
+  expect(settingsButton()).not.toBeNull();
+  expect(externalSwitch()).toBeNull();
+  expect(mocks.api.mock.calls.some(([, path]) => String(path).endsWith("/agents"))).toBe(false);
+  await type(message(), "Start work");
+  await submit(noProfile);
+});
+
+it("keeps the draft, selected profile and customized setup across navigation until the first send", async () => {
+  mocks.role = "operator";
+  const view = await openCreate();
+  await type(message(), "Read the latest design");
+  await choose(view.querySelector("select")!, "custom");
+  const modal = await openSettings();
+  await type(modal.querySelector<HTMLTextAreaElement>('[aria-label="Custom instructions"]')!, "Write in French");
+  await act(async () => button(modal, "Apply setup").click());
+  await show(<div />);
+  await settings.flush();
+  const restored = await openCreate();
+  expect(restored.querySelector("select")!.value).toBe("custom");
+  expect(message().value).toBe("Read the latest design");
+  await submit({ profile: { kind: "inline", profile: {
+    config: { model: { providerId: "anthropic", apiKind: "anthropic:messages", model: "profile-model" } },
+    instructions: { type: "text", text: "Write in French" },
+  } } });
+  expect(settings.get(SETTINGS.newSessionSetup(draftKey))).toMatchObject({ profileId: null, inline: null });
+  expect(settings.get(SETTINGS.composerDraft(draftKey))).toBe("");
+});
 
 function environmentCatalog() {
   const fallback = mocks.api.getMockImplementation()!;
@@ -212,66 +315,58 @@ it("starts an advertised environment agent without a core model or profile", asy
   mocks.externalSessions = true;
   defaults.agentRun = null;
   environmentCatalog();
-  const dialog = await openCreate();
-  expect(button(dialog, "Lightspeed").getAttribute("aria-pressed")).toBe("true");
-  expect(button(dialog, "External Agent").getAttribute("aria-pressed")).toBe("false");
-  expect(button(dialog, "Create").disabled).toBe(true);
-  await act(async () => button(dialog, "External Agent").click());
-  await settleQueries(client);
-  expect(button(dialog, "Lightspeed").getAttribute("aria-pressed")).toBe("false");
-  expect(button(dialog, "External Agent").getAttribute("aria-pressed")).toBe("true");
-  expect(dialog.textContent).not.toContain("Offline machine");
-  expect(dialog.textContent).not.toContain("Profile");
-  expect(button(dialog, "Create").disabled).toBe(true);
-  await choose(dialog.querySelector("select")!, "dev box");
-  expect(dialog.textContent).toContain("Codex");
-  await choose(dialog.querySelectorAll("select")[1]!, "codex");
-  expect(button(dialog, "Create").disabled).toBe(false);
-  const input = dialog.querySelector<HTMLInputElement>("#agent-cwd")!;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "/workspace");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  await act(async () => button(dialog, "Create").click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({
-    engine: { type: "external", environmentId: "dev box", agentId: "codex", cwd: "/workspace" },
-  });
+  const view = await openCreate();
+  await type(message(), "Check the build");
+  expect(externalSwitch()?.getAttribute("aria-checked")).toBe("false");
+  expect(send().disabled).toBe(true);
+  await toggleExternal();
+  expect(externalSwitch()?.getAttribute("aria-checked")).toBe("true");
+  expect(view.textContent).not.toContain("Offline machine");
+  expect([...view.querySelectorAll("select")].map((select) => select.value)).toEqual(["dev box", "codex"]);
+  expect(send().disabled).toBe(false);
+  const modal = await openSettings();
+  await type(modal.querySelector<HTMLInputElement>("#agent-cwd")!, "/workspace");
+  await act(async () => button(modal, "Apply setup").click());
+  expect(message().value).toBe("Check the build");
+  await submit({ engine: { type: "external", environmentId: "dev box", agentId: "codex", cwd: "/workspace" } });
 });
 
 it("discovers a sleeping environment only after explicit selection", async () => {
   mocks.role = "operator";
   mocks.externalSessions = true;
   environmentCatalog();
-  const dialog = await openCreate();
-  await act(async () => button(dialog, "External Agent").click());
-  await settleQueries(client);
-  expect(dialog.textContent).toContain("Sleeping machine · suspended (wakes on selection)");
+  const view = await openCreate();
+  await toggleExternal();
+  expect(view.textContent).toContain("Sleeping machine · suspended (wakes on selection)");
   const reads = () => mocks.api.mock.calls.filter(([, path]) => String(path).endsWith("/environments/sleeping/agents"));
   expect(reads()).toHaveLength(0);
-  await choose(dialog.querySelector("select")!, "sleeping");
+  await choose(view.querySelector("select")!, "sleeping");
   expect(reads()).toHaveLength(1);
-  await choose(dialog.querySelectorAll("select")[1]!, "codex");
-  await act(async () => button(dialog, "Create").click());
-  expect(mocks.api.mock.calls.find(([method]) => method === "POST")?.[2]).toEqual({
-    engine: { type: "external", environmentId: "sleeping", agentId: "codex" },
-  });
+  await type(message(), "Check the build");
+  await submit({ engine: { type: "external", environmentId: "sleeping", agentId: "codex" } });
 });
 
 it("clears the old selection when an environment advertises no agents", async () => {
   mocks.role = "operator";
   mocks.externalSessions = true;
   environmentCatalog();
-  const dialog = await openCreate();
-  await act(async () => button(dialog, "External Agent").click());
-  await settleQueries(client);
-  await choose(dialog.querySelector("select")!, "dev box");
-  await choose(dialog.querySelectorAll("select")[1]!, "codex");
-  await choose(dialog.querySelector("select")!, "empty");
-  expect(button(dialog, "Create").disabled).toBe(true);
-  expect(dialog.textContent).toContain("This environment advertises no agents.");
-  await act(async () => button(dialog, "Lightspeed").click());
-  expect(button(dialog, "Create").disabled).toBe(false);
-  expect(dialog.textContent).toContain("Profile");
+  const view = await openCreate();
+  await type(message(), "Check the build");
+  await toggleExternal();
+  expect(send().disabled).toBe(false);
+  await choose(view.querySelector("select")!, "empty");
+  expect(send().disabled).toBe(true);
+  expect(view.textContent).toContain("This environment advertises no agents.");
+  const selections = () => [...view.querySelectorAll("select")].map((select) => select.value);
+  expect(selections()).toEqual(["empty"]);
+  await choose(view.querySelector("select")!, "dev box");
+  expect(selections()).toEqual(["dev box", "codex"]);
+  expect(send().disabled).toBe(false);
+  await toggleExternal();
+  expect(send().disabled).toBe(false);
+  expect(view.querySelector("select")!.value).toBe("");
+  expect(message().value).toBe("Check the build");
+  expect(posts()).toHaveLength(0);
 });
 
 it("offers operators bulk close for their own and shared sessions", async () => {
@@ -281,6 +376,38 @@ it("offers operators bulk close for their own and shared sessions", async () => 
   await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select all listed sessions"]')!.click());
   expect([...container.querySelectorAll("button")].some((button) => button.textContent === "Close 2")).toBe(true);
   expect([...container.querySelectorAll("button")].find((button) => button.textContent?.startsWith("Delete"))?.disabled).toBe(true);
+});
+
+it("keeps a partial bulk result and identifies only the sessions that failed", async () => {
+  mocks.role = "operator";
+  const fallback = mocks.api.getMockImplementation()!;
+  mocks.api.mockImplementation(async (method: string, path: string) => {
+    if (method === "POST" && path.endsWith("/other/close")) throw new Error("Permission changed");
+    if (method === "POST" && path.endsWith("/own/close")) return {};
+    if (path.includes("/sessions?")) return { sessions: sessions.map(session => ({ ...session, displayName: `Task ${session.id}` })) };
+    return fallback(method, path);
+  });
+  await show();
+  const click = async (parent: Element, name: string) => {
+    const target = [...parent.querySelectorAll<HTMLElement>('button, [role="checkbox"]')].find(button =>
+      button.getAttribute("aria-label") === name || button.textContent === name);
+    expect(target, name).toBeDefined();
+    await act(async () => target!.click());
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+  };
+  await click(container, "Select sessions");
+  await click(container, "Select all listed sessions");
+  await click(container, "Close 2");
+  await click(document.querySelector('[role="alertdialog"]')!, "Close 2 sessions");
+  expect(container.textContent).toContain("Closed 1 session, 1 failed.");
+  await click(container, "View failures");
+  const dialog = document.querySelector('[role="alertdialog"]')!;
+  expect(dialog.textContent).toContain("Task other");
+  expect(dialog.textContent).toContain("Permission changed");
+  expect(dialog.textContent).not.toContain("Task own");
+  await click(dialog, "Close");
+  expect(container.textContent).toContain("View failures");
+  expect(mocks.api.mock.calls.filter(([method]) => method === "POST")).toHaveLength(2);
 });
 
 it("offers operators bulk deletion only for closed shared sessions, including managed history", async () => {
@@ -296,34 +423,21 @@ it("offers operators bulk deletion only for closed shared sessions, including ma
 });
 
 
-it.each([true, false])("shows the selected profile's resolved model while retaining inherited-model validation (default available: %s)", async (hasDefault) => {
+it.each([true, false])("keeps inherited-model validation when switching profiles (default available: %s)", async (hasDefault) => {
   if (!hasDefault) defaults.agentRun = null;
   client.setQueryData(["profile", "universe", "custom"], { profileId: "custom" });
   client.setQueryDefaults(["profile", "universe", "custom"], { staleTime: Infinity });
-  const dialog = await openCreate();
-  const selectProfile = async (value: string) => {
-    await act(async () => {
-      const select = dialog.querySelector("select")!;
-      select.value = value;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    });
-    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
-  };
-  expect(dialog.textContent).toContain("Universe default:");
-  await selectProfile("custom");
-  expect(dialog.textContent).not.toContain("Universe default:");
-  expect(dialog.textContent).toContain(hasDefault
-    ? "Profile model: OpenAI · gpt-6-sol"
-    : "Profile model: Not selected");
-  const create = [...dialog.querySelectorAll("button")].find((button) => button.textContent === "Create")!;
-  expect(create.disabled).toBe(!hasDefault);
-  await selectProfile("");
-  expect(dialog.textContent).toContain("Universe default:");
+  const view = await openCreate();
+  await type(message(), "Review my changes");
+  for (const profile of ["custom", ""]) {
+    await choose(view.querySelector("select")!, profile);
+    expect(send().disabled).toBe(!hasDefault);
+    expect(view.textContent!.includes("gpt-6-sol")).toBe(hasDefault);
+  }
 });
 
 async function showExternalSession(role: "operator" | "viewer", activity: "idle" | "working" = "idle") {
   mocks.role = role;
-  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   const config = { type: "external", options: { runtime: "vendor-runtime" } };
   const fallback = mocks.api.getMockImplementation()!;
   mocks.api.mockImplementation(async (method: string, path: string, ...args) => {

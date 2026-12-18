@@ -3,8 +3,8 @@
 //! it starts one assignment in a new or existing child session, waits for
 //! that run to finish, and resolves the parent's reply promise.
 //! Cancellation targets that assignment. A child's run has no time limit unless its grant sets one;
-//! a periodic liveness check is what ends the wait on a child whose session
-//! workflow stopped. To the parent this is indistinguishable from an
+//! a periodic check recovers missed run terminals and detects stopped sessions.
+//! To the parent this is indistinguishable from an
 //! environment job; the session workflow carries no sub-agent code.
 
 use crate::workflows::WorkflowContextExt as _;
@@ -232,6 +232,7 @@ impl SubagentExecutionWorkflow {
                         SubagentLivenessActivityRequest {
                             universe_id: start.universe_id,
                             session_id: child.session_id.clone(),
+                            run_id: Some(child.run_id),
                         },
                         recovery_poll_activity_options(),
                     )
@@ -246,6 +247,9 @@ impl SubagentExecutionWorkflow {
                     _ = cancelled => break WaitOutcome::Cancelled,
                     _ = deadline => break WaitOutcome::Terminal(SubagentTerminal::Deadline),
                     checked = liveness => match checked {
+                        Ok(SubagentLivenessActivityResult::Finished { terminal }) => {
+                            break WaitOutcome::Terminal(terminal);
+                        }
                         Ok(SubagentLivenessActivityResult::Stopped { reason }) => {
                             // A terminal that beat the check is the better answer.
                             let terminal = ctx.state_mut(|state| state.pending_terminal.take());

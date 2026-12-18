@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotTriggerView } from "@/api";
 import {
+  defaultDeliveryForm,
   defaultTriggerForms,
+  deliveryFormProblem,
+  deliveryPayload,
   inboxBotOptionIds,
   inboxSelectionSpec,
   sendSampleWebhook,
@@ -65,6 +68,16 @@ describe("trigger secrets", () => {
     }
     expect(fetched).toHaveBeenCalledTimes(1);
   });
+});
+
+it("preserves fractional debounce and blank defaults while rejecting invalid batch drafts", () => {
+  const form = { ...defaultDeliveryForm, debounceSeconds: "0.125" };
+  expect(deliveryFormProblem(form)).toBeNull();
+  expect(deliveryPayload(form).coalesce).toEqual({ debounceMs: 125, maxWaitMs: 125, maxCount: 50 });
+  for (const maxCount of ["1", "2.5", "101", "0x10"]) {
+    expect(deliveryFormProblem({ ...form, maxCount })).toContain("Max batch");
+  }
+  expect(deliveryFormProblem({ ...form, maxWaitSeconds: "0.1" })).toContain("Max wait");
 });
 
 describe("session idle close", () => {

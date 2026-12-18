@@ -23,6 +23,9 @@ pub struct ToolsetConfig {
     pub ask_user: bool,
     /// Closing a direct child follows the delegation grant itself.
     pub agent_close: bool,
+    /// `session_rename`, bound to the calling session. Independent of the
+    /// delegation grant.
+    pub session_rename: bool,
     pub environment_read: bool,
     pub environment_selection: bool,
 }
@@ -36,6 +39,7 @@ impl ToolsetConfig {
             agent_message: false,
             ask_user: false,
             agent_close: false,
+            session_rename: false,
             environment_read: false,
             environment_selection: false,
         }
@@ -512,6 +516,15 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             BuiltinSettings::default(),
             ToolParallelism::ParallelSafe,
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
+        ))?;
+    }
+    if config.session_rename {
+        // Keep calls ordered and do not retry a lost response over a newer name.
+        add(register(
+            crate::session_rename::SESSION_RENAME_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::Exclusive,
+            ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
         ))?;
     }
     if config.environment_read || config.environment_selection {
@@ -1081,6 +1094,26 @@ mod tests {
         assert_eq!(
             input_schema(&toolset, "agent_close")["required"],
             json!(["child_session_id"])
+        );
+    }
+
+    #[test]
+    fn session_rename_is_registered_only_with_its_own_flag() {
+        let target = target(ProviderApiKind::OpenAiResponses);
+        let mut config = ToolsetConfig::empty();
+        config.agent_message = true;
+        config.agent_close = true;
+        assert!(
+            !optional_tool_names(&present_toolset(&target, &config).unwrap())
+                .contains(&"session_rename".to_owned())
+        );
+        let mut config = ToolsetConfig::empty();
+        config.session_rename = true;
+        let toolset = present_toolset(&target, &config).unwrap();
+        assert_eq!(optional_tool_names(&toolset), ["session_rename"]);
+        assert_eq!(
+            input_schema(&toolset, "session_rename")["required"],
+            json!(["name"])
         );
     }
 

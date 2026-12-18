@@ -48,7 +48,7 @@ static MIGRATED: OnceCell<()> = OnceCell::const_new();
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local PostgreSQL"]
 async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
-    use harness::storage::{SessionEngine, SessionOriginLimit};
+    use harness::storage::{DisplayNameSource, SessionEngine, SessionOriginLimit};
 
     let store = live_store("subagent-assignments", 64).await;
     let root = SessionId::new("parent");
@@ -56,6 +56,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
         metadata: Default::default(),
         session_id: root.clone(),
         display_name: None,
+        display_name_source: None,
         origin: None,
         delete_after_close_ms: None,
         created_at_ms: 1,
@@ -127,11 +128,14 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
     assert!(rejected.is_data_rejection());
     assert_eq!(store.head(&child.session_id).await.unwrap(), None);
     let submit = async |execution: &str| {
+        let mut child = child.clone();
+        child.display_name = Some(execution.to_owned());
+        child.display_name_source = Some(DisplayNameSource::Agent);
         store
             .reserve_subagent_assignment(
                 execution,
                 &harness::SubmissionId::new(execution),
-                child.clone(),
+                child,
                 SessionEngine::Core,
                 true,
             )
@@ -150,6 +154,25 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
             ..
         })
     ));
+    let winner = store
+        .load_session(&child.session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(winner.display_name.as_deref(), Some(active));
+    assert_eq!(winner.display_name_source, Some(DisplayNameSource::Agent));
+    let user = store
+        .set_session_display_name(
+            &child.session_id,
+            Some("User label".into()),
+            Some(DisplayNameSource::User),
+        )
+        .await
+        .unwrap();
+    let replay = submit(active).await.unwrap();
+    assert_eq!(replay.display_name, user.display_name);
+    assert_eq!(replay.display_name_source, Some(DisplayNameSource::User));
+    assert_eq!(replay.revision, user.revision);
     assert_eq!(
         store.subagent_assignment_child(active).await.unwrap(),
         Some(child.session_id.clone())
@@ -173,7 +196,36 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
         submit(active).await,
         Err(SessionStoreError::SubagentAssignmentConflict { .. })
     ));
-    submit("next").await.expect("idle child remains reusable");
+    // A failed label write must roll back the slot too.
+    let mut invalid = child.clone();
+    invalid.display_name = Some("bad\0label".into());
+    invalid.display_name_source = Some(DisplayNameSource::Agent);
+    assert!(matches!(
+        store
+            .reserve_subagent_assignment(
+                "next",
+                &harness::SubmissionId::new("next"),
+                invalid,
+                SessionEngine::Core,
+                true
+            )
+            .await,
+        Err(SessionStoreError::DataRejected { .. })
+    ));
+    assert_eq!(store.subagent_assignment_child("next").await.unwrap(), None);
+    let preserved = store
+        .reserve_subagent_assignment(
+            "next",
+            &harness::SubmissionId::new("next"),
+            child.clone(),
+            SessionEngine::Core,
+            true,
+        )
+        .await
+        .expect("idle child remains reusable");
+    assert_eq!(preserved.display_name, user.display_name);
+    assert_eq!(preserved.display_name_source, Some(DisplayNameSource::User));
+    assert_eq!(preserved.revision, user.revision);
     store
         .release_subagent_assignment("next", &root)
         .await
@@ -293,6 +345,7 @@ async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
         metadata: Default::default(),
         session_id: root.clone(),
         display_name: None,
+        display_name_source: None,
         origin: None,
         delete_after_close_ms: None,
         created_at_ms: 1,
@@ -409,6 +462,7 @@ async fn pg_live_sessions_are_isolated_by_universe() {
         metadata: Default::default(),
         session_id: session_id.clone(),
         display_name: None,
+        display_name_source: None,
         origin: None,
         delete_after_close_ms: None,
         created_at_ms: 1,
@@ -442,6 +496,7 @@ async fn pg_live_sessions_are_isolated_by_universe() {
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 20,
@@ -469,6 +524,7 @@ async fn pg_live_session_ranges_are_fenced_and_checkpoint_pointers_only_advance(
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -602,7 +658,7 @@ async fn pg_live_session_ranges_are_fenced_and_checkpoint_pointers_only_advance(
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_session_list_pages_newest_first_and_rename_persists() {
-    use harness::storage::{ListSessions, SessionListCursor};
+    use harness::storage::{DisplayNameSource, ListSessions, SessionListCursor};
 
     let store = live_store("session-list", 64).await;
     let other = live_store("session-list-other", 64).await;
@@ -611,6 +667,7 @@ async fn pg_live_session_list_pages_newest_first_and_rename_persists() {
             metadata: Default::default(),
             session_id: SessionId::new("other-universe"),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 999,
@@ -624,6 +681,7 @@ async fn pg_live_session_list_pages_newest_first_and_rename_persists() {
                 metadata: Default::default(),
                 session_id: SessionId::new(name),
                 display_name: Some(format!("Session {name}")),
+                display_name_source: Some(DisplayNameSource::System),
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms,
@@ -681,23 +739,48 @@ async fn pg_live_session_list_pages_newest_first_and_rename_persists() {
     );
     assert!(second.next_cursor.is_none());
 
+    let original = &second.sessions[0];
+    assert_eq!(
+        original.display_name_source,
+        Some(DisplayNameSource::System)
+    );
+    let chosen = store
+        .set_session_display_name(
+            &original.session_id,
+            original.display_name.clone(),
+            Some(DisplayNameSource::User),
+        )
+        .await
+        .unwrap();
+    assert_eq!(chosen.revision, original.revision + 1);
+    assert_eq!(chosen.display_name_source, Some(DisplayNameSource::User));
     let renamed = store
-        .set_session_display_name(&SessionId::new("list-b"), Some("Renamed".to_owned()))
+        .set_session_display_name(
+            &SessionId::new("list-b"),
+            Some("Renamed".to_owned()),
+            Some(DisplayNameSource::Agent),
+        )
         .await
         .expect("rename session");
+    assert_eq!(renamed.display_name_source, Some(DisplayNameSource::Agent));
     assert_eq!(renamed.display_name.as_deref(), Some("Renamed"));
     assert_eq!(
         renamed.updated_at_ms, 20,
         "rename must not count as session activity"
     );
     let cleared = store
-        .set_session_display_name(&SessionId::new("list-b"), None)
+        .set_session_display_name(
+            &SessionId::new("list-b"),
+            None,
+            Some(DisplayNameSource::User),
+        )
         .await
         .expect("clear display name");
     assert_eq!(cleared.display_name, None);
+    assert_eq!(cleared.display_name_source, None);
     assert!(matches!(
         store
-            .set_session_display_name(&SessionId::new("missing"), None)
+            .set_session_display_name(&SessionId::new("missing"), None, None)
             .await,
         Err(harness::storage::SessionStoreError::SessionNotFound { .. })
     ));
@@ -716,6 +799,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -804,6 +888,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             metadata: Default::default(),
             session_id: SessionId::new("child-1"),
             display_name: Some("reviewer: first".to_owned()),
+            display_name_source: None,
             origin: Some(origin("inv-1", 1)),
             delete_after_close_ms: None,
             created_at_ms: 40,
@@ -841,6 +926,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             metadata: Default::default(),
             session_id: SessionId::new("child-1"),
             display_name: None,
+            display_name_source: None,
             origin: Some(origin("inv-1", 1)),
             delete_after_close_ms: None,
             created_at_ms: 41,
@@ -857,6 +943,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             metadata: Default::default(),
             session_id: SessionId::new("child-3"),
             display_name: None,
+            display_name_source: None,
             origin: Some(origin("inv-3", 2)),
             delete_after_close_ms: None,
             created_at_ms: 42,
@@ -889,6 +976,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             metadata: Default::default(),
             session_id: SessionId::new("child-2"),
             display_name: None,
+            display_name_source: None,
             origin: Some(origin("inv-2", 1)),
             delete_after_close_ms: None,
             created_at_ms: 43,
@@ -914,6 +1002,7 @@ async fn pg_live_fork_point_is_judged_under_the_source_lock() {
             metadata: Default::default(),
             session_id: source.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1032,6 +1121,7 @@ async fn pg_live_fork_stitches_reads_and_clamps_parent_tail() {
             metadata: Default::default(),
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1170,6 +1260,7 @@ async fn pg_live_run_record_entries_are_read_by_run_id_across_a_fork() {
             metadata: Default::default(),
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1286,6 +1377,7 @@ async fn pg_live_deployment_universe_lifecycle_stats_and_purge() {
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 5,
@@ -1550,6 +1642,7 @@ async fn pg_live_event_appends_record_roots_and_reject_missing_blobs() {
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1723,6 +1816,7 @@ async fn pg_live_a_value_postgres_cannot_hold_is_a_data_rejection_and_writes_not
             metadata: Default::default(),
             session_id: session_id.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1754,7 +1848,7 @@ async fn pg_live_a_value_postgres_cannot_hold_is_a_data_rejection_and_writes_not
 
     // text refuses it, with 22021, here and when a session is created.
     let error = store
-        .set_session_display_name(&session_id, Some("a\0b".to_owned()))
+        .set_session_display_name(&session_id, Some("a\0b".to_owned()), None)
         .await
         .expect_err("text cannot hold NUL");
     assert!(
@@ -1766,6 +1860,7 @@ async fn pg_live_a_value_postgres_cannot_hold_is_a_data_rejection_and_writes_not
             metadata: Default::default(),
             session_id: SessionId::new("session-nul-name"),
             display_name: Some("a\0b".to_owned()),
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -1925,6 +2020,7 @@ async fn pg_live_sweep_frees_only_unreachable_blobs_after_grace() {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2219,6 +2315,7 @@ async fn pg_live_sweep_follows_fork_trees_and_clone_roots() {
             metadata: Default::default(),
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -4271,6 +4368,7 @@ async fn pg_live_session_metadata_filters_by_containment_and_put_replaces() {
             .create_session(CreateSession {
                 session_id: SessionId::new(name),
                 display_name: None,
+                display_name_source: None,
                 metadata,
                 origin: None,
                 delete_after_close_ms: None,
@@ -4676,6 +4774,7 @@ async fn pg_live_concurrent_deletion_rolls_back_session_attachment() {
             session_id: session_id.clone(),
             metadata: Default::default(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,
@@ -4866,6 +4965,7 @@ async fn pg_live_concurrent_holder_commit_blocks_a_stale_sweep() {
             session_id: session_id.clone(),
             metadata: Default::default(),
             display_name: None,
+            display_name_source: None,
             origin: None,
             delete_after_close_ms: None,
             created_at_ms: 1,

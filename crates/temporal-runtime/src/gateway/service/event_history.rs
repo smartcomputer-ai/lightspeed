@@ -106,6 +106,7 @@ mod tests {
                 session_id: id.clone(),
                 metadata: Default::default(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,

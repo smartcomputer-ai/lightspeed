@@ -336,7 +336,7 @@ pub(crate) async fn plan_with_owner(
     loaded: &LoadedDocument,
     initial_owner: Option<Value>,
     requested_universe_id: Option<uuid::Uuid>,
-    declared: &Declared,
+    declared: &mut Declared,
 ) -> Result<DocumentPlan> {
     let subject = loaded.subject();
     // A deployment workload reaches no organization or universe, except the
@@ -345,11 +345,12 @@ pub(crate) async fn plan_with_owner(
     // organizations are personal, the Platform decides.
     let personal = base.holds(DeploymentAction::PersonalUniverses);
     let unreachable = match &loaded.document {
+        Document::Organization(organization) if organization.personal.is_some() => None,
         Document::Organization(organization) => Some((
             "organization",
             &organization.handle,
             if personal {
-                super::platform::WORKLOAD_CONFIGURES_NO_ORGANIZATION
+                super::platform::WORKLOAD_NO_SHARED_ORGANIZATION
             } else {
                 super::platform::WORKLOAD_HAS_NO_ORGANIZATION
             },
@@ -386,6 +387,7 @@ pub(crate) async fn plan_with_owner(
                 &subject,
                 organization,
                 loaded.directory(),
+                declared,
             )
             .await?;
             return Ok(DocumentPlan {
@@ -507,6 +509,14 @@ pub(crate) async fn plan_with_owner(
         && target.universe_id.is_none()
     {
         if base.is_platform() {
+            anyhow::ensure!(
+                initial_owner.is_none()
+                    || !document
+                        .organization
+                        .as_ref()
+                        .is_some_and(|name| declared.personal.contains_key(name)),
+                "a personal organization's owner is the initial Owner; omit --owner-user and --owner-service-user"
+            );
             anyhow::ensure!(
                 document.organization.is_some() || base.selected_organization().is_some(),
                 "Platform creation requires the document's organization, --organization ID or platform organization use ID"
@@ -2384,7 +2394,10 @@ async fn plan_sections(
 
 /// Phase 4. Stops at the first refusal; every write is safe to repeat, so
 /// running `apply` again continues from there.
-pub(crate) async fn apply(plan: &mut DocumentPlan) -> Result<()> {
+pub(crate) async fn apply(
+    plan: &mut DocumentPlan,
+    personal: &mut super::platform::PersonalOrganizations,
+) -> Result<()> {
     if plan.has_conflicts() {
         bail!(
             "{}: the document asks for changes apply will not make; nothing was written",
@@ -2397,7 +2410,7 @@ pub(crate) async fn apply(plan: &mut DocumentPlan) -> Result<()> {
         };
         let creates_universe = matches!(work, Work::CreateUniverse(_));
         let result = match work {
-            Work::Platform(work) => super::platform::run(&plan.target, work).await,
+            Work::Platform(work) => super::platform::run(&plan.target, work, personal).await,
             Work::ConfigureUniverse { mut configuration } => {
                 configuration["universe"] = json!(plan.target.universe_id);
                 plan.target
@@ -2405,7 +2418,9 @@ pub(crate) async fn apply(plan: &mut DocumentPlan) -> Result<()> {
                     .await
                     .map(drop)
             }
-            Work::CreateUniverse(creation) => create_universe(&mut plan.target, creation).await,
+            Work::CreateUniverse(creation) => {
+                create_universe(&mut plan.target, creation, personal).await
+            }
             Work::CreateVault { params } => create_vault(&mut plan.target, params).await,
             Work::ConfigureVault { mut changes } => {
                 changes["vault"] = json!(plan.target.vault_id);
@@ -2624,7 +2639,11 @@ async fn set_credential_secret(
         .map(drop)
 }
 
-async fn create_universe(target: &mut Target, creation: Creation) -> Result<()> {
+async fn create_universe(
+    target: &mut Target,
+    creation: Creation,
+    personal: &super::platform::PersonalOrganizations,
+) -> Result<()> {
     let Creation {
         handle,
         protected,
@@ -2643,6 +2662,10 @@ async fn create_universe(target: &mut Target, creation: Creation) -> Result<()> 
     let mut params = json!({ "universeId": universe_id.to_string(), "handle": handle, "protected":protected,"metadata":metadata });
     let response = if platform {
         params["organizationId"] = json!(match &organization {
+            Some(handle) if personal.contains_key(handle) => personal[handle]
+                .id
+                .clone()
+                .context("personal organization has not been created")?,
             Some(handle) => super::platform::organization_id(target, handle).await?,
             None => target
                 .api

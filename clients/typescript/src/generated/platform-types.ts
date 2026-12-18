@@ -1870,6 +1870,17 @@ export interface PlatformOrganizationsListResult {
                 subject: string;
                 role: "member" | "creator" | "admin";
               }
+            | {
+                /**
+                 * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+                 */
+                externalId: string;
+                role: "member" | "creator" | "admin";
+              }
+            | {
+                userId: string;
+                role: "member" | "creator" | "admin";
+              }
           )[];
           /**
            * @maxItems 1000
@@ -1991,6 +2002,17 @@ export interface PlatformOrganizationsCreateResult {
             subject: string;
             role: "member" | "creator" | "admin";
           }
+        | {
+            /**
+             * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+             */
+            externalId: string;
+            role: "member" | "creator" | "admin";
+          }
+        | {
+            userId: string;
+            role: "member" | "creator" | "admin";
+          }
       )[];
       /**
        * @maxItems 1000
@@ -2008,6 +2030,70 @@ export interface PlatformOrganizationsCreateResult {
     };
     createdAt: string;
   };
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsEnsurePersonalParams".
+ */
+export interface PlatformOrganizationsEnsurePersonalParams {
+  /**
+   * Handle for a new personal organization. An existing personal organization keeps its handle.
+   */
+  handle: string;
+  /**
+   * Find a person by email, issuer and subject, Platform user ID or directory external ID. An email can also provision a company user before first sign-in.
+   */
+  personal:
+    | {
+        userId: string;
+      }
+    | {
+        /**
+         * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+         */
+        externalId: string;
+      }
+    | {
+        issuer: string;
+        subject: string;
+      }
+    | {
+        email: string;
+        name?: string;
+        /**
+         * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+         */
+        externalId?: string;
+        /**
+         * Pre-bind the exact company issuer and subject instead of waiting for a matching first login.
+         */
+        identity?: {
+          issuer: string;
+          subject: string;
+        };
+      };
+  /**
+   * Preview without creating a user, organization or membership.
+   */
+  dryRun?: boolean;
+}
+/**
+ * This interface was referenced by `PlatformApi`'s JSON-Schema
+ * via the `definition` "PlatformOrganizationsEnsurePersonalResult".
+ */
+export interface PlatformOrganizationsEnsurePersonalResult {
+  /**
+   * Null only when previewing a new organization.
+   */
+  organizationId: string | null;
+  /**
+   * The organization's actual handle, which may differ from the requested handle.
+   */
+  handle: string;
+  /**
+   * Whether this call created the organization or would create it in a dry run.
+   */
+  created: boolean;
 }
 /**
  * This interface was referenced by `PlatformApi`'s JSON-Schema
@@ -2074,6 +2160,17 @@ export interface PlatformOrganizationsReadResult {
             subject: string;
             role: "member" | "creator" | "admin";
           }
+        | {
+            /**
+             * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+             */
+            externalId: string;
+            role: "member" | "creator" | "admin";
+          }
+        | {
+            userId: string;
+            role: "member" | "creator" | "admin";
+          }
       )[];
       /**
        * @maxItems 1000
@@ -2117,6 +2214,17 @@ export interface PlatformOrganizationsUpdateParams {
       | {
           issuer: string;
           subject: string;
+          role: "member" | "creator" | "admin";
+        }
+      | {
+          /**
+           * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+           */
+          externalId: string;
+          role: "member" | "creator" | "admin";
+        }
+      | {
+          userId: string;
           role: "member" | "creator" | "admin";
         }
     )[];
@@ -2187,6 +2295,17 @@ export interface PlatformOrganizationsUpdateResult {
         | {
             issuer: string;
             subject: string;
+            role: "member" | "creator" | "admin";
+          }
+        | {
+            /**
+             * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+             */
+            externalId: string;
+            role: "member" | "creator" | "admin";
+          }
+        | {
+            userId: string;
             role: "member" | "creator" | "admin";
           }
       )[];
@@ -2826,6 +2945,17 @@ export interface PlatformUniversesAccessPolicyReadResult {
           subject: string;
           role: "viewer" | "contributor" | "operator" | "owner";
         }
+      | {
+          /**
+           * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+           */
+          externalId: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
+      | {
+          userId: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
     )[];
     /**
      * @maxItems 1000
@@ -2857,6 +2987,17 @@ export interface PlatformUniversesAccessPolicyPutParams {
           subject: string;
           role: "viewer" | "contributor" | "operator" | "owner";
         }
+      | {
+          /**
+           * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+           */
+          externalId: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
+      | {
+          userId: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
     )[];
     /**
      * @maxItems 1000
@@ -2885,6 +3026,17 @@ export interface PlatformUniversesAccessPolicyPutResult {
       | {
           issuer: string;
           subject: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
+      | {
+          /**
+           * Stable, case-sensitive directory reference. Use a non-reassigned identifier, not a display name.
+           */
+          externalId: string;
+          role: "viewer" | "contributor" | "operator" | "owner";
+        }
+      | {
+          userId: string;
           role: "viewer" | "contributor" | "operator" | "owner";
         }
     )[];

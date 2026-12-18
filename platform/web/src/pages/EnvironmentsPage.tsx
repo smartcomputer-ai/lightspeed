@@ -1,3 +1,5 @@
+import { HelpMenu } from "@/components/ui/help-menu";
+import { helpTarget } from "@/components/ui/help-target";
 import { useWatchConnected } from "@/lib/universe-watch";
 import { useActionPermissions, usePermissionIdentity } from "@/lib/permissions";
 import { ResourceIdentityCell, ResourceRow, ResourceStatus, ResourceTable, ResourceValue } from "@/components/resource-table";
@@ -19,20 +21,11 @@ import {
   type SecretsInventory,
   type UniverseVault,
 } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { IdText, Table, TableBody, TableCard, TableCell, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import {
   Collapsible,
   CollapsibleContent,
@@ -48,6 +41,7 @@ import {
 } from "@/components/ui/dialog";
 import { Field, FieldContent, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
@@ -119,6 +113,7 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
   // that to admins while Operators keep managing the keys.
   const mintsKeys = writable && mintsKeysHere !== false;
   const agentViewerId = permissions.can("useResource") ? viewerId : null;
+  const scope = useRef<HTMLDivElement>(null);
   const [showClosed, setShowClosed] = useState(false);
   const [selectedEnvironmentId, setSelectedEnvironmentId] = useState<string | null>(null);
   const detailsTriggerRef = useRef<HTMLElement | null>(null);
@@ -195,24 +190,29 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
     : undefined;
 
   return (
-    <>
+    <div ref={scope}>
       <PageHeader
         title="Environments"
         description="Computers and sandboxes agents can use in this universe."
-        actions={writable && (
+        actions={(
           <div className="flex flex-wrap items-center gap-2">
-            <RegisterExternalEnvironmentDialog
-              universeId={universeId}
-              suggestedEndpoint={hints.data?.devEnvdEndpoint ?? null}
-              alreadyRegistered={loadedRows.some(
-                (environment) =>
-                  environment.source.type === "external"
-                  && hints.data?.devEnvdEndpoint
-                  && environment.source.endpoint === hints.data.devEnvdEndpoint,
-              )}
-            />
-            {creatableTemplates.length > 0 && (
-              <CreateEnvironmentDialog universeId={universeId} templates={creatableTemplates} />
+            <HelpMenu scope={scope} manualTitle="Environments" />
+            {writable && (
+              <>
+                <RegisterExternalEnvironmentDialog
+                  universeId={universeId}
+                  suggestedEndpoint={hints.data?.devEnvdEndpoint ?? null}
+                  alreadyRegistered={loadedRows.some(
+                    (environment) =>
+                      environment.source.type === "external"
+                      && hints.data?.devEnvdEndpoint
+                      && environment.source.endpoint === hints.data.devEnvdEndpoint,
+                  )}
+                />
+                {creatableTemplates.length > 0 && (
+                  <CreateEnvironmentDialog universeId={universeId} templates={creatableTemplates} />
+                )}
+              </>
             )}
           </div>
         )}
@@ -265,7 +265,10 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
             {environments.isFetchingNextPage ? "Loading…" : "Load more"}
           </Button>
         )}
-        <label className="flex w-fit cursor-action items-center gap-2 text-sm text-muted-foreground">
+        <label className="flex w-fit cursor-action items-center gap-2 text-sm text-muted-foreground" {...helpTarget({
+          title: "Find a machine",
+          content: "Open a row to check the machine’s status, source and access settings. If a machine is missing, include closed environments in the list.",
+        })}>
           <Switch checked={showClosed} onCheckedChange={setShowClosed} />
           Show closed environments
         </label>
@@ -291,13 +294,18 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
       </ResourceDetailsDialog>
       {writable && (
         <section className="mt-8">
-          <SectionHeader
-            title="Enrollment"
-            description={mintsKeys
-              ? "Registration keys let daemons on your machines enroll as environments."
-              : "Registration keys let daemons on your machines enroll as environments. On this deployment, only admins create and rotate them."}
-            actions={mintsKeys && <CreateRegistrationKeyDialog universeId={universeId} />}
-          />
+          <div {...helpTarget({
+            title: "Enroll machines with registration keys",
+            content: "A registration key lets a daemon on a machine you manage enroll with Lightspeed. Store the key when it is issued. The secret is shown only once.",
+          })}>
+            <SectionHeader
+              title="Enrollment"
+              description={mintsKeys
+                ? "Registration keys let daemons on your machines enroll as environments."
+                : "Registration keys let daemons on your machines enroll as environments. On this deployment, only admins create and rotate them."}
+              actions={mintsKeys && <CreateRegistrationKeyDialog universeId={universeId} />}
+            />
+          </div>
           {registrationKeys.isLoading && <LoadingNote />}
           {registrationKeys.error && (
             <ReadError error={registrationKeys.error} loading={!registrationKeys.data} prefix="Registration keys unavailable" />
@@ -309,7 +317,7 @@ function EnvironmentList({ universeId, mintsKeys: mintsKeysHere }: { universeId:
         </section>
       )}
       {providerRows.length > 0 && <AvailableProviders providers={providerRows} />}
-    </>
+    </div>
   );
 }
 
@@ -516,6 +524,7 @@ function EnvironmentCredentials({
         `/api/ui/universes/${universeId}/environments/${encodeURIComponent(environment.environmentId)}/credentials`,
       ),
   });
+  const [unassigning, setUnassigning] = useState<string | null>(null);
   const unbind = useMutation({
     mutationFn: (envName: string) =>
       api<EnvironmentCredential>(
@@ -562,7 +571,20 @@ function EnvironmentCredentials({
       {credentials.error && (
         <p className="mt-3 text-sm text-destructive">{credentials.error.message}</p>
       )}
-      {unbind.error && <p className="mt-3 text-sm text-destructive">{unbind.error.message}</p>}
+      {writable && unassigning !== null && (
+        <ConfirmDialog
+          open
+          onOpenChange={(open) => { if (!open) setUnassigning(null); }}
+          title="Unassign this environment variable?"
+          description={<>
+            New processes and jobs in this environment will no longer receive{" "}
+            <span className="font-mono text-xs">{unassigning}</span>. The stored
+            access credential itself will not be deleted.
+          </>}
+          confirmLabel="Unassign variable"
+          onConfirm={() => unbind.mutateAsync(unassigning)}
+        />
+      )}
       {secrets && environmentCredentialOptions(secrets, vaults.data).length === 0 && (
         <p className="mt-3 text-xs text-muted-foreground">
           Add an environment secret or a retrievable credential on the Credentials page, or a
@@ -601,39 +623,15 @@ function EnvironmentCredentials({
                   </Badge>
                 )}
                 {writable && (
-                  <AlertDialog>
-                    <AlertDialogTrigger
-                      render={
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          className="text-destructive"
-                          aria-label={`Unassign ${credential.envName}`}
-                        />
-                      }
-                    >
-                      <DeleteIcon />
-                    </AlertDialogTrigger>
-                    <AlertDialogContent>
-                      <AlertDialogHeader>
-                        <AlertDialogTitle>Unassign this environment variable?</AlertDialogTitle>
-                        <AlertDialogDescription>
-                          New processes and jobs in this environment will no longer receive{" "}
-                          <span className="font-mono text-xs">{credential.envName}</span>. The stored
-                          access credential itself will not be deleted.
-                        </AlertDialogDescription>
-                      </AlertDialogHeader>
-                      <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
-                        <AlertDialogAction
-                          className="bg-destructive text-white hover:bg-destructive/90"
-                          onClick={() => unbind.mutate(credential.envName)}
-                        >
-                          Unassign variable
-                        </AlertDialogAction>
-                      </AlertDialogFooter>
-                    </AlertDialogContent>
-                  </AlertDialog>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    className="text-destructive"
+                    aria-label={`Unassign ${credential.envName}`}
+                    onClick={() => setUnassigning(credential.envName)}
+                  >
+                    <DeleteIcon />
+                  </Button>
                 )}
               </div>
             );
@@ -1013,6 +1011,7 @@ function RevokeRegistrationKeyButton({
   registrationKey: EnvironmentRegistrationKey;
 }) {
   const queryClient = useQueryClient();
+  const [confirming, setConfirming] = useState(false);
   const [closeEnvironments, setCloseEnvironments] = useState(false);
   const revoke = useMutation({
     mutationFn: () =>
@@ -1029,36 +1028,31 @@ function RevokeRegistrationKeyButton({
     },
   });
   return (
-    <AlertDialog>
-      <AlertDialogTrigger render={<Button variant="outline" size="xs" />}>
+    <>
+      <Button variant="outline" size="xs" onClick={() => { setCloseEnvironments(false); setConfirming(true); }}>
         Revoke
-      </AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Revoke “{registrationKey.displayName}”?</AlertDialogTitle>
-          <AlertDialogDescription>
-            New daemons presenting this key are refused from now on. Daemons that already registered
-            keep reconnecting by their own identity unless you also close their environments.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
+      </Button>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={<>Revoke “{registrationKey.displayName}”?</>}
+        description="New daemons presenting this key are refused from now on. Daemons that already registered keep reconnecting by their own identity unless you also close their environments."
+        cancelLabel="Keep"
+        confirmLabel="Revoke key"
+        onConfirm={() => revoke.mutateAsync()}
+      >
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"
             checked={closeEnvironments}
+            disabled={revoke.isPending}
             onChange={(event) => setCloseEnvironments(event.target.checked)}
           />
           Also close its {registrationKey.activeEnvironmentCount} open environment
           {registrationKey.activeEnvironmentCount === 1 ? "" : "s"}
         </label>
-        {revoke.error && <p className="text-sm text-destructive">{revoke.error.message}</p>}
-        <AlertDialogFooter>
-          <AlertDialogCancel>Keep</AlertDialogCancel>
-          <AlertDialogAction onClick={() => revoke.mutate()} disabled={revoke.isPending}>
-            {revoke.isPending ? "Revoking…" : "Revoke key"}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+      </ConfirmDialog>
+    </>
   );
 }
 
@@ -1090,25 +1084,15 @@ function RotateRegistrationKeyButton({
         <RotateSecretIcon data-icon="inline-start" />
         Rotate
       </Button>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Rotate “{registrationKey.displayName}”?</AlertDialogTitle>
-            <AlertDialogDescription>
-              The current secret stops admitting new daemons at once; give the new one to the
-              machines that should still register. Daemons that already registered keep
-              reconnecting by their own identity.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {rotate.error && <p className="text-sm text-destructive">{rotate.error.message}</p>}
-          <AlertDialogFooter>
-            <AlertDialogCancel>Keep</AlertDialogCancel>
-            <AlertDialogAction onClick={() => rotate.mutate()} disabled={rotate.isPending}>
-              {rotate.isPending ? "Rotating…" : "Rotate key"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={<>Rotate “{registrationKey.displayName}”?</>}
+        description="The current secret stops admitting new daemons at once. Give the new one to the machines that should still register. Daemons that already registered keep reconnecting by their own identity."
+        cancelLabel="Keep"
+        confirmLabel="Rotate key"
+        onConfirm={() => rotate.mutateAsync()}
+      />
       <Dialog open={rotate.data !== undefined} onOpenChange={(next) => { if (!next) rotate.reset(); }}>
         <DialogContent showCloseButton={false} className="max-h-[90vh] overflow-y-auto">
           {rotate.data && <RegistrationSecret created={rotate.data} onDone={() => rotate.reset()} />}
@@ -1169,11 +1153,13 @@ function registrationKeySettings(
 
 function registrationKeyFormError(form: RegistrationKeyForm): string | null {
   if (!form.displayName.trim()) return "Name the group.";
-  if (form.maxActive.trim() && !(Number.isInteger(Number(form.maxActive)) && Number(form.maxActive) >= 1)) {
+  const maxActive = parseNumberDraft(form.maxActive);
+  if (form.maxActive.trim() && !(Number.isSafeInteger(maxActive) && maxActive >= 1)) {
     return "The active environment limit must be a whole number of at least 1.";
   }
   for (const value of [form.graceMinutes, form.offlineCloseMinutes]) {
-    if (value.trim() && !(Number(value) > 0)) return "Durations must be positive minutes.";
+    const ms = Math.round(parseNumberDraft(value) * 60_000);
+    if (value.trim() && !(Number.isSafeInteger(ms) && ms > 0)) return "Durations must be positive minutes.";
   }
   return null;
 }
@@ -1203,24 +1189,22 @@ function RegistrationKeyFields({
       {identityMode === "ephemeral" ? (
         <Field>
           <FieldLabel htmlFor="registration-key-grace">Disconnect grace (minutes)</FieldLabel>
-          <Input
+          <NumberInput
             id="registration-key-grace"
             value={form.graceMinutes}
-            onChange={(event) => onChange({ ...form, graceMinutes: event.target.value })}
+            onDraftChange={(text) => onChange({ ...form, graceMinutes: text })}
             placeholder={String(DEFAULT_EPHEMERAL_GRACE_MS / 60_000)}
-            inputMode="decimal"
           />
           <FieldDescription>An environment whose daemon stays away this long is closed. Empty uses the default.</FieldDescription>
         </Field>
       ) : (
         <Field>
           <FieldLabel htmlFor="registration-key-offline">Close when offline for (minutes)</FieldLabel>
-          <Input
+          <NumberInput
             id="registration-key-offline"
             value={form.offlineCloseMinutes}
-            onChange={(event) => onChange({ ...form, offlineCloseMinutes: event.target.value })}
+            onDraftChange={(text) => onChange({ ...form, offlineCloseMinutes: text })}
             placeholder="never"
-            inputMode="decimal"
           />
           <FieldDescription>
             Empty keeps a disconnected environment open until it is closed, for machines that
@@ -1230,12 +1214,13 @@ function RegistrationKeyFields({
       )}
       <Field>
         <FieldLabel htmlFor="registration-key-max">Active environment limit</FieldLabel>
-        <Input
+        <NumberInput
           id="registration-key-max"
+          integer
+          min={1}
           value={form.maxActive}
-          onChange={(event) => onChange({ ...form, maxActive: event.target.value })}
+          onDraftChange={(text) => onChange({ ...form, maxActive: text })}
           placeholder="unlimited"
-          inputMode="numeric"
         />
         <FieldDescription>Bounds what a leaked key can add to this universe.</FieldDescription>
       </Field>
@@ -1267,7 +1252,7 @@ function RegistrationSecret({
   created: EnvironmentRegistrationKeyCreated;
   onDone: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"yes" | "failed">();
   const bootstrap = [
     "LIGHTSPEED_ENVD_GATEWAY_URL=wss://<lightspeed host>/environments/connect",
     `LIGHTSPEED_ENVD_REGISTRATION_KEY=${created.secret}`,
@@ -1297,13 +1282,14 @@ function RegistrationSecret({
             type="button"
             variant="outline"
             onClick={() => {
-              void navigator.clipboard.writeText(created.secret).then(() => setCopied(true));
+              void copyText(created.secret).then(() => setCopied("yes"), () => setCopied("failed"));
             }}
           >
-            {copied ? <CopiedIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
-            {copied ? "Copied" : "Copy"}
+            {copied === "yes" ? <CopiedIcon data-icon="inline-start" /> : <CopyIcon data-icon="inline-start" />}
+            {copied === "yes" ? "Copied" : "Copy"}
           </Button>
         </div>
+        {copied === "failed" && <p role="alert" className="text-sm text-destructive">Could not copy the key. Select and copy it manually.</p>}
         <FieldLabel htmlFor="registration-key-bootstrap">Bootstrap</FieldLabel>
         <Textarea
           id="registration-key-bootstrap"
@@ -1539,37 +1525,23 @@ function ReleaseDaemonButton({
       "POST",
       `/api/ui/universes/${universeId}/environments/${encodeURIComponent(environment.environmentId)}/release`,
     ),
-    onSuccess: async () => {
-      setConfirming(false);
-      await queryClient.invalidateQueries({ queryKey: ["environments", universeId] });
-    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["environments", universeId] }),
   });
   return (
     <>
-      <Button variant="outline" size="sm" onClick={() => { release.reset(); setConfirming(true); }}>
+      <Button variant="outline" size="sm" onClick={() => setConfirming(true)}>
         <DisconnectIcon data-icon="inline-start" />
         Release daemon
       </Button>
-      <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Release the daemon of {environmentName(environment)}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              The machine now bound to this environment is disconnected and its identity is forgotten.
-              The next daemon that registers under the same key and name binds to it, so a machine
-              that lost its state directory can take over. The environment keeps its id, name, and
-              credentials.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          {release.error && <p className="text-sm text-destructive">{release.error.message}</p>}
-          <AlertDialogFooter>
-            <AlertDialogCancel>Keep</AlertDialogCancel>
-            <AlertDialogAction onClick={() => release.mutate()} disabled={release.isPending}>
-              {release.isPending ? "Releasing…" : "Release daemon"}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={confirming}
+        onOpenChange={setConfirming}
+        title={<>Release the daemon of {environmentName(environment)}?</>}
+        description="The machine now bound to this environment is disconnected and its identity is forgotten. The next daemon that registers under the same key and name binds to it, so a machine that lost its state directory can take over. The environment keeps its id, name, and credentials."
+        cancelLabel="Keep"
+        confirmLabel="Release daemon"
+        onConfirm={() => release.mutateAsync()}
+      />
     </>
   );
 }
@@ -1628,9 +1600,8 @@ function CloseEnvironmentButton({
           {" "}A closed environment cannot be reopened; sessions that select it will lose access.
         </>}
         pending={close.isPending}
-        onConfirm={() => close.mutate()}
+        onConfirm={() => close.mutateAsync()}
       />
-      {close.error && <span className="text-xs text-destructive">{close.error.message}</span>}
     </div>
   );
 }
@@ -1761,6 +1732,10 @@ function CreateEnvironmentDialog({
   return (
     <>
       <Button
+        {...helpTarget({
+          title: "Provision a new machine",
+          content: "Choose a provider template for a new environment. Check the template’s resources and idle policy before creating the machine.",
+        })}
         disabled={templates.length === 0}
         onClick={() => {
           setTemplateKey(selectedTemplateKey);
@@ -1921,6 +1896,10 @@ function RegisterExternalEnvironmentDialog({
   return (
     <>
       <Button
+        {...helpTarget({
+          title: "Connect an existing machine",
+          content: "Use this when you already run a Lightspeed daemon at a reachable WebSocket endpoint. For machines that connect out to Lightspeed, use enrollment instead.",
+        })}
         variant={suggestedEndpoint && !alreadyRegistered ? "default" : "outline"}
         onClick={() => {
           setEndpoint(suggestedEndpoint && !alreadyRegistered ? suggestedEndpoint : "");

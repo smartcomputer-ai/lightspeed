@@ -30,6 +30,7 @@ pub(super) async fn initialize(
             WorkflowActivities::create_or_load_session,
             CreateOrLoadSessionRequest {
                 session_id: args.session_id.clone(),
+                display_name_source: args.display_name_source,
                 display_name: args.display_name.clone(),
                 metadata: args.metadata.clone(),
                 delete_after_close_ms: args.delete_after_close_ms,

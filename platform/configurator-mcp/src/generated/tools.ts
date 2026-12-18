@@ -2629,6 +2629,9 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "resultType": "SessionRenameResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": {
+        "not": {}
+      },
       "properties": {
         "displayName": {
           "description": "New display name; absent clears it. Cannot contain NUL.",
@@ -3930,28 +3933,39 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
     "method": "session/runs/steer",
     "group": "session",
     "summary": "Steer the active run",
-    "description": "A Lightspeed run receives steering at its next turn boundary. A parked run holds the instruction until it resumes. An external agent that supports steering can receive text during its active prompt. Queued, cancelling, and finished runs reject steering. Retry with the same submissionId. On operationPending, the instruction may still arrive.",
+    "description": "Steer only the named run. Native await returns early; joined calls and blocking interactions do not. For new input, retry with the same submissionId; enqueueIfFinished starts a follow-up if the target finished. Send queuedRunId instead of items to convert a queued message. External agents must acknowledge steering.",
     "paramsType": "RunSteerParams",
     "resultType": "RunSteerResponse",
     "inputSchema": {
       "$schema": "http://json-schema.org/draft-07/schema#",
       "properties": {
+        "enqueueIfFinished": {
+          "description": "If the target has finished without accepting this input, start an ordinary\nrun instead. Defaults to false. An uncertain outcome is never a fallback.",
+          "type": "boolean"
+        },
         "items": {
-          "description": "Steering input, same vocabulary as run input. Delivered to the model\nat the next turn boundary of the run; it does not interrupt the\nin-flight turn or wake a parked run. If the run fails before that\nboundary, the input still enters context and the next run sees it as\nhistory. Cancelling the run drops it. External agents that advertise\nsteering accept user text and acknowledge injection into the active prompt.",
+          "description": "Explicit steering interrupts a native `await` without cancelling its\npromises. Joined calls and blocking interactions still wait. External\nagents that support steering inject text into the active prompt.",
           "items": {
             "$ref": "#/definitions/InputItem"
           },
           "type": "array"
         },
+        "queuedRunId": {
+          "description": "Instead of items, use this queued user message to steer runId. Requires\nstop and control permissions. Omit submissionId and enqueueIfFinished;\nretry with the same run IDs. Native conversion is atomic. External agents\nmust acknowledge steering before the message leaves the queue. If the\nacknowledgement is lost, the message may run even if the agent saw it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "runId": {
-          "description": "The run to steer. Must be the session's current active run, running or\nparked; a queued, finished or cancelling run is rejected so a late steer\nnever lands on the next run.",
+          "description": "Target only this run, never a later one.",
           "type": "string"
         },
         "sessionId": {
           "type": "string"
         },
         "submissionId": {
-          "description": "Client-supplied idempotency key. Retrying with the same id and the same items\nlands the steering once and returns its original id; reusing the id with other\nitems is rejected. The run recognizes it among its most recent steering batches.",
+          "description": "Retry the same target and input with this ID to recover the original\ndisposition. Reusing the ID for a different request is a conflict.",
           "type": [
             "string",
             "null"
@@ -3960,8 +3974,7 @@ export const GENERATED_TOOLS: readonly GeneratedToolDescriptor[] = [
       },
       "required": [
         "sessionId",
-        "runId",
-        "items"
+        "runId"
       ],
       "type": "object",
       "definitions": {

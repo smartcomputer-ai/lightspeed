@@ -153,10 +153,18 @@ export const sessionMessageSchema = z.object({
 /// Unknown top-level keys are dropped, so a client cannot supply its own
 /// origin; the route stamps the signed-in user.
 export const sessionSteerSchema = z.object({
+  enqueueIfFinished: z.boolean().optional(),
   text: z.string().max(100_000).default(""),
   submissionId: z.string().min(1).max(200).optional(),
   attachments: z.array(messageAttachmentSchema).max(MAX_MESSAGE_ATTACHMENTS).default([]),
 }).refine(hasContent, contentMessage);
+
+/// Conversion references the stored input exclusively. Reject mixed requests
+/// before the ordinary composer schema can strip the queued run id.
+export const sessionSteerRequestSchema = z.union([
+  z.strictObject({ queuedRunId: z.string().trim().min(1) }),
+  sessionSteerSchema.safeExtend({ queuedRunId: z.never().optional() }),
+]);
 
 /// Run input items for a composer message: media first, so the model reads
 /// the files before the words that refer to them.

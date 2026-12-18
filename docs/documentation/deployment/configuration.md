@@ -184,7 +184,7 @@ does, so the pipeline holds no Platform Admin's key.
 | --- | --- |
 | `manageVaults` | Create, change, and delete shared vaults, their credentials and providers, and the rules that say where they apply. |
 | `manageTemplates` | Create, change, apply, and delete universe templates and their rules. |
-| `managePersonalUniverses` | Act as Organization Admin in every personal organization: create its universes and apply universe documents to them. |
+| `managePersonalUniverses` | Prepare a personal organization for an existing Platform user ID and administer every personal organization's universes. All other ways of identifying the owner also require `provisionCompanyUsers`. |
 | `provisionCompanyUsers` | List users, create and update company users by directory external ID, adopt existing company users, and suspend and restore them. |
 | `resetCompanyIdentities` | Clear or replace the company identity a user is bound to. |
 | `manageMemberships` | Manage members of shared organizations and explicit grants on their universes, without access inside a universe. |
@@ -247,8 +247,10 @@ With `managePersonalUniverses` it is Organization Admin of every personal
 organization, and so Owner of every universe in them. A universe document
 names the organization by its handle, such as `personal-…`; the list and
 member operations show which person each one belongs to. A universe it
-creates there gets that person as its first Owner. Someone who has never
-signed in has no personal organization yet.
+creates there gets that person as its first Owner. To prepare a universe
+before first sign-in, [declare its personal organization](configuration-as-code.md#prepare-a-personal-universe-before-first-sign-in)
+alongside the universe. The deployment's personal organization creation
+setting and universe quotas still apply.
 
 Otherwise its run applies vault and template documents only. To name the
 organizations that rules reach, a workload holding `manageVaults` or

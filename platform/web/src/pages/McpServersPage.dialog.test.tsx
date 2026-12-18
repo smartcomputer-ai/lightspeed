@@ -82,6 +82,7 @@ afterEach(async () => {
   client.clear();
   container.remove();
   vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 async function settle() {
@@ -353,19 +354,32 @@ it("keeps deletion in details, confirms it, and removes the selected server on s
   expect(container.textContent).toContain("No MCP servers yet");
 });
 
-it("retains details and shows the error when deletion fails", async () => {
-  const implementation = mocks.api.getMockImplementation()!;
-  mocks.api.mockImplementation(async (method, path, body) => {
-    if (method === "DELETE") throw new Error("Server is still in use");
-    return implementation(method, path, body);
-  });
+it("guards against duplicate deletes and keeps a failed deletion retryable in its confirmation", async () => {
   await show();
   await click(container.querySelector("tbody button"));
   await click(button("Delete server"));
   const confirmation = document.body.querySelector('[role="alertdialog"]')!;
-  await click([...confirmation.querySelectorAll("button")].find((item) => item.textContent === "Delete server"));
-  expect(dialog().querySelector('[role="alert"]')?.textContent).toBe("Server is still in use");
+  const submit = confirmation.querySelector<HTMLButtonElement>('[data-slot="alert-dialog-action"]')!;
+  const deletes = () => mocks.api.mock.calls.filter(([method]) => method === "DELETE");
+  let reject!: (error: Error) => void;
+  mocks.api.mockImplementationOnce(() => new Promise((_, no) => { reject = no; }));
+
+  await act(async () => submit.click());
+  await settleQueries(client, { pending: true });
+  expect(submit.getAttribute("aria-busy")).toBe("true");
+  await act(async () => submit.click());
+  expect(deletes()).toHaveLength(1);
+
+  await act(async () => reject(new Error("Server is still in use")));
+  await settle();
+  expect(confirmation.querySelector('[role="alert"]')?.textContent).toBe("Server is still in use");
+  expect(dialog().querySelector('[role="alert"]')).toBeNull();
   expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+
+  await click(submit);
+  expect(deletes()).toHaveLength(2);
+  expect(document.body.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(container.textContent).toContain("No MCP servers yet");
 });
 
 it("connects OAuth from details and returns there after dismissing sign-in", async () => {
@@ -588,4 +602,23 @@ it("offers a shared vault's credentials, named by their vault, and sends the vau
     credential: { type: "credential", credentialId: "tracker", vault: "team" },
     headers: { "X-Tracker": { type: "credential", credentialId: "tracker", vault: "team" } },
   });
+});
+
+it("offers a guided tour for the visible MCP setup fields, scoped to the editor", async () => {
+  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(() =>
+    [new DOMRect(0, 0, 20, 20)] as unknown as DOMRectList);
+  await show();
+  await click(button("Add server"));
+  const editor = dialog();
+  await click(editor.querySelector('[aria-label="Help"]'));
+  const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+  expect(items.map(item => item.textContent)).toContain("Start guided tour");
+  await click(items.find(item => item.textContent === "Page manual"));
+  await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+  expect(dialog().textContent).toContain("MCP server setup");
+  expect([...dialog().querySelectorAll("h3")].map(heading => heading.textContent)).toEqual([
+    "Name the server", "Connect to the MCP endpoint",
+  ]);
+  expect(editor.querySelector("#mcp-name")).not.toBeNull();
+  expect(mocks.api.mock.calls.every(([method]) => method === "GET")).toBe(true);
 });

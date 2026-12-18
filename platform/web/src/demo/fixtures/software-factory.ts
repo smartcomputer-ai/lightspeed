@@ -282,6 +282,7 @@ function subagentSession(store: DemoStore, universe: UniverseState, init: Subage
   return newSession(store, universe, {
     id: init.id,
     displayName: init.displayName,
+    displayNameSource: "agent",
     config: structuredClone(init.profile.config),
     instructions: init.profile.instructions,
     metadata: structuredClone(init.parent.view.metadata ?? {}),

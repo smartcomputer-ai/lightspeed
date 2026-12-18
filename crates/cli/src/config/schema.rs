@@ -91,6 +91,11 @@ fn entry_schema(resource: &dyn Resource, generator: &mut schemars::SchemaGenerat
 fn close(schema: &mut Value) {
     match schema {
         Value::Object(fields) => {
+            // Platform's JavaScript regex uses \0. Spell the same NUL as
+            // Unicode for draft-07 validators that disallow octal escapes.
+            if fields.get("pattern").and_then(Value::as_str) == Some(r"^[^\0]+$") {
+                fields.insert("pattern".to_owned(), json!(r"^[^\u0000]+$"));
+            }
             let lists_fields = fields.contains_key("properties");
             let combined = ["allOf", "anyOf", "oneOf"]
                 .iter()
@@ -634,32 +639,22 @@ pub(crate) fn document_schema() -> Value {
     let role = |roles: &[&str]| json!({ "type": "string", "enum": roles });
     let organization_role = role(&["member", "creator", "admin"]);
     let universe_role = role(&["viewer", "contributor", "operator", "owner"]);
-    let declared_member = |role: &Value| {
-        json!({
-            "description": "A person declared by verified email, or by their company sign-in issuer and subject.",
-            "anyOf": [
-                { "type": "object", "properties": { "email": { "type": "string", "format": "email" }, "role": role }, "required": ["email", "role"], "additionalProperties": false },
-                { "type": "object", "properties": { "issuer": { "type": "string", "format": "uri" }, "subject": { "type": "string", "minLength": 1 }, "role": role }, "required": ["issuer", "subject", "role"], "additionalProperties": false },
-            ],
-        })
-    };
-    let group_mapping = |role: &Value| {
-        json!({
-            "description": "Everyone in a company directory group holds the role.",
-            "type": "object",
-            "properties": { "issuer": { "type": "string", "format": "uri" }, "group": { "type": "string", "minLength": 1 }, "role": role },
-            "required": ["issuer", "group", "role"],
-            "additionalProperties": false,
-        })
-    };
+    let platform: Value = serde_json::from_str(include_str!(
+        "../../../../platform/shared/contract/platform.schema.json"
+    ))
+    .expect("generated Platform schema");
+    let organization_policy = &platform["definitions"]["PlatformOrganizationsUpdateParams"]["properties"]
+        ["membershipPolicy"];
+    let universe_policy =
+        &platform["definitions"]["PlatformUniversesAccessPolicyPutParams"]["properties"]["policy"];
     definitions.insert(
         "UniverseAccess".to_owned(),
         json!({
             "description": "Platform only. Who may use the universe beyond the organization's default access. `members` and `directoryGroupMappings` are its declared access policy; each one present replaces its part. Service users are granted their role by name; one left out keeps its grant.",
             "type": "object",
             "properties": {
-                "members": { "type": "array", "items": declared_member(&universe_role) },
-                "directoryGroupMappings": { "type": "array", "items": group_mapping(&universe_role) },
+                "members": universe_policy["properties"]["members"],
+                "directoryGroupMappings": universe_policy["properties"]["directoryGroupMappings"],
                 "serviceUsers": {
                     "type": "array",
                     "items": {
@@ -690,15 +685,11 @@ pub(crate) fn document_schema() -> Value {
         "description": "People and company directory groups declared to hold organization roles. When present, it replaces the organization's policy.",
         "type": "object",
         "properties": {
-            "members": { "type": "array", "items": declared_member(&organization_role) },
-            "directoryGroupMappings": { "type": "array", "items": group_mapping(&organization_role) },
+            "members": organization_policy["properties"]["members"],
+            "directoryGroupMappings": organization_policy["properties"]["directoryGroupMappings"],
         },
         "additionalProperties": false,
     }));
-    let platform: Value = serde_json::from_str(include_str!(
-        "../../../../platform/shared/contract/platform.schema.json"
-    ))
-    .expect("generated Platform schema");
     vault_sections.insert(
         "appliesTo".to_owned(),
         applies_to(
@@ -798,9 +789,25 @@ pub(crate) fn document_schema() -> Value {
         "OrganizationDocument".to_owned(),
         envelope(
             "organization",
-            "Platform only. The configuration of one organization. A field left out is not managed by the document.",
+            "Platform only. The configuration of one shared organization. A field left out is not managed by the document.",
             &["schemaVersion", "kind", "handle"],
             organization_sections,
+        ),
+    );
+    // A personal declaration has the same kind, but none of the settings
+    // of a shared organization. Keep its owner selectors in sync with Platform.
+    let personal =
+        &platform["definitions"]["PlatformOrganizationsEnsurePersonalParams"]["properties"];
+    definitions.insert(
+        "PersonalOrganizationDocument".to_owned(),
+        envelope(
+            "organization",
+            "Platform only. Ensure one person's organization exists. Universe documents in the same run can reference it by this handle.",
+            &["schemaVersion", "kind", "handle", "personal"],
+            Map::from_iter([
+                ("handle".to_owned(), personal["handle"].clone()),
+                ("personal".to_owned(), personal["personal"].clone()),
+            ]),
         ),
     );
     definitions.insert(
@@ -849,6 +856,7 @@ pub(crate) fn document_schema() -> Value {
             reference("UniverseDocument"),
             reference("VaultDocument"),
             reference("OrganizationDocument"),
+            reference("PersonalOrganizationDocument"),
             reference("TemplateDocument"),
             reference("EnvironmentProviderDocument"),
         ],
@@ -970,6 +978,111 @@ profiles:
             rendered(),
             "crates/cli/contract/configuration-document.schema.json is stale; run `cargo run -q -p cli -- config schema > crates/cli/contract/configuration-document.schema.json` and commit the result"
         );
+    }
+
+    #[test]
+    fn both_membership_policies_accept_one_person_reference_per_role() {
+        let validator = jsonschema::validator_for(&document_schema()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("policy.json");
+        for (kind, section, role) in [
+            ("organization", "membershipPolicy", "admin"),
+            ("universe", "access", "owner"),
+        ] {
+            for (mut member, valid) in [
+                (json!({"email":"ada@example.test"}), true),
+                (
+                    json!({"issuer":"https://login.example.test", "subject":"s1"}),
+                    true,
+                ),
+                (json!({"userId":"u1"}), true),
+                (json!({"externalId":"e1"}), true),
+                (json!({"externalId":"e1", "userId":"u1"}), false),
+                (
+                    json!({"email":"ada@example.test", "externalId":"e1"}),
+                    false,
+                ),
+                (json!({"issuer":"https://login.example.test"}), false),
+                (json!({"userId":""}), false),
+                (json!({"externalId":"e\u{0}1"}), false),
+                (json!({"email":"ada@example.test", "name":"Ada"}), false),
+            ] {
+                member["role"] = json!(role);
+                let doc = json!({"kind":kind, "schemaVersion":1, "handle":"office", (section):{"members":[member]}});
+                assert_eq!(validator.is_valid(&doc), valid, "schema: {doc}");
+                std::fs::write(&path, doc.to_string()).unwrap();
+                assert_eq!(
+                    crate::config::document::load(std::slice::from_ref(&path)).is_ok(),
+                    valid,
+                    "CLI: {doc}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn personal_organizations_only_declare_their_owner() {
+        use crate::config::document::{Document, load};
+
+        let validator = jsonschema::validator_for(&document_schema()).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("personal.json");
+        let read = |document: &Value| {
+            std::fs::write(&path, document.to_string()).unwrap();
+            load(std::slice::from_ref(&path))
+        };
+        let organization = |personal: Value| json!({"schemaVersion": 1, "kind": "organization", "handle": "personal-ada", "personal": personal});
+        let company = json!({"email": "ada@example.test", "name": "Ada"});
+        for owner in [
+            json!({"userId": "u1"}),
+            json!({"externalId": "e1"}),
+            json!({"email": "ada@example.test"}),
+            json!({"issuer": "https://login.example.test", "subject": "s1"}),
+            company.clone(),
+            json!({"email": "ada@example.test", "name": "Ada", "externalId": "e1",
+                   "identity": {"issuer": "https://login.example.test", "subject": "s1"}}),
+        ] {
+            let valid = organization(owner);
+            assert!(validator.is_valid(&valid), "{valid}");
+            let documents = read(&valid).unwrap();
+            let Document::Organization(parsed) = &documents[0].document else {
+                panic!("expected an organization");
+            };
+            assert_eq!(serde_json::to_value(parsed).unwrap(), valid);
+        }
+        let reject = |invalid: Value| {
+            assert!(!validator.is_valid(&invalid), "schema accepted {invalid}");
+            assert!(read(&invalid).is_err(), "CLI accepted {invalid}");
+        };
+        for owner in [
+            Value::Null,
+            json!({}),
+            json!({"userId": "u1", "externalId": "e1"}),
+            json!({"email": "ada@example.test", "name": null}),
+            json!({"issuer": "https://login.example.test"}),
+            json!({"issuer": "https://login.example.test", "subject": "s1", "email": "ada@example.test"}),
+            json!({"email": "ada@example.test", "name": "Ada", "identity": null}),
+            json!({"email": "ada@example.test", "name": "Ada", "identity": ["issuer", "s1"]}),
+            json!({"email": "ada@example.test", "name": "Ada", "identity": {"subject": "s1"}}),
+            json!({"email": "ada@example.test", "name": "Ada", "role": "admin"}),
+        ] {
+            reject(organization(owner));
+        }
+        for field in [
+            "name",
+            "displayName",
+            "membershipPolicy",
+            "serviceUsers",
+            "apps",
+            "baseUniverseRole",
+            "defaultProtected",
+            "requireProtected",
+            "universeQuota",
+        ] {
+            let mut mixed = organization(company.clone());
+            mixed[field] = Value::Null;
+            reject(mixed);
+        }
     }
 
     /// The schema and the commands must agree, or an editor would accept

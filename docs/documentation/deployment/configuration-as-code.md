@@ -1,6 +1,6 @@
 # Configuration as code
 
-Keep universe and shared organization configuration in YAML or JSON. Review
+Keep universe and organization configuration in YAML or JSON. Review
 changes with `lightspeed config diff`, then apply the same files to each
 deployment with its own secrets. For process settings such as storage and
 Temporal, see [Configure a deployment](configuration.md).
@@ -9,8 +9,9 @@ Temporal, see [Configure a deployment](configuration.md).
 
 Use a [Platform CLI connection](../using-lightspeed/cli.md#connect-to-platform)
 for organizations, memberships, universe grants, and templates. For a
-pipeline, use a Platform service-user key. A pipeline that applies only
-shared vault and template documents can instead run as a
+pipeline, use a Platform service-user key for shared organization resources.
+A pipeline that prepares personal universes or manages shared vaults and
+templates can run as a
 [deployment workload](configuration.md#manage-shared-vaults-and-templates-from-a-pipeline),
 with no stored key. A direct runtime connection can
 apply universe resources. Keep the runtime token in your infrastructure
@@ -28,6 +29,7 @@ secret store.
 | Choose the offered templates a universe installs | Universe Owner |
 | Create or change a shared vault | Platform Admin, or a deployment workload with `manageVaults` |
 | Create or change a template | Platform Admin, or a deployment workload with `manageTemplates` |
+| Declare a personal organization | Platform Admin, or a deployment workload with `managePersonalUniverses`. A workload also needs `provisionCompanyUsers` unless it supplies an existing Platform user ID. |
 | Create or configure a personal organization's universes | Its person, a Platform Admin, or a deployment workload with `managePersonalUniverses` |
 | Create company users or suspend and restore them | Platform Admin, or a deployment workload with `provisionCompanyUsers` |
 | Reset a company user's identity | Platform Admin, or a deployment workload with `resetCompanyIdentities` |
@@ -35,7 +37,7 @@ secret store.
 | Write ordinary universe resources such as profiles, credentials, or MCP servers | Universe Operator or Owner |
 | Bind a deployment provider limited to selected universes | Platform Admin |
 
-When a Platform Admin creates a universe outside their own organizations, pass
+When a Platform Admin creates a universe in a shared organization they don't belong to, pass
 `--owner-user USER_ID` or `--owner-service-user SERVICE_USER_ID` to name its
 first Owner. The principal must already belong to the target organization.
 An Organization Admin can also use these flags to appoint someone else.
@@ -270,8 +272,8 @@ default universe role for people (`baseUniverseRole: null` means grants
 only), deletion protection defaults
 (`defaultProtected`, `requireProtected`), and an organization quota
 (`universeQuota: null` follows the deployment default). Its
-`membershipPolicy` can name verified emails, company issuer and subject
-pairs, or company groups. See [People and roles](../access-and-security/people-and-roles.md).
+`membershipPolicy` can name people or company groups. See
+[People and roles](../access-and-security/people-and-roles.md).
 
 Add an `access` section to the universe document to give the deployer access.
 
@@ -287,12 +289,103 @@ Admin authority. A universe can also declare `access.members` and
 `access.directoryGroupMappings` in the shape of `membershipPolicy`, using
 universe roles. The people referenced there need organization membership.
 
+### Identify a person
+
+Use one of these four references in `membershipPolicy.members`,
+`access.members`, or `personal`. For membership, add a `role` to the same
+entry, for example `{ externalId: "Employee-42", role: member }`.
+
+| Reference | Matches |
+| --- | --- |
+| `{ email: ada@example.com }` | A verified address, ignoring case. |
+| `{ issuer: https://login.example.com, subject: "42" }` | An exact OIDC issuer and subject pair. |
+| `{ externalId: "Employee-42" }` | The stable, case-sensitive directory ID stored on a company account. |
+| `{ userId: "u-42" }` | The exact Platform account ID in this deployment. |
+
+Membership entries grant roles when a person matches. They never create
+accounts. Use a directory ID that will never be reassigned. A value in a
+sign-in token alone does not set the account's `externalId`. Use
+[company user provisioning](../access-and-security/company-user-provisioning.md)
+to assign it. For a group, use `directoryGroupMappings` instead.
+
+Email entries in `membershipPolicy.members` and `access.members` match
+verified addresses, ignoring case. If the ID token omits `email_verified`,
+Lightspeed treats the address as verified only when the person signs in with
+[`LIGHTSPEED_PLATFORM_OIDC_BINDING_MODE=email`](../access-and-security/company-user-provisioning.md#how-a-provisioned-user-signs-in).
+An explicit `false` never grants access by email. After an upgrade or a change
+of binding mode, users keep their stored verification status until they sign
+in again. Reapplying the configuration does not refresh identity claims.
+
 `apply` processes organization documents before universe documents, so both
 can live in one directory. It replaces the declared organization
 `membershipPolicy` when supplied, or each part of the universe's people or
 group policy when supplied. Other manually assigned grants and memberships
 stay in place. Leaving out a service user, its key, or its universe grant
 keeps it.
+
+### Prepare a personal universe before first sign-in
+
+Save two files in the same directory. The first, `ada.yaml`, identifies the
+person. This example assumes [company sign-in with email binding](../access-and-security/company-user-provisioning.md#how-a-provisioned-user-signs-in)
+and a provider that controls email assignment.
+
+```yaml
+schemaVersion: 1
+kind: organization
+handle: personal-ada
+personal:
+  email: ada@example.com
+```
+
+The second, `office.yaml`, is an ordinary universe document. Use a provider
+and template available to this universe. You can add profiles, workspaces,
+vaults and templates as usual.
+
+```yaml
+schemaVersion: 1
+kind: universe
+handle: ada-office
+displayName: Office
+organization: personal-ada
+environments:
+  - environmentId: office
+    source: { type: provisioned, providerId: pods, templateId: default }
+```
+
+Run `lightspeed config diff --strict -f DIRECTORY` and review the plan.
+Then run `lightspeed config apply --strict -f DIRECTORY`. The person becomes
+the organization's Admin and the universe's first Owner. Their first sign-in
+still requires the provider's application entitlement. Environment creation
+can take longer than the apply. Check the environment's status before
+promising a machine is ready.
+
+Use any of the [four person references](#identify-a-person) to find an
+existing account. Omit `role` because the person owns the organization.
+Groups cannot own a personal organization. To prepare a new company account
+in the same document, supply the fields for your binding mode.
+
+| Fields | When to use them |
+| --- | --- |
+| `email` | Prepare a company user in email binding mode. |
+| `email`, `externalId` | Supply the directory's immutable identifier. In claim mode it must match the binding claim. |
+| `email`, `identity: { issuer, subject }` | Pre-bind an exact company identity. Required for a new user in exact mode. You can also supply `externalId`. |
+
+For a new company user, `name` is optional and defaults to the email address
+until first sign-in. Omitting `externalId` leaves the account without a
+directory ID. A directory job can [adopt the account](../access-and-security/company-user-provisioning.md#adopt-existing-accounts)
+later.
+
+The handle must be unique across the deployment. Keep it stable. If the
+person already has a personal organization, Platform keeps its original
+handle. Other documents in the same run can use the declared handle as an
+alias. Include the declaration on later runs that use the alias.
+
+A personal organization document accepts only `schemaVersion`, `kind`,
+`handle`, and `personal`. Reapplying it preserves the existing user profile
+and ownership. A handle that belongs to another person or a shared
+organization causes a conflict. Leave out `--enroll` and the initial Owner
+flags. Declare each person once per run. To prepare several universes for
+one person, reference the same organization from each universe document.
 
 ### Register an organization app
 
@@ -524,7 +617,7 @@ daemon processes. See [Run registered daemons](../environments/registered-daemon
 ## Limits
 
 Organization, vault, template, and universe documents cover configuration
-and access policy. Manage personal organizations, deployment settings,
+and access policy. Manage deployment settings,
 provider registration, bots, and session retention through their own tools
 or APIs. A document declares workspaces and their files; what agents and
 people write into an open workspace stays outside it.

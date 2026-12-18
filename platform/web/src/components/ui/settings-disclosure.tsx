@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from "react";
 
+import { helpTarget, type HelpTopic } from "@/components/ui/help-target";
 import { cn } from "@/lib/utils";
 
 /**
@@ -18,6 +19,7 @@ export function SettingsDisclosure({
   summary,
   action,
   label,
+  help,
   forceOpen = false,
   open: controlledOpen,
   onOpenChange,
@@ -33,6 +35,7 @@ export function SettingsDisclosure({
   label?: string;
   /** Open while a field inside has a validation error; the link cannot hide it. */
   forceOpen?: boolean;
+  help?: HelpTopic;
   /** Controlled open state, for callers that do work only while open. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -66,6 +69,7 @@ export function SettingsDisclosure({
           </>
         )}
         <button
+          {...(help && helpTarget(help))}
           type="button"
           aria-expanded={shown}
           aria-controls={contentId}

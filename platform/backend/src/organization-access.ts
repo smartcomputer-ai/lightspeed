@@ -1,12 +1,25 @@
 import { and, eq, getTableColumns, inArray, isNotNull, isNull, ne, or } from "drizzle-orm";
 import { schema } from "@lightspeed-ai/platform-db";
-import { ORGANIZATION_ROLES, highestRole, organizationActions, organizationRoleSchema, type OrganizationAction, type OrganizationRole, type UniverseRole } from "@lightspeed-ai/platform-shared";
+import { ORGANIZATION_ROLES, highestRole, organizationActions, organizationRoleSchema, type OrganizationAction, type OrganizationRole, type PersonReference, type UniverseRole } from "@lightspeed-ai/platform-shared";
 import { deploymentAllows, enforceRestrictions, type AuthContext } from "./auth-context.js";
 import type { AppContext } from "./context.js";
 import { HTTPException } from "hono/http-exception";
 
 type Identity = typeof schema.user.$inferSelect;
-type Policy<Role extends string> = { members?: { email?: string; issuer?: string; subject?: string; role: Role }[]; directoryGroupMappings?: { issuer: string; group: string; role: Role }[] };
+type Policy<Role extends string> = { members?: (PersonReference & { role: Role })[]; directoryGroupMappings?: { issuer: string; group: string; role: Role }[] };
+
+/** Compare a reference with a stored identity. Provisioning can find a
+ * pending user before admission. Only the role check below grants access. */
+export function matchesPerson(reference: PersonReference, identity: Identity): boolean {
+  // The API rejects mixed references. Also fail closed for malformed stored policies.
+  if (Number("email" in reference) + Number("userId" in reference) + Number("externalId" in reference) +
+      Number("issuer" in reference || "subject" in reference) !== 1) return false;
+  if ("email" in reference) return identity.emailVerified && reference.email.toLowerCase() === identity.email.toLowerCase();
+  if ("userId" in reference) return reference.userId === identity.id;
+  if (identity.identitySource !== "company") return false;
+  if ("externalId" in reference) return !!reference.externalId && reference.externalId === identity.externalId;
+  return !!reference.issuer && !!reference.subject && reference.issuer === identity.oidcIssuer && reference.subject === identity.oidcSubject;
+}
 
 /** Directory declarations participate in the same scoped role order as manual grants. */
 export function declaredPrincipalRole<Role extends string>(policy: Policy<Role> | undefined, identity: Identity, roles: readonly Role[], manual?: Role): Role | undefined {
@@ -15,9 +28,8 @@ export function declaredPrincipalRole<Role extends string>(policy: Policy<Role> 
   const grant = (candidate: Role) => { if (roles.includes(candidate) && (role === undefined || roles.indexOf(candidate) > roles.indexOf(role))) role = candidate; };
   const company = identity.identitySource === "company" && identity.companyAdmitted;
   for (const entry of policy?.members ?? []) {
-    const email = entry.email && !entry.issuer && !entry.subject && identity.emailVerified && entry.email.toLowerCase() === identity.email.toLowerCase();
-    const subject = !entry.email && entry.issuer && entry.subject && company && entry.issuer === identity.oidcIssuer && entry.subject === identity.oidcSubject;
-    if (email || subject) grant(entry.role);
+    if (!("email" in entry) && identity.identitySource === "company" && !company) continue;
+    if (matchesPerson(entry, identity)) grant(entry.role);
   }
   for (const mapping of policy?.directoryGroupMappings ?? []) if (company && mapping.issuer === identity.oidcIssuer && identity.directoryGroups.includes(mapping.group)) grant(mapping.role);
   return role;

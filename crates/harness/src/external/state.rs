@@ -83,6 +83,8 @@ pub struct ExternalSessionState {
     /// Note content stays in the session log.
     pub last_agent_message: u64,
     pub dispatched_agent_message: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatched_identity: Option<crate::BlobRef>,
     /// Set once the agent's conversation can no longer be loaded. Later runs
     /// are refused; the session stays readable and closable.
     pub conversation_lost: Option<String>,
@@ -119,6 +121,9 @@ impl ExternalSessionState {
                 ..
             } => {
                 self.dispatched_agent_message = self.dispatched_agent_message.max(notes.through);
+                if let Some(identity) = &notes.identity {
+                    self.dispatched_identity = Some(identity.clone());
+                }
             }
             ExternalEvent::RunAccepted {
                 run_id,
@@ -126,6 +131,7 @@ impl ExternalSessionState {
                 source,
                 requested_by,
                 notify_on_terminal,
+                ..
             } => {
                 self.next_run = self.next_run.max(*run_id);
                 self.queued.push_back(ExternalRunRecord {
@@ -307,6 +313,7 @@ mod tests {
 
     fn accepted(run_id: u64) -> ExternalEvent {
         ExternalEvent::RunAccepted {
+            steering_target: None,
             run_id,
             submission_id: Some(SubmissionId::new(format!("s{run_id}"))),
             source: RunSource::Input { input: vec![] },
@@ -504,10 +511,13 @@ mod tests {
             note.clone(),
             note,
             ExternalEvent::CommandDispatched {
+                submission_id: None,
+                steering_input: None,
                 run_id: Some(1),
                 instance_id: "ls-1".into(),
                 operation_id: "acp-3".into(),
                 agent_messages: Some(ExternalAgentMessageDispatch {
+                    identity: Some(crate::BlobRef::from_bytes(b"identity")),
                     through: 8,
                     undeliverable: vec![],
                     deferred: true,
@@ -528,6 +538,10 @@ mod tests {
         );
         assert_eq!(state.last_agent_message, 9);
         assert_eq!(state.dispatched_agent_message, 8);
+        assert_eq!(
+            state.dispatched_identity,
+            Some(crate::BlobRef::from_bytes(b"identity"))
+        );
         assert!(state.check_agent_message_head(9).is_ok());
         assert!(state.check_agent_message_head(10).is_ok());
         assert_eq!(

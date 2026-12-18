@@ -10,6 +10,7 @@ export interface LocalSubmission {
   media?: TranscriptMedia[];
   runId: string | null;
   steeringId?: string;
+  enqueueIfFinished?: boolean;
   /** Initial placement; the tail can reveal an earlier run we hadn't loaded. */
   queued: boolean;
   status?: RunStatus;
@@ -30,9 +31,9 @@ export function submissionReducer(state: LocalSubmission[], action: SubmissionAc
   return state.map(item => {
     if (item.id !== action.id) return item;
     if (action.type === "withdrawn") return { ...item, withdrawn: true };
-    return { ...item, runId: action.runId,
-      ...(item.kind === "run" ? { status: action.status } : { steeringId: action.steeringId }),
-    };
+    if (action.steeringId) return { ...item, runId: action.runId, steeringId: action.steeringId };
+    return { ...item, kind: "run", runId: action.runId, status: action.status,
+      queued: item.kind === "steering" ? action.status === "queued" : item.queued };
   });
 }
 
@@ -52,11 +53,15 @@ const confirmedEntries = new WeakMap<Message, { id: string; media: TranscriptMed
  * snapshot can report completion before the event reader has reached its input.
  */
 export function projectSubmissions(state: TranscriptState, submissions: LocalSubmission[]) {
-  const local = submissions.map(item => ({
-    ...item,
-    runId: item.runId ?? state.runBySubmission.get(item.id) ?? null,
-    steeringId: item.steeringId ?? state.steeringBySubmission.get(item.id),
-  }));
+  const local = submissions.map((item): LocalSubmission => {
+    // A fallback run can arrive on the tail before the steering receipt.
+    const runId = state.runBySubmission.get(item.id);
+    if (item.kind === "steering" && item.enqueueIfFinished && runId) {
+      return { ...item, kind: "run", runId };
+    }
+    return { ...item, runId: item.runId ?? runId ?? null,
+      steeringId: item.steeringId ?? state.steeringBySubmission.get(item.id) };
+  });
   const inputs = new Map<string, Message>();
   const steers = new Map<string, Message>();
   for (const entry of state.entries) {
@@ -82,7 +87,7 @@ export function projectSubmissions(state: TranscriptState, submissions: LocalSub
     }
     if (item.withdrawn) continue;
     if (state.closed || (runId && state.finishedRuns.has(runId))) {
-      if (item.kind === "steering") notices.push({
+      if (item.kind === "steering" && (!item.enqueueIfFinished || item.steeringId)) notices.push({
         id: item.id,
         text: `steering not delivered — the run ended before its next turn: “${item.text}”`,
       });

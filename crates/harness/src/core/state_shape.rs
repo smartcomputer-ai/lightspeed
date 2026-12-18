@@ -381,6 +381,7 @@ fn active_run() -> ActiveRun {
         input_consumed_by_turn_id: Some(TurnId::new(10)),
         input_delivered: true,
         run_config: RunConfig {
+            steering_target: Some(RunId::new(8)),
             max_turns: Some(10),
             model_override: Some(model()),
             max_output_tokens: Some(100),
@@ -1002,6 +1003,7 @@ fn populated_state() -> CoreAgentState {
             queued: vec![accepted_run()],
             finished: vec![run_record()],
             pruned_through: Some(RunId::new(2)),
+            prepared_submission_digest: None,
         },
         context: context_state(),
         environment: EnvironmentState {

@@ -12,6 +12,20 @@ needs the user or admin entitlement from your provider. Provisioning also
 can't make anyone a Platform Admin. Company sign-in must be configured before
 you provision.
 
+To [prepare a personal universe before first sign-in](../deployment/configuration-as-code.md#prepare-a-personal-universe-before-first-sign-in),
+put a personal organization document alongside your universe documents.
+You can also call `platform/organizations/ensure-personal` through
+`ensurePersonalOrganization` in TypeScript or `ensure_personal_organization`
+in Python. Pass `dryRun: true` to preview the operation. Use the returned
+`organizationId` for universe creation after applying. A preview returns
+`null` for that ID when the organization doesn't exist yet.
+
+This operation requires a Platform Admin or a deployment workload with
+`managePersonalUniverses`. If your directory job already provisions users,
+pass their Platform `userId` so the workload preparing universes doesn't
+need `provisionCompanyUsers` as well. The operation never resets a person's
+sign-in identity or transfers their organization.
+
 ## How a provisioned user signs in
 
 `platform/users/put` creates or updates a company user by `externalId`. Use
@@ -58,10 +72,12 @@ account, an emergency administrator, or a different company user, or when it
 matches an unbound user that the binding mode doesn't let it claim.
 
 Choose `email` only when your provider controls every email it issues and
-never reassigns one. Accepting an email the provider hasn't marked verified
-is a trust decision you make for that provider. Prefer `claim` with an
-immutable directory attribute, or `exact` when your job knows each person's
-subject.
+never reassigns one. In this mode, if the ID token omits `email_verified`,
+Lightspeed treats the address as verified for all company users, including
+those created at sign-in. This grants [memberships declared by email](../deployment/configuration-as-code.md#configure-organizations-and-access)
+and reports `email_verified: true` to connected apps that request the email
+claim. Prefer `claim` with an immutable directory attribute, or `exact` when
+your job knows each person's subject.
 
 In `claim` mode, a provisioned user's later sign-ins must still carry the same
 claim value. A missing or changed value refuses the sign-in and ends the
@@ -214,8 +230,9 @@ for (const person of directory) {
 
 ## Adopt existing accounts
 
-People who signed in before you started provisioning already have company
-accounts without an external ID. A `put` with their new `externalId` fails
+People who signed in before you started provisioning and people prepared
+through an email-only personal organization can have company accounts
+without an external ID. A `put` with their new `externalId` fails
 with `409` because the email is taken. Adopt the existing account instead:
 
 ```ts

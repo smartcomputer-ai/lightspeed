@@ -77,7 +77,8 @@ npm run dev:demo --workspace @lightspeed-ai/platform-web -- --host 127.0.0.1
 | --- | --- |
 | `../../images/ls-screenshot-factory.png` | Bots → Implementer → lin-1421-c; leave run activity collapsed and scroll to the top. Capture the full UI at 1440 × 900, including the sub-agent link and final replies. Copy the same PNG to `public/social.png`. |
 | `welcome-session.png` | Sessions → Fix flaky scheduler test; expand the first run's activity and scroll the conversation to the top. Leave individual tool calls collapsed. Capture the full UI at 1440 × 960, including navigation and the sub-agent link. |
-| `new-session.png` | Sessions → New session; name `First conversation`, no profile, before customizing. Capture the dialog. |
+| `new-session.png` | Open Sessions → New session and select **No profile**. Type `Give me three questions to ask when reviewing an incident report.` without sending it. Wait for the starscape to fade, then capture the session pane including its header. |
+| `external-session.png` | Enable **External sessions** in Settings → General. Open Sessions → New session, turn on **External agent**, and capture the empty composer with **CI runner** and **Echo agent** selected. |
 | `profile-editor.png` | Profiles → Release scribe → Form; capture the header, instructions, and model configuration, with Customize run controls closed. |
 | `session-tool-result.png` | Sessions → Fix flaky scheduler test; expand the first run, then its Run tool call. Capture the tool batch with the first command's Result selected. |
 | `workspace-skill.png` | Create the `release-notes` workspace and save the skill from the Workspaces and skills guide at `.lightspeed/skills/release-review/SKILL.md`. Capture the tree and editor. |

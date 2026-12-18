@@ -93,7 +93,7 @@ export interface WatchOptions extends CallOptions {
 }
 
 export type StartRunOptions = Omit<RunStartParams, "sessionId" | "source"> & CallOptions;
-export type SteerRunOptions = Omit<RunSteerParams, "sessionId" | "runId" | "items"> & CallOptions;
+export type SteerRunOptions = Omit<RunSteerParams, "sessionId" | "runId" | "items" | "queuedRunId"> & CallOptions;
 export type ReadEventsOptions = Omit<SessionEventsReadParams, "sessionId"> & CallOptions;
 
 export type TerminalRunStatus = Extract<RunStatus, "completed" | "failed" | "cancelled">;
@@ -428,13 +428,22 @@ export class LightspeedClient extends LightspeedHelpers {
     input: string | InputItem[],
     options: SteerRunOptions = {},
   ): Promise<RunSteerResponse> {
-    const { signal: _signal, headers: _headers, body: _body, contentLength: _length, ...fields } = options;
     const params: RunSteerParams = {
-      ...fields, sessionId, runId, items: inputItems(input),
+      sessionId, runId, items: inputItems(input),
       submissionId: options.submissionId === undefined ? generateSubmissionId() : options.submissionId,
     };
-    const result = await this.call("session/runs/steer", params, callOptions(options));
-    return result;
+    if (options.enqueueIfFinished !== undefined) params.enqueueIfFinished = options.enqueueIfFinished;
+    return this.call("session/runs/steer", params, callOptions(options));
+  }
+
+  /** Use a queued user run as steering for a steering-capable active run. Retry with the same IDs. */
+  async steerQueuedRun(
+    sessionId: string,
+    runId: string,
+    queuedRunId: string,
+    options: CallOptions = {},
+  ): Promise<RunSteerResponse> {
+    return this.call("session/runs/steer", { sessionId, runId, queuedRunId }, callOptions(options));
   }
 
   async readEvents(

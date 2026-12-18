@@ -8,6 +8,7 @@ const { universeActions } = await vi.hoisted(() => import("@lightspeed-ai/platfo
 import type { BotView } from "@/api";
 import { PermissionIdentityProvider } from "@/lib/permissions";
 import { waitForUi } from "@/test/wait-for-ui";
+import { collectHelp } from "@/components/ui/help-target";
 import { BotSetup } from "./setup";
 
 const mocks = vi.hoisted(() => ({ api: vi.fn() }));
@@ -47,13 +48,14 @@ afterEach(async () => {
   container.remove();
   window.location.hash = "";
   delete (Element.prototype as Partial<Element>).scrollIntoView;
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
-async function show(profileId: string) {
+async function show(profileId: string, overrides: Partial<BotView> = {}, manage = true) {
   await act(async () => root.render(
     <QueryClientProvider client={client}><PermissionIdentityProvider userId="user" platformAdmin={false}>
-      <MemoryRouter><BotSetup universeId="universe" handle="test" bot={bot(profileId)} manage /></MemoryRouter>
+      <MemoryRouter><BotSetup universeId="universe" handle="test" bot={{ ...bot(profileId), ...overrides }} manage={manage} /></MemoryRouter>
     </PermissionIdentityProvider></QueryClientProvider>,
   ));
   await waitForUi(() => expect(client.isFetching()).toBe(0));
@@ -66,7 +68,9 @@ it("shows a profile a template manages read-only, with no save, and offers to co
   const section = await show("starter");
   await waitForUi(() => expect(section.textContent).toContain("Managed by template Starter kitChange it in the template."));
   expect(section.querySelector<HTMLTextAreaElement>("#bot-base-instructions")?.disabled).toBe(true);
-  expect(section.querySelector('[aria-label="Profile configuration"]')).not.toBeNull();
+  const profile = section.querySelector('[aria-label="Profile configuration"]')!;
+  expect(JSON.parse(profile.querySelector("pre code")!.textContent!)).toEqual({ config: {} });
+  expect(profile.querySelector('[aria-label="Copy"]')).not.toBeNull();
   expect(buttons(section)).not.toContain("Save");
   const copy = [...section.querySelectorAll("a")].find((link) => link.textContent === "Copy as new profile");
   expect(copy?.getAttribute("href")).toBe("/u/test/profiles/starter?new=profile&from=starter");
@@ -78,4 +82,62 @@ it("keeps a profile no template manages editable from the bot's setup", async ()
   expect(section.querySelector<HTMLTextAreaElement>("#bot-base-instructions")?.disabled).toBe(false);
   expect(section.querySelector('[aria-label="Profile configuration"]')).toBeNull();
   expect([...section.querySelectorAll("a")].some((link) => link.textContent === "Copy as new profile")).toBe(false);
+});
+
+it("rejects fractional counts while preserving fractional guardrail durations on other edits", async () => {
+  const durations = { breaker: { fires: 4, windowMs: 90_000 }, routedSessionCloseAfterMs: 43_200_000 };
+  await show("mine", durations);
+  const section = container.querySelector("#guardrails")!;
+  await act(async () => section.querySelector("button")!.click());
+  const runs = section.querySelector<HTMLInputElement>("#bot-runs-per-day")!;
+  const type = (text: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(runs, text);
+    runs.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const save = () => [...section.querySelectorAll("button")].find((button) => button.textContent === "Save")!;
+  expect(section.querySelector<HTMLInputElement>("#bot-breaker-window")?.value).toBe("1.5");
+  expect(section.querySelector<HTMLInputElement>("#bot-close-days")?.value).toBe("0.5");
+  await type("1.5");
+  expect(save().disabled).toBe(true);
+  await type("15");
+  mocks.api.mockResolvedValueOnce({ bot: bot("mine") });
+  await act(async () => save().click());
+  expect(mocks.api).toHaveBeenCalledWith("PUT", "/api/ui/universes/universe/bots/triage", {
+    expectedRevision: 1, bot: expect.objectContaining({ ...durations, runsPerDay: 15 }),
+  });
+});
+
+it("names the trigger before deleting it and allows cancellation", async () => {
+  await show("mine");
+  await act(async () => {
+    client.setQueryData(["bot-triggers", "universe", "triage"], {
+      triggers: [{ kind: "schedule", triggerId: "daily", revision: 1, cron: "0 9 * * *", summary: "Triage issues" }],
+    });
+  });
+  const remove = () => container.querySelector<HTMLButtonElement>('[aria-label="Delete trigger"]');
+  await waitForUi(() => expect(remove()).not.toBeNull());
+  await act(async () => remove()!.click());
+  const dialog = () => document.querySelector('[role="alertdialog"]');
+  await waitForUi(() => expect(dialog()?.textContent).toContain("Delete trigger daily?"));
+  const cancel = [...dialog()!.querySelectorAll("button")].find((button) => button.textContent === "Cancel")!;
+  await act(async () => cancel.click());
+  await waitForUi(() => expect(dialog()).toBeNull());
+  expect(remove()).not.toBeNull();
+  expect(mocks.api.mock.calls.some(([method]) => method === "DELETE")).toBe(false);
+});
+
+it.each([true, false])("keeps help on collapsed headers and follows access and expansion (manage %s)", async manage => {
+  vi.spyOn(Element.prototype, "getClientRects").mockImplementation(() =>
+    [new DOMRect(0, 0, 20, 20)] as unknown as DOMRectList);
+  await show("starter", {}, manage);
+  const topics = () => collectHelp(container).map(({ element }) => element);
+  const toggle = container.querySelector<HTMLButtonElement>("#guardrails button")!;
+  expect(topics()).toContain(toggle);
+  expect(topics().some(target => target.closest("#danger"))).toBe(manage);
+  const hasFloodHelp = () => topics().some(target => target.querySelector("#bot-breaker-fires"));
+  expect(hasFloodHelp()).toBe(false);
+  await act(async () => toggle.click());
+  expect(hasFloodHelp()).toBe(true);
+  await act(async () => toggle.click());
+  expect(hasFloodHelp()).toBe(false);
 });

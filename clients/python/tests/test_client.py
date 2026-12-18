@@ -132,7 +132,7 @@ async def test_shared_wait_case():
 
 
 async def test_mutations_keep_ids_and_omit_unset_fields():
-    gateway = ScriptedGateway({}, httpx.ReadError("response lost"), {}, {}, {}, {})
+    gateway = ScriptedGateway({}, httpx.ReadError("response lost"), {}, {}, {}, {}, {})
     async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
         client = AsyncLightspeedClient("http://localhost/api/v1", universe="u", http_client=http)
         await client.start_session(display_name="Test", delete_after_close_ms=None)
@@ -143,6 +143,7 @@ async def test_mutations_keep_ids_and_omit_unset_fields():
         await client.start_run("s", "prompt", submission_id="stable")
         await client.start_run("s", "prompt", submission_id=None, config=None)
         await client.steer_run("s", "1", "more")
+        await client.steer_run("s", "1", "again", enqueue_if_finished=True)
         await client.read_events("s")
     assert gateway.calls[0]["params"] == {"displayName": "Test", "deleteAfterCloseMs": None}
     assert gateway.calls[1]["params"] == gateway.calls[2]["params"] == {
@@ -152,7 +153,36 @@ async def test_mutations_keep_ids_and_omit_unset_fields():
     assert gateway.calls[3]["params"]["submissionId"] is None
     assert gateway.calls[3]["params"]["config"] is None
     assert gateway.calls[4]["params"]["submissionId"]
-    assert gateway.calls[5]["params"] == {"sessionId": "s"}
+    assert "enqueueIfFinished" not in gateway.calls[4]["params"]
+    assert gateway.calls[5]["params"]["enqueueIfFinished"] is True
+    assert gateway.calls[6]["params"] == {"sessionId": "s"}
+
+
+async def test_queued_steering_uses_only_the_session_and_run_ids():
+    result = {"run": {"id": "1", "status": "running"}, "steeringId": "3"}
+    gateway = ScriptedGateway(result)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
+        client = AsyncLightspeedClient("http://localhost/api/v1", universe="u", http_client=http)
+        assert await client.steer_run("s", "1", queued_run_id="2") == result
+    assert gateway.calls == [{
+        "method": "session/runs/steer",
+        "params": {"sessionId": "s", "runId": "1", "queuedRunId": "2"},
+    }]
+
+
+@pytest.mark.parametrize("options", [
+    {},
+    {"queued_run_id": "2", "input": "more"},
+    {"queued_run_id": "2", "submission_id": None},
+    {"queued_run_id": "2", "enqueue_if_finished": False},
+])
+async def test_steering_rejects_missing_or_mixed_sources_before_sending(options):
+    gateway = ScriptedGateway()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(gateway)) as http:
+        client = AsyncLightspeedClient("http://localhost/api/v1", universe="u", http_client=http)
+        with pytest.raises(ValueError):
+            await client.steer_run("s", "1", **options)
+    assert not gateway.calls
 
 
 async def test_wait_retries_transient_reads_and_finds_terminal_run_behind_cursor(monkeypatch):

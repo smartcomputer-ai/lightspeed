@@ -8,6 +8,16 @@ use crate::{
 /// Consults the approval, run, tool, context, and turn planners in order and
 /// returns the first non-empty batch of proposals.
 pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, PlanningError> {
+    // The host must materialize the result first. Cancellation remains a
+    // normal run transition and never needs the result.
+    if state
+        .runs
+        .active
+        .as_ref()
+        .is_some_and(|run| run.needs_preparation())
+    {
+        return Ok(Vec::new());
+    }
     for plan in [
         interaction::plan_interaction_next,
         run::plan_next,

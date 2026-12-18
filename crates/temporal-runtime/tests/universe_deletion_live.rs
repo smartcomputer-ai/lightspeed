@@ -104,6 +104,7 @@ async fn add_session(store: &store_pg::PgStore, name: &str) -> anyhow::Result<()
         .create_session(CreateSession {
             session_id: SessionId::new(name),
             metadata: Default::default(),
+            display_name_source: None,
             display_name: None,
             origin: None,
             delete_after_close_ms: None,

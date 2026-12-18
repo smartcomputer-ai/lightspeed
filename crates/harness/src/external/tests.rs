@@ -12,6 +12,7 @@ use crate::{
 fn create(name: &str) -> CreateSession {
     CreateSession {
         session_id: SessionId::new(name),
+        display_name_source: None,
         display_name: None,
         metadata: Default::default(),
         origin: None,
@@ -256,6 +257,7 @@ async fn catalog_replays_pending_interactions_queued_cancellation_and_interrupte
         .await
         .unwrap();
     let accept = |run_id| ExternalEvent::RunAccepted {
+        steering_target: None,
         run_id,
         submission_id: Some(SubmissionId::new(format!("request-{run_id}"))),
         source: RunSource::Input { input: vec![] },
@@ -398,5 +400,57 @@ async fn stored_summary_follows_external_config_replacements_and_clears() {
         assert_eq!(config.options, expected);
         assert_eq!(replay.summary, record.summary);
         head = record.head;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn external_submission_lookup_follows_dispatch_through_acknowledgement() {
+    let store = InMemorySessionStore::new();
+    let session = store
+        .create_session_with_engine(create("external"), SessionEngine::External)
+        .await
+        .unwrap();
+    let id = SubmissionId::new("steer");
+    let mut head = None;
+    for event in [
+        ExternalEvent::CommandDispatched {
+            run_id: Some(1),
+            submission_id: Some(id.clone()),
+            steering_input: Some(vec![]),
+            operation_id: "steer".into(),
+            instance_id: "peer".into(),
+            agent_messages: None,
+        },
+        ExternalEvent::SteeringAccepted {
+            run_id: 1,
+            submission_id: id.clone(),
+            input: vec![],
+            requested_by: None,
+        },
+    ] {
+        let append = store
+            .append(AppendSessionEvents {
+                session_id: session.session_id.clone(),
+                expected_head: head,
+                events: vec![event.uncommitted(1).unwrap()],
+            })
+            .await
+            .unwrap();
+        head = Some(append.entries[0].position.clone());
+        assert_eq!(
+            store
+                .external_submission_event(&session.session_id, &id)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(&append.entries[0])
+        );
+        assert!(
+            store
+                .external_run_submission(&session.session_id, &id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

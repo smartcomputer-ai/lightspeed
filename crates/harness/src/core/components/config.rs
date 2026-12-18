@@ -774,6 +774,10 @@ pub enum CompactionPolicy {
 /// session-level defaults live in [`GenerationConfig`] and [`LimitsConfig`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunConfig {
+    /// Original target of a steer admitted as a new run after that target
+    /// finished. Part of submission identity, never a provider setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_target: Option<crate::RunId>,
     /// Model turns this run may start, in place of the session's limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,

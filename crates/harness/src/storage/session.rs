@@ -55,6 +55,21 @@ impl SessionEngine {
     }
 }
 
+/// Mirrors the native receipt index, including older steering entries
+/// written before their submission ID was included in joins.
+pub fn native_submission_key(event: &UncommittedStoredEvent) -> Option<&str> {
+    let path = match event.event.kind.as_str() {
+        event_kind::RUN_ACCEPTED => "/run/accepted/submission_id",
+        event_kind::RUN_STEERING_ACCEPTED => "/run/steering_accepted/submission_id",
+        _ => return None,
+    };
+    event
+        .joins
+        .get("submission_id")
+        .map(String::as_str)
+        .or_else(|| event.event.payload.pointer(path)?.as_str())
+}
+
 /// Admission and cancellation share an assignment claim keyed by child and
 /// submission ID. Both engines publish the accepted submission before starting work.
 pub fn accepted_submission(
@@ -85,6 +100,24 @@ pub fn accepted_submission(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayNameSource {
+    User,
+    Agent,
+    System,
+}
+
+impl DisplayNameSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Agent => "agent",
+            Self::System => "system",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRecord {
     #[serde(default)]
@@ -98,6 +131,8 @@ pub struct SessionRecord {
     /// log or deterministic replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<DisplayNameSource>,
     /// Descriptive key/value metadata (bounded at the API boundary). Store
     /// metadata only — never part of the event log or deterministic replay.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -149,6 +184,15 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    fn rename(&mut self, name: Option<String>, source: Option<DisplayNameSource>) {
+        let source = name.as_ref().and(source);
+        if self.display_name != name || self.display_name_source != source {
+            self.display_name = name;
+            self.display_name_source = source;
+            self.revision += 1;
+        }
+    }
+
     /// The immutable lineage and engine must match on follow-up and replay.
     pub fn accepts_subagent_assignment(
         &self,
@@ -160,6 +204,7 @@ impl SessionRecord {
             && self.origin.as_ref().is_some_and(|owner| {
                 owner.parent_session_id == origin.parent_session_id
                     && owner.root_session_id == origin.root_session_id
+                    && owner.agent == origin.agent
             })
     }
 
@@ -317,6 +362,8 @@ pub struct CreateSession {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<DisplayNameSource>,
     /// Descriptive metadata stamped at creation; validated by the caller.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -701,6 +748,7 @@ pub trait SessionStore: Send + Sync {
         &self,
         session_id: &SessionId,
         display_name: Option<String>,
+        display_name_source: Option<DisplayNameSource>,
     ) -> Result<SessionRecord, SessionStoreError>;
 
     /// Replace the session's metadata map. Metadata only: does not touch
@@ -860,22 +908,31 @@ pub trait SessionStore: Send + Sync {
         Ok(notes)
     }
 
+    /// Native run starts and steering share a single submission namespace.
+    /// Search the effective log, including a fork's inherited prefix.
+    async fn native_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+    ) -> Result<Option<crate::CoreAgentEntry>, SessionStoreError>;
+
     /// Look up the original external run admission for a caller's submission.
     async fn external_run_submission(
         &self,
         session_id: &SessionId,
         submission_id: &crate::SubmissionId,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
-        self.external_submission_event(session_id, submission_id, None)
-            .await
+        Ok(self
+            .external_submission_event(session_id, submission_id)
+            .await?
+            .filter(|entry| entry.event.kind == crate::external::kind::RUN_ACCEPTED))
     }
 
-    /// The original run admission, or a confirmed steering on the named run.
+    /// Latest admission or steering dispatch. An acknowledgement supersedes its dispatch.
     async fn external_submission_event(
         &self,
         session_id: &SessionId,
         submission_id: &crate::SubmissionId,
-        steer_run: Option<RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError>;
 
     async fn load_checkpoint(
@@ -907,6 +964,8 @@ struct InMemorySessionStoreInner {
     assignments: BTreeMap<String, AssignmentReservation>,
     records: BTreeMap<SessionId, SessionRecord>,
     entries: BTreeMap<SessionId, Vec<StoredSessionEntry>>,
+    // Local vector offsets only. A fork shares its source's immutable prefix.
+    submissions: BTreeMap<SessionId, BTreeMap<String, usize>>,
     checkpoints: BTreeMap<SessionId, SessionCheckpoint>,
 }
 
@@ -929,6 +988,51 @@ impl InMemorySessionStore {
 }
 
 impl InMemorySessionStoreInner {
+    fn native_submission(&self, session_id: &SessionId, id: &str) -> Option<&StoredSessionEntry> {
+        let mut current = session_id;
+        let mut through = u64::MAX;
+        loop {
+            if let Some(offset) = self.submissions.get(current).and_then(|keys| keys.get(id)) {
+                let entry = self.entries.get(current)?.get(*offset)?;
+                if entry.position.seq.as_u64() <= through {
+                    return Some(entry);
+                }
+            }
+            let record = self.records.get(current)?;
+            through = through.min(record.source_seq?.as_u64());
+            current = record.source_session_id.as_ref()?;
+        }
+    }
+
+    /// Validate the whole batch before publishing any key.
+    fn index_submissions(
+        &mut self,
+        session_id: &SessionId,
+        events: &[UncommittedStoredEvent],
+    ) -> Result<(), SessionStoreError> {
+        let base = self.entries.get(session_id).map_or(0, Vec::len);
+        let mut additions = BTreeMap::new();
+        for (offset, event) in events.iter().enumerate() {
+            let Some(id) = native_submission_key(event) else {
+                continue;
+            };
+            if self.native_submission(session_id, id).is_some()
+                || additions.insert(id.to_owned(), base + offset).is_some()
+            {
+                return Err(SessionStoreError::DataRejected {
+                    message: "duplicate native submission ID".into(),
+                });
+            }
+        }
+        if !additions.is_empty() {
+            self.submissions
+                .entry(session_id.clone())
+                .or_default()
+                .extend(additions);
+        }
+        Ok(())
+    }
+
     fn retire_assignment_claims(&mut self, session_id: &SessionId) {
         self.assignments.retain(|_, slot| {
             if slot.child.as_ref() == Some(session_id) {
@@ -991,6 +1095,10 @@ impl InMemorySessionStoreInner {
             revision: 1,
             summary: Default::default(),
             session_id: request.session_id.clone(),
+            display_name_source: request
+                .display_name
+                .as_ref()
+                .and(request.display_name_source),
             display_name: request.display_name,
             metadata: request.metadata,
             lifecycle_status: SessionLifecycleStatus::New,
@@ -1083,10 +1191,13 @@ impl SessionStore for InMemorySessionStore {
         let record = if existing {
             let record = inner
                 .records
-                .get(&child.session_id)
+                .get_mut(&child.session_id)
                 .filter(|record| record.accepts_subagent_assignment(origin, engine))
                 .ok_or_else(denied)?;
             check_origin_limits(origin, active)?;
+            if let Some(label) = child.display_name {
+                record.rename(Some(label), Some(DisplayNameSource::Agent));
+            }
             record.clone()
         } else {
             inner.create_record(child, engine, active)?
@@ -1305,6 +1416,7 @@ impl SessionStore for InMemorySessionStore {
         &self,
         session_id: &SessionId,
         display_name: Option<String>,
+        display_name_source: Option<DisplayNameSource>,
     ) -> Result<SessionRecord, SessionStoreError> {
         let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
             message: "session store write lock poisoned".into(),
@@ -1314,10 +1426,7 @@ impl SessionStore for InMemorySessionStore {
                 session_id: session_id.clone(),
             }
         })?;
-        if record.display_name != display_name {
-            record.revision += 1;
-        }
-        record.display_name = display_name;
+        record.rename(display_name, display_name_source);
         Ok(record.clone())
     }
 
@@ -1440,6 +1549,7 @@ impl SessionStore for InMemorySessionStore {
             inner.retire_assignment_claims(session_id);
             inner.records.remove(session_id);
             inner.entries.remove(session_id);
+            inner.submissions.remove(session_id);
             inner.checkpoints.remove(session_id);
             for clone in inner.records.values_mut().filter(|record| {
                 record.source_seq.is_none() && record.source_session_id.as_ref() == Some(session_id)
@@ -1509,6 +1619,7 @@ impl SessionStore for InMemorySessionStore {
             inner.retire_assignment_claims(session_id);
             inner.records.remove(session_id);
             inner.entries.remove(session_id);
+            inner.submissions.remove(session_id);
             inner.checkpoints.remove(session_id);
         }
         for candidate in inner.records.values_mut() {
@@ -1553,6 +1664,7 @@ impl SessionStore for InMemorySessionStore {
             metadata: Default::default(),
             session_id: request.session_id.clone(),
             display_name: None,
+            display_name_source: None,
             lifecycle_status: SessionLifecycleStatus::New,
             closed_at_seq: None,
             closed_at_ms: None,
@@ -1572,6 +1684,7 @@ impl SessionStore for InMemorySessionStore {
             record.engine.validate_event(event)?;
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
+        inner.index_submissions(&record.session_id, &request.opening_events)?;
         let committed =
             commit_uncommitted_events(&mut record, request.opening_events, self.blobs.as_ref());
         inner.entries.insert(record.session_id.clone(), committed);
@@ -1620,6 +1733,7 @@ impl SessionStore for InMemorySessionStore {
             metadata: Default::default(),
             session_id: request.session_id,
             display_name: None,
+            display_name_source: None,
             lifecycle_status,
             closed_at_seq,
             closed_at_ms,
@@ -1733,6 +1847,7 @@ impl SessionStore for InMemorySessionStore {
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
 
+        inner.index_submissions(&request.session_id, &request.events)?;
         let record = inner
             .records
             .get_mut(&request.session_id)
@@ -1812,11 +1927,30 @@ impl SessionStore for InMemorySessionStore {
         Ok(entries)
     }
 
+    async fn native_submission_event(
+        &self,
+        session_id: &SessionId,
+        submission_id: &crate::SubmissionId,
+    ) -> Result<Option<crate::CoreAgentEntry>, SessionStoreError> {
+        let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
+            message: "session store read lock poisoned".into(),
+        })?;
+        inner
+            .native_submission(session_id, submission_id.as_str())
+            .map(|entry| {
+                CoreAgentCodec
+                    .decode_entry(entry)
+                    .map_err(|error| SessionStoreError::Store {
+                        message: format!("decode native submission receipt: {error}"),
+                    })
+            })
+            .transpose()
+    }
+
     async fn external_submission_event(
         &self,
         session_id: &SessionId,
         submission_id: &crate::SubmissionId,
-        steer_run: Option<RunId>,
     ) -> Result<Option<StoredSessionEntry>, SessionStoreError> {
         let inner = self.inner.read().map_err(|_| SessionStoreError::Store {
             message: "session store read lock poisoned".into(),
@@ -1830,22 +1964,19 @@ impl SessionStore for InMemorySessionStore {
                 })?;
         Ok(entries
             .iter()
+            .rev()
             .find(|entry| {
-                let matches = match steer_run {
-                    Some(run) => {
-                        entry.event.kind == crate::external::kind::STEERING_ACCEPTED
-                            && entry.event.payload.get("run_id").and_then(|id| id.as_u64())
-                                == Some(run.as_u64())
-                    }
-                    None => entry.event.kind == crate::external::kind::RUN_ACCEPTED,
-                };
-                matches
-                    && entry
-                        .event
-                        .payload
-                        .get("submission_id")
-                        .and_then(|id| id.as_str())
-                        == Some(submission_id.as_str())
+                matches!(
+                    entry.event.kind.as_str(),
+                    crate::external::kind::RUN_ACCEPTED
+                        | crate::external::kind::STEERING_ACCEPTED
+                        | crate::external::kind::COMMAND_DISPATCHED
+                ) && entry
+                    .event
+                    .payload
+                    .get("submission_id")
+                    .and_then(|id| id.as_str())
+                    == Some(submission_id.as_str())
             })
             .cloned())
     }
@@ -2036,6 +2167,7 @@ fn run_boundary(entry: &StoredSessionEntry) -> Option<RunBoundary> {
             entry.event.kind.as_str(),
             event_kind::RUN_ACCEPTED
                 | event_kind::RUN_STARTED
+                | event_kind::RUN_PREPARED
                 | event_kind::RUN_STEERING_ACCEPTED
                 | event_kind::RUN_CANCELLATION_REQUESTED
         );
@@ -2443,6 +2575,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2481,6 +2614,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2510,6 +2644,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2563,6 +2698,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2615,6 +2751,7 @@ mod tests {
                     metadata: Default::default(),
                     session_id: SessionId::new(name),
                     display_name: Some(format!("Session {name}")),
+                    display_name_source: None,
                     origin: None,
                     delete_after_close_ms: None,
                     created_at_ms,
@@ -2763,6 +2900,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new(session_id),
                 display_name: None,
+                display_name_source: None,
                 origin: Some(origin),
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -2788,6 +2926,7 @@ mod tests {
         let parent = CreateSession {
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             metadata: Default::default(),
             origin: None,
             delete_after_close_ms: None,
@@ -2833,6 +2972,7 @@ mod tests {
                         })),
                     ),
                     SessionEngine::External => crate::external::ExternalEvent::RunAccepted {
+                        steering_target: None,
                         run_id: 1,
                         submission_id: Some(id),
                         source,
@@ -2863,12 +3003,111 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn busy_child_relabels_only_on_a_new_matching_assignment() {
+        let store = InMemorySessionStore::new();
+        let root = CreateSession {
+            session_id: SessionId::new("root"),
+            display_name: None,
+            display_name_source: Some(DisplayNameSource::System),
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        let created = store.create_session(root.clone()).await.unwrap();
+        assert_eq!(created.display_name_source, None);
+        for engine in [SessionEngine::Core, SessionEngine::External] {
+            let mut origin = subagent_origin("root", "root", 1, SubagentLimits::default());
+            if engine == SessionEngine::External {
+                origin.agent = SubagentOriginAgent::External {
+                    external: crate::SubagentExternalConfig {
+                        environment_id: "dev".into(),
+                        agent_id: "reviewer".into(),
+                    },
+                };
+            }
+            let child = CreateSession {
+                session_id: SessionId::new(engine.as_str()),
+                origin: Some(origin),
+                display_name: Some("Original".into()),
+                display_name_source: Some(DisplayNameSource::System),
+                ..root.clone()
+            };
+            let reserve = async |key: &str, request: CreateSession| {
+                let execution = format!("{}-{key}", engine.as_str());
+                store
+                    .reserve_subagent_assignment(
+                        &execution,
+                        &crate::SubmissionId::new(key),
+                        request,
+                        engine,
+                        key != "spawn",
+                    )
+                    .await
+            };
+            reserve("spawn", child.clone()).await.unwrap();
+            let user = store
+                .set_session_display_name(
+                    &child.session_id,
+                    Some("User label".into()),
+                    Some(DisplayNameSource::User),
+                )
+                .await
+                .unwrap();
+            let mut wrong = child.clone();
+            wrong.origin.as_mut().unwrap().agent = SubagentOriginAgent::Profile {
+                profile_id: "another".into(),
+                profile_revision: 1,
+            };
+            assert!(matches!(
+                reserve("wrong", wrong).await,
+                Err(SessionStoreError::SubagentAssignmentConflict { .. })
+            ));
+            let unchanged = reserve(
+                "preserve",
+                CreateSession {
+                    display_name: None,
+                    display_name_source: None,
+                    ..child.clone()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(unchanged, user);
+            let renamed = reserve(
+                "queued",
+                CreateSession {
+                    display_name: Some("Queued work".into()),
+                    display_name_source: Some(DisplayNameSource::Agent),
+                    ..child.clone()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(renamed.display_name.as_deref(), Some("Queued work"));
+            assert_eq!(renamed.display_name_source, Some(DisplayNameSource::Agent));
+            assert_eq!(renamed.revision, user.revision + 1);
+            assert_eq!(reserve("spawn", child).await.unwrap(), renamed);
+            for key in ["spawn", "preserve", "queued"] {
+                store
+                    .release_subagent_assignment(
+                        &format!("{}-{key}", engine.as_str()),
+                        &root.session_id,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn assignment_retry_reuses_slot_and_release_fences_late_claims() {
         let store = InMemorySessionStore::new();
         let root = SessionId::new("root");
         let mut child = CreateSession {
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             metadata: Default::default(),
             origin: None,
             delete_after_close_ms: None,
@@ -2888,6 +3127,8 @@ mod tests {
                 ..Default::default()
             },
         ));
+        child.display_name = Some("Reviewer".into());
+        child.display_name_source = Some(DisplayNameSource::System);
         for _ in 0..2 {
             store
                 .reserve_subagent_assignment(
@@ -2900,6 +3141,16 @@ mod tests {
                 .await
                 .expect("idempotent creation");
         }
+        let user = store
+            .set_session_display_name(
+                &child.session_id,
+                Some("My reviewer".into()),
+                Some(DisplayNameSource::User),
+            )
+            .await
+            .unwrap();
+        child.display_name = Some("Rollback reviewer".into());
+        child.display_name_source = Some(DisplayNameSource::Agent);
         assert!(matches!(
             store
                 .reserve_subagent_assignment(
@@ -2955,7 +3206,11 @@ mod tests {
                 .await,
             Err(SessionStoreError::SubagentAssignmentConflict { .. })
         ));
-        store
+        assert_eq!(
+            store.load_session(&child.session_id).await.unwrap(),
+            Some(user.clone())
+        );
+        let assigned = store
             .reserve_subagent_assignment(
                 "second",
                 &crate::SubmissionId::new("second"),
@@ -2965,6 +3220,28 @@ mod tests {
             )
             .await
             .expect("follow up");
+        assert_eq!(assigned.display_name, child.display_name);
+        assert_eq!(assigned.display_name_source, Some(DisplayNameSource::Agent));
+        assert_eq!(assigned.revision, user.revision + 1);
+        let latest = store
+            .set_session_display_name(
+                &child.session_id,
+                Some("My choice".into()),
+                Some(DisplayNameSource::User),
+            )
+            .await
+            .unwrap();
+        let replay = store
+            .reserve_subagent_assignment(
+                "second",
+                &crate::SubmissionId::new("second"),
+                child.clone(),
+                SessionEngine::Core,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay, latest);
         assert_eq!(
             store.subagent_assignment_child("second").await.unwrap(),
             Some(child.session_id.clone())
@@ -3006,6 +3283,7 @@ mod tests {
         let spec = CreateSession {
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             metadata: Default::default(),
             origin: None,
             delete_after_close_ms: None,
@@ -3072,6 +3350,7 @@ mod tests {
         let spec = CreateSession {
             session_id: root.clone(),
             display_name: None,
+            display_name_source: None,
             metadata: Default::default(),
             origin: None,
             delete_after_close_ms: None,
@@ -3129,6 +3408,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("root"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3168,6 +3448,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("root"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3194,6 +3475,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("root"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3263,6 +3545,7 @@ mod tests {
                     metadata: Default::default(),
                     session_id: SessionId::new(id),
                     display_name: None,
+                    display_name_source: None,
                     origin: None,
                     delete_after_close_ms: Some(5),
                     created_at_ms: 1,
@@ -3313,6 +3596,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: SessionId::new("root"),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3356,6 +3640,7 @@ mod tests {
                     metadata: Default::default(),
                     session_id: SessionId::new(root),
                     display_name: None,
+                    display_name_source: None,
                     origin: None,
                     delete_after_close_ms: None,
                     created_at_ms: 1,
@@ -3446,6 +3731,7 @@ mod tests {
             .create_session(CreateSession {
                 session_id: labelled.clone(),
                 display_name: None,
+                display_name_source: None,
                 metadata: job.clone(),
                 origin: None,
                 delete_after_close_ms: None,
@@ -3457,6 +3743,7 @@ mod tests {
             .create_session(CreateSession {
                 session_id: other.clone(),
                 display_name: None,
+                display_name_source: None,
                 metadata: BTreeMap::from([("source".to_owned(), "bot".to_owned())]),
                 origin: None,
                 delete_after_close_ms: None,
@@ -3545,11 +3832,12 @@ mod tests {
     async fn in_memory_session_store_sets_and_clears_display_name() {
         let store = InMemorySessionStore::new();
         let session_id = SessionId::new("session-a");
-        store
+        let created = store
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
-                display_name: None,
+                display_name: Some("Family chat".into()),
+                display_name_source: Some(DisplayNameSource::System),
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3557,22 +3845,48 @@ mod tests {
             .await
             .expect("create session");
 
+        assert_eq!(created.display_name_source, Some(DisplayNameSource::System));
+        let mut legacy = serde_json::to_value(&created).unwrap();
+        assert_eq!(legacy["display_name_source"], "system");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("display_name_source");
+        let legacy: SessionRecord = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.display_name_source, None);
+
         let named = store
-            .set_session_display_name(&session_id, Some("Family chat".to_owned()))
+            .set_session_display_name(
+                &session_id,
+                created.display_name.clone(),
+                Some(DisplayNameSource::User),
+            )
             .await
             .expect("set display name");
         assert_eq!(named.display_name.as_deref(), Some("Family chat"));
+        assert_eq!(named.display_name_source, Some(DisplayNameSource::User));
+        assert_eq!(named.revision, created.revision + 1);
+        let same = store
+            .set_session_display_name(
+                &session_id,
+                named.display_name.clone(),
+                named.display_name_source,
+            )
+            .await
+            .unwrap();
+        assert_eq!(same, named);
         assert_eq!(named.updated_at_ms, 1, "rename must not count as activity");
 
         let cleared = store
-            .set_session_display_name(&session_id, None)
+            .set_session_display_name(&session_id, None, Some(DisplayNameSource::User))
             .await
             .expect("clear display name");
         assert_eq!(cleared.display_name, None);
+        assert_eq!(cleared.display_name_source, None);
 
         assert!(matches!(
             store
-                .set_session_display_name(&SessionId::new("missing"), None)
+                .set_session_display_name(&SessionId::new("missing"), None, None)
                 .await,
             Err(SessionStoreError::SessionNotFound { .. })
         ));
@@ -3589,6 +3903,7 @@ mod tests {
                         metadata: Default::default(),
                         session_id: SessionId::new(id),
                         display_name: None,
+                        display_name_source: None,
                         origin: parent.map(|parent| SessionOrigin {
                             kind: SessionOriginKind::Subagent,
                             parent_session_id: SessionId::new(parent),
@@ -3700,6 +4015,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: root.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3800,6 +4116,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -3926,6 +4243,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4031,6 +4349,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: parent.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4147,6 +4466,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: root.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: Some(100),
                 created_at_ms: 1,
@@ -4277,6 +4597,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: parent.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4342,6 +4663,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: tool_only.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 30,
@@ -4387,6 +4709,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4430,6 +4753,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4442,6 +4766,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 2,
@@ -4488,6 +4813,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: source_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4542,6 +4868,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: root.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,
@@ -4644,6 +4971,7 @@ mod tests {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 origin: None,
                 delete_after_close_ms: None,
                 created_at_ms: 1,

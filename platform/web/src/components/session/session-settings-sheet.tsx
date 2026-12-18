@@ -1,6 +1,8 @@
+import { HelpMenu } from "@/components/ui/help-menu";
+import { helpTarget } from "@/components/ui/help-target";
 import { useActionPermissions, useSessionModelPermission } from "@/lib/permissions";
 import { attachedEnvironments, isEnvironmentAttached } from "@/lib/sessions/resource-features";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   api,
@@ -50,6 +52,36 @@ import {
 } from "@/lib/sessions/resource-features";
 import { controlledSessionOwnerLabel } from "@/lib/sessions/lifecycle-controller";
 
+export function SessionSettingsFrame({
+  open,
+  onOpenChange,
+  external,
+  description,
+  children,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  external: boolean;
+  description: string;
+  children: ReactNode;
+}) {
+  const scope = useRef<HTMLDivElement>(null);
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent ref={scope} className={external
+        ? "max-h-[92dvh] grid-rows-[auto_minmax(0,1fr)] gap-0 p-0 sm:max-w-xl"
+        : "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-5xl"}>
+        <DialogHeader className="border-b p-6 pr-24">
+          <DialogTitle>Session settings</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        {children}
+        <HelpMenu scope={scope} manualTitle="Session settings" variant="ghost" className="absolute top-4 right-13" />
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function SessionSettingsDialog({
   universeId,
   sessionId,
@@ -70,42 +102,33 @@ export function SessionSettingsDialog({
   const integration = session?.integration;
   const controlled = session?.lifecycleControlled === true;
   const external = session?.engine === "external";
+  const description = !canConfigure ? `View this session’s configuration. Operator permission is required to change it${canChooseModel && !external ? "; you can switch its model and effort from the message box." : "."}` : external
+    ? "The agent this session runs, its settings, and the session’s own data."
+    : controlled
+      ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
+      : "Edit this live session directly, then apply the setup in one operation.";
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className={external
-        ? "max-h-[92dvh] grid-rows-[auto_minmax(0,1fr)] gap-0 p-0 sm:max-w-xl"
-        : "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-5xl"}>
-        <DialogHeader className="border-b p-6 pr-14">
-          <DialogTitle>Session settings</DialogTitle>
-          <DialogDescription>
-            {!canConfigure ? `View this session’s configuration. Operator permission is required to change it${canChooseModel && !external ? "; you can switch its model and effort from the message box." : "."}` : external
-              ? "The agent this session runs, its settings, and the session’s own data."
-              : controlled
-                ? `Edit configuration directly. Lifecycle and chat delivery remain managed by ${controlledSessionOwnerLabel(integration)}.`
-                : "Edit this live session directly, then apply the setup in one operation."}
-          </DialogDescription>
-        </DialogHeader>
-        {external ? (
-          open && <ExternalAgentSettings
-            key={session.id}
-            universeId={universeId}
-            session={session}
-            runActive={runActive}
-            canConfigure={canConfigure}
-          />
-        ) : (
-          <LiveSessionSetup
-            universeId={universeId}
-            sessionId={sessionId}
-            session={session}
-            runActive={runActive}
-            enabled={open}
-            onApplied={() => onOpenChange(false)}
-          />
-        )}
-      </DialogContent>
-    </Dialog>
+    <SessionSettingsFrame open={open} onOpenChange={onOpenChange} external={external} description={description}>
+      {external ? (
+        open && <ExternalAgentSettings
+          key={session.id}
+          universeId={universeId}
+          session={session}
+          runActive={runActive}
+          canConfigure={canConfigure}
+        />
+      ) : (
+        <LiveSessionSetup
+          universeId={universeId}
+          sessionId={sessionId}
+          session={session}
+          runActive={runActive}
+          enabled={open}
+          onApplied={() => onOpenChange(false)}
+        />
+      )}
+    </SessionSettingsFrame>
   );
 }
 
@@ -265,7 +288,10 @@ function LiveSessionSetup({
       <div className="min-h-0 overflow-y-auto p-6">
         <div className="grid gap-8">
           <section className="grid gap-3">
-            <div className="grid gap-0.5">
+            <div className="grid gap-0.5" {...helpTarget({
+              title: "Guide this session",
+              content: "Set directions just for this conversation. Review the active instruction sources below the field to see which other instructions apply.",
+            })}>
               <h2 className="text-sm font-semibold">Custom instructions</h2>
               <p className="text-xs text-muted-foreground">
                 Session-local instructions reconciled with the product default and workspace-linked VFS prompts.
@@ -286,7 +312,10 @@ function LiveSessionSetup({
             <ActiveInstructionSources value={instructions.data} />
           </section>
           <section className="grid gap-3">
-            <div className="grid gap-0.5">
+            <div className="grid gap-0.5" {...helpTarget({
+              title: "Review how this session runs",
+              content: "Check the model, reasoning settings and run limits here. A change to this session leaves the original profile and other conversations alone.",
+            })}>
               <h2 className="text-sm font-semibold">Model configuration</h2>
               <p className="text-xs text-muted-foreground">
                 Choose the model and its default reasoning behavior. Unset values inherit deployment or provider defaults.
@@ -370,6 +399,10 @@ function LiveSessionSetup({
         {error && <p className="text-sm text-destructive">{error}</p>}
         {canConfigure && <div className="flex justify-end">
           <Button
+            {...helpTarget({
+              title: "Apply your changes",
+              content: "Finish any active run and resolve the errors shown here before applying. The button becomes available when there are changes to save.",
+            })}
             disabled={
               !session
               || !dirty

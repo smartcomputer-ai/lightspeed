@@ -38,6 +38,8 @@ fn config(case: &str, api: &ProviderApiKind) -> ToolsetConfig {
         }
         "workflow" => {
             config.agent_message = true;
+            config.session_rename = true;
+            config.agent_close = true;
             config.concurrency.enabled = true;
             config.concurrency.timer = true;
         }

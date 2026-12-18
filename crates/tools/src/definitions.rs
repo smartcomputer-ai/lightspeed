@@ -181,6 +181,7 @@ pub fn resolve(
         crate::agent_list::AGENT_LIST_TOOL_ID => crate::agent_list::definition(),
         crate::agent_message::AGENT_MESSAGE_TOOL_ID => crate::agent_message::definition(),
         crate::ask_user::ASK_USER_TOOL_ID => crate::ask_user::definition(),
+        crate::session_rename::SESSION_RENAME_TOOL_ID => crate::session_rename::definition(),
         "code.execute" => crate::code::code_execute_tool_definition()?,
         "subagent.run" => subagent_tool_definition(SubagentToolKind::Run)?,
         crate::subagents::AGENT_DELEGATE_TOOL_ID => {

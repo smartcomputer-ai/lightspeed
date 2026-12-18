@@ -58,7 +58,7 @@ function DialogOverlay({
 
 /// A dialog over a backdrop. `starscape` puts the Lightspeed starscape on
 /// the backdrop, centred on the dialog and fading out toward the edges (for
-/// moments that start something, e.g. a new session); the backdrop's tint
+/// moments that start something, e.g. a new workspace); the backdrop's tint
 /// shows through it, and in the light theme it is drawn dark. It is the
 /// dialog starscape (see starscape/prewarm.ts): drawn ahead so it opens
 /// without a stall, and the other starscapes hold still while it runs. `warp` sends

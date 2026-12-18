@@ -1,4 +1,4 @@
-import { sessionSteerSchema, type MessageAttachment } from "@lightspeed-ai/platform-shared";
+import { externalSessionEngineSchema, profileIdSchema } from "@lightspeed-ai/platform-shared";
 import type { AttachmentKind } from "@lightspeed-ai/platform-shared";
 import { z } from "zod";
 import type { RunChoice } from "@/lib/composer-model";
@@ -75,12 +75,23 @@ export interface StoredAttachment {
   blobRef: string;
 }
 
-/// A queued message kept for recovery while it is converted to steering.
-export interface StoredQueuedRecovery {
-  id: string;
-  error: string;
-  message: { text: string; attachments: MessageAttachment[] };
-}
+/// A new session has no runtime identity. Keep its setup beside the device's
+/// draft until the first message, never in a profile or in the session list.
+const newSessionSetup = z.object({
+  profileId: z.union([z.literal(""), profileIdSchema]).nullable(),
+  inline: z.object({
+    metadata: z.record(z.string(), z.string()).optional(),
+    retention: z.object({ deleteAfterCloseMs: z.number().positive() }).nullish(),
+    config: z.record(z.string(), z.unknown()).optional(),
+    instructions: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("text"), text: z.string() }),
+      z.object({ type: z.literal("textRef"), blobRef: z.string() }),
+    ]).optional(),
+  }).nullable(),
+  external: z.boolean(),
+  agent: externalSessionEngineSchema.nullable(),
+});
+const firstSend = z.object({ submissionId: z.uuid(), fingerprint: z.string(), error: z.string().optional() });
 
 const EMPTY_RUN_CHOICE: RunChoice = Object.freeze({});
 const EMPTY_LIST: readonly never[] = Object.freeze([]);
@@ -131,11 +142,11 @@ export const OPEN_WORKSPACE_FOLDERS = 200;
 /// Drafts and the choices kept beside them, for sessions since deleted too:
 /// dropped after a month without use.
 export const DRAFT_PREFIX = "lightspeed:sessions:draft:";
-const QUEUED_STEERING_PREFIX = "lightspeed:sessions:queued-steering:";
 const MONTH_MS = 30 * 24 * 60 * 60 * 1000;
 export const EXPIRING_SETTINGS: readonly ExpiringEntries[] = [
   { prefix: DRAFT_PREFIX, maxAgeMs: MONTH_MS },
-  { prefix: QUEUED_STEERING_PREFIX, maxAgeMs: MONTH_MS },
+  // Expire recovery copies written by older clients.
+  { prefix: "lightspeed:sessions:queued-steering:", maxAgeMs: MONTH_MS },
 ];
 
 /// Drafts change on every keystroke: they reach storage a moment later,
@@ -153,8 +164,8 @@ export const SETTINGS = {
     parse: (stored) => (stored === "light" || stored === "dark" || stored === "system" ? stored : undefined),
     override: "theme",
   }),
-  /// Show the starscapes in the sidebar (behind the universe icon) and
-  /// behind creating dialogs. The welcome's starscape always shows.
+  /// Show the starscape behind the universe icon, in the new session view,
+  /// and behind creation dialogs. The onboarding welcome always shows it.
   starscape: defineSetting<boolean>("starscape", {
     key: "lightspeed:starscape",
     format: "text",
@@ -291,6 +302,18 @@ export const SETTINGS = {
     defaultValue: null as z.infer<typeof environmentAgentInventory> | null,
     parse: (stored: unknown) => environmentAgentInventory.safeParse(stored).data,
   })),
+  newSessionSetup: defineSettingFamily("newSessionSetup", (draftKey: string) => ({
+    persistence: "device" as const,
+    key: `${draftKey}:setup`,
+    defaultValue: { profileId: null, inline: null, external: false, agent: null } as z.infer<typeof newSessionSetup>,
+    parse: (stored: unknown) => newSessionSetup.safeParse(stored).data,
+  })),
+  firstSend: defineSettingFamily("firstSend", (draftKey: string) => ({
+    persistence: "device" as const,
+    key: `${draftKey}:first-send`,
+    defaultValue: null as z.infer<typeof firstSend> | null,
+    parse: (stored: unknown) => firstSend.safeParse(stored).data,
+  })),
   /// A composer's unsent text, by draft key (see `sessionDraftKey` in
   /// lib/sessions/draft.ts).
   composerDraft: defineSettingFamily("composerDraft", (draftKey: string) => ({
@@ -345,23 +368,6 @@ export const SETTINGS = {
     defaultValue: "",
     parse: (stored: unknown) => (typeof stored === "string" ? stored : undefined),
     isEmpty: (mode: string) => mode === "",
-  })),
-  /// Queued messages being converted to steering, kept so a reload or a lost
-  /// response cannot lose them; by session scope.
-  queuedSteering: defineSettingFamily("queuedSteering", (scope: string) => ({
-    persistence: "device" as const,
-    key: `${QUEUED_STEERING_PREFIX}${scope}`,
-    defaultValue: EMPTY_LIST as readonly StoredQueuedRecovery[],
-    parse: (stored: unknown): readonly StoredQueuedRecovery[] | undefined => {
-      if (!Array.isArray(stored)) return undefined;
-      return stored.flatMap((value): StoredQueuedRecovery[] => {
-        const item = record(value);
-        const input = sessionSteerSchema.safeParse(item?.message);
-        if (!item || !input.success || typeof item.id !== "string" || typeof item.error !== "string") return [];
-        return [{ id: item.id, error: item.error, message: { text: input.data.text, attachments: input.data.attachments } }];
-      });
-    },
-    isEmpty: (items: readonly StoredQueuedRecovery[]) => items.length === 0,
   })),
   /// Design token overrides from the debug tools' design editor. Every open
   /// window follows them as a control moves, so they reach storage once a frame.

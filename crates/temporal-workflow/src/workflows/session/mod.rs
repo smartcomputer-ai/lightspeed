@@ -5,13 +5,16 @@ mod bootstrap;
 mod clock;
 mod code_tools;
 mod control;
+mod detached;
 mod drive;
 mod errors;
+mod identity;
 mod observability;
 mod preparation;
 mod preparation_candidate;
 mod promise_sources;
 use preparation::SessionAdmission;
+mod receipts;
 mod restart;
 mod session_state;
 #[cfg(test)]
@@ -98,6 +101,7 @@ pub struct AgentSessionWorkflow {
     promise_source_polls: BTreeMap<String, PromiseSourcePoll>,
     cancelling_watchdog: Option<CancellingWatchdog>,
     admission_failures: Vec<AgentAdmissionFailure>,
+    identity_refresh_enabled: bool,
     execution_has_rollover_checkpoint: bool,
     rollover_delay_logged: bool,
     fatal_error: Option<String>,
@@ -130,6 +134,7 @@ impl Default for AgentSessionWorkflow {
             promise_source_polls: BTreeMap::new(),
             cancelling_watchdog: None,
             admission_failures: Vec::new(),
+            identity_refresh_enabled: false,
             execution_has_rollover_checkpoint: false,
             rollover_delay_logged: false,
             fatal_error: None,

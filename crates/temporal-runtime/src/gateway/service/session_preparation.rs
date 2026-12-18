@@ -401,6 +401,11 @@ impl SessionPreparationService {
                 && record.origin.is_none()
                 && !record.lifecycle_controlled
         });
+        // Every native session, root or child, can rename itself; delegation
+        // grants do not gate it. External drivers have no session-bound tools.
+        config.session_rename = record
+            .as_ref()
+            .is_some_and(|record| record.engine == harness::storage::SessionEngine::Core);
         enable_concurrency_for_workflow_tools(&mut config, materialized.iter().copied());
         let mut toolset = register_toolset(&config)
             .map_err(|e| AgentApiError::internal(format!("build session tools: {e}")))?;

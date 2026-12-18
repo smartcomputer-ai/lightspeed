@@ -33,6 +33,12 @@ pub(super) async fn admit_and_append_command(
     command: CoreAgentCommand,
     correlation_token: Option<String>,
 ) -> anyhow::Result<CommandAdmissionResult> {
+    if let Some(result) =
+        receipts::check(ctx, drive, &command, correlation_token.as_deref(), false).await?
+    {
+        return Ok(result);
+    }
+    let interaction = matches!(command, CoreAgentCommand::RespondInteraction(_));
     let submission_id = command_submission_id(&command);
     let reissued = reissued_from_state(&command);
     if environment_prompt_publication_is_obsolete(drive.state(), &command)
@@ -89,6 +95,21 @@ pub(super) async fn admit_and_append_command(
         }
         Err(error) => return Err(error.into()),
     };
+    // A non-blocking interaction may create a run or steer inline. Only
+    // check when the reducer actually proposed delivery. Never commit the
+    // response alone if another admission already owns the key.
+    if interaction
+        && let CoreAgentAction::AppendEvents { events, .. } = &action
+        && let Some(key) = events
+            .iter()
+            .find_map(|event| event.joins.get("submission_id"))
+        && ctx.patched("native-submission-receipts-v1")
+    {
+        let id = SubmissionId::try_new(key.clone())?;
+        if receipts::lookup(ctx, drive, &id).await?.is_some() {
+            return Ok(receipts::conflict(&id, correlation_token.as_deref()));
+        }
+    }
     match action {
         CoreAgentAction::AppendEvents {
             expected_head,
@@ -136,6 +157,9 @@ pub(super) fn command_submission_id(command: &CoreAgentCommand) -> Option<Submis
     match command {
         CoreAgentCommand::RequestRun(request) => request.submission_id.clone(),
         CoreAgentCommand::RequestRunSteering { submission_id, .. } => Some(submission_id.clone()),
+        CoreAgentCommand::SteerFromQueue { queued_run_id, .. } => {
+            Some(harness::queued_steering_submission_id(*queued_run_id))
+        }
         _ => None,
     }
 }
@@ -164,14 +188,14 @@ pub(super) async fn process_pending_tool_batch_unparks(
     drive_until_idle(ctx, args, &mut drive).await
 }
 
-/// The words to fail the work with when `error` is a refusal of a step on the drive
-/// path, by the harness or by the store of the events it proposed. Neither moved the
-/// state, and they are the only errors that say something about the work rather than
-/// about getting it stored. Everything left in an `anyhow::Error` from a store outage,
-/// a lost head or a log that will not load stays fatal.
+/// A preparation failure or a refused step can fail the current work.
+/// A store outage, lost head or unreadable log stays fatal.
 pub(super) fn work_refusal_message(error: &anyhow::Error) -> Option<&str> {
     if let Some(error) = error.downcast_ref::<CoreAgentDriveError>() {
         return error.refusal_message();
+    }
+    if let Some(error) = error.downcast_ref::<detached::PreparationFailure>() {
+        return Some(&error.0);
     }
     if let Some(error) = error.downcast_ref::<errors::StoreDataRejection>() {
         return Some(&error.message);
@@ -271,26 +295,28 @@ pub(super) async fn drive_until_idle(
     if drive.state().lifecycle.status == CoreAgentStatus::Closed {
         ctx.state_mut(preparation::abandon_pending_run);
     }
-    preparation::publish_pending_tools(ctx, drive).await?;
-    let mut action = drive.next_action_unbounded(workflow_time_ms(ctx))?;
     loop {
-        if preparation::publish_pending_tools(ctx, drive).await? {
-            action = drive.next_action_unbounded(workflow_time_ms(ctx))?;
+        // Drain controls before planning, including at a restored Started
+        // boundary. A cancelled run never needs its detached input prepared.
+        preparation::publish_pending_tools(ctx, drive).await?;
+        admissions::drain_pending_admissions(ctx, drive).await?;
+        if let Some((run_id, result)) = detached::pending_input(drive.state()) {
+            detached::prepare(ctx, drive, run_id, result).await?;
+            if let Some(outcome) = drive_boundary_after_commit(ctx, args) {
+                return Ok(outcome);
+            }
+            continue;
         }
-        // Client admissions (cancel, steer, queue, context edits) land at every
-        // action boundary against the live drive, and the plan is recomputed so a
-        // cancel stops the next turn/batch from starting and a steer is part of the
-        // next request. `action` only ever holds a plan here, because each arm
-        // commits what its activity returned, so replanning discards no result.
-        if admissions::drain_pending_admissions(ctx, drive).await? {
-            action = drive.next_action_unbounded(workflow_time_ms(ctx))?;
-        }
-        match action {
+        match drive.next_action_unbounded(workflow_time_ms(ctx))? {
             CoreAgentAction::AppendEvents {
                 expected_head,
                 events,
             } => {
-                append_events(ctx, drive, expected_head, events).await?;
+                if identity::starts_run(&events) && identity::enabled(ctx, expected_head.as_ref()) {
+                    identity::start(ctx, drive, events).await?;
+                } else {
+                    append_events(ctx, drive, expected_head, events).await?;
+                }
             }
             CoreAgentAction::GenerateLlm { request } => {
                 if let control::Raced::Completed(result) =
@@ -333,7 +359,6 @@ pub(super) async fn drive_until_idle(
         if let Some(outcome) = drive_boundary_after_commit(ctx, args) {
             return Ok(outcome);
         }
-        action = drive.next_action_unbounded(workflow_time_ms(ctx))?;
     }
 }
 
@@ -404,7 +429,13 @@ async fn auto_reject_pending_approvals(
                     false,
                     "MCP tool call auto-rejected in unattended session",
                 );
-                put_detached_followup_blob(ctx, bytes).await?;
+                ctx.execute_activity(
+                    WorkflowActivities::put_blob,
+                    PutBlobRequest { bytes },
+                    activity_options(),
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
                 Some(entry)
             }
             harness::InteractionContinuation::RuntimeMcp { .. }
@@ -529,21 +560,19 @@ pub(super) async fn append_events(
     let entries = drive
         .resume_appended(appended.entries)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let followups = ctx
-        .state_mut(|state| -> anyhow::Result<Vec<DetachedPromiseFollowup>> {
-            let mut followups = Vec::new();
-            for entry in &entries {
-                followups.extend(apply_appended_entry(state, entry)?);
-            }
-            state.queue_emissions_for_entries(&entries)?;
-            state.execution_has_rollover_checkpoint = true;
-            if state.core_state.lifecycle.status == CoreAgentStatus::Closed {
-                preparation::abandon_pending_run(state);
-                state.pending_toolsets.clear();
-            }
-            Ok(followups)
-        })
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ctx.state_mut(|state| -> anyhow::Result<()> {
+        for entry in &entries {
+            apply_appended_entry(state, entry)?;
+        }
+        state.queue_emissions_for_entries(&entries)?;
+        state.execution_has_rollover_checkpoint = true;
+        if state.core_state.lifecycle.status == CoreAgentStatus::Closed {
+            preparation::abandon_pending_run(state);
+            state.pending_toolsets.clear();
+        }
+        Ok(())
+    })
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
     // Invalidation uses only recorded source identity. It performs no discovery,
     // including when selection changed in a tool result during an active run.
     if let Some(command) = invalid_environment_prompt_command(drive.state()) {
@@ -561,175 +590,19 @@ pub(super) async fn append_events(
     if let Some(command) = invalid_vfs_skill_catalog_command(drive.state()) {
         Box::pin(append_command(ctx, drive, command)).await?;
     }
-    queue_detached_promise_followups(ctx, followups).await?;
     Ok(entries)
 }
 
-/// Apply one appended entry and read what its promise event means right away, before
-/// the next entry of the append applies. That one can be a batch completion, which
-/// prunes the records read here.
+/// Capture cancellations before a later entry in this append can prune the source.
 pub(super) fn apply_appended_entry(
     state: &mut AgentSessionWorkflow,
     entry: &CoreAgentEntry,
-) -> anyhow::Result<Option<DetachedPromiseFollowup>> {
+) -> anyhow::Result<()> {
     harness::apply_event(&mut state.core_state, entry)
         .map_err(|error| anyhow::anyhow!("apply session entry: {error}"))?;
     state.queue_execution_cancel_for_entry(entry);
     state.queue_promise_cancellation_for_entry(entry);
-    Ok(detached_promise_followup_for_entry(state, entry))
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct DetachedPromiseFollowup {
-    promise_id: harness::PromiseId,
-    result: AwaitPromiseResult,
-}
-
-/// A detached promise settling on an idle session wakes it with an ordinary run. The
-/// payload is prepared as an `await` of that promise would prepare it, so one promise
-/// has one projection: images become media entries and bytes that are not text stay
-/// out of the context. File attachments stay out too, as a run input has no field for
-/// them and the result still names them.
-async fn queue_detached_promise_followups(
-    ctx: &mut WorkflowContext<AgentSessionWorkflow>,
-    followups: Vec<DetachedPromiseFollowup>,
-) -> anyhow::Result<()> {
-    if ctx.state(|state| state.core_state.lifecycle.status != CoreAgentStatus::Open) {
-        return Ok(());
-    }
-    for followup in followups {
-        let materialized = ctx
-            .execute_activity(
-                WorkflowActivities::materialize_await_result,
-                AwaitMaterializationRequest {
-                    outcome: AwaitOutcome::Terminal,
-                    results: vec![followup.result.clone()],
-                },
-                activity_options(),
-            )
-            .await
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        let summary_ref = put_detached_followup_blob(
-            ctx,
-            detached_promise_followup_summary(&followup).into_bytes(),
-        )
-        .await?;
-        let input = detached_promise_followup_input(&followup, summary_ref, materialized);
-        // The submission id is derived from the promise, so a replayed follow-up
-        // is a no-op.
-        let submission_id = detached_promise_submission_id(&followup.promise_id);
-        ctx.state_mut(|state| {
-            state.queue_admission(AgentAdmission {
-                command: CoreAgentCommand::RequestRun(harness::RunRequestCommand {
-                    requested_by: None,
-                    notify_on_terminal: Vec::new(),
-                    submission_id: Some(submission_id),
-                    source: harness::RunRequestSource::Input { input },
-                    run_config: harness::RunConfig::default(),
-                    model_facts: Default::default(),
-                }),
-                correlation_token: None,
-            });
-        });
-    }
     Ok(())
-}
-
-fn detached_promise_followup_for_entry(
-    state: &AgentSessionWorkflow,
-    entry: &CoreAgentEntry,
-) -> Option<DetachedPromiseFollowup> {
-    let CoreAgentEvent::Promise(
-        harness::PromiseEvent::Resolved { promise_id, .. }
-        | harness::PromiseEvent::Failed { promise_id, .. },
-    ) = &entry.event
-    else {
-        return None;
-    };
-    let promise = state.core_state.promises.promises.get(promise_id)?;
-    if promise.scope != harness::PromiseScope::Session || !promise.status.is_terminal() {
-        return None;
-    }
-    if awaits::parked_tool_batch(&state.core_state).is_some_and(|parked| {
-        parked
-            .suspension
-            .spec()
-            .promise_ids
-            .iter()
-            .any(|id| id == promise_id)
-    }) {
-        return None;
-    }
-    Some(DetachedPromiseFollowup {
-        promise_id: promise_id.clone(),
-        result: awaits::promise_result(promise_id, &state.core_state),
-    })
-}
-
-fn detached_promise_followup_summary(followup: &DetachedPromiseFollowup) -> String {
-    format!(
-        "Detached promise {} {}. Its result is attached as the next user message.",
-        followup.promise_id, followup.result.status
-    )
-}
-
-fn detached_promise_followup_input(
-    followup: &DetachedPromiseFollowup,
-    summary_ref: BlobRef,
-    materialized: AwaitMaterializationResult,
-) -> Vec<ContextEntryInput> {
-    let label = format!(
-        "Detached promise {} {}",
-        followup.promise_id, followup.result.status
-    );
-    let mut input = vec![
-        workflow_user_message_input(summary_ref, Some(label.clone())),
-        workflow_user_message_input(materialized.result_ref, Some(format!("{label} content"))),
-    ];
-    input.extend(materialized.additional_context);
-    input
-}
-
-async fn put_detached_followup_blob(
-    ctx: &mut WorkflowContext<AgentSessionWorkflow>,
-    bytes: Vec<u8>,
-) -> anyhow::Result<BlobRef> {
-    ctx.execute_activity(
-        WorkflowActivities::put_blob,
-        PutBlobRequest { bytes },
-        activity_options(),
-    )
-    .await
-    .map_err(|error| anyhow::anyhow!("{error}"))
-}
-
-fn detached_promise_submission_id(promise_id: &harness::PromiseId) -> SubmissionId {
-    let digest = BlobRef::from_bytes(format!("detached_promise:{promise_id}").as_bytes());
-    let suffix = digest
-        .as_str()
-        .strip_prefix("sha256:")
-        .unwrap_or(digest.as_str())
-        .chars()
-        .take(32)
-        .collect::<String>();
-    SubmissionId::new(format!("detached_promise_{suffix}"))
-}
-
-fn workflow_user_message_input(content_ref: BlobRef, preview: Option<String>) -> ContextEntryInput {
-    ContextEntryInput {
-        kind: ContextEntryKind::Message {
-            role: ContextMessageRole::User,
-        },
-        content: harness::ContentRef {
-            content_ref,
-            media_type: None,
-            provider_kind: None,
-        },
-        preview,
-        origin: None,
-        provenance_ref: None,
-        token_estimate: None,
-    }
 }
 
 pub(super) fn drive_from_state(
@@ -1003,76 +876,5 @@ mod tests {
             run_id: harness::RunId::new(1),
             message_ref: BlobRef::from_bytes(b"the reason"),
         }));
-    }
-
-    #[test]
-    fn detached_session_promise_resolution_produces_followup_candidate() {
-        let promise_id = harness::PromiseId::new("promise_1");
-        let payload_ref = BlobRef::from_bytes(b"child output");
-        let mut workflow = AgentSessionWorkflow::default();
-        workflow.core_state.lifecycle.status = CoreAgentStatus::Open;
-        workflow.core_state.promises.promises.insert(
-            promise_id.clone(),
-            harness::Promise {
-                promise_id: promise_id.clone(),
-                source: harness::PromiseSource::Timer { fire_at_ms: 1 },
-                scope: harness::PromiseScope::Session,
-                ownership: harness::PromiseOwnership::Model,
-                status: harness::PromiseStatus::Resolved,
-                payload_ref: Some(payload_ref.clone()),
-                error_ref: None,
-                deadline_at_ms: None,
-            },
-        );
-        let entry = CoreAgentEntry {
-            position: SessionPosition {
-                seq: harness::EventSeq::new(1),
-            },
-            observed_at_ms: 1,
-            joins: Default::default(),
-            event: CoreAgentEvent::Promise(harness::PromiseEvent::Resolved {
-                promise_id: promise_id.clone(),
-                payload_ref: Some(payload_ref.clone()),
-            }),
-        };
-
-        let followup =
-            detached_promise_followup_for_entry(&workflow, &entry).expect("followup candidate");
-
-        assert_eq!(followup.promise_id, promise_id);
-        assert_eq!(followup.result.status, "resolved");
-        assert_eq!(followup.result.payload_ref, Some(payload_ref));
-
-        // The run reads the summary, then the prepared result, then what the payload
-        // supplied beside it. The raw payload itself never becomes a message.
-        let summary_ref = BlobRef::from_bytes(b"summary");
-        let result_ref = BlobRef::from_bytes(b"result");
-        let media =
-            harness::media::MediaDescriptor::new(BlobRef::from_bytes(b"image"), "image/png", None)
-                .expect("media")
-                .context_entry();
-        let input = detached_promise_followup_input(
-            &followup,
-            summary_ref.clone(),
-            AwaitMaterializationResult {
-                result_ref: result_ref.clone(),
-                additional_context: vec![media.clone()],
-                attachments: Vec::new(),
-            },
-        );
-        let refs = input
-            .iter()
-            .map(|entry| &entry.content.content_ref)
-            .collect::<Vec<_>>();
-        assert_eq!(
-            refs,
-            [&summary_ref, &result_ref, &media.content.content_ref]
-        );
-        assert!(input[..2].iter().all(|entry| matches!(
-            entry.kind,
-            ContextEntryKind::Message {
-                role: ContextMessageRole::User
-            }
-        )));
     }
 }

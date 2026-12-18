@@ -9,7 +9,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch: {}
-  # An internal release checks the commit it ships against the last release.
+  # A snapshot build checks the commit it ships against the last release.
   workflow_call:
     inputs:
       base:
@@ -34,11 +34,7 @@ concurrency:
   group: ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
   cancel-in-progress: true
 
-# The private development repository runs CI on the hz01 build VM, where
-# minutes are free; the public repository uses GitHub-hosted runners. In the
-# private repository the latest push to main is checked as an early warning; the
-# internal release checks the commit it ships again. In the public repository every
-# publish is checked, which proves the published tree builds alone.
+# Use GitHub-hosted runners for all public builds.
 jobs:
   changes:
     if: github.event.action != 'closed'

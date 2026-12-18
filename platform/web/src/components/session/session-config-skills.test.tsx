@@ -2,7 +2,7 @@
 import { act, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it } from "vitest";
-import { SessionConfigEditor, type EnvironmentOption, type McpServerOption, type SessionConfig, type WorkspaceOption } from "./session-config-editor";
+import { SessionConfigEditor, type EnvironmentOption, type McpServerOption, type ModelOption, type SessionConfig, type WorkspaceOption } from "./session-config-editor";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 Object.assign(window, { PointerEvent: MouseEvent });
@@ -14,7 +14,7 @@ afterEach(async () => {
   await act(async () => root?.unmount());
   container?.remove();
 });
-async function setup(value: SessionConfig, options: { environments?: EnvironmentOption[]; workspaces?: WorkspaceOption[]; mcpServers?: McpServerOption[]; allowInherit?: boolean } = {}) {
+async function setup(value: SessionConfig, options: { environments?: EnvironmentOption[]; workspaces?: WorkspaceOption[]; mcpServers?: McpServerOption[]; models?: ModelOption[]; allowInherit?: boolean } = {}) {
   container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
@@ -314,23 +314,50 @@ it("allows delegation to environment agents without selecting a Lightspeed profi
   expect(error).toBeNull();
 });
 
+it("bounds the output budget to the selected model's capacity", async () => {
+  const model = { providerId: "openai", apiKind: "openai:responses", model: "gpt-6-sol" };
+  await setup({ model }, { models: [{ ...model, displayName: "Test model", capabilities: { maxOutputTokens: 128_000 } }] });
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Customize model run controls"]')!.click());
+  await input("Max output tokens", "200000");
+  expect(current).toHaveProperty("generation.maxOutputTokens", 128_000);
+  await input("Max output tokens", "");
+  expect(current).toEqual({ model });
+});
+
+it("keeps explicit zero, omitted run controls and invalid input capacity distinct", async () => {
+  await setup({});
+  await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Customize model run controls"]')!.click());
+  await input("Max turns", "50");
+  await input("Max output tokens", "0");
+  expect(current).toEqual({ limits: { maxTurns: 50 }, generation: { maxOutputTokens: 0 } });
+  await input("Input limit tokens", "0");
+  expect(error).toContain("positive integer");
+  await input("Input limit tokens", "");
+  expect(error).toBeNull();
+  await input("Max turns", "");
+  await input("Max output tokens", "");
+  expect(current).toBeUndefined();
+});
+
 it("hides sub-agent limits by default and preserves overrides while collapsed", async () => {
   await setup({ features: { subagents: { agents: ["reviewer"], maxDepth: 3, maxConcurrent: 24 } } });
   expect(container.textContent).toContain("Lightspeed profiles");
   expect(container.textContent).toContain("2 custom limits");
-  expect(container.querySelector('input[type="number"]')).toBeNull();
+  const limits = () => [...container.querySelectorAll("label")].filter((label) =>
+    ["Max depth", "Max concurrent", "Run timeout (ms)"].includes(label.textContent ?? "") && label.control);
+  expect(limits()).toHaveLength(0);
   const button = container.querySelector<HTMLButtonElement>('[aria-label="Customize sub-agent limits"]')!;
   const before = JSON.stringify(current);
   await act(async () => button.click());
   expect(button.getAttribute("aria-expanded")).toBe("true");
-  expect(container.querySelectorAll('input[type="number"]')).toHaveLength(3);
+  expect(limits()).toHaveLength(3);
   expect(JSON.stringify(current)).toBe(before);
   await input("Max depth", "4");
   expect(current).toHaveProperty("features.subagents.maxDepth", 4);
   await input("Max concurrent", "");
   expect(current).not.toHaveProperty("features.subagents.maxConcurrent");
   await act(async () => button.click());
-  expect(container.querySelector('input[type="number"]')).toBeNull();
+  expect(limits()).toHaveLength(0);
   expect(current).toHaveProperty("features.subagents.maxDepth", 4);
   expect(container.textContent).toContain("1 custom limit");
 });

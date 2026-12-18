@@ -25,6 +25,8 @@ pub const EXTERNAL_IMPORT_STORE_REJECTED_ERROR_TYPE: &str = "external_import_sto
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalPromptNotesRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_identity: Option<harness::BlobRef>,
     pub environment_id: EnvironmentId,
     pub session_id: SessionId,
     pub after: u64,
@@ -35,7 +37,7 @@ pub struct ExternalPromptNotesRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalPromptNotes {
-    pub dispatch: harness::external::ExternalAgentMessageDispatch,
+    pub dispatch: Option<harness::external::ExternalAgentMessageDispatch>,
     pub entries: Vec<harness::ContextEntryInput>,
 }
 
@@ -58,6 +60,8 @@ pub struct ExternalSessionArgs {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub options: BTreeMap<String, ExternalConfigValue>,
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<harness::storage::DisplayNameSource>,
     pub metadata: BTreeMap<String, String>,
     pub delete_after_close_ms: Option<u64>,
     /// Delegated workflows append to a reserved child. A discarded reservation
@@ -83,6 +87,7 @@ impl ExternalSessionArgs {
             working_directory,
             options: BTreeMap::new(),
             display_name: None,
+            display_name_source: None,
             metadata: BTreeMap::new(),
             delete_after_close_ms: None,
             parent_session_id: None,
@@ -217,6 +222,8 @@ pub enum ExternalSteeringPreparation {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExternalSubmissionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_target: Option<harness::RunId>,
     pub session_id: SessionId,
     pub submission_id: harness::SubmissionId,
     pub source: RunSource,

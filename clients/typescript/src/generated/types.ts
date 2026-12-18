@@ -135,6 +135,10 @@ export type Attribution =
  * a closed session is idle.
  */
 export type SessionActivity = "idle" | "working" | "waiting";
+/**
+ * Who chose the session's current display name, independent of its creator.
+ */
+export type DisplayNameSource = "user" | "agent" | "system";
 export type SessionEngine = "core" | "external";
 /**
  * How an open session's workflow execution stopped. A session that closed
@@ -1228,12 +1232,17 @@ export type ProfileSource =
       kind: "inline";
       profile: InlineAgentProfile;
     };
-export type RunSummarySourceView = {
-  blobRef?: string | null;
-  preview?: string | null;
-  previewTruncated?: boolean;
-  type: "input";
-};
+export type RunSummarySourceView =
+  | {
+      promiseId: string;
+      type: "detachedPromise";
+    }
+  | {
+      blobRef?: string | null;
+      preview?: string | null;
+      previewTruncated?: boolean;
+      type: "input";
+    };
 /**
  * A session's configuration. The Lightspeed engine uses its existing sparse
  * document. An external engine stores selected values by the harness's option ID.
@@ -1319,14 +1328,24 @@ export type PromiseSourceKind = "timer" | "workflow";
  * roles; this is metadata only.
  */
 export type RecommendedRole = "viewer" | "contributor" | "operator" | "owner";
-export type RunAcceptedSourceView = {
-  entries: ContextEntryInputView[];
-  type: "input";
-};
-export type RunViewSource = {
-  items: InputItem[];
-  type: "input";
-};
+export type RunAcceptedSourceView =
+  | {
+      promiseId: string;
+      type: "detachedPromise";
+    }
+  | {
+      entries: ContextEntryInputView[];
+      type: "input";
+    };
+export type RunViewSource =
+  | {
+      promiseId: string;
+      type: "detachedPromise";
+    }
+  | {
+      items: InputItem[];
+      type: "input";
+    };
 export type RunStartSource = {
   items: InputItem[];
   type: "input";
@@ -1516,6 +1535,11 @@ export type SessionEventKindView =
   | {
       runId: string;
       type: "runStarted";
+    }
+  | {
+      input: ContextEntryInputView[];
+      runId: string;
+      type: "runPrepared";
     }
   | {
       input: ContextEntryInputView[];
@@ -1863,6 +1887,10 @@ export interface SessionSummaryView {
   closedAtMs?: number | null;
   createdAtMs: number;
   displayName?: string | null;
+  /**
+   * Absent when the session is unnamed or the name's origin is unknown.
+   */
+  displayNameSource?: DisplayNameSource | null;
   engine?: SessionEngine & string;
   /**
    * Last observed stopped workflow execution, cleared on recovery.
@@ -5901,6 +5929,10 @@ export interface SessionView {
   configRevision: number;
   createdAtMs: number;
   displayName?: string | null;
+  /**
+   * Absent when the session is unnamed or the name's origin is unknown.
+   */
+  displayNameSource?: DisplayNameSource | null;
   engine?: SessionEngine & string;
   /**
    * Set by `session/read` when the session is still open but its workflow
@@ -6379,34 +6411,44 @@ export interface RunStartResponse {
 }
 export interface RunSteerParams {
   /**
-   * Steering input, same vocabulary as run input. Delivered to the model
-   * at the next turn boundary of the run; it does not interrupt the
-   * in-flight turn or wake a parked run. If the run fails before that
-   * boundary, the input still enters context and the next run sees it as
-   * history. Cancelling the run drops it. External agents that advertise
-   * steering accept user text and acknowledge injection into the active prompt.
+   * If the target has finished without accepting this input, start an ordinary
+   * run instead. Defaults to false. An uncertain outcome is never a fallback.
    */
-  items: InputItem[];
+  enqueueIfFinished?: boolean;
   /**
-   * The run to steer. Must be the session's current active run, running or
-   * parked; a queued, finished or cancelling run is rejected so a late steer
-   * never lands on the next run.
+   * Explicit steering interrupts a native `await` without cancelling its
+   * promises. Joined calls and blocking interactions still wait. External
+   * agents that support steering inject text into the active prompt.
+   */
+  items?: InputItem[];
+  /**
+   * Instead of items, use this queued user message to steer runId. Requires
+   * stop and control permissions. Omit submissionId and enqueueIfFinished;
+   * retry with the same run IDs. Native conversion is atomic. External agents
+   * must acknowledge steering before the message leaves the queue. If the
+   * acknowledgement is lost, the message may run even if the agent saw it.
+   */
+  queuedRunId?: string | null;
+  /**
+   * Target only this run, never a later one.
    */
   runId: string;
   sessionId: string;
   /**
-   * Client-supplied idempotency key. Retrying with the same id and the same items
-   * lands the steering once and returns its original id; reusing the id with other
-   * items is rejected. The run recognizes it among its most recent steering batches.
+   * Retry the same target and input with this ID to recover the original
+   * disposition. Reusing the ID for a different request is a conflict.
    */
   submissionId?: string | null;
 }
 export interface RunSteerResponse {
+  /**
+   * The run that accepted the input, including a queued fallback run.
+   */
   run: RunSummaryView;
   /**
-   * Identifier of the accepted steering batch within the session.
+   * Steering batch ID. Omitted when the input started a new run instead.
    */
-  steeringId: string;
+  steeringId?: string | null;
 }
 export interface SessionCloseParams {
   /**

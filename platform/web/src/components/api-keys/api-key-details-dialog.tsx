@@ -6,6 +6,7 @@ import { ConfirmDangerButton } from "@/components/confirm-danger-button";
 import { ResourceActions, ResourceDetail, ResourceDetailsDialog, ResourceDetailsGrid } from "@/components/resource-details-dialog";
 import { ResourceStatus } from "@/components/resource-table";
 import { Button } from "@/components/ui/button";
+import { copyText } from "@/lib/copy-text";
 import { apiKeyExpiry, apiKeyStatus, replaceApiKey, revokeApiKey, useInvalidateApiKeys, type ApiKey, type ApiKeyOwner, type ManagedApiKeyOwner } from "./api-keys";
 
 /// One key: what it may reach and when it was used, with Revoke at the end.
@@ -76,13 +77,10 @@ function RevokeAction({ owner, apiKey, onRevoked }: { owner: ManagedApiKeyOwner;
     <ResourceActions>
       <ConfirmDangerButton label="Replace secret" title={`Replace the secret of ${apiKey.name}?`} pending={replace.isPending}
         description="The key keeps its name, access and expiry, and gets a new secret, shown once. The current secret stops working at once."
-        onConfirm={() => replace.mutate()} />
+        onConfirm={() => replace.mutateAsync()} />
       <ConfirmDangerButton label="Revoke key" title={`Revoke ${apiKey.name}?`} pending={revoke.isPending}
         description="Anything using this key stops working at once. This cannot be undone; create a new key to restore access."
-        onConfirm={() => revoke.mutate()} />
-      {[replace.error, revoke.error].filter(Boolean).map((error, index) => (
-        <p key={index} role="alert" className="text-sm text-destructive">{error?.message}</p>
-      ))}
+        onConfirm={() => revoke.mutateAsync()} />
     </ResourceActions>
   );
 }
@@ -98,7 +96,7 @@ function NewSecret({ secret }: { secret: string }) {
       {copied === "failed" && <p role="alert" className="text-sm text-destructive">Could not copy the secret. Select and copy it manually.</p>}
       <div>
         <Button variant="outline" onClick={async () => {
-          try { await navigator.clipboard.writeText(secret); setCopied("yes"); } catch { setCopied("failed"); }
+          try { await copyText(secret); setCopied("yes"); } catch { setCopied("failed"); }
         }}>{copied === "yes" ? "Copied" : "Copy secret"}</Button>
       </div>
     </div>

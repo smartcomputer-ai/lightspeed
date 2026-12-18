@@ -1,3 +1,4 @@
+import { helpTarget } from "@/components/ui/help-target";
 import { AGENT_MODEL_API_KINDS, type TemplateOwnedResource } from "@lightspeed-ai/platform-shared";
 import { createContext, useContext, useEffect, useId, useState, type ReactNode } from "react";
 import type { ModelApiKindView, ModelConfig, ModelOption as DiscoveredModel, WorkspaceAttachmentDraft } from "@/api";
@@ -19,6 +20,7 @@ import {
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NumberInput } from "@/components/ui/number-input";
 import {
   Select,
   SelectContent,
@@ -220,14 +222,12 @@ function listFromInput(value: string): string[] {
     .filter(Boolean);
 }
 
-function numberString(value: unknown): string {
-  return typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function parseNumber(value: string): number | undefined {
-  if (!value.trim()) return undefined;
-  const number = Number(value);
-  return Number.isInteger(number) && number >= 0 ? number : undefined;
+function nonnegativeInteger(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 function omitEmptyRecord(value: RecordValue): RecordValue | undefined {
@@ -253,7 +253,7 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
   const generation = record(source.generation);
   const generationResult: RecordValue = {};
   for (const key of ["maxOutputTokens"] as const) {
-    const number = parseNumber(numberString(generation[key]));
+    const number = nonnegativeInteger(generation[key]);
     if (number !== undefined) generationResult[key] = number;
   }
   for (const key of ["reasoningEffort"] as const) {
@@ -282,7 +282,7 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
 
   const limits = record(source.limits);
   const limitsResult: RecordValue = {};
-  const maxTurns = parseNumber(numberString(limits.maxTurns));
+  const maxTurns = nonnegativeInteger(limits.maxTurns);
   if (maxTurns !== undefined) limitsResult.maxTurns = maxTurns;
   if (omitEmptyRecord(limitsResult)) result.limits = limitsResult;
 
@@ -290,12 +290,12 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
   const compaction = record(context.compaction);
   const mode = string(compaction.mode);
   const contextResult: RecordValue = {};
-  const inputLimit = parseNumber(numberString(context.inputLimitTokens));
+  const inputLimit = nonnegativeInteger(context.inputLimitTokens);
   if (inputLimit !== undefined) contextResult.inputLimitTokens = inputLimit;
   if (mode && mode !== "default") {
     const compactResult: RecordValue = { mode };
     for (const key of ["compactThresholdTokens", "targetTokens"] as const) {
-      const number = parseNumber(numberString(compaction[key]));
+      const number = nonnegativeInteger(compaction[key]);
       if (number !== undefined) compactResult[key] = number;
     }
     contextResult.compaction = compactResult;
@@ -349,7 +349,7 @@ export function normalizeSessionConfig(value: unknown): SessionConfig | undefine
       next.agents = agents.map((profileId) => ({ profileId }));
       if (feature.allowEnvironmentAgents === true) next.allowEnvironmentAgents = true;
       for (const key of ["maxDepth", "maxConcurrent", "runTimeoutMs"] as const) {
-        const value = parseNumber(numberString(feature[key]));
+        const value = nonnegativeInteger(feature[key]);
         if (value !== undefined && value > 0) next[key] = value;
       }
     }
@@ -680,7 +680,10 @@ export function SessionConfigEditor({
         </section>
 
         <section className="grid min-w-0 gap-4">
-          <div className="grid gap-0.5">
+          <div className="grid gap-0.5" {...helpTarget({
+            title: "Choose what the agent can use",
+            content: "Enable only the capabilities this work needs. Expand a feature to check its resources. A workspace gives access to files, while an environment provides a machine for commands.",
+          })}>
             <h2 className="text-sm font-semibold">Features</h2>
             <p className="text-xs text-muted-foreground">
               Features are capability grants. Disabled features are absent from the config.
@@ -1205,6 +1208,10 @@ function AdvancedFields({ config, change, model }: { config: RecordValue; change
       summary={parts.length ? parts.join(" · ") : "Default run controls"}
       action="Customize run controls"
       label="Customize model run controls"
+      help={{
+        title: "Adjust run controls",
+        content: "Expand these controls to limit the length of a reply or the number of turns in a run. Leave optional limits blank to use the defaults.",
+      }}
       forceOpen={toolChoice.type === "specific" && !string(toolChoice.toolId)}
       contentClassName="gap-6"
     >
@@ -1223,6 +1230,7 @@ function AdvancedFields({ config, change, model }: { config: RecordValue; change
 
 function GenerationFields({ config, change, model }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void; model?: ModelOption }) {
   const readOnly = useContext(ConfigReadOnlyContext);
+  const outputTokensId = useId();
   const generation = record(config.generation);
   const supportsProcessingTier = supportsOpenAiProcessingTier({ model: record(config.model) });
   const processingTier = string(generation.processingTier) || "providerDefault";
@@ -1237,13 +1245,16 @@ function GenerationFields({ config, change, model }: { config: RecordValue; chan
   return (
     <div className="grid gap-3 sm:grid-cols-2">
       <Field>
-        <FieldLabel>Max output tokens</FieldLabel>
-        <Input readOnly={readOnly}
-          type="number"
-          min="0"
+        <FieldLabel htmlFor={outputTokensId}>Max output tokens</FieldLabel>
+        <NumberInput
+          id={outputTokensId}
+          readOnly={readOnly}
+          integer
+          nullable
+          min={0}
           max={model?.capabilities.maxOutputTokens ?? undefined}
-          value={numberString(generation.maxOutputTokens)}
-          onChange={(e) => update("maxOutputTokens", parseNumber(e.target.value))}
+          value={finiteNumber(generation.maxOutputTokens)}
+          onValueChange={(value) => update("maxOutputTokens", value ?? undefined)}
           placeholder={model?.defaults?.maxOutputTokens
             ? `Model default: ${model.defaults.maxOutputTokens.toLocaleString()}`
             : "Provider default"}
@@ -1316,18 +1327,26 @@ function GenerationFields({ config, change, model }: { config: RecordValue; chan
 
 function LimitsFields({ config, change }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void }) {
   const readOnly = useContext(ConfigReadOnlyContext);
+  const turnsId = useId();
   const limits = record(config.limits);
-  const update = (key: string, value: string) => change((next) => {
+  const update = (value: number | null) => change((next) => {
     const item = record(next.limits);
-    const number = parseNumber(value);
-    if (number === undefined) delete item[key]; else item[key] = number;
+    if (value === null) delete item.maxTurns; else item.maxTurns = value;
     if (Object.keys(item).length) next.limits = item; else delete next.limits;
   });
-  return <div className="grid gap-3 sm:grid-cols-2"><Field><FieldLabel>Max turns</FieldLabel><Input readOnly={readOnly} type="number" min="1" value={numberString(limits.maxTurns)} onChange={(e) => update("maxTurns", e.target.value)} /></Field></div>;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <Field>
+        <FieldLabel htmlFor={turnsId}>Max turns</FieldLabel>
+        <NumberInput id={turnsId} readOnly={readOnly} integer nullable min={1} value={finiteNumber(limits.maxTurns)} onValueChange={update} />
+      </Field>
+    </div>
+  );
 }
 
 function ContextFields({ config, change, model }: { config: RecordValue; change: (fn: (next: RecordValue) => void) => void; model?: ModelOption }) {
   const readOnly = useContext(ConfigReadOnlyContext);
+  const id = useId();
   const context = record(config.context);
   const compaction = record(context.compaction);
   const mode = string(compaction.mode) || "default";
@@ -1340,7 +1359,66 @@ function ContextFields({ config, change, model }: { config: RecordValue; change:
     if (Object.keys(compact).length) context.compaction = compact; else delete context.compaction;
     if (Object.keys(context).length) next.context = context; else delete next.context;
   });
-  return <div className="grid gap-3 sm:grid-cols-2"><Field><FieldLabel>Mode</FieldLabel><Select disabled={readOnly} value={mode} onValueChange={(value) => update("mode", value === "default" ? undefined : value)}><SelectTrigger className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="default">{modelCompaction ? `Model default (${compactionModeLabels[modelCompaction] ?? modelCompaction})` : "Engine default (standalone)"}</SelectItem><SelectItem value="disabled">Disabled</SelectItem><SelectItem value="providerTriggered">Provider triggered</SelectItem><SelectItem value="providerStandalone">Engine managed standalone</SelectItem></SelectContent></Select><FieldDescription>Unset uses the model&apos;s default compaction, else standalone. Unknown context limits recover when the provider reports a full context window.</FieldDescription></Field><Field><FieldLabel>Input limit tokens</FieldLabel><Input readOnly={readOnly} type="number" min="1" value={numberString(context.inputLimitTokens)} placeholder={model?.capabilities.maxInputTokens ? `Model limit: ${model.capabilities.maxInputTokens.toLocaleString()}` : undefined} onChange={(e) => change((next) => { const updated = record(next.context); const value = parseNumber(e.target.value); if (value === undefined) delete updated.inputLimitTokens; else updated.inputLimitTokens = value; if (Object.keys(updated).length) next.context = updated; else delete next.context; })} /><FieldDescription>Override the usable input capacity. Leave blank to use the model&apos;s known limit or error-driven recovery.</FieldDescription></Field>{mode === "providerTriggered" || mode === "providerStandalone" ? <Field><FieldLabel>Compact threshold tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.compactThresholdTokens)} onChange={(e) => update("compactThresholdTokens", parseNumber(e.target.value))} /></Field> : null}{mode === "providerStandalone" ? <Field><FieldLabel>Target tokens</FieldLabel><Input readOnly={readOnly} type="number" min="0" value={numberString(compaction.targetTokens)} onChange={(e) => update("targetTokens", parseNumber(e.target.value))} /></Field> : null}</div>;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2">
+      <Field {...helpTarget({
+        title: "Manage long conversations",
+        content: "Compaction makes room for new messages by summarizing earlier context. Start with the default mode. If you override it, check which modes and token thresholds the model supports.",
+      })}>
+        <FieldLabel>Mode</FieldLabel>
+        <Select disabled={readOnly} value={mode} onValueChange={(value) => update("mode", value === "default" ? undefined : value)}>
+          <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="default">{modelCompaction ? `Model default (${compactionModeLabels[modelCompaction] ?? modelCompaction})` : "Engine default (standalone)"}</SelectItem>
+            <SelectItem value="disabled">Disabled</SelectItem>
+            <SelectItem value="providerTriggered">Provider triggered</SelectItem>
+            <SelectItem value="providerStandalone">Engine managed standalone</SelectItem>
+          </SelectContent>
+        </Select>
+        <FieldDescription>Unset uses the model&apos;s default compaction, else standalone. Unknown context limits recover when the provider reports a full context window.</FieldDescription>
+      </Field>
+      <Field>
+        <FieldLabel htmlFor={`${id}-input`}>Input limit tokens</FieldLabel>
+        <NumberInput
+          id={`${id}-input`}
+          readOnly={readOnly}
+          integer
+          nullable
+          min={0}
+          value={finiteNumber(context.inputLimitTokens)}
+          placeholder={model?.capabilities.maxInputTokens ? `Model limit: ${model.capabilities.maxInputTokens.toLocaleString()}` : undefined}
+          onValueChange={(value) => change((next) => {
+            const updated = record(next.context);
+            if (value === null) delete updated.inputLimitTokens; else updated.inputLimitTokens = value;
+            if (Object.keys(updated).length) next.context = updated; else delete next.context;
+          })}
+        />
+        <FieldDescription>Override the usable input capacity. Leave blank to use the model&apos;s known limit or error-driven recovery.</FieldDescription>
+      </Field>
+      {(mode === "providerTriggered" || mode === "providerStandalone") && (
+        <Field>
+          <FieldLabel htmlFor={`${id}-threshold`}>Compact threshold tokens</FieldLabel>
+          <NumberInput
+            id={`${id}-threshold`}
+            readOnly={readOnly} integer nullable min={0}
+            value={finiteNumber(compaction.compactThresholdTokens)}
+            onValueChange={(value) => update("compactThresholdTokens", value ?? undefined)}
+          />
+        </Field>
+      )}
+      {mode === "providerStandalone" && (
+        <Field>
+          <FieldLabel htmlFor={`${id}-target`}>Target tokens</FieldLabel>
+          <NumberInput
+            id={`${id}-target`}
+            readOnly={readOnly} integer nullable min={0}
+            value={finiteNumber(compaction.targetTokens)}
+            onValueChange={(value) => update("targetTokens", value ?? undefined)}
+          />
+        </Field>
+      )}
+    </div>
+  );
 }
 
 function FeaturePanel({
@@ -1737,7 +1815,7 @@ function CodeModeFields({
             max={limit.max}
             step="1"
             placeholder={String(limit.defaultValue)}
-            value={numberString(feature[limit.key])}
+            value={finiteNumber(feature[limit.key]) ?? ""}
             onChange={(e) => patch((next) => {
               if (e.target.value === "") delete next[limit.key];
               else next[limit.key] = Number(e.target.value);
@@ -1806,15 +1884,16 @@ function SubagentFields({
         {limits.map((limit) => (
           <Field key={limit.key}>
             <FieldLabel htmlFor={`${id}-${limit.key}`}>{limit.label}</FieldLabel>
-            <Input readOnly={readOnly}
+            <NumberInput
+              readOnly={readOnly}
               id={`${id}-${limit.key}`}
-              type="number"
-              min="1"
+              integer
+              nullable
+              min={1}
               placeholder={limit.placeholder}
-              value={numberString(feature[limit.key])}
-              onChange={(e) => patch((next) => {
-                const value = parseNumber(e.target.value);
-                if (value === undefined) delete next[limit.key];
+              value={finiteNumber(feature[limit.key])}
+              onValueChange={(value) => patch((next) => {
+                if (value === null) delete next[limit.key];
                 else next[limit.key] = value;
               })}
             />

@@ -104,6 +104,7 @@ mod tests {
                     metadata: Default::default(),
                     session_id: session_id.clone(),
                     display_name: None,
+                    display_name_source: None,
                     origin: None,
                     delete_after_close_ms: None,
                     created_at_ms: 1,
@@ -297,7 +298,9 @@ mod tests {
         let listed = session.listed_runs(100).await;
         let from_log = &listed[listed.len() - 1];
         assert!(from_log.finished_at_ms.is_some() && from_log.started_at_ms.is_some());
-        let api::RunSummarySourceView::Input { preview, .. } = &from_log.source;
+        let api::RunSummarySourceView::Input { preview, .. } = &from_log.source else {
+            panic!("expected ordinary input");
+        };
         assert_eq!(preview.as_deref(), Some("message 1"));
     }
 

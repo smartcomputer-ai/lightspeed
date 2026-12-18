@@ -5,7 +5,10 @@ import { useRepairOffer } from "@/lib/sessions/context-repair";
 import { useDictationAvailability } from "@/lib/use-dictation";
 import { ShareSessionDialog, UnshareSessionDialog, useCanShareSession, useCanUnshareSession, useSessionOwner } from "@/components/session/sharing";
 import { RenameSessionDialog } from "@/components/session/rename-session-dialog";
-import { EnvironmentAgentForm, type EnvironmentAgentSelection } from "@/components/session/environment-agent-form";
+import { SessionTitle, UNNAMED_SESSION_TITLE } from "@/components/session/session-title";
+import { SessionWelcome } from "@/components/session/session-welcome";
+import { NewSessionView } from "@/components/session/new-session-view";
+import { firstMessageRetry, messageBody, wireAttachment } from "@/lib/sessions/first-send";
 import { SessionDot } from "@/components/activity-dot";
 import { SessionActionsMenu } from "@/components/session/session-actions-menu";
 import { requestRowMenu } from "@/lib/row-menu";
@@ -18,16 +21,12 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { AddIcon, BotIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
+import { AddIcon, BotIcon, EditIcon, ConfigureIcon, DeleteIcon, FilterIcon, LoadingIcon, QuestionIcon, RemoveIcon, SelectModeIcon, SessionCloseIcon, SessionIcon } from "@/icons";
 import {
   api,
   ApiError,
   botLabel,
   type BotListResponse,
-  type InlineProfile,
-  type ProfileDocument,
-  type ProfileSource,
-  type ProfileSummary,
   type SessionListPage,
   type SessionRunAccepted,
   type SessionInteractionsResponded,
@@ -39,7 +38,6 @@ import {
   type SessionView,
 } from "@/api";
 import { Button } from "@/components/ui/button";
-import { ButtonGroup } from "@/components/ui/button-group";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
@@ -53,25 +51,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { MetadataMapEditor } from "@/components/session/metadata-editor";
 import { useUserPreferences } from "@/lib/user-preferences";
-import { ProfileRetentionEditor } from "@/components/session/profile-retention-editor";
-import { SessionConfigEditor } from "@/components/session/session-config-editor";
 import { SessionSettingsDialog } from "@/components/session/session-settings-sheet";
 import { SessionHistoryLoader } from "@/components/session/history-loader";
-import { SetupEditorSection } from "@/components/session/setup-editor-section";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  dialogWarpMs,
-} from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   MessageScroller,
@@ -83,14 +66,7 @@ import {
   useMessageScroller,
   useMessageScrollerScrollable,
 } from "@/components/ui/message-scroller";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import { sessionDraftKey } from "@/lib/sessions/draft";
+import { newSessionDraftKey, sessionDraftKey } from "@/lib/sessions/draft";
 import { SessionComposer, type ComposerHandle, type ComposerMessage, type ComposerMode } from "@/components/session/composer";
 import { activeEnvironmentItems, sessionResourceItems, useSessionResources } from "@/components/session/session-resources";
 import { openEnvironmentsQuery } from "@/lib/environments";
@@ -125,7 +101,8 @@ import { TranscriptMotionProvider } from "@/components/session/transcript-motion
 import { TranscriptLinksContext, type TranscriptLinks } from "@/components/session/tool-trace";
 import { projectSubmissions, submissionReducer, type LocalSubmission } from "@/lib/sessions/submissions";
 import { DetailPrompt, LoadingNote, UniverseNotFound } from "@/components/page";
-import { useCreateParam } from "@/lib/create-param";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
+import { ErrorDialog, type ErrorCause } from "@/components/ui/error-dialog";
 import { ReadError } from "@/components/read-error";
 import { fetchHistory, useSessionTail } from "@/lib/sessions/tail";
 import {
@@ -139,19 +116,13 @@ import {
 import type { SentAttachment } from "@/lib/composer-attachments";
 import type { InteractionAction, InteractionView, RunView } from "@lightspeed-ai/sdk";
 import { postUntilAccepted } from "@/lib/sessions/held-request";
-import { queuedMessage, queuedRecoverySubmissionId, readQueuedRecovery, steeringWasNotSubmitted, storeQueuedRecovery, undeliveredMessage, type QueuedMessageRecovery } from "@/lib/sessions/queued-message";
-import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
+import { undeliveredMessage } from "@/lib/sessions/queued-message";
 import { externalAgentSettingsIdle } from "@/lib/sessions/external-agent-settings";
 import { controlledSessionBotId, controlledSessionOwnerLabel } from "@/lib/sessions/lifecycle-controller";
-import {
-  resourceFeatureDisableReasons,
-  setupResourceFeatureError,
-} from "@/lib/sessions/resource-features";
 import { ProviderReadinessBanner } from "@/components/provider-readiness-banner";
-import { modelFromConfig, modelLabel, resolveCreationModel, useModelDefaults, useModelDiscovery } from "@/lib/model-defaults";
-import { useActionPermissions, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission, useSessionRenamePermission } from "@/lib/permissions";
+import { modelFromConfig, useModelDiscovery } from "@/lib/model-defaults";
+import { useActionPermissions, usePermissionIdentity, useSessionClosePermission, useSessionDeletePermission, useSessionModelPermission, useSessionRenamePermission } from "@/lib/permissions";
 import { useActiveUniverse, useFeature } from "@/lib/universes";
-import { resolveDefaultProfile, useDefaultSessionProfile } from "@/lib/sessions/default-profile";
 import { cn } from "@/lib/utils";
 import {
   metadataFilterFromSearchParams,
@@ -204,11 +175,21 @@ export function SessionsPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const canCreate = useActionPermissions(universe?.id).can("createSession");
-  const [, setCreateOpen] = useCreateParam("session");
+  const userId = usePermissionIdentity();
+  const detail = useRef<HTMLElement>(null);
+  const search = new URLSearchParams(location.search);
+  const creating = canCreate && search.get("new") === "session";
+  if (creating) search.delete("new");
+  const listSearch = search.size ? `?${search}` : "";
+  const activeId = creating ? undefined : sessionId;
+  useLayoutEffect(() => {
+    // On phones, the composer can already be mounted behind the list.
+    if (creating) detail.current?.querySelector("textarea")?.focus();
+  }, [creating]);
   const universeId = universe?.role ? universe.id : undefined;
   useEffect(() => {
-    if (universeId && sessionId) rememberOpened(SETTINGS.lastSession(universeId), sessionId);
-  }, [universeId, sessionId]);
+    if (universeId && activeId) rememberOpened(SETTINGS.lastSession(universeId), activeId);
+  }, [universeId, activeId]);
 
   if (isLoading) {
     return <LoadingNote />;
@@ -222,38 +203,63 @@ export function SessionsPage() {
   }
   // The session open last reopens, even when closed or filtered out of the
   // list; the list's filters stay in the address.
-  const lastSession = sessionId ? null : settings.get(SETTINGS.lastSession(universe.id));
+  const lastSession = sessionId || creating ? null : settings.get(SETTINGS.lastSession(universe.id));
   if (lastSession && reopensLastOpened()) {
     return <Navigate replace to={`/u/${handle}/sessions/${lastSession}${location.search}`} />;
   }
-  const backTo = `/u/${handle}/sessions${location.search}`;
+  const base = `/u/${handle}/sessions`;
+  const backTo = base + listSearch;
+  search.set("new", "session");
+  const newSessionHref = `${base}?${search}`;
+  const newSession = () => {
+    if (creating) {
+      detail.current?.querySelector("textarea")?.focus();
+      return;
+    }
+    navigate(newSessionHref);
+  };
+  const detailOpen = Boolean(sessionId || creating);
 
   return (
     <div className="flex min-h-0 min-w-0 max-w-full flex-1">
-      <ListPane detailOpen={Boolean(sessionId)}>
-        <SessionList key={universe.id} universeId={universe.id} handle={handle!} activeId={sessionId} />
+      <ListPane detailOpen={detailOpen}>
+        <SessionList
+          key={universe.id}
+          universeId={universe.id}
+          handle={handle!}
+          activeId={activeId}
+          onCreate={newSession}
+          newSessionHref={newSessionHref}
+          listSearch={listSearch.slice(1)}
+        />
       </ListPane>
-      <section className={cn("min-w-0 flex-1 flex-col", sessionId ? "flex" : "hidden md:flex")}>
-        {!sessionId && <ProviderReadinessBanner universeId={universe.id} handle={handle!} />}
-        {sessionId ? (
+      <section ref={detail} className={cn("min-w-0 flex-1 flex-col", detailOpen ? "flex" : "hidden md:flex")}>
+        {activeId ? (
           <SessionDetail
-            key={sessionDraftKey(universe.id, sessionId)}
+            key={sessionDraftKey(universe.id, activeId)}
             universeId={universe.id}
             handle={handle!}
-            sessionId={sessionId}
+            sessionId={activeId}
             backTo={backTo}
-            sessionHref={(target) => `/u/${handle}/sessions/${target}${location.search}`}
+            sessionHref={(target) => `/u/${handle}/sessions/${target}${listSearch}`}
             onGone={() => {
-              forgetOpened(SETTINGS.lastSession(universe.id), sessionId);
+              forgetOpened(SETTINGS.lastSession(universe.id), activeId);
               navigate(backTo, { replace: true });
             }}
           />
+        ) : canCreate && userId ? (
+          <NewSessionView
+            key={newSessionDraftKey(universe.id, userId)}
+            visible={creating || reopensLastOpened()}
+            universeId={universe.id}
+            userId={userId}
+            handle={handle!}
+            backTo={backTo}
+            onCreated={(id) => navigate(`${base}/${id}${listSearch}`, { replace: creating })}
+          />
         ) : (
-          <DetailPrompt
-            icon={<SessionIcon className="size-10 text-muted-foreground/60" />}
-            create={canCreate ? { label: "New session", onClick: () => setCreateOpen(true) } : undefined}
-          >
-            Pick a session{canCreate ? ", or start one" : ""}.
+          <DetailPrompt icon={<SessionIcon className="size-10 text-muted-foreground/60" />}>
+            Pick a session.
           </DetailPrompt>
         )}
       </section>
@@ -265,7 +271,13 @@ function SessionList({
   universeId,
   handle,
   activeId,
+  onCreate,
+  newSessionHref,
+  listSearch,
 }: {
+  onCreate: () => void;
+  newSessionHref: string;
+  listSearch: string;
   universeId: string;
   handle: string;
   activeId: string | undefined;
@@ -304,17 +316,11 @@ function SessionList({
     refetchInterval: watchConnected ? 60_000 : SESSION_LIST_REFRESH_MS,
     refetchIntervalInBackground: false,
   });
-  const [createOpen, setCreateOpen] = useCreateParam("session");
-  // The new-session dialog stays mounted until it has finished closing, so
-  // its close (and a warp's fade-out) can play.
-  const [createShown, setCreateShown] = useState(createOpen);
-  useEffect(() => {
-    if (createOpen) setCreateShown(true);
-  }, [createOpen]);
   const [selecting, setSelecting] = useState(false);
   const [selectingAll, setSelectingAll] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
-  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
+  const [bulkNotice, setBulkNotice] = useState<{ message: string; failures?: ErrorCause[] } | null>(null);
+  const [showFailures, setShowFailures] = useState(false);
   // The bulk action awaiting confirmation, from the selection bar or a selected row's menu.
   const [confirming, setConfirming] = useState<"close" | "delete" | null>(null);
 
@@ -333,7 +339,6 @@ function SessionList({
   const allVisibleSelected = visibleIds.length > 0 && visibleIds.every((id) => selected.has(id));
   // Only metadata filters count; which sessions the list includes is its scope.
   const activeFilterCount = filterEntries.length;
-  const listSearch = searchParams.toString();
   const restoredFilterUniverse = useRef<string | null>(null);
 
   useEffect(() => {
@@ -411,7 +416,7 @@ function SessionList({
         .filter((session) => showSubagents || !session.origin);
       setSelected(new Set(matches.map((session) => session.id)));
     } catch (error) {
-      setBulkNotice(error instanceof Error ? error.message : "Could not load all matching sessions.");
+      setBulkNotice({ message: error instanceof Error ? error.message : "Could not load all matching sessions." });
     } finally {
       setSelectingAll(false);
     }
@@ -421,10 +426,11 @@ function SessionList({
   /// primitive and the client loops, a few requests at a time.
   const bulk = useMutation({
     meta: { blocking: true },
-    mutationFn: async ({ action, ids }: { action: "close" | "delete"; ids: string[] }) => {
+    onMutate: () => setBulkNotice(null),
+    mutationFn: async ({ action, targets }: { action: "close" | "delete"; targets: SessionSummary[] }) => {
       const actionName = action === "close" ? "closeSession" : "deleteSession";
       if (!permissions.can(actionName)) throw new Error("Session permissions changed. Review the selection.");
-      const results = await runBatched(ids, 6, (id): Promise<unknown> =>
+      const results = await runBatched(targets, 6, ({ id }): Promise<unknown> =>
         action === "close"
           ? api<SessionView>(
               "POST",
@@ -433,19 +439,29 @@ function SessionList({
             )
           : api<SessionSummary>("DELETE", `/api/ui/universes/${universeId}/sessions/${id}`),
       );
-      const failed = results.filter((result) => result.status === "rejected").length;
-      return { action, done: ids.length - failed, failed };
+      // Keep the names from the selection. A refresh can remove or rename rows mid-operation.
+      const failures: ErrorCause[] = [];
+      results.forEach((result, i) => {
+        if (result.status === "rejected") {
+          const session = targets[i]!;
+          failures.push({
+            label: sessionName(session),
+            hint: session.id,
+            message: result.reason instanceof Error ? result.reason.message : "Request failed.",
+          });
+        }
+      });
+      return { action, done: targets.length - failures.length, failures };
     },
-    onSuccess: (result) => {
-      const verb = result.action === "close" ? "Closed" : "Deleted";
-      setBulkNotice(
-        `${verb} ${result.done} ${result.done === 1 ? "session" : "sessions"}${
-          result.failed > 0 ? `, ${result.failed} failed` : ""
-        }.`,
-      );
+    onSuccess: ({ action, done, failures }) => {
+      const verb = action === "close" ? "Closed" : "Deleted";
+      setBulkNotice({
+        message: `${verb} ${done} ${done === 1 ? "session" : "sessions"}${failures.length ? `, ${failures.length} failed` : ""}.`,
+        failures,
+      });
       exitSelecting();
     },
-    onError: (error) => setBulkNotice(error.message),
+    onError: (error) => setBulkNotice({ message: error.message }),
     onSettled: async () => {
       await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
     },
@@ -469,7 +485,7 @@ function SessionList({
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    className={cn("relative", activeFilterCount > 0 && "text-primary")}
+                    className={cn("relative", activeFilterCount > 0 ? "text-primary" : "text-muted-foreground")}
                     aria-label={activeFilterCount > 0
                       ? `Filter sessions, ${activeFilterCount} active`
                       : "Filter sessions"}
@@ -630,6 +646,7 @@ function SessionList({
             {(canSelect || selecting) && <Button
               variant="ghost"
               size="icon-sm"
+              className="text-muted-foreground"
               // On while selecting, drawn like an open menu's button.
               aria-pressed={selecting}
               onClick={() => (selecting ? exitSelecting() : setSelecting(true))}
@@ -641,7 +658,7 @@ function SessionList({
             {canCreate && <Button
               variant="ghost"
               size="icon-sm"
-              onClick={() => setCreateOpen(true)}
+              onClick={onCreate}
               aria-label="New session"
             >
               <AddIcon />
@@ -682,19 +699,24 @@ function SessionList({
         count={selectedOpen.length}
         open={confirming === "close"}
         onOpenChange={(open) => setConfirming(open ? "close" : null)}
-        onConfirm={() => bulk.mutate({ action: "close", ids: selectedOpen.map((session) => session.id) })}
+        onConfirm={() => bulk.mutate({ action: "close", targets: selectedOpen })}
       />
       <BulkActionDialog
         action="delete"
         count={selectedClosed.length}
         open={confirming === "delete"}
         onOpenChange={(open) => setConfirming(open ? "delete" : null)}
-        onConfirm={() => bulk.mutate({ action: "delete", ids: selectedClosed.map((session) => session.id) })}
+        onConfirm={() => bulk.mutate({ action: "delete", targets: selectedClosed })}
       />
       {bulkNotice && (
         <ListPaneToolbar className="py-1.5 text-muted-foreground">
           {bulk.isPending && <LoadingIcon className="size-3 animate-spin" />}
-          {bulkNotice}
+          <span role="status">{bulkNotice.message}</span>
+          {!!bulkNotice.failures?.length && (
+            <button type="button" className="text-primary hover:underline" onClick={() => setShowFailures(true)}>
+              View failures
+            </button>
+          )}
           <button
             type="button"
             className="ml-auto hover:text-foreground"
@@ -705,6 +727,14 @@ function SessionList({
           </button>
         </ListPaneToolbar>
       )}
+      <ErrorDialog
+        open={showFailures}
+        onOpenChange={setShowFailures}
+        title="Some session actions failed"
+        message={bulkNotice?.message}
+        causesLabel="Failed sessions"
+        causes={bulkNotice?.failures ?? []}
+      />
       <ListPaneBody expand="title">
         <ListPaneState
           loading={pages.isLoading}
@@ -719,6 +749,21 @@ function SessionList({
           )}
         />
         <ul>
+          {canCreate && !activeId && !selecting && sessions.length > 0 && (
+            <ListRow
+              active
+              to={newSessionHref}
+              title={UNNAMED_SESSION_TITLE}
+              meta="Draft"
+              indicator={<EditIcon className="size-3.5 text-muted-foreground" />}
+              itemProps={{ className: "hidden md:block" }}
+              entryProps={{ onClick: (event) => {
+                if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                event.preventDefault();
+                onCreate();
+              } }}
+            />
+          )}
           {tree.map((node) => (
             <SessionTreeItem
               key={node.session.id}
@@ -752,14 +797,6 @@ function SessionList({
           </Button>
         </ListPaneFooter>
       )}
-      {canCreate && (createOpen || createShown) && <NewSessionDialog
-        universeId={universeId}
-        handle={handle}
-        open={createOpen}
-        onOpenChange={setCreateOpen}
-        onClosed={() => setCreateShown(false)}
-        search={listSearch}
-      />}
     </>
   );
 }
@@ -778,8 +815,6 @@ export async function runBatched<T, R>(
   return results;
 }
 
-/// The confirmation of a bulk close or delete, opened by its selection
-/// action (the selection bar's button or a selected row's menu).
 /// Keeps the list's metadata filter for the universe's next visit. The URL
 /// holds the filter while the list is open.
 function rememberMetadataFilter(universeId: string, filter: Record<string, string>) {
@@ -803,33 +838,20 @@ function BulkActionDialog({
 }) {
   const verb = action === "close" ? "Close" : "Delete";
   const noun = count === 1 ? "session" : "sessions";
+  const label = `${verb} ${count} ${noun}`;
+  // The batch continues in the list. Its notice reports partial successes.
   return (
-    <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>
-            {verb} {count} {noun}?
-          </AlertDialogTitle>
-          <AlertDialogDescription>
-            {action === "close"
-              ? "Each permitted open session is force-closed in turn: active and queued work is cancelled and the session cannot be reopened. Other selected sessions are left alone."
-              : "Each permitted closed session disappears for all universe members. History is retained. Other selected sessions are left alone."}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction
-            className="bg-destructive text-white hover:bg-destructive/90"
-            onClick={() => {
-              onOpenChange(false);
-              onConfirm();
-            }}
-          >
-            {verb} {count} {noun}
-          </AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ConfirmDialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title={`${label}?`}
+      description={action === "close"
+        ? "Each permitted open session is force-closed in turn. Active and queued work is cancelled and the session cannot be reopened. Other selected sessions are left alone."
+        : "Each permitted closed session disappears for all universe members. History is retained. Other selected sessions are left alone."}
+      confirmLabel={label}
+      confirmDisabled={count === 0}
+      onConfirm={onConfirm}
+    />
   );
 }
 
@@ -996,8 +1018,6 @@ function SessionListItem({
 } & SessionRowControls) {
   const origin = session.origin ?? null;
   const isSelected = selected.has(session.id);
-  const displayName = session.displayName?.trim();
-  const showSecondaryId = showSessionIds && Boolean(displayName);
   const visibleMetadata = metadataKeys.flatMap((key) => {
     const value = session.metadata?.[key];
     return value === undefined ? [] : [{ key, value }];
@@ -1024,14 +1044,14 @@ function SessionListItem({
       tree={tree}
       {...(expander ? { expander } : {})}
       indicator={<SessionDot session={session} />}
-      title={displayName || session.id}
+      title={<SessionTitle name={session.displayName} />}
       // A closed session's title fades to its second line's colour.
       muted={session.lifecycleStatus === "closed"}
       // A sub-agent row is marked by its indent and ↳; its lineage is the
       // title's tooltip.
       titleHint={origin
-        ? `Sub-agent of ${origin.parentSessionId} (depth ${origin.depth}, ${"external" in origin.agent ? `agent ${origin.agent.external.agentId} on ${origin.agent.external.environmentId}` : `profile ${origin.agent.profileId} rev ${origin.agent.revision}`})`
-        : displayName ? undefined : session.id}
+        ? `${session.id}\nSub-agent of ${origin.parentSessionId} (depth ${origin.depth}, ${"external" in origin.agent ? `agent ${origin.agent.external.agentId} on ${origin.agent.external.environmentId}` : `profile ${origin.agent.profileId} rev ${origin.agent.revision}`})`
+        : session.id}
       marks={sessionMetaItems({
         session,
         subAgents: { count: subAgentCount, first: firstSubAgent },
@@ -1042,7 +1062,7 @@ function SessionListItem({
       {session.lastMessagePreview && (
         <ListRowLine title={session.lastMessagePreview}>{session.lastMessagePreview}</ListRowLine>
       )}
-      {showSecondaryId && <ListRowLine mono title={session.id}>{session.id}</ListRowLine>}
+      {showSessionIds && <ListRowLine mono title={session.id}>{session.id}</ListRowLine>}
       {visibleMetadata.map(({ key, value }) => (
         <ListRowLine key={key} mono className="text-[11px]" title={`${key}=${value}`}>
           {key}={value}
@@ -1050,488 +1070,6 @@ function SessionListItem({
       ))}
     </ListRow>
   );
-}
-
-function NewSessionDialog({
-  universeId,
-  handle,
-  open,
-  onOpenChange,
-  onClosed,
-  search,
-}: {
-  universeId: string;
-  handle: string;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  /** Its close has finished (animations included). */
-  onClosed?: () => void;
-  search: string;
-}) {
-  const permissions = useActionPermissions(universeId);
-  const canSetRetention = permissions.can("setSessionRetention");
-  const canConfigure = permissions.can("configureSession");
-  const externalSessionsEnabled = useFeature("externalSessions");
-  const canStartAgent = externalSessionsEnabled && canConfigure
-    && permissions.can("createSession") && permissions.can("useResource");
-  const [engine, setEngine] = useState<"core" | "external">("core");
-  const external = canStartAgent && engine === "external";
-  const [displayName, setDisplayName] = useState("");
-  // Null until the member picks one: the dialog starts from the default.
-  const [profileChoice, setProfileChoice] = useState<string | null>(null);
-  const [step, setStep] = useState<"basics" | "setup">("basics");
-  const [inlineProfile, setInlineProfile] = useState<InlineProfile | null>(null);
-  const [configError, setConfigError] = useState<string | null>(null);
-  const [retentionError, setRetentionError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-
-  const profiles = useQuery({
-    queryKey: ["profiles", universeId],
-    queryFn: () => api<ProfileSummary[]>("GET", `/api/ui/universes/${universeId}/profiles`),
-    enabled: open && !external,
-  });
-  const { universe } = useActiveUniverse();
-  const profileDefaults = useDefaultSessionProfile(universe);
-  const defaultProfile = resolveDefaultProfile(
-    profileDefaults.universeDefault,
-    profileDefaults.personal,
-    profiles.data?.map((profile) => profile.profileId),
-  );
-  const defaultProfileId = defaultProfile.profileId ?? "";
-  const profileId = profileChoice ?? defaultProfileId;
-  // The default is checked against the profiles first: one deleted since
-  // it was chosen is skipped.
-  const defaultPending = profileChoice === null && profiles.isLoading;
-  const selectedProfile = useQuery({
-    queryKey: ["profile", universeId, profileId],
-    queryFn: () =>
-      api<ProfileDocument>("GET", `/api/ui/universes/${universeId}/profiles/${profileId}`),
-    enabled: open && !external && Boolean(profileId),
-  });
-  const editorOptions = useSessionConfigEditorOptions(universeId, open && step === "setup");
-  const defaults = useModelDefaults(universeId, open && !external);
-  const creationProfile = profileForCreate(profileId, canConfigure ? inlineProfile : null, selectedProfile.data);
-  const effectiveModel = resolveCreationModel(
-    creationProfile.kind === "inline" ? modelFromConfig(creationProfile.profile.config) : null,
-    creationProfile.kind === "named" ? modelFromConfig(selectedProfile.data?.config) : null,
-    defaults.data,
-  );
-  const modelPending = defaultPending || Boolean(profileId && !inlineProfile && selectedProfile.isLoading)
-    || (!effectiveModel.model && defaults.isLoading);
-  const modelMissing = !modelPending && Boolean(defaults.data) && !effectiveModel.model;
-  const modelSummary = (
-    <div className="grid gap-2">
-      <p className="text-sm">
-        <span className="text-muted-foreground">
-          {creationProfile.kind === "named" ? "Profile model" : effectiveModel.source}:{" "}
-        </span>
-        {modelPending ? "Loading…" : effectiveModel.model ? modelLabel(effectiveModel.model) : defaults.error ? "Could not load default" : "Not selected"}
-      </p>
-      <ProviderReadinessBanner universeId={universeId} handle={handle} model={effectiveModel.model ?? (defaults.data ? null : undefined)} enabled={open && !modelPending} className="rounded-lg border" />
-    </div>
-  );
-  // Creating sends the dialog off to warp (see launch): it closes once the
-  // session exists and the warp has built up, fading out over the new
-  // session, which opens behind it.
-  const [warp, setWarp] = useState(false);
-  const warpStarted = useRef(0);
-  useEffect(() => {
-    if (open) setWarp(false);
-  }, [open]);
-
-  const create = useMutation({
-    mutationFn: (selection?: EnvironmentAgentSelection) =>
-      api<SessionView>("POST", `/api/ui/universes/${universeId}/sessions`, {
-        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-        ...(selection ? { engine: selection } : { profile: creationProfile }),
-      }),
-    onSuccess: async (session) => {
-      await queryClient.invalidateQueries({ queryKey: ["sessions", universeId] });
-      const target = session.id;
-      setDisplayName("");
-      setProfileChoice(null);
-      setEngine("core");
-      setStep("basics");
-      setInlineProfile(null);
-      setConfigError(null);
-      setRetentionError(null);
-      setError(null);
-      // The new session opens behind the warp; the dialog (open while the
-      // address asks for it) stays until the warp has built up, then closes,
-      // which fades it all out over the session.
-      const path = `/u/${handle}/sessions/${target}`;
-      const nextSearch = new URLSearchParams(search);
-      navigate(`${path}?${nextSearch}`);
-      nextSearch.delete("new");
-      const remaining = Math.max(0, dialogWarpMs() - (performance.now() - warpStarted.current));
-      window.setTimeout(
-        () => navigate(`${path}${nextSearch.size ? `?${nextSearch}` : ""}`, { replace: true }),
-        remaining,
-      );
-    },
-    onError: (err) => {
-      // Called off: the dialog comes back with the error.
-      setWarp(false);
-      setError(err.message);
-    },
-  });
-
-  /// Creates the session and sends the dialog off to warp meanwhile.
-  const launch = (selection?: EnvironmentAgentSelection) => {
-    warpStarted.current = performance.now();
-    setWarp(true);
-    create.mutate(selection);
-  };
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    const resourceError = setupResourceFeatureError(
-      inlineProfile ?? selectedProfile.data ?? {},
-    );
-    if (modelPending || modelMissing || (creationProfile.kind === "named" && selectedProfile.error)) return;
-    if (configError || retentionError || resourceError) {
-      setError(configError ? `Config: ${configError}` : retentionError ? `Retention: ${retentionError}` : resourceError);
-      return;
-    }
-    launch();
-  };
-
-  const changeOpen = (next: boolean) => {
-    onOpenChange(next);
-    if (!next && !create.isPending) {
-      setDisplayName("");
-      setProfileChoice(null);
-      setEngine("core");
-      setStep("basics");
-      setInlineProfile(null);
-      setConfigError(null);
-      setRetentionError(null);
-      setError(null);
-    }
-  };
-
-  const customize = () => {
-    if (inlineProfile) {
-      setStep("setup");
-      return;
-    }
-    if (profileId && !selectedProfile.data) return;
-    setInlineProfile(
-      profileId && selectedProfile.data
-        ? inlineProfileFromDocument(selectedProfile.data)
-        : {},
-    );
-    setStep("setup");
-  };
-  const resourceFeatureError = inlineProfile
-    ? setupResourceFeatureError(inlineProfile)
-    : null;
-
-  const nameField = (
-    <Field>
-      <FieldLabel htmlFor="new-session-name">Name</FieldLabel>
-      <Input
-        id="new-session-name"
-        value={displayName}
-        onChange={(e) => setDisplayName(e.target.value)}
-        placeholder="Scratch chat"
-        autoFocus
-      />
-    </Field>
-  );
-
-  return (
-    <Dialog open={open} onOpenChange={changeOpen} onOpenChangeComplete={(next) => { if (!next) onClosed?.(); }}>
-      <DialogContent
-        starscape
-        warp={warp}
-        className={step === "setup"
-          ? "h-[min(92dvh,900px)] grid-rows-[auto_minmax(0,1fr)_auto] gap-0 p-0 sm:max-w-4xl"
-          : "max-h-[92dvh] overflow-y-auto"}
-      >
-        {step === "basics" ? (
-          <>
-            <DialogHeader>
-              <DialogTitle>New session</DialogTitle>
-              <DialogDescription>
-                {external ? "Choose an installed agent to run in an environment."
-                  : canConfigure ? "Start from a named profile or customize an inline setup for this session."
-                  : "Start with the universe defaults or choose an existing profile."}
-              </DialogDescription>
-            </DialogHeader>
-            {canStartAgent && (
-              <ButtonGroup aria-label="Session engine">
-                {(["core", "external"] as const).map((value) => (
-                  <Button key={value} type="button" size="sm"
-                    aria-pressed={engine === value} disabled={create.isPending}
-                    onClick={() => { setEngine(value); setError(null); }}>
-                    {value === "core" ? "Lightspeed" : "External Agent"}
-                  </Button>
-                ))}
-              </ButtonGroup>
-            )}
-            {external ? (
-              <EnvironmentAgentForm universeId={universeId} error={error} pending={create.isPending}
-                onCancel={() => changeOpen(false)} onLaunch={launch}>
-                {nameField}
-              </EnvironmentAgentForm>
-            ) : (
-              <form onSubmit={submit} className="grid gap-4">
-                {nameField}
-                <Field>
-                  <FieldLabel>Profile</FieldLabel>
-                  <Select
-                    value={profileId}
-                    onValueChange={(value) => {
-                      setProfileChoice(value as string);
-                      setInlineProfile(null);
-                      setConfigError(null);
-                      setRetentionError(null);
-                      setError(null);
-                    }}
-                  >
-                    <SelectTrigger className="w-full">
-                      <SelectValue>
-                        {(value: string) =>
-                          value
-                            ? (profiles.data?.find((p) => p.profileId === value)?.displayName ?? value)
-                            : "No profile"
-                        }
-                      </SelectValue>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="">
-                        No profile{defaultProfileId === "" && <DefaultMark />}
-                      </SelectItem>
-                      {(profiles.data ?? []).map((profile) => (
-                        <SelectItem key={profile.profileId} value={profile.profileId}>
-                          {profile.displayName ?? profile.profileId}
-                          {profile.profileId === defaultProfileId && <DefaultMark />}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                  {profiles.data && (profileId !== defaultProfileId ? (
-                    <FieldDescription>
-                      <Button type="button" variant="link" size="xs" className="h-auto px-0"
-                        onClick={() => profileDefaults.setPersonalDefault(profileId || null)}>
-                        Make this my default
-                      </Button>
-                    </FieldDescription>
-                  ) : defaultProfile.source !== "none" && (
-                    <FieldDescription>
-                      {defaultProfile.source === "personal" ? "Your default for new sessions." : "This universe's default for new sessions."}
-                    </FieldDescription>
-                  ))}
-                </Field>
-                {modelSummary}
-                {canConfigure && <Button
-                  type="button"
-                  variant="outline"
-                  disabled={Boolean(profileId) && selectedProfile.isLoading}
-                  onClick={customize}
-                >
-                  {inlineProfile ? "Edit customized setup" : "Customize setup…"}
-                </Button>}
-                <p className="text-xs text-muted-foreground">
-                  A new session is private: you and the universe Owners see it until you share it.
-                </p>
-                {selectedProfile.error && (
-                  <p className="text-sm text-destructive">{selectedProfile.error.message}</p>
-                )}
-                {error && <p className="text-sm text-destructive">{error}</p>}
-                <DialogFooter>
-                  <Button type="button" variant="outline" onClick={() => changeOpen(false)}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" disabled={create.isPending || modelPending || modelMissing || (creationProfile.kind === "named" && Boolean(selectedProfile.error))}>
-                    {create.isPending ? "Creating…" : "Create"}
-                  </Button>
-                </DialogFooter>
-              </form>
-            )}
-          </>
-        ) : (
-          <>
-            <DialogHeader className="border-b p-6 pr-14">
-              <DialogTitle>Configure new session</DialogTitle>
-              <DialogDescription>
-                {profileId
-                  ? `Customized from ${profiles.data?.find((profile) => profile.profileId === profileId)?.displayName ?? profileId}.`
-                  : "Inline setup for this session."}
-              </DialogDescription>
-            </DialogHeader>
-            <div className="min-h-0 space-y-5 overflow-y-auto p-6">
-              {modelSummary}
-              <InlineSetupEditor
-                canSetRetention={canSetRetention}
-                value={inlineProfile ?? {}}
-                options={editorOptions}
-                onValidityChange={setConfigError}
-                onRetentionValidityChange={setRetentionError}
-                onChange={setInlineProfile}
-              />
-            </div>
-            <div className="grid gap-2 border-t p-4">
-              {resourceFeatureError && (
-                <p className="text-sm text-destructive">{resourceFeatureError}</p>
-              )}
-              {error && <p className="text-sm text-destructive">{error}</p>}
-              <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => setStep("basics")}>
-                  Back
-                </Button>
-                {profileId && selectedProfile.data && (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setInlineProfile(inlineProfileFromDocument(selectedProfile.data!))}
-                  >
-                    Reset to profile
-                  </Button>
-                )}
-                <Button
-                  type="button"
-                  disabled={create.isPending || modelPending || modelMissing || Boolean(configError || retentionError || resourceFeatureError)}
-                  onClick={() => launch()}
-                >
-                  {create.isPending ? "Creating…" : "Create session"}
-                </Button>
-              </DialogFooter>
-            </div>
-          </>
-        )}
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-/// Marks the default choice in the profile picker.
-function DefaultMark() {
-  return <span className="ml-1.5 text-xs text-muted-foreground">Default</span>;
-}
-
-function InlineSetupEditor({
-  canSetRetention,
-  value,
-  options,
-  onValidityChange,
-  onRetentionValidityChange,
-  onChange,
-}: {
-  canSetRetention: boolean;
-  value: InlineProfile;
-  options: ReturnType<typeof useSessionConfigEditorOptions>;
-  onValidityChange: (message: string | null) => void;
-  onRetentionValidityChange: (message: string | null) => void;
-  onChange: (profile: InlineProfile) => void;
-}) {
-  const change = (mutate: (next: InlineProfile) => void) => {
-    const next = structuredClone(value);
-    mutate(next);
-    onChange(next);
-  };
-  const instructions = value.instructions?.type === "text" ? value.instructions.text : "";
-
-  return (
-    <div className="grid gap-8">
-      <SetupEditorSection title="Instructions" description="System prompt applied when the session starts.">
-        {value.instructions?.type === "textRef" ? (
-          <p className="text-sm text-muted-foreground">
-            This profile uses a blob-backed instruction. Editing replaces it with inline text.
-          </p>
-        ) : null}
-        <Textarea
-          className="min-h-32 resize-y field-sizing-fixed p-3"
-          value={instructions}
-          onChange={(event) => change((next) => {
-            if (event.target.value) next.instructions = { type: "text", text: event.target.value };
-            else delete next.instructions;
-          })}
-          spellCheck={false}
-        />
-      </SetupEditorSection>
-      <SetupEditorSection
-        title="Model configuration"
-        description="Choose a model or inherit the universe default. Unset reasoning uses the model's default."
-      >
-        <SessionConfigEditor
-          value={value.config}
-          mcpServers={options.mcpServers}
-          workspaces={options.workspaces}
-          workspacesLoading={options.workspacesLoading}
-          models={options.models}
-          apiKinds={options.apiKinds}
-          defaultModelLabel={options.defaultModelLabel}
-          defaultModel={options.defaultModel}
-          profiles={options.profiles}
-          environments={options.environments}
-          mcpToolDiscovery={options.mcpToolDiscovery}
-          featureDisableReasons={resourceFeatureDisableReasons(value)}
-          metadataSetup={(
-            <MetadataMapEditor
-              value={value.metadata}
-              onChange={(metadata) => change((next) => {
-                if (metadata) next.metadata = metadata;
-                else delete next.metadata;
-              })}
-            />
-          )}
-          metadataDescription="Metadata copied onto the new session. It helps with filtering and does not affect how the session runs."
-          retentionSetup={canSetRetention && (
-            <ProfileRetentionEditor
-              value={value.retention?.deleteAfterCloseMs}
-              onValidityChange={onRetentionValidityChange}
-              onChange={(deleteAfterCloseMs) => change((next) => {
-                if (deleteAfterCloseMs !== undefined) next.retention = { deleteAfterCloseMs };
-                else delete next.retention;
-              })}
-            />
-          )}
-          retentionDescription="Automatic deletion for this new root session after it closes."
-          onValidityChange={onValidityChange}
-          onChange={(config) => change((next) => {
-            if (config) next.config = config;
-            else delete next.config;
-          })}
-        />
-      </SetupEditorSection>
-    </div>
-  );
-}
-
-function inlineProfileFromDocument(document: ProfileDocument): InlineProfile {
-  const profile: InlineProfile = {};
-  if (document.metadata) profile.metadata = structuredClone(document.metadata);
-  if (document.retention) profile.retention = structuredClone(document.retention);
-  if (isRecord(document.config)) profile.config = structuredClone(document.config);
-  if (isRecord(document.instructions)) profile.instructions = structuredClone(document.instructions) as InlineProfile["instructions"];
-  return profile;
-}
-
-function profileForCreate(
-  profileId: string,
-  inlineProfile: InlineProfile | null,
-  selectedProfile: ProfileDocument | undefined,
-): ProfileSource {
-  if (!inlineProfile) {
-    return profileId
-      ? { kind: "named", profileId }
-      : { kind: "inline", profile: {} };
-  }
-  if (profileId && selectedProfile) {
-    const original = inlineProfileFromDocument(selectedProfile);
-    if (JSON.stringify(original) === JSON.stringify(inlineProfile)) {
-      return { kind: "named", profileId };
-    }
-  }
-  return { kind: "inline", profile: inlineProfile };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
 /** Key by sessionDraftKey: local submissions and render identities belong to this mount. */
@@ -1588,7 +1126,7 @@ export function SessionDetail({
     if (notFound) onGone?.();
   }, [notFound, onGone]);
   const tail = useSessionTail(universeId, sessionId);
-  const title = session.data?.displayName ?? sessionId.slice(0, 24);
+  const title = session.data?.displayName?.trim() || UNNAMED_SESSION_TITLE;
   // Embedded, the surrounding page names what is open.
   useDocumentTitle(embedded ? [] : [title]);
   const compaction = useSessionCompaction(universeId, sessionId, session.data);
@@ -1602,19 +1140,13 @@ export function SessionDetail({
     currentScope.current = submissionScope;
     return () => { currentScope.current = null; };
   }, [submissionScope]);
-  const [notices, setNotices] = useState<{ id: string; text: string }[]>([]);
   const [stoppingRunId, setStoppingRunId] = useState<string | null>(null);
   const [cancellingQueued, setCancellingQueued] = useState<Set<string>>(() => new Set());
   const [steeringQueued, setSteeringQueued] = useState<string | null>(null);
   const queueActions = useRef(new Set<string>());
-  const [recoveredMessages, setRecoveredMessages] = useState<QueuedMessageRecovery[]>([]);
-  useEffect(() => {
-    setRecoveredMessages((prev) => [
-      ...prev.filter((item) => item.scope !== submissionScope), ...readQueuedRecovery(submissionScope),
-    ]);
-  }, [submissionScope]);
   const [followRequest, setFollowRequest] = useState(0);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const draftKey = sessionDraftKey(universeId, sessionId);
+  const [sendError, setSendError] = useState<string | null>(() => settings.get(SETTINGS.firstSend(draftKey))?.error ?? null);
   const [closeError, setCloseError] = useState<string | null>(null);
   const [closeOpen, setCloseOpen] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
@@ -1841,8 +1373,6 @@ export function SessionDetail({
   // Who may not send here: a reader, anyone once the session is closed, and
   // an operator who has not switched a controlled session to direct input.
   const sendingOff = !canControl || closed || (controlledGate && !directInput);
-  const queueSteerTarget = useRef<string | null>(null);
-  queueSteerTarget.current = canSteer && canStop && !closed && (!controlledGate || directInput) ? steerTargetRunId : null;
   useEffect(() => {
     setDirectInput(false);
   }, [sessionId]);
@@ -1856,13 +1386,7 @@ export function SessionDetail({
   const send = async (message: ComposerMessage, mode: ComposerMode | null, submissionId: string = crypto.randomUUID()) => {
     if (!canControl) return false;
     if (currentScope.current === submissionScope) setSendError(null);
-    if (mode === "steer") {
-      const result = await steer(message);
-      if (!result.ok && currentScope.current === submissionScope) {
-        setSendError(result.error instanceof Error ? result.error.message : String(result.error));
-      }
-      return result.ok;
-    }
+    if (mode === "steer") return steer(message, steerTargetRunId);
     const { text } = message;
     const media = echoMedia(message.attachments);
     // The submission id doubles as the engine idempotency key: a retried
@@ -1876,10 +1400,8 @@ export function SessionDetail({
           "POST",
           `/api/ui/universes/${universeId}/sessions/${sessionId}/messages`,
           {
-            text,
+            ...messageBody(canChooseModel ? message : { ...message, options: undefined }),
             submissionId,
-            ...(message.attachments.length ? { attachments: message.attachments.map(wireAttachment) } : {}),
-            ...(canChooseModel && message.options ? { options: message.options } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
@@ -1899,19 +1421,15 @@ export function SessionDetail({
     }
   };
 
-  const steer = async (
-    { text, attachments }: ComposerMessage, runId = steerTargetRunId,
-  ): Promise<{ ok: true } | { ok: false; error: unknown }> => {
-    if (!canControl) return { ok: false, error: new Error("You have read-only access to this session.") };
+  const steer = async ({ text, attachments }: ComposerMessage, runId: string | null) => {
     if (!runId) {
-      return { ok: false, error: new Error(
-        "There is no run to steer yet — wait a moment and try again, or press Enter to queue it.",
-      ) };
+      setSendError("There is no run to steer yet — wait a moment and try again, or press Enter to queue it.");
+      return false;
     }
     const id = crypto.randomUUID();
     if (currentScope.current === submissionScope) {
       updateSubmission({ type: "send", submission: {
-        id, kind: "steering", runId, text, media: echoMedia(attachments), queued: false,
+        id, kind: "steering", runId, enqueueIfFinished: true, text, media: echoMedia(attachments), queued: false,
       } });
     }
     try {
@@ -1922,18 +1440,23 @@ export function SessionDetail({
           {
             text,
             submissionId: id,
+            enqueueIfFinished: true,
             ...(attachments.length ? { attachments: attachments.map(wireAttachment) } : {}),
           },
         ),
         () => currentScope.current === submissionScope,
       );
-      if (accepted) updateSubmission({ type: "accepted", id,
-        runId, steeringId: accepted.steeringId });
+      if (accepted) {
+        const { run, steeringId } = accepted;
+        updateSubmission({ type: "accepted", id, runId: run.id, status: run.status, steeringId });
+        if (!steeringId && ["completed", "cancelled", "failed"].includes(run.status)) void session.refetch();
+      }
       if (currentScope.current === submissionScope) setFollowRequest((request) => request + 1);
-      return { ok: true };
+      return true;
     } catch (error) {
       updateSubmission({ type: "withdrawn", id });
-      return { ok: false, error };
+      if (currentScope.current === submissionScope) setSendError(error instanceof Error ? error.message : String(error));
+      return false;
     }
   };
 
@@ -2020,74 +1543,24 @@ export function SessionDetail({
 
   const steerQueued = async (runId: string) => {
     const target = steerTargetRunId;
-    if (!canSteer || !canStop || closed || (controlledGate && !directInput)
+    if (!session.data || !canSteer || !canStop || closed || (controlledGate && !directInput)
       || !target || target === runId || queueActions.current.size > 0) return;
     queueActions.current.add(runId);
     setSteeringQueued(runId);
     setSendError(null);
-    let message: ComposerMessage | undefined;
-    let cancellationAttempted = false;
     try {
-      const run = await api<RunView>("GET", `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${runId}`);
-      if (run.status !== "queued") throw new Error("This message is no longer queued.");
-      message = await queuedMessage(run, loadFullText);
-      if (currentScope.current !== submissionScope) return;
-      if (queueSteerTarget.current !== target) {
-        throw new Error("The active run is no longer available for steering. The message is still queued.");
-      }
-      storeQueuedRecovery(submissionScope, runId, {
-        id: runId, scope: submissionScope, message,
-        error: "Conversion was interrupted. Check the queue and conversation before sending this saved message again.",
-      });
-      cancellationAttempted = true;
-      const cancelled = await api<SessionRunCancelled>(
-        "POST", `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${runId}/cancel`, {},
+      const accepted = await postUntilAccepted(
+        () => api<SessionRunSteered>("POST",
+          `/api/ui/universes/${universeId}/sessions/${sessionId}/runs/${target}/steer`, { queuedRunId: runId }),
+        () => currentScope.current === submissionScope,
       );
-      if (cancelled.run.status !== "cancelled" || cancelled.run.startedAtMs != null) {
-        throw new Error("The queued message started before it could be converted. Steering was not sent.");
-      }
-      if (currentScope.current === submissionScope) {
-        const sent = resolvedPending.find(item => item.runId === runId);
-        if (sent) updateSubmission({ type: "withdrawn", id: sent.id });
-        reconcileRuns([{ id: runId, status: "cancelled", acceptedAtMs: 0, source: { type: "input" } }]);
-      }
-      // Keep the original target even if the tail reports a different active run.
-      const result = await steer(message, target);
-      if (result.ok) {
-        dismissRecoveredMessage(submissionScope, runId);
-      } else if (steeringWasNotSubmitted(result.error)) {
-        const recovery = {
-          id: runId, scope: submissionScope, message,
-          error: "Steering was not sent. The follow-up could not be confirmed. Use Queue again to retry.",
-        };
-        storeQueuedRecovery(submissionScope, runId, recovery);
-        if (await send(message, "queue", queuedRecoverySubmissionId(runId))) {
-          dismissRecoveredMessage(submissionScope, runId);
-          if (currentScope.current === submissionScope) setNotices((prev) => [...prev, {
-            id: queuedRecoverySubmissionId(runId),
-            text: "Steering was unavailable. Sent your message as a follow-up.",
-          }]);
-        } else {
-          recoverQueuedMessage(recovery);
-        }
-      } else {
-        if (currentScope.current === submissionScope) {
-          setSendError(result.error instanceof Error ? result.error.message : String(result.error));
-        }
-        recoverQueuedMessage({
-          id: runId, scope: submissionScope, message,
-          error: "Removed from the queue, but steering could not be confirmed. Check the conversation before sending again.",
-        });
-      }
+      if (!accepted || currentScope.current !== submissionScope) return;
+      const sent = resolvedPending.find(item => item.runId === runId);
+      if (sent) updateSubmission({ type: "withdrawn", id: sent.id });
+      reconcileRuns([{ id: runId, status: "cancelled", acceptedAtMs: 0, source: { type: "input" } }]);
+      setFollowRequest(request => request + 1);
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      if (currentScope.current === submissionScope) setSendError(detail);
-      if (message && cancellationAttempted) {
-        recoverQueuedMessage({
-          id: runId, scope: submissionScope, message,
-          error: `${detail} Steering was not sent. Check the queue and conversation before sending again.`,
-        });
-      }
+      if (currentScope.current === submissionScope) setSendError(error instanceof Error ? error.message : String(error));
     } finally {
       queueActions.current.delete(runId);
       setSteeringQueued((current) => current === runId ? null : current);
@@ -2128,28 +1601,6 @@ export function SessionDetail({
     loadingRunId: refillingRunId,
     ...(composerHoldsDraft ? { blockedReason: COMPOSER_HOLDS_DRAFT } : {}),
   }, [sendingOff, onResend, refillingRunId, composerHoldsDraft]);
-
-  const recoverQueuedMessage = (recovery: QueuedMessageRecovery) => {
-    storeQueuedRecovery(recovery.scope, recovery.id, recovery);
-    setRecoveredMessages((prev) => [
-      ...prev.filter((item) => item.scope !== recovery.scope || item.id !== recovery.id), recovery,
-    ]);
-  };
-
-  const dismissRecoveredMessage = (scope: string, id: string) => {
-    storeQueuedRecovery(scope, id);
-    setRecoveredMessages((prev) => prev.filter((item) => item.scope !== scope || item.id !== id));
-  };
-
-  const requeueRecovered = async (id: string, message: ComposerMessage) => {
-    if (queueActions.current.has(id)) return;
-    queueActions.current.add(id);
-    setRecoveredMessages((prev) => prev.map((item) => item.id === id ? { ...item, sending: true } : item));
-    const sent = await send(message, "queue", queuedRecoverySubmissionId(id));
-    if (sent) dismissRecoveredMessage(submissionScope, id);
-    else setRecoveredMessages((prev) => prev.map((item) => item.id === id ? { ...item, sending: false } : item));
-    queueActions.current.delete(id);
-  };
 
   const respondToInteraction = async (
     interactionId: string,
@@ -2330,7 +1781,8 @@ export function SessionDetail({
             doing. Right is action, all of it behind ⋯. */}
         <DetailHeader
           back={{ to: backTo, label: "Back to sessions" }}
-          title={title}
+          title={session.data && <SessionTitle name={session.data.displayName} />}
+          titleHint={sessionId}
           tags={meta.length > 0 && <MetaToolbar items={meta} place="header" full label="Session details" className="grow" />}
           tools={[
             // A tool for those who can change the settings; readers open them
@@ -2392,6 +1844,7 @@ export function SessionDetail({
           universeId={universeId}
           sessionId={sessionId}
           currentName={session.data?.displayName}
+          currentNameSource={session.data?.displayNameSource}
           open={renameOpen && canRename}
           onOpenChange={setRenameOpen}
         />
@@ -2512,7 +1965,7 @@ export function SessionDetail({
                   />
                 </MessageScrollerItem>
               )}
-              {[...notices, ...submissionView.notices].map((notice) => (
+              {submissionView.notices.map((notice) => (
                 <MessageScrollerItem key={notice.id} messageId={notice.id}>
                   <TranscriptEntryView
                     entry={{ kind: "marker", key: notice.id, text: notice.text, tone: "muted" }}
@@ -2557,29 +2010,10 @@ export function SessionDetail({
         <QueuedRunsBar
           items={queuedItems}
           onCancel={canStop ? (runId) => void cancelQueued(runId) : undefined}
-          onSteer={supportsSteering && canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
+          onSteer={session.data && supportsSteering && canControl && canStop && (!controlledGate || directInput) ? (runId) => void steerQueued(runId) : undefined}
           canSteer={canSteer && steeringQueued === null}
         />
       )}
-      {recoveredMessages.filter((item) => item.scope === submissionScope).map((item) => (
-        <div key={item.id} className="shrink-0 border-t bg-muted/40 px-4 py-2" role="alert">
-          <div className="mx-auto flex w-full max-w-5xl flex-col gap-2 text-sm md:px-4">
-            <p>{item.error}</p>
-            <details>
-              <summary className="cursor-action text-xs">Saved message</summary>
-              <p className="max-h-40 overflow-auto whitespace-pre-wrap">{item.message.text}</p>
-              {item.message.attachments.map((attachment) => <p key={attachment.blobRef}>{attachment.name}</p>)}
-            </details>
-            <div className="flex gap-2">
-              <Button size="xs" variant="outline"
-                disabled={item.sending || sendingOff}
-                onClick={() => void requeueRecovered(item.id, item.message)}>Queue again</Button>
-              <Button size="xs" variant="ghost" disabled={item.sending}
-                onClick={() => dismissRecoveredMessage(item.scope, item.id)}>Dismiss</Button>
-            </div>
-          </div>
-        </div>
-      ))}
       <SessionComposer
         ref={composer}
         onDraftChange={setComposerHoldsDraft}
@@ -2632,7 +2066,14 @@ export function SessionDetail({
         } : undefined}
         error={sendError}
         onDismissError={() => setSendError(null)}
-        onSend={(message, mode) => void send(message, mode)}
+        onSend={async (message, mode) => {
+          const pending = SETTINGS.firstSend(draftKey);
+          const recovery = settings.get(pending);
+          const sent = await send(message, mode, firstMessageRetry(draftKey, message));
+          if (!recovery) return;
+          if (sent) void settings.reset(pending).catch(() => {});
+          else composer.current?.refill(message);
+        }}
         onStop={() => void stop()}
       />
       {canViewSettings && (!embedded || !coreSession) && (
@@ -2654,11 +2095,6 @@ export function SessionDetail({
 
 /// Why "Edit and resend" is unavailable while the composer holds a draft.
 const COMPOSER_HOLDS_DRAFT = "Send or clear the message in the composer first.";
-
-/// The attachment fields the message routes accept.
-function wireAttachment({ blobRef, mime, kind, name }: SentAttachment) {
-  return { blobRef, mime, kind, name };
-}
 
 /// Attachments as transcript media for the optimistic echo, previewed from
 /// the picked files until the stored entries arrive.
@@ -2688,6 +2124,7 @@ function queuedRunText(
   pending: LocalSubmission[],
 ): string {
   const run = runs?.find((candidate) => String(candidate.id) === runId);
+  if (run?.source.type === "detachedPromise") return `Result of ${run.source.promiseId}`;
   if (run?.source.type === "input") {
     const text = run.source.preview?.trim();
     if (text) {
@@ -2788,39 +2225,4 @@ function relativeTime(ms: number): string {
   if (delta < 3_600_000) return `${Math.floor(delta / 60_000)}m`;
   if (delta < 86_400_000) return `${Math.floor(delta / 3_600_000)}h`;
   return `${Math.floor(delta / 86_400_000)}d`;
-}
-
-/// An empty session: an invitation to whoever can write to it, a plain note
-/// to anyone who cannot.
-function SessionWelcome({
-  state,
-  unshared,
-}: {
-  state: "open" | "closed" | "readOnly" | "controlled";
-  unshared: boolean;
-}) {
-  const [title, body] = {
-    open: [
-      "What should we work on?",
-      "Ask a question or hand over a task. The agent works through it here, step by step, and you can steer it while it runs.",
-    ],
-    controlled: [
-      "Nothing here yet",
-      "This session is driven by its manager; its work will appear here.",
-    ],
-    readOnly: ["Nothing here yet", "Messages and the agent's work will appear here."],
-    closed: ["This session is closed", "It ended before anything was said."],
-  }[state];
-  return (
-    <div className="flex min-h-[45vh] flex-col items-center justify-center gap-3 px-4 text-center">
-      <SessionIcon className="size-10 text-muted-foreground/50" />
-      <h2 className="text-lg font-medium tracking-tight">{title}</h2>
-      <p className="max-w-md text-sm text-muted-foreground">{body}</p>
-      {unshared && state === "open" && (
-        <p className="max-w-md text-xs text-muted-foreground">
-          Only you and the universe's admins see this session until you share it.
-        </p>
-      )}
-    </div>
-  );
 }

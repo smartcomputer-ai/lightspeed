@@ -17,7 +17,7 @@ The choice and the common check are done; the audit of the whole UI is not.
 - The page carries the result as `data-motion="reduce"` or `"full"` on `<html>`. The inline script in `index.html` sets it before first paint, and `applyReducedMotion()` keeps it current from then on.
 - The Tailwind `motion-safe:` and `motion-reduce:` variants are redefined in `src/index.css` to key on `data-motion` instead of the browser's media query, so every class using them follows the choice. The transcript entry animation and the status dot pulse use the attribute as well.
 - Code that used to query the browser directly (the meta toolbar's switch animation, the transcript entry animation) now goes through the common check. The starscape and the dialog warp already did.
-- Independent of reduced motion, Preferences can turn off the starscapes in the sidebar and behind creating dialogs (Appearance, Starscape). The welcome's starscape always shows.
+- Appearance → Starscape controls the sidebar, new session view and creation dialogs. The sidebar and new session view share a brief starscape that fades out, and both skip it under reduced motion. The welcome's starscape always shows.
 
 ## Open work
 

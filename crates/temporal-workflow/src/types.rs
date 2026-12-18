@@ -27,6 +27,8 @@ pub struct AgentSessionArgs {
     /// Human-readable session name persisted as store metadata at creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<harness::storage::DisplayNameSource>,
     /// Descriptive key/value metadata persisted on the session row at
     /// creation (validated at the API boundary); ignored when the row exists.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -588,12 +590,16 @@ pub struct SubagentFinishAssignmentRequest {
 pub struct SubagentLivenessActivityRequest {
     pub universe_id: Uuid,
     pub session_id: String,
+    /// Absent on checks scheduled before run-level recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
-/// Whether the child's session workflow is still there to finish its run.
+/// The assigned run's durable outcome, or the liveness of its session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum SubagentLivenessActivityResult {
+    Finished { terminal: SubagentTerminal },
     Running,
     Stopped { reason: String },
 }
@@ -624,6 +630,8 @@ pub struct CreateOrLoadSessionRequest {
     /// Applied only when the session is created; ignored on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_source: Option<harness::storage::DisplayNameSource>,
     /// Applied only when the session is created; ignored on load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -830,6 +838,13 @@ pub struct ToolPreparePromiseControlsActivityRequest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshSessionIdentityRequest {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ContextEntryInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeProjectionRefreshActivityRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<harness::EnvironmentsFeature>,
@@ -867,6 +882,16 @@ mod tests {
 
     const STALE_PAYLOAD: &str = "a payload already in Temporal history stopped decoding: give \
         the new field a serde default rather than changing this test";
+
+    #[test]
+    fn subagent_liveness_decodes_already_scheduled_session_only_checks() {
+        let request: SubagentLivenessActivityRequest = serde_json::from_value(json!({
+            "universe_id": "6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f",
+            "session_id": "agent_child"
+        }))
+        .expect(STALE_PAYLOAD);
+        assert_eq!(request.run_id, None);
+    }
 
     #[test]
     fn unsupported_input_is_its_own_api_kind() {

@@ -250,6 +250,7 @@ pub fn admit_command(
             // moved on (e.g. the original run completed or the session is
             // compacting).
             if let Some(submission_id) = request.submission_id.as_ref() {
+                validate_caller_submission(submission_id)?;
                 use crate::core::components::run::{
                     SubmissionMatch, match_existing_run_submission,
                 };
@@ -278,35 +279,9 @@ pub fn admit_command(
                 state,
                 "run cannot be requested while context compaction is pending",
             )?;
-            validate_run_config_for_state(state, &request.run_config)
-                .map_err(command_rejection_from_domain)?;
-            let run_model = run_model(state, &request.run_config)?;
-            crate::core::components::model_facts::validate_run_model_facts(
-                &request.model_facts,
-                &run_model,
-            )
-            .map_err(|error| {
-                CommandError::Rejected(CommandRejection::new(
-                    CommandRejectionKind::Invalid,
-                    error.message(),
-                ))
-            })?;
-            let next_run_id = state.id_cursors.last_run_id.checked_add(1).ok_or_else(|| {
-                CommandError::Domain(DomainError::InvariantViolation(
-                    "run id cursor exhausted".to_owned(),
-                ))
-            })?;
-            let next_run_id = crate::RunId::new(next_run_id);
             let RunRequestSource::Input { input } = request.source;
-            if input.is_empty() {
-                return reject(
-                    CommandRejectionKind::Invalid,
-                    "run input must contain at least one entry",
-                );
-            }
-            crate::core::components::context::validate_run_input_entries(&input)
-                .map_err(command_rejection_from_domain)?;
-            refuse_unreadable_input(&request.model_facts, &run_model.model, &input)?;
+            validate_run_input(state, &request.run_config, &request.model_facts, &input)?;
+            let next_run_id = next_run_id(state.id_cursors.last_run_id)?;
             let source = RunSource::Input { input };
             let joins = CoreAgentJoins {
                 submission_id: request.submission_id.clone(),
@@ -530,16 +505,7 @@ pub fn admit_command(
                     ));
                 }
                 for queued in &state.runs.queued {
-                    proposals.push(CoreAgentEventProposal::new(
-                        CoreAgentJoins {
-                            run_id: Some(queued.run_id),
-                            ..CoreAgentJoins::default()
-                        },
-                        CoreAgentEvent::Run(RunEvent::QueuedCancelled {
-                            run_id: queued.run_id,
-                            requested_by: None,
-                        }),
-                    ));
+                    proposals.push(queued_cancellation(queued.run_id, None));
                 }
                 for promise in state
                     .promises
@@ -566,14 +532,9 @@ pub fn admit_command(
             input,
             requested_by,
         } => {
+            validate_caller_submission(&submission_id)?;
             require_open(state)?;
-            let active_run = active_run_for_command(state)?;
-            if active_run.run_id != run_id {
-                return reject(
-                    CommandRejectionKind::UnknownReference,
-                    format!("steering target run {run_id} is no longer active"),
-                );
-            }
+            let active_run = steering_target(state, run_id)?;
             if let Some(existing) = active_run.steering_for_submission(&submission_id) {
                 if existing.input == input {
                     return Ok(Vec::new());
@@ -585,33 +546,62 @@ pub fn admit_command(
                     ),
                 );
             }
-            crate::core::components::context::validate_steering_input_entries(&input)
-                .map_err(command_rejection_from_domain)?;
-            let steered_model = run_model(state, &active_run.run_config)?;
-            refuse_unreadable_input(&active_run.model_facts, &steered_model.model, &input)?;
-            let next_steering_id = state
-                .id_cursors
-                .last_steering_id
-                .checked_add(1)
-                .ok_or_else(|| {
-                    CommandError::Domain(DomainError::InvariantViolation(
-                        "steering id cursor exhausted".to_owned(),
-                    ))
-                })?;
-            let joins = CoreAgentJoins {
-                run_id: Some(active_run.run_id),
-                ..CoreAgentJoins::default()
+            Ok(vec![steering_proposal(
+                state,
+                active_run,
+                submission_id,
+                input,
+                requested_by,
+            )?])
+        }
+        CoreAgentCommand::SteerFromQueue {
+            run_id,
+            queued_run_id,
+            requested_by,
+        } => {
+            require_open(state)?;
+            let submission_id = crate::queued_steering_submission_id(queued_run_id);
+            let queued = state
+                .runs
+                .queued
+                .iter()
+                .find(|queued| queued.run_id == queued_run_id);
+            if let Some(active) = state.runs.active.as_ref()
+                && active.steering_for_submission(&submission_id).is_some()
+            {
+                if active.run_id == run_id && queued.is_none() {
+                    return Ok(Vec::new());
+                }
+                return reject(
+                    CommandRejectionKind::DuplicateSubmission,
+                    format!("queued run {queued_run_id} already has a steering receipt"),
+                );
+            }
+            let Some(queued) = queued else {
+                return reject(
+                    CommandRejectionKind::UnknownReference,
+                    format!("run {queued_run_id} is no longer queued"),
+                );
             };
-            Ok(vec![CoreAgentEventProposal::new(
-                joins,
-                CoreAgentEvent::Run(RunEvent::SteeringAccepted {
-                    run_id: active_run.run_id,
-                    steering_id: crate::SteeringId::new(next_steering_id),
-                    submission_id,
-                    input,
-                    requested_by,
-                }),
-            )])
+            let active_run = steering_target(state, run_id)?;
+            let Some(input) = queued.steerable_input() else {
+                return reject(
+                    CommandRejectionKind::Invalid,
+                    format!("run {queued_run_id} is not ordinary queued user input"),
+                );
+            };
+            // Validate against the active model before proposing either event.
+            let steering = steering_proposal(
+                state,
+                active_run,
+                submission_id,
+                input.to_vec(),
+                requested_by.clone(),
+            )?;
+            Ok(vec![
+                queued_cancellation(queued_run_id, requested_by),
+                steering,
+            ])
         }
         CoreAgentCommand::CancelRun {
             run_id,
@@ -646,16 +636,7 @@ pub fn admit_command(
                 .iter()
                 .any(|queued| queued.run_id == run_id)
             {
-                return Ok(vec![CoreAgentEventProposal::new(
-                    CoreAgentJoins {
-                        run_id: Some(run_id),
-                        ..CoreAgentJoins::default()
-                    },
-                    CoreAgentEvent::Run(RunEvent::QueuedCancelled {
-                        run_id,
-                        requested_by,
-                    }),
-                )]);
+                return Ok(vec![queued_cancellation(run_id, requested_by)]);
             }
             Ok(Vec::new())
         }
@@ -692,9 +673,45 @@ pub fn admit_command(
                 },
                 PromiseResolution::Cancelled => PromiseEvent::Cancelled { promise_id },
             };
+            let mut proposals = Vec::new();
+            push_settlement(state, promise, event, &mut proposals)?;
+            Ok(proposals)
+        }
+        CoreAgentCommand::PrepareDetachedRun {
+            run_id,
+            input,
+            model_facts,
+        } => {
+            require_open(state)?;
+            let Some(run) = state
+                .runs
+                .active
+                .as_ref()
+                .filter(|run| run.run_id == run_id && run.needs_preparation())
+            else {
+                return reject(
+                    CommandRejectionKind::Conflict,
+                    format!("run {run_id} is not awaiting preparation"),
+                );
+            };
+            validate_run_input(state, &run.run_config, &model_facts, &input)?;
+            for batch in &run.steering {
+                refuse_unreadable_input(
+                    &model_facts,
+                    &run_model(state, &run.run_config)?.model,
+                    &batch.input,
+                )?;
+            }
             Ok(vec![CoreAgentEventProposal::new(
-                CoreAgentJoins::default(),
-                CoreAgentEvent::Promise(event),
+                CoreAgentJoins {
+                    run_id: Some(run_id),
+                    ..Default::default()
+                },
+                CoreAgentEvent::Run(RunEvent::Prepared {
+                    run_id,
+                    input,
+                    model_facts,
+                }),
             )])
         }
         CoreAgentCommand::FailWorkflowToolDelivery {
@@ -734,7 +751,7 @@ pub fn admit_command(
                 invocation.completion_promises.as_ref(),
                 &error_ref,
                 &mut proposals,
-            );
+            )?;
             Ok(proposals)
         }
         CoreAgentCommand::FailWorkflowToolStart {
@@ -772,7 +789,7 @@ pub fn admit_command(
                 invocation.completion_promises.as_ref(),
                 &error_ref,
                 &mut proposals,
-            );
+            )?;
             Ok(proposals)
         }
         CoreAgentCommand::ForceCancelRun { run_id } => {
@@ -953,12 +970,92 @@ fn fail_run_proposals(
     Ok(proposals)
 }
 
+fn validate_run_input(
+    state: &CoreAgentState,
+    config: &crate::RunConfig,
+    facts: &crate::RunModelFacts,
+    input: &[crate::ContextEntryInput],
+) -> Result<(), CommandError> {
+    validate_run_config_for_state(state, config).map_err(command_rejection_from_domain)?;
+    let model = run_model(state, config)?;
+    crate::core::components::model_facts::validate_run_model_facts(facts, &model).map_err(
+        |error| {
+            CommandError::Rejected(CommandRejection::new(
+                CommandRejectionKind::Invalid,
+                error.message(),
+            ))
+        },
+    )?;
+    if input.is_empty() {
+        return reject(
+            CommandRejectionKind::Invalid,
+            "run input must contain at least one entry",
+        );
+    }
+    crate::core::components::context::validate_run_input_entries(input)
+        .map_err(command_rejection_from_domain)?;
+    refuse_unreadable_input(facts, &model.model, input)
+}
+
+fn next_run_id(last: u64) -> Result<crate::RunId, DomainError> {
+    last.checked_add(1)
+        .map(crate::RunId::new)
+        .ok_or_else(|| DomainError::InvariantViolation("run id cursor exhausted".to_owned()))
+}
+
+/// Settlement and acceptance share one append. Replay only applies the
+/// recorded events, so an older settlement never creates a new run.
+fn push_settlement(
+    state: &CoreAgentState,
+    promise: &crate::Promise,
+    event: PromiseEvent,
+    proposals: &mut Vec<CoreAgentEventProposal>,
+) -> Result<(), CommandError> {
+    let source = promise.detached_run_source(state, &event);
+    proposals.push(CoreAgentEventProposal::new(
+        CoreAgentJoins::default(),
+        CoreAgentEvent::Promise(event),
+    ));
+    let Some(source) = source else {
+        return Ok(());
+    };
+    // A failed invocation can settle several keyed completions at once.
+    let last = proposals
+        .iter()
+        .rev()
+        .find_map(|p| match &p.event {
+            CoreAgentEvent::Run(RunEvent::Accepted(run)) => Some(run.run_id.as_u64()),
+            _ => None,
+        })
+        .unwrap_or(state.id_cursors.last_run_id);
+    let run_id = next_run_id(last)?;
+    let submission_id = Some(promise.promise_id.followup_submission_id());
+    proposals.push(CoreAgentEventProposal::new(
+        CoreAgentJoins {
+            run_id: Some(run_id),
+            submission_id: submission_id.clone(),
+            ..Default::default()
+        },
+        CoreAgentEvent::Run(RunEvent::Accepted(crate::AcceptedRunEvent {
+            run_id,
+            submission_id,
+            source,
+            run_config: Default::default(),
+            model_facts: Default::default(),
+            config_revision: state.lifecycle.config_revision,
+            notify_on_terminal: Vec::new(),
+            requested_by: None,
+        })),
+    ));
+    Ok(())
+}
+
 fn fail_pending_completion_promises(
     state: &CoreAgentState,
     completion_promises: Option<&std::collections::BTreeMap<String, crate::PromiseId>>,
     error_ref: &crate::BlobRef,
     proposals: &mut Vec<CoreAgentEventProposal>,
-) {
+) -> Result<(), CommandError> {
     if let Some(promises) = completion_promises {
         for promise_id in promises.values() {
             let Some(promise) = state.promises.promises.get(promise_id) else {
@@ -967,15 +1064,18 @@ fn fail_pending_completion_promises(
             if promise.status.is_terminal() {
                 continue;
             }
-            proposals.push(CoreAgentEventProposal::new(
-                CoreAgentJoins::default(),
-                CoreAgentEvent::Promise(PromiseEvent::Failed {
+            push_settlement(
+                state,
+                promise,
+                PromiseEvent::Failed {
                     promise_id: promise_id.clone(),
                     error_ref: Some(error_ref.clone()),
-                }),
-            ));
+                },
+                proposals,
+            )?;
         }
     }
+    Ok(())
 }
 
 fn require_no_active_or_queued_work(
@@ -1059,11 +1159,79 @@ fn require_open(state: &CoreAgentState) -> Result<(), CommandError> {
     }
 }
 
+fn validate_caller_submission(id: &crate::SubmissionId) -> Result<(), CommandError> {
+    if id
+        .as_str()
+        .starts_with(crate::QUEUED_STEERING_SUBMISSION_PREFIX)
+    {
+        return reject(
+            CommandRejectionKind::Invalid,
+            "reserved queued steering submission id",
+        );
+    }
+    Ok(())
+}
+
+fn queued_cancellation(
+    run_id: crate::RunId,
+    requested_by: Option<crate::Attribution>,
+) -> CoreAgentEventProposal {
+    CoreAgentEventProposal::new(
+        CoreAgentJoins {
+            run_id: Some(run_id),
+            ..CoreAgentJoins::default()
+        },
+        CoreAgentEvent::Run(RunEvent::QueuedCancelled {
+            run_id,
+            requested_by,
+        }),
+    )
+}
+
+fn steering_proposal(
+    state: &CoreAgentState,
+    active_run: &crate::ActiveRun,
+    submission_id: crate::SubmissionId,
+    input: Vec<crate::ContextEntryInput>,
+    requested_by: Option<crate::Attribution>,
+) -> Result<CoreAgentEventProposal, CommandError> {
+    crate::core::components::context::validate_steering_input_entries(&input)
+        .map_err(command_rejection_from_domain)?;
+    let steered_model = run_model(state, &active_run.run_config)?;
+    refuse_unreadable_input(&active_run.model_facts, &steered_model.model, &input)?;
+    let next_steering_id = state
+        .id_cursors
+        .last_steering_id
+        .checked_add(1)
+        .ok_or_else(|| {
+            CommandError::Domain(DomainError::InvariantViolation(
+                "steering id cursor exhausted".to_owned(),
+            ))
+        })?;
+    let joins = CoreAgentJoins {
+        run_id: Some(active_run.run_id),
+        submission_id: Some(submission_id.clone()),
+        ..CoreAgentJoins::default()
+    };
+    Ok(CoreAgentEventProposal::new(
+        joins,
+        CoreAgentEvent::Run(RunEvent::SteeringAccepted {
+            run_id: active_run.run_id,
+            steering_id: crate::SteeringId::new(next_steering_id),
+            submission_id,
+            input,
+            requested_by,
+        }),
+    ))
+}
+
 /// The run a steering command targets: the active run while it is `Running`
-/// or `Parked`. A parked run, waiting on approvals or a batch await, accepts
-/// steering without waking; the steering materializes at its first boundary after
-/// the park ends. A cancelling run no longer accepts commands.
-fn active_run_for_command(state: &CoreAgentState) -> Result<&crate::ActiveRun, CommandError> {
+/// or `Parked`. Steering can interrupt an explicit await. Joined calls and
+/// blocking interactions still have to finish before the next model step.
+fn steering_target(
+    state: &CoreAgentState,
+    run_id: crate::RunId,
+) -> Result<&crate::ActiveRun, CommandError> {
     let Some(active_run) = state.runs.active.as_ref() else {
         return reject(
             CommandRejectionKind::MissingActiveRun,
@@ -1074,6 +1242,12 @@ fn active_run_for_command(state: &CoreAgentState) -> Result<&crate::ActiveRun, C
         return reject(
             CommandRejectionKind::ActiveWork,
             "the run is cancelling and accepts no further commands",
+        );
+    }
+    if active_run.run_id != run_id {
+        return reject(
+            CommandRejectionKind::UnknownReference,
+            format!("steering target run {run_id} is no longer active"),
         );
     }
     Ok(active_run)
@@ -1470,9 +1644,10 @@ mod tests {
         ]);
         let error_ref = BlobRef::from_bytes(b"workflow failed");
         let mut proposals = Vec::new();
-        fail_pending_completion_promises(&state, None, &error_ref, &mut proposals);
+        fail_pending_completion_promises(&state, None, &error_ref, &mut proposals).unwrap();
         assert!(proposals.is_empty());
-        fail_pending_completion_promises(&state, Some(&completions), &error_ref, &mut proposals);
+        fail_pending_completion_promises(&state, Some(&completions), &error_ref, &mut proposals)
+            .unwrap();
         let failed: Vec<_> = proposals
             .iter()
             .map(|proposal| {
@@ -1488,5 +1663,33 @@ mod tests {
             })
             .collect();
         assert_eq!(failed, [5, 1]);
+
+        // An open session also accepts each detached result, in completion
+        // key order, without allocating the same run twice.
+        state.lifecycle.status = CoreAgentStatus::Open;
+        state.id_cursors.last_run_id = 17;
+        proposals.clear();
+        fail_pending_completion_promises(&state, Some(&completions), &error_ref, &mut proposals)
+            .unwrap();
+        assert_eq!(proposals.len(), 4);
+        for (pair, (number, run_id)) in proposals.as_chunks::<2>().0.iter().zip([(5, 18), (1, 19)])
+        {
+            assert!(
+                matches!(&pair[0].event, CoreAgentEvent::Promise(PromiseEvent::Failed { promise_id, .. }) if promise_id.number() == number)
+            );
+            let CoreAgentEvent::Run(RunEvent::Accepted(accepted)) = &pair[1].event else {
+                panic!("missing follow-up")
+            };
+            assert_eq!(accepted.run_id, crate::RunId::new(run_id));
+            assert_eq!(
+                accepted.source,
+                RunSource::DetachedPromise {
+                    promise_id: PromiseId::from_number(number),
+                    status: PromiseStatus::Failed,
+                    payload_ref: None,
+                    error_ref: Some(error_ref.clone()),
+                }
+            );
+        }
     }
 }

@@ -363,6 +363,7 @@ impl GatewayAgentApi {
             setup: None,
             universe_id: self.universe_id(),
             session_id,
+            display_name_source: authorization::session_name_source(display_name.as_deref()),
             display_name,
             metadata,
             delete_after_close_ms,
@@ -736,6 +737,7 @@ impl GatewayAgentApi {
                 }
                 None => BTreeMap::new(),
             };
+            args.display_name_source = authorization::session_name_source(display_name.as_deref());
             args.display_name = display_name;
             args.metadata = metadata;
             args.delete_after_close_ms = delete_after_close_ms;
@@ -907,6 +909,7 @@ impl GatewayAgentApi {
             .collect::<Vec<_>>();
 
         let mut config = Self::session_toolset_config(session_config, false, false);
+        config.session_rename = true;
         enable_concurrency_for_workflow_tools(&mut config, materialized_bindings.iter().copied());
         let mut toolset = register_toolset(&config).map_err(|error| {
             AgentApiError::invalid_request(format!("build session tools: {error}"))
@@ -1227,6 +1230,7 @@ mod tests {
                 summary: Default::default(),
                 session_id: session_id.clone(),
                 display_name: None,
+                display_name_source: None,
                 metadata: BTreeMap::new(),
                 lifecycle_status: Default::default(),
                 closed_at_seq: None,

@@ -255,7 +255,7 @@ pub(super) async fn begin(
     )
     .await?;
     let command = s.driver.initialize().map_err(generation_error)?;
-    send(ctx, args, s, command, None, None).await
+    send(ctx, args, s, command, None, None, None).await
 }
 
 pub(super) async fn send(
@@ -265,6 +265,7 @@ pub(super) async fn send(
     command: AcpCommand,
     prompt: Option<RunSource>,
     agent_messages: Option<harness::external::ExternalAgentMessageDispatch>,
+    submission_id: Option<harness::SubmissionId>,
 ) -> anyhow::Result<()> {
     let instance_id = s
         .log
@@ -279,6 +280,11 @@ pub(super) async fn send(
         args,
         s,
         vec![ExternalEvent::CommandDispatched {
+            steering_input: submission_id
+                .as_ref()
+                .and(prompt.as_ref())
+                .map(|source| source.input().to_vec()),
+            submission_id,
             run_id: s.active_run(),
             operation_id: command.operation_id.clone(),
             agent_messages,
@@ -302,8 +308,12 @@ pub(super) async fn prompt(
     let mut source = run.source.clone();
     let command = s.driver.prompt().map_err(generation_error)?;
     let mut dispatch = None;
-    if s.log.last_agent_message > s.log.dispatched_agent_message {
+    // Older histories scheduled preparation only for pending agent messages.
+    if ctx.patched("external-prompt-identity-v1")
+        || s.log.last_agent_message > s.log.dispatched_agent_message
+    {
         let request = crate::ExternalPromptNotesRequest {
+            previous_identity: s.log.dispatched_identity.clone(),
             session_id: args.session_id.clone(),
             environment_id: args.environment_id.clone(),
             after: s.log.dispatched_agent_message,
@@ -319,17 +329,35 @@ pub(super) async fn prompt(
             )
             .await
             .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
-        let RunSource::Input { input } = &mut source;
+        let RunSource::Input { input } = &mut source else {
+            return Err(generation_error(
+                "external prompt requires a prepared input",
+            ));
+        };
         let mut entries = prepared.entries;
         entries.append(input);
         *input = entries;
-        if let Some(warning) = prepared.dispatch.warning() {
-            s.warning = Some(warning);
+        dispatch = prepared.dispatch;
+        if let Some(notes) = &dispatch {
+            if let Some(warning) = notes.warning() {
+                s.warning = Some(warning);
+            }
+            if let Some(identity) = &notes.identity {
+                input.push(harness::ContextEntryInput {
+                    kind: harness::ContextEntryKind::Catalog {
+                        title: "Session identity".into(),
+                    },
+                    content: harness::ContentRef::text(identity.clone()),
+                    preview: None,
+                    origin: None,
+                    provenance_ref: None,
+                    token_estimate: None,
+                });
+            }
         }
-        dispatch = Some(prepared.dispatch);
     }
     s.progress.prompted = true;
-    send(ctx, args, s, command, Some(source), dispatch).await
+    send(ctx, args, s, command, Some(source), dispatch, None).await
 }
 
 /// Commit the run's open transcript items from the import state.
@@ -572,7 +600,7 @@ async fn apply(
             act(ctx, args, s, instance_id, fact).await?;
         }
         for command in control.commands {
-            send(ctx, args, s, command, None, None).await?;
+            send(ctx, args, s, command, None, None, None).await?;
         }
     }
     if let Some(reason) = result.stop.lost {
@@ -627,7 +655,7 @@ async fn open_conversation(
             }
             error => generation_error(error),
         })?;
-    send(ctx, args, s, command, None, None).await
+    send(ctx, args, s, command, None, None, None).await
 }
 
 async fn act(
@@ -738,7 +766,7 @@ async fn act(
                     .driver
                     .respond_elicitation(&form.request_id, acp::AcpElicitationResponse::Cancel)
                     .map_err(generation_error)?;
-                send(ctx, args, s, command, None, None).await?;
+                send(ctx, args, s, command, None, None, None).await?;
                 return Ok(());
             }
             let id = next_interaction_id(s)?;

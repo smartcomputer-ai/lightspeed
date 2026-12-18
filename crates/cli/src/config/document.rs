@@ -35,10 +35,68 @@ pub(crate) const MAX_SHARED_VAULTS: usize = 7;
 /// The most offered templates a universe links.
 pub(crate) const MAX_UNIVERSE_TEMPLATES: usize = 16;
 
-/// A field where `null` is a value of its own: present `null` becomes
-/// `Some(Value::Null)`, while a field left out stays `None`.
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
+/// Only an omitted field becomes `None`. Explicit `null` is preserved for
+/// JSON values and rejected for types that do not accept it.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// The same four references identify a member or a personal owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    rename_all_fields = "camelCase",
+    deny_unknown_fields,
+    expecting = "expected email, issuer and subject, userId, or externalId"
+)]
+pub(crate) enum PersonReference {
+    Email { email: String },
+    User { user_id: String },
+    Directory { external_id: String },
+    Subject { issuer: String, subject: String },
+}
+
+/// A personal organization may also prepare a missing company account.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    rename_all_fields = "camelCase",
+    deny_unknown_fields,
+    expecting = "personal requires email, issuer and subject, userId, or externalId"
+)]
+pub(crate) enum PersonalOwner {
+    Reference(PersonReference),
+    Company {
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        name: Option<String>,
+        email: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        external_id: Option<String>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        identity: Option<CompanyIdentity>,
+    },
+}
+
+// An untagged struct variant requires a mapping. A plain Serde struct
+// would also accept a positional list of two strings.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum CompanyIdentity {
+    Exact { issuer: String, subject: String },
 }
 
 /// One Platform organization. Platform only: the runtime has no
@@ -51,6 +109,13 @@ pub(crate) struct OrganizationDocument {
     pub kind: Kind,
     /// The organization's deployment-unique handle.
     pub handle: String,
+    /// A personal organization declares only its owner and handle.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub personal: Option<PersonalOwner>,
     /// The name people see, as universe and vault documents spell it. `name`
     /// is the earlier spelling and is still read; export writes
     /// `displayName`.
@@ -824,8 +889,10 @@ pub(crate) fn load(paths: &[PathBuf]) -> Result<Vec<LoadedDocument>> {
     if documents.is_empty() {
         bail!("no configuration document found");
     }
-    // Two documents for one universe would fight over it.
+    // Two documents for one resource would fight over it. A personal
+    // organization can also be named twice under different handles.
     let mut seen = BTreeMap::new();
+    let mut owners = BTreeMap::new();
     for loaded in &documents {
         if let Some(previous) = seen.insert(loaded.subject(), &loaded.path) {
             bail!(
@@ -834,6 +901,46 @@ pub(crate) fn load(paths: &[PathBuf]) -> Result<Vec<LoadedDocument>> {
                 previous.display(),
                 loaded.path.display()
             );
+        }
+        if let Document::Organization(org) = &loaded.document
+            && let Some(owner) = &org.personal
+        {
+            let mut check = |key| -> Result<()> {
+                if let Some(previous) = owners.insert(key, loaded.path.as_path()) {
+                    bail!(
+                        "the same personal owner is declared by both {} and {}",
+                        previous.display(),
+                        loaded.path.display()
+                    );
+                }
+                Ok(())
+            };
+            match owner {
+                PersonalOwner::Reference(reference) => match reference {
+                    PersonReference::Email { email } => check(("email", email.to_lowercase()))?,
+                    PersonReference::User { user_id } => check(("user", user_id.clone()))?,
+                    PersonReference::Directory { external_id } => {
+                        check(("directory", external_id.clone()))?
+                    }
+                    PersonReference::Subject { issuer, subject } => {
+                        check(("identity", format!("{issuer}\0{subject}")))?
+                    }
+                },
+                PersonalOwner::Company {
+                    email,
+                    external_id,
+                    identity,
+                    ..
+                } => {
+                    check(("email", email.to_lowercase()))?;
+                    if let Some(external_id) = external_id {
+                        check(("directory", external_id.clone()))?;
+                    }
+                    if let Some(CompanyIdentity::Exact { issuer, subject }) = identity {
+                        check(("identity", format!("{issuer}\0{subject}")))?;
+                    }
+                }
+            }
         }
     }
     Ok(documents)
@@ -879,6 +986,31 @@ pub(crate) fn read_value(path: &Path) -> Result<Value> {
     value.with_context(|| format!("parse {}", path.display()))
 }
 
+/// Reject ambiguous references before apply writes the parent organization
+/// or universe. A member cannot carry a personal provisioning profile.
+fn check_members(members: &Value) -> Result<()> {
+    let entries = members.as_array().context("members must be a list")?;
+    for (index, entry) in entries.iter().enumerate() {
+        let mut fields = entry
+            .as_object()
+            .context("expected a member object")?
+            .clone();
+        anyhow::ensure!(
+            fields.remove("role").is_some_and(|r| r.is_string()),
+            "members[{index}] requires a role"
+        );
+        anyhow::ensure!(
+            fields.values().all(|v| v
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.contains('\0'))),
+            "members[{index}] requires non-empty identity fields"
+        );
+        serde_json::from_value::<PersonReference>(Value::Object(fields))
+            .with_context(|| format!("members[{index}] must identify one person"))?;
+    }
+    Ok(())
+}
+
 fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
     let located = || format!("in {}", path.display());
     let version = value
@@ -899,6 +1031,14 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
                 located()
             )
         })?;
+    let policy = match kind {
+        Kind::Universe => value.get("access"),
+        Kind::Organization => value.get("membershipPolicy"),
+        _ => None,
+    };
+    if let Some(members) = policy.and_then(|p| p.get("members")) {
+        check_members(members).with_context(located)?;
+    }
     let document = match kind {
         Kind::Universe => {
             let document: UniverseDocument = serde_json::from_value(value).with_context(located)?;
@@ -946,6 +1086,20 @@ fn parse(path: &Path, mut value: Value) -> Result<LoadedDocument> {
             Document::Vault(Box::new(document))
         }
         Kind::Organization => {
+            if let Some(fields) = value.as_object()
+                && fields.contains_key("personal")
+                && let Some(field) = fields.keys().find(|field| {
+                    !matches!(
+                        field.as_str(),
+                        "schemaVersion" | "kind" | "handle" | "personal"
+                    )
+                })
+            {
+                bail!(
+                    "a personal organization cannot configure {field} {}",
+                    located()
+                );
+            }
             let document: OrganizationDocument =
                 serde_json::from_value(value).with_context(located)?;
             if document.handle.trim().is_empty() {
@@ -1278,6 +1432,39 @@ mod tests {
         );
         let error = format!("{:#}", load(&[first, second]).unwrap_err());
         assert!(error.contains("configured by both"), "{error}");
+    }
+
+    #[test]
+    fn personal_declarations_cannot_share_an_owner_under_different_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        let org = |handle, fields| {
+            write(
+                directory.path(),
+                &format!("{handle}.yaml"),
+                &format!(
+                    "schemaVersion: 1\nkind: organization\nhandle: {handle}\npersonal: {{{fields}}}\n"
+                ),
+            )
+        };
+        for (a, b) in [
+            (
+                "email: ADA@example.test",
+                "name: Bob, email: ada@example.test",
+            ),
+            ("userId: one", "userId: one"),
+            (
+                "externalId: employee",
+                "name: Ada, email: ada@example.test, externalId: employee",
+            ),
+            (
+                "issuer: https://example.test, subject: one",
+                "name: Bob, email: bob@example.test, identity: {issuer: https://example.test, subject: one}",
+            ),
+        ] {
+            let error = load(&[org("a", a), org("b", b)]).unwrap_err().to_string();
+            assert!(error.contains("same personal owner"), "{error}");
+            assert!(!error.contains("example.test"), "{error}");
+        }
     }
 
     #[test]

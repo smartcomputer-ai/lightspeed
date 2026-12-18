@@ -1,5 +1,4 @@
-import { useEffect, useState } from "react";
-import { CopiedIcon, CopyIcon } from "@/icons";
+import { CopyButton } from "@/components/ui/copy-button";
 import {
   DropdownMenuGroup,
   DropdownMenuLabel,
@@ -21,12 +20,6 @@ export function SessionMenuIdentity({ sessionId }: { sessionId: string }) {
 
 /** A menu's read-only id with a copy button, labelled by what it names. */
 export function MenuIdentity({ noun, id }: { noun: string; id: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1_500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
   return (
     <DropdownMenuGroup>
       <DropdownMenuLabel>{capitalized(noun)} ID</DropdownMenuLabel>
@@ -37,20 +30,7 @@ export function MenuIdentity({ noun, id }: { noun: string; id: string }) {
         >
           {id}
         </code>
-        <button
-          type="button"
-          className="grid size-6 shrink-0 place-items-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          aria-label={copied ? `${capitalized(noun)} id copied` : `Copy ${noun} id`}
-          title={copied ? "Copied" : `Copy ${noun} id`}
-          onClick={() => {
-            void navigator.clipboard
-              .writeText(id)
-              .then(() => setCopied(true))
-              .catch(() => undefined);
-          }}
-        >
-          {copied ? <CopiedIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-        </button>
+        <CopyButton text={id} label={`Copy ${noun} id`} copiedLabel={`${capitalized(noun)} id copied`} className="text-muted-foreground" />
       </div>
     </DropdownMenuGroup>
   );

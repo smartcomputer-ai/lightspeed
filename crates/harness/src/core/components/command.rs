@@ -10,6 +10,15 @@ use crate::{
     WorkflowToolDeclaration, WorkflowToolInvocationId,
 };
 
+pub const QUEUED_STEERING_SUBMISSION_PREFIX: &str = "internal:queued-steer:";
+
+/// A queued run can be converted only once, regardless of which target wins.
+pub fn queued_steering_submission_id(queued_run_id: RunId) -> SubmissionId {
+    SubmissionId::new(format!(
+        "{QUEUED_STEERING_SUBMISSION_PREFIX}run_{queued_run_id}"
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoreAgentCommand {
@@ -94,6 +103,13 @@ pub enum CoreAgentCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<crate::Attribution>,
     },
+    /// Move queued user input to the named active run in one append.
+    SteerFromQueue {
+        run_id: RunId,
+        queued_run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requested_by: Option<crate::Attribution>,
+    },
     /// Cancel one run owned by this session. Queued runs are dequeued as
     /// cancelled; the active run enters the normal cancellation funnel; a
     /// terminal or unknown run is an idempotent no-op.
@@ -127,6 +143,12 @@ pub enum CoreAgentCommand {
     ResolvePromise {
         promise_id: PromiseId,
         resolution: PromiseResolution,
+    },
+    /// Materialize the active detached result before its first turn.
+    PrepareDetachedRun {
+        run_id: RunId,
+        input: Vec<ContextEntryInput>,
+        model_facts: crate::RunModelFacts,
     },
     /// Terminal push-delivery failure for one pushed workflow-tool
     /// invocation: atomically records `WorkflowTool::DeliveryFailed` and

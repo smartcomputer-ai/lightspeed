@@ -8,6 +8,8 @@ mod follow;
 mod interactions;
 #[path = "external_sessions_live/process_loss.rs"]
 mod process_loss;
+#[path = "external_sessions_live/queued_steering.rs"]
+mod queued_steering;
 #[path = "external_sessions_live/reconnect.rs"]
 mod reconnect;
 #[path = "external_sessions_live/restart.rs"]
@@ -120,6 +122,53 @@ async fn permission_decisions_and_cancellation_reach_the_harness() -> anyhow::Re
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Postgres, Temporal and python3 for the scripted ACP agent"]
+async fn external_identity_updates_at_queued_prompt_start() -> anyhow::Result<()> {
+    trial(recovery_peer("identity"), Trial::Normal, async |ctx| {
+        let api = ctx.api.as_ref();
+        let id = &ctx.id;
+        let first = start_text_run(api, id, "first").await?;
+        let log = ctx.work.join("prompts");
+        wait_until("first prompt", Duration::from_secs(25), async || {
+            Ok(log.exists())
+        })
+        .await?;
+        let queued = start_text_run(api, id, "second").await?;
+        api.rename_session(api::SessionRenameParams {
+            session_id: id.to_string(),
+            display_name: Some("Rollback review".into()),
+        })
+        .await?;
+        fs::write(ctx.work.join("release"), "")?;
+        wait_for_terminal_run(api, id, &first.id).await?;
+        wait_for_terminal_run(api, id, &queued.id).await?;
+        let third = start_text_run(api, id, "third").await?;
+        wait_for_terminal_run(api, id, &third.id).await?;
+
+        let prompts = fs::read_to_string(log)?
+            .lines()
+            .map(serde_json::from_str::<Vec<String>>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let [first, second, third] = prompts.as_slice() else {
+            anyhow::bail!("unexpected prompts: {prompts:?}");
+        };
+        let [first_input, original] = first.as_slice() else {
+            anyhow::bail!("{first:?}")
+        };
+        let [second_input, updated] = second.as_slice() else {
+            anyhow::bail!("{second:?}")
+        };
+        ensure!(first_input == "first" && second_input == "second");
+        ensure!(original.contains(id.as_str()) && original.contains("Visibility:"));
+        ensure!(!original.contains("Rollback review"));
+        ensure!(updated.contains(id.as_str()) && updated.contains("Rollback review"));
+        ensure!(third.as_slice() == ["third"]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and python3 for the scripted ACP agent"]
 async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()> {
     trial(recovery_peer("steering"), Trial::Normal, async |ctx| {
         let api = ctx.api.as_ref();
@@ -133,6 +182,8 @@ async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()
         .await?;
         let instruction = "finish with the unit test";
         let steer = api::RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: false,
             session_id: id.to_string(),
             run_id: run.id.clone(),
             submission_id: Some("steer-once".into()),
@@ -149,7 +200,13 @@ async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()
         ensure!(terminal.status == api::RunStatus::Completed, "{terminal:?}");
         let answer = format!("Received {instruction}");
         ensure!(terminal.output_text.as_deref() == Some(answer.as_str()));
-        let replay = api.steer_run(steer).await?;
+        ensure!(receipt.steering_id.is_some());
+        let replay = api
+            .steer_run(api::RunSteerParams {
+                enqueue_if_finished: true,
+                ..steer.clone()
+            })
+            .await?;
         ensure!(replay.steering_id == receipt.steering_id && replay.run.id == run.id);
         ensure!(fs::read_to_string(ctx.work.join("effects"))? == format!("{instruction}\n"));
         let events = history(api, id).await?;
@@ -163,7 +220,7 @@ async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()
                 SessionEventKindView::RunSteeringAccepted {
                     steering_id, input, ..
                 } => {
-                    assert_eq!(steering_id, &receipt.steering_id);
+                    assert_eq!(Some(steering_id), receipt.steering_id.as_ref());
                     let [entry] = input.as_slice() else {
                         panic!("unexpected steering input: {input:?}")
                     };
@@ -173,6 +230,106 @@ async fn external_steering_reaches_the_active_prompt_once() -> anyhow::Result<()
             })
             .collect();
         assert_eq!(transcript, ["Working.", instruction, answer.as_str()]);
+
+        let start = |params: &api::RunSteerParams| api::RunStartParams {
+            session_id: params.session_id.clone(),
+            source: api::RunStartSource::Input {
+                items: params.items.clone(),
+            },
+            submission_id: params.submission_id.clone(),
+            config: None,
+            notify_on_terminal: None,
+        };
+        ensure!(
+            api.start_run(start(&steer)).await.unwrap_err().kind
+                == api::AgentApiErrorKind::Rejected
+        );
+        let mut fallback = api::RunSteerParams {
+            submission_id: Some("missed-turn".into()),
+            items: vec![api::InputItem::Text {
+                text: "recall".into(),
+                origin: None,
+                provenance_ref: None,
+            }],
+            ..steer
+        };
+        ensure!(
+            api.steer_run(fallback.clone()).await.unwrap_err().kind
+                == api::AgentApiErrorKind::Rejected
+        );
+        fallback.enqueue_if_finished = true;
+        let (first, retry) = tokio::try_join!(
+            api.steer_run(fallback.clone()),
+            api.steer_run(fallback.clone())
+        )?;
+        ensure!(first.steering_id.is_none() && retry.steering_id.is_none());
+        ensure!(first.run.id == retry.run.id && first.run.id != run.id);
+        wait_for_terminal_run(api, id, &first.run.id).await?;
+        ensure!(api.steer_run(fallback.clone()).await?.run.id == first.run.id);
+        ensure!(
+            api.start_run(start(&fallback)).await.unwrap_err().kind
+                == api::AgentApiErrorKind::Rejected
+        );
+        fallback.run_id = first.run.id;
+        ensure!(
+            api.steer_run(fallback.clone()).await.unwrap_err().kind
+                == api::AgentApiErrorKind::Rejected
+        );
+        fallback.submission_id = Some("ordinary".into());
+        api.start_run(start(&fallback)).await?;
+        ensure!(
+            api.steer_run(fallback).await.unwrap_err().kind == api::AgentApiErrorKind::Rejected
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Postgres, Temporal and python3 for the scripted ACP agent"]
+async fn external_steering_never_requeues_an_unacknowledged_dispatch() -> anyhow::Result<()> {
+    trial(recovery_peer("steering"), Trial::Normal, async |ctx| {
+        let api = ctx.api.as_ref();
+        let run = start_text_run(api, &ctx.id, "wait for my instruction").await?;
+        wait_until(
+            "the ACP prompt to start",
+            Duration::from_secs(25),
+            async || Ok(ctx.work.join("awaiting-steer").exists()),
+        )
+        .await?;
+        let steer = api::RunSteerParams {
+            queued_run_id: None,
+            enqueue_if_finished: true,
+            session_id: ctx.id.to_string(),
+            run_id: run.id.clone(),
+            submission_id: Some("unknown-delivery".into()),
+            items: vec![api::InputItem::Text {
+                text: "lose the acknowledgement".into(),
+                origin: None,
+                provenance_ref: None,
+            }],
+        };
+        let error = api.steer_run(steer.clone()).await.unwrap_err();
+        ensure!(
+            error.kind == api::AgentApiErrorKind::OperationPending,
+            "{error:?}"
+        );
+        ensure!(error.submission_id == steer.submission_id);
+        wait_for_terminal_run(api, &ctx.id, &run.id).await?;
+        let retry = api.steer_run(steer).await.unwrap_err();
+        ensure!(
+            retry.kind == api::AgentApiErrorKind::OperationPending,
+            "{retry:?}"
+        );
+        ensure!(fs::read_to_string(ctx.work.join("effects"))? == "lose the acknowledgement\n");
+        ensure!(
+            history(api, &ctx.id)
+                .await?
+                .iter()
+                .filter(|event| matches!(&event.kind, SessionEventKindView::RunAccepted { .. }))
+                .count()
+                == 1
+        );
         Ok(())
     })
     .await

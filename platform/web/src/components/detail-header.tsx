@@ -248,13 +248,17 @@ function InlineTool({ tool: action }: { tool: CollapsibleTool }) {
 
 function CollapsedTools({ tools: actions }: { tools: CollapsibleTool[] }) {
   const navigate = useNavigate();
+  // A lone view switch can show the active view, leaving ⋯ for the actions menu.
+  const choice = actions.length === 1 && actions[0]?.kind === "choice" ? actions[0] : undefined;
+  const selected = choice?.options.find((option) => option.value === choice.value);
+  const label = choice && selected?.icon ? `${choice.label}: ${selected.label}` : "More tools";
   return (
     <DropdownMenu>
-      <WithTooltip content="More tools">
+      <WithTooltip content={label}>
         <DropdownMenuTrigger
-          render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label="More tools" />}
+          render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground" aria-label={label} />}
         >
-          <MoreIcon />
+          {selected?.icon ?? <MoreIcon />}
         </DropdownMenuTrigger>
       </WithTooltip>
       <DropdownMenuContent notch align="end" className="min-w-56">

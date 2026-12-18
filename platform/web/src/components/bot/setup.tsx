@@ -1,7 +1,8 @@
+import { helpTarget } from "@/components/ui/help-target";
 import { defaultEnvironmentAttachment } from "@/lib/sessions/resource-features";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ConfigureIcon, CopiedIcon, CopyIcon, ExpandIcon, GoToIcon } from "@/icons";
+import { ConfigureIcon, ExpandIcon, GoToIcon } from "@/icons";
 import { Link, useNavigate } from "react-router-dom";
 import {
   api,
@@ -17,20 +18,11 @@ import {
   type ProfileDocument,
   type ProfileSummary,
 } from "@/api";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -41,7 +33,8 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { WithTooltip } from "@/components/ui/tooltip";
+import { CodeBlock } from "@/components/ui/code-block";
+import { CopyButton } from "@/components/ui/copy-button";
 import { MetadataMapEditor } from "@/components/session/metadata-editor";
 import { SessionConfigEditor } from "@/components/session/session-config-editor";
 import { useSessionConfigEditorOptions } from "@/lib/sessions/editor-options";
@@ -162,6 +155,38 @@ export function BotSetup({
   );
 }
 
+// Anchor the main topics to section buttons so they stay reachable even when collapsed.
+const setupHelp = {
+  identity: {
+    title: "Recognize this bot",
+    content: "The display name appears in the bot list. Use the stable bot ID when another bot or an integration needs to address this one.",
+  },
+  brief: {
+    title: "Define the bot’s job",
+    content: "Describe what to do when an event arrives, what a good result looks like and when to ask for help. Each event includes this brief after the profile’s base instructions.",
+  },
+  triggers: {
+    title: "Choose what wakes the bot",
+    content: "Use a schedule for regular work, a webhook for incoming requests or a poll to check a source. You can still message the bot when it has no triggers.",
+  },
+  "session-profile": {
+    title: "Choose a model and tools",
+    content: "The session profile supplies the bot’s base instructions and capabilities. Check which other bots use the profile before changing it. Existing threads keep their setup until they close.",
+  },
+  "other-bots": {
+    title: "Control messages between bots",
+    content: "Sending and receiving are separate permissions. To receive messages, choose which bots may contact this one. Save the inbox before adjusting routing or batching.",
+  },
+  guardrails: {
+    title: "Limit activity",
+    content: "The daily limit counts both the bot’s own runs and its sub-agents. Excess events wait until the next UTC day. Open this section to review flood protection and who can change the brief.",
+  },
+  danger: {
+    title: "Decide whether to pause, close or delete",
+    content: "Pause from the bot header for a temporary stop. Closing cancels runs and ends conversations permanently. Deleting also frees the bot ID and erases its event history. Conversation history stays.",
+  },
+};
+
 function SetupSection({
   id,
   title,
@@ -172,7 +197,7 @@ function SetupSection({
   tone,
   children,
 }: {
-  id: string;
+  id: keyof typeof setupHelp;
   title: string;
   description: string;
   /** One line shown while closed: what is set, not what the section is. */
@@ -195,6 +220,7 @@ function SetupSection({
     >
       <div className="flex min-w-0 items-center gap-2 pr-3">
         <button
+          {...helpTarget(setupHelp[id])}
           type="button"
           onClick={() => setOpen((value) => !value)}
           aria-expanded={open}
@@ -263,32 +289,6 @@ function SaveRow({
   );
 }
 
-/// Copies the bot's id; the icon turns to a check for a moment once it has.
-function CopyIdButton({ id }: { id: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1_500);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
-  return (
-    <WithTooltip content={copied ? "Copied" : "Copy bot id"}>
-      <Button
-        type="button"
-        variant="secondary"
-        size="icon"
-        className="shrink-0"
-        aria-label={copied ? "Bot id copied" : "Copy bot id"}
-        onClick={() => {
-          void navigator.clipboard.writeText(id).then(() => setCopied(true)).catch(() => undefined);
-        }}
-      >
-        {copied ? <CopiedIcon /> : <CopyIcon />}
-      </Button>
-    </WithTooltip>
-  );
-}
-
 function IdentitySection({ universeId, bot, manage }: { universeId: string; bot: BotView; manage: boolean }) {
   const [displayName, setDisplayName] = useState(bot.displayName ?? "");
   const [description, setDescription] = useState(bot.description ?? "");
@@ -323,7 +323,7 @@ function IdentitySection({ universeId, bot, manage }: { universeId: string; bot:
               <FieldLabel htmlFor="bot-id">Id</FieldLabel>
               <div className="flex gap-2">
                 <Input id="bot-id" value={bot.botId} readOnly className="font-mono" />
-                <CopyIdButton id={bot.botId} />
+                <CopyButton text={bot.botId} label="Copy bot id" copiedLabel="Bot id copied" variant="secondary" size="icon" />
               </div>
               <FieldDescription>What other bots, briefs, and URLs use. It cannot change.</FieldDescription>
             </Field>
@@ -556,9 +556,12 @@ function SessionProfileSection({
               onValidityChange={setConfigError}
               onChange={(config) => setConfigDraft(config as Record<string, unknown> | undefined)}
             /> : (
-              <pre className="overflow-auto whitespace-pre-wrap break-words rounded-md border p-3 text-xs" aria-label="Profile configuration">
-                {JSON.stringify({ config: profile.config, metadata: profile.metadata }, null, 2)}
-              </pre>
+              <CodeBlock
+                aria-label="Profile configuration"
+                language="JSON"
+                wrap
+                code={JSON.stringify({ config: profile.config, metadata: profile.metadata }, null, 2)}
+              />
             )}
             {defaultEnvironment?.environmentId && (
               <BotEnvironmentCard handle={handle} universeId={universeId} environmentId={defaultEnvironment.environmentId} />
@@ -667,6 +670,27 @@ function ProfileSwitcher({
   );
 }
 
+function guardrailProblem(
+  { runsPerDay, breaker, routedSessionCloseAfterMs }: Pick<BotInput, "runsPerDay" | "breaker" | "routedSessionCloseAfterMs">,
+  savedCloseAfterMs: BotView["routedSessionCloseAfterMs"],
+): string | null {
+  if (runsPerDay != null && (!Number.isSafeInteger(runsPerDay) || runsPerDay < 1)) {
+    return "Enter a positive whole number for the daily run limit.";
+  }
+  // Preserve finer-grained durations supplied by the API on unrelated edits.
+  if (routedSessionCloseAfterMs != null && routedSessionCloseAfterMs !== savedCloseAfterMs
+    && (!Number.isSafeInteger(routedSessionCloseAfterMs) || routedSessionCloseAfterMs < 86_400_000)) {
+    return "Idle close must be at least one day.";
+  }
+  if (breaker && (!Number.isSafeInteger(breaker.fires) || breaker.fires < 1)) {
+    return "Enter a positive whole number of events.";
+  }
+  if (breaker && (!Number.isSafeInteger(breaker.windowMs) || breaker.windowMs < 1_000)) {
+    return "The flood protection window must be at least one second.";
+  }
+  return null;
+}
+
 function GuardrailsSection({
   universeId,
   bot,
@@ -681,34 +705,34 @@ function GuardrailsSection({
   const controller = state?.controller ?? undefined;
   const [runsPerDay, setRunsPerDay] = useState(bot.runsPerDay?.toString() ?? "");
   const [breakerFires, setBreakerFires] = useState(bot.breaker?.fires.toString() ?? "");
-  const [breakerWindow, setBreakerWindow] = useState(bot.breaker ? String(Math.round(bot.breaker.windowMs / 60_000)) : "");
-  const [closeAfterDays, setCloseAfterDays] = useState(bot.routedSessionCloseAfterMs ? String(Math.round(bot.routedSessionCloseAfterMs / 86_400_000)) : "");
+  const [breakerWindow, setBreakerWindow] = useState(bot.breaker ? String(bot.breaker.windowMs / 60_000) : "");
+  const [closeAfterDays, setCloseAfterDays] = useState(bot.routedSessionCloseAfterMs ? String(bot.routedSessionCloseAfterMs / 86_400_000) : "");
   const [selfConfig, setSelfConfig] = useState(bot.selfConfig ?? false);
   useEffect(() => {
     setRunsPerDay(bot.runsPerDay?.toString() ?? "");
     setBreakerFires(bot.breaker?.fires.toString() ?? "");
-    setBreakerWindow(bot.breaker ? String(Math.round(bot.breaker.windowMs / 60_000)) : "");
-    setCloseAfterDays(bot.routedSessionCloseAfterMs ? String(Math.round(bot.routedSessionCloseAfterMs / 86_400_000)) : "");
+    setBreakerWindow(bot.breaker ? String(bot.breaker.windowMs / 60_000) : "");
+    setCloseAfterDays(bot.routedSessionCloseAfterMs ? String(bot.routedSessionCloseAfterMs / 86_400_000) : "");
     setSelfConfig(bot.selfConfig ?? false);
   }, [bot.runsPerDay, bot.breaker, bot.routedSessionCloseAfterMs, bot.selfConfig]);
 
-  const fields = () => ({
-    runsPerDay: runsPerDay.trim() ? Number(runsPerDay) : null,
+  const fields = {
+    runsPerDay: runsPerDay.trim() ? parseNumberDraft(runsPerDay) : null,
     breaker: breakerFires.trim()
-      ? { fires: Number(breakerFires), windowMs: Math.round(Number(breakerWindow.trim() || "10") * 60_000) }
+      ? { fires: parseNumberDraft(breakerFires), windowMs: Math.round(parseNumberDraft(breakerWindow.trim() || "10") * 60_000) }
       : null,
-    routedSessionCloseAfterMs: closeAfterDays.trim() ? Math.round(Number(closeAfterDays) * 86_400_000) : null,
+    routedSessionCloseAfterMs: closeAfterDays.trim() ? Math.round(parseNumberDraft(closeAfterDays) * 86_400_000) : null,
     selfConfig,
-  });
+  };
   const botDirty =
-    JSON.stringify(fields()) !==
+    JSON.stringify(fields) !==
     JSON.stringify({
       runsPerDay: bot.runsPerDay ?? null,
       breaker: bot.breaker ?? null,
       routedSessionCloseAfterMs: bot.routedSessionCloseAfterMs ?? null,
       selfConfig: bot.selfConfig ?? false,
     });
-  const problem = closeAfterDays.trim() && !(Number(closeAfterDays) >= 1) ? "Idle close must be at least one day." : null;
+  const problem = guardrailProblem(fields, bot.routedSessionCloseAfterMs);
 
   const save = useBotPut(universeId, bot);
   const closed = bot.closedAtMs != null;
@@ -725,12 +749,12 @@ function GuardrailsSection({
       <div className="grid gap-4 sm:grid-cols-2">
         <Field>
           <FieldLabel htmlFor="bot-runs-per-day">Daily run limit</FieldLabel>
-          <Input
+          <NumberInput
             id="bot-runs-per-day"
-            type="number"
+            integer
             min={1}
             value={runsPerDay}
-            onChange={(event) => setRunsPerDay(event.target.value)}
+            onDraftChange={setRunsPerDay}
             placeholder="No limit"
             disabled={readOnly}
           />
@@ -741,12 +765,11 @@ function GuardrailsSection({
         </Field>
         <Field>
           <FieldLabel htmlFor="bot-close-days">Close inactive threads after (days)</FieldLabel>
-          <Input
+          <NumberInput
             id="bot-close-days"
-            type="number"
             min={1}
             value={closeAfterDays}
-            onChange={(event) => setCloseAfterDays(event.target.value)}
+            onDraftChange={setCloseAfterDays}
             placeholder="Keep forever"
             disabled={readOnly}
           />
@@ -755,27 +778,32 @@ function GuardrailsSection({
             override it.
           </FieldDescription>
         </Field>
-        <div className="grid gap-3 sm:col-span-2 sm:grid-cols-[1fr_1fr]">
+        <div
+          {...helpTarget({
+            title: "Pause a trigger that fires too often",
+            content: "Set an event count and a time window in minutes. If a trigger exceeds that rate, it pauses until someone resumes it. Leave the count blank to turn protection off.",
+          })}
+          className="grid gap-3 sm:col-span-2 sm:grid-cols-[1fr_1fr]"
+        >
           <Field>
             <FieldLabel htmlFor="bot-breaker-fires">Flood protection: events</FieldLabel>
-            <Input
+            <NumberInput
               id="bot-breaker-fires"
-              type="number"
+              integer
               min={1}
               value={breakerFires}
-              onChange={(event) => setBreakerFires(event.target.value)}
+              onDraftChange={setBreakerFires}
               placeholder="Off"
               disabled={readOnly}
             />
           </Field>
           <Field>
             <FieldLabel htmlFor="bot-breaker-window">per window (minutes)</FieldLabel>
-            <Input
+            <NumberInput
               id="bot-breaker-window"
-              type="number"
               min={1}
               value={breakerWindow}
-              onChange={(event) => setBreakerWindow(event.target.value)}
+              onDraftChange={setBreakerWindow}
               placeholder="10"
               disabled={readOnly}
             />
@@ -801,7 +829,7 @@ function GuardrailsSection({
           pending={save.isPending}
           error={problem ?? save.error?.message}
           disabled={closed || problem !== null}
-          onSave={() => save.mutate(fields())}
+          onSave={() => save.mutate(fields)}
           note="Grants change the bot's toolset; its sessions pick that up at their next idle moment."
         />
       )}
@@ -1035,6 +1063,7 @@ function DangerSection({
 }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const [confirming, setConfirming] = useState<"close" | "delete" | null>(null);
   const closed = bot.closedAtMs != null;
   const close = useMutation({
     mutationFn: () =>
@@ -1076,25 +1105,18 @@ function DangerSection({
             conversation is closed, schedules are dropped, and new events are refused. The record, its history, the
             id, and its environment stay.
           </p>
-          <AlertDialog>
-            <AlertDialogTrigger render={<Button variant="outline" size="sm" disabled={close.isPending} />}>
-              {close.isPending ? "Closing…" : "Close bot"}
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Close {botLabel(bot)}?</AlertDialogTitle>
-                <AlertDialogDescription>
-                  This cannot be undone. Pending events are archived, active runs are cancelled, all conversations
-                  are closed, and webhooks and other bots are refused from now on. The environment is left alone.
-                  To pause instead, use Pause in the header.
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Keep running</AlertDialogCancel>
-                <AlertDialogAction onClick={() => close.mutate()}>Close bot</AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          <Button variant="outline" size="sm" disabled={close.isPending} onClick={() => setConfirming("close")}>
+            Close bot
+          </Button>
+          <ConfirmDialog
+            open={confirming === "close"}
+            onOpenChange={(open) => setConfirming(open ? "close" : null)}
+            title={<>Close {botLabel(bot)}?</>}
+            description="This cannot be undone. Pending events are archived, active runs are cancelled, all conversations are closed, and webhooks and other bots are refused from now on. The environment is left alone. To pause instead, use Pause in the header."
+            cancelLabel="Keep running"
+            confirmLabel="Close bot"
+            onConfirm={() => close.mutateAsync()}
+          />
         </div>
       )}
       <div className="flex min-w-0 items-start justify-between gap-3">
@@ -1103,29 +1125,21 @@ function DangerSection({
           retains its conversations, and frees the id{closed ? "." : " — it closes the bot first."} Environments and
           profiles are never deleted with a bot.
         </p>
-        <AlertDialog>
-          <AlertDialogTrigger render={<Button variant="destructive" size="sm" disabled={remove.isPending} />}>
-            {remove.isPending ? "Deleting…" : "Delete bot"}
-          </AlertDialogTrigger>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Delete {botLabel(bot)}?</AlertDialogTitle>
-              <AlertDialogDescription>
-                {closed
-                  ? "The record and its event history are erased. Conversation history is retained; the id becomes available again."
-                  : "The bot is closed first (runs cancelled, conversations closed, events refused), then the record and its event history are erased. Conversation history is retained and the id becomes available again."}
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Keep</AlertDialogCancel>
-              <AlertDialogAction onClick={() => remove.mutate()}>Delete bot</AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <Button variant="destructive" size="sm" disabled={remove.isPending} onClick={() => setConfirming("delete")}>
+          Delete bot
+        </Button>
+        <ConfirmDialog
+          open={confirming === "delete"}
+          onOpenChange={(open) => setConfirming(open ? "delete" : null)}
+          title={<>Delete {botLabel(bot)}?</>}
+          description={closed
+            ? "The record and its event history are erased. Conversation history is retained and the id becomes available again."
+            : "The bot is closed first (runs cancelled, conversations closed, events refused), then the record and its event history are erased. Conversation history is retained and the id becomes available again."}
+          cancelLabel="Keep"
+          confirmLabel="Delete bot"
+          onConfirm={() => remove.mutateAsync()}
+        />
       </div>
-      {(close.error || remove.error) && (
-        <p className="text-xs text-destructive">{close.error?.message ?? remove.error?.message}</p>
-      )}
     </SetupSection>
   );
 }

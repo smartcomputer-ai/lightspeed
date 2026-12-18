@@ -526,7 +526,7 @@ async fn resolve_rules<'a>(
     for rule in wanted {
         let id = match &rule.organization {
             None => None,
-            Some(name) => match organization_ids.get(name) {
+            Some(name) => match declared.rule_organization(name, &organization_ids) {
                 Some(id) => Some(id.clone()),
                 None if declared.organizations.contains(name) => None,
                 None => {

@@ -8,6 +8,25 @@ import { identityEnv, identityFixture } from "../test/identity-fixture.js";
 import type { AppContext } from "./context.js";
 
 const issuer = "https://identity.example.test";
+it("requires exact IDs, company admission for directory identities, and a single reference", () => {
+  const person = { id: "User-1", externalId: "Employee-1", identitySource: "company", companyAdmitted: true,
+    email: "owner@example.test", emailVerified: true, banned: false } as typeof schema.user.$inferSelect;
+  const roles = ["member", "admin"] as const;
+  const byId = { members: [{ userId: person.id, role: "admin" as const }] };
+  const byDirectory = { members: [{ externalId: "Employee-1", role: "admin" as const }] };
+  for (const policy of [byId, byDirectory]) {
+    expect(declaredPrincipalRole(policy, person, roles)).toBe("admin");
+    expect(declaredPrincipalRole(policy, { ...person, banned: true }, roles)).toBeUndefined();
+    expect(declaredPrincipalRole(policy, { ...person, companyAdmitted: false }, roles)).toBeUndefined();
+    expect(declaredPrincipalRole(policy, { ...person, id: "user-1", externalId: "employee-1" }, roles)).toBeUndefined();
+  }
+  const local = { ...person, identitySource: "local", companyAdmitted: false };
+  expect(declaredPrincipalRole(byId, local, roles)).toBe("admin");
+  expect(declaredPrincipalRole(byDirectory, local, roles)).toBeUndefined();
+  const mixed = { members: [{ email: person.email, userId: "other", role: "admin" as const }] };
+  expect(declaredPrincipalRole(mixed, person, roles)).toBeUndefined();
+});
+
 it("combines scoped manual and exact company-group roles without granting deployment authority", () => {
   const identity = { email: "owner@example.test", emailVerified: true, oidcIssuer: issuer, oidcSubject: "owner", identitySource: "company", companyAdmitted: true, directoryGroups: ["research-readers"], banned: false } as typeof schema.user.$inferSelect;
   const roles = ["viewer", "contributor", "operator", "owner"] as const;

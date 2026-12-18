@@ -1296,15 +1296,7 @@ mod tests {
     }
 
     fn run_config() -> RunConfig {
-        RunConfig {
-            max_turns: None,
-            model_override: None,
-            max_output_tokens: None,
-            reasoning_effort: None,
-            processing_tier: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-        }
+        RunConfig::default()
     }
 
     async fn runner_with(llm: Arc<dyn CoreAgentLlm>) -> (SessionRunner, harness::SessionId) {
@@ -1315,6 +1307,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -1417,6 +1410,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -1506,6 +1500,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: source_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -1669,6 +1664,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -1768,6 +1764,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -2036,6 +2033,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,
@@ -2137,6 +2135,7 @@ mod tests {
             .create_session(CreateSession {
                 metadata: Default::default(),
                 session_id: session_id.clone(),
+                display_name_source: None,
                 display_name: None,
                 origin: None,
                 delete_after_close_ms: None,

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { LightspeedClient } from "@lightspeed-ai/sdk";
+import { creatingRuntime } from "../test/creating-runtime.js";
 import { workloadIssuer } from "../test/workload-issuer.js";
 import { federationConfig } from "./federation-config.js";
 import { WorkloadFederation } from "./federation.js";
@@ -193,7 +194,7 @@ it.each([true, undefined])("binds by trusted email with email_verified=%s and fo
   expect(await loginStatus(target, claims)).toBe(200);
   expect(await companyUser()).toMatchObject({
     id: pending.id, oidcIssuer: issuer, oidcSubject: "subject-1", expectedIssuer: null,
-    emailVerified: verified === true, provisioningRevision: 2,
+    emailVerified: true, provisioningRevision: 2,
   });
   expect(await loginStatus(target, claims)).toBe(200);
   expect((await companyUser()).provisioningRevision).toBe(2);
@@ -444,6 +445,65 @@ it("keeps emergency access working during provider failure and can turn password
   expect(response.status).toBe(401);
 });
 
+it("opens a preconfigured personal universe as Owner on the first entitled email sign-in", async () => {
+  const workload = await workloadIssuer();
+  const federation = new WorkloadFederation(federationConfig.parse({
+    issuers: [workload.trusted],
+    deploymentWorkloads: [{
+      name: "onboarding", issuer: "cluster", subject: workload.subject,
+      actions: ["provisionCompanyUsers", "managePersonalUniverses"],
+    }],
+  }));
+  const target = await identityFixture({
+    ...identityEnv, federation, oidc: { ...identityEnv.oidc!, bindingMode: "email", autoCreate: false },
+    lightspeedApiUrl: "https://runtime.example/api/v1", lightspeedApiToken: "personal-provisioning-test-runtime-token",
+  });
+  try {
+    const options = {
+      endpoint: identityEnv.baseUrl, token: await workload.mint(),
+      fetch: (url: string | URL | Request, init?: RequestInit) => Promise.resolve(target.app.request(new Request(url, init))),
+    };
+    const bridge = new LightspeedClient(options).platform;
+    const declaration = { handle: "personal-ada", personal: { email: "USER@example.test" } };
+    expect(await bridge.ensurePersonalOrganization({ ...declaration, dryRun: true }))
+      .toEqual({ organizationId: null, handle: declaration.handle, created: true });
+    expect((await bridge.listPlatformUsers({ identitySource: "company" })).users).toEqual([]);
+    const org = await bridge.ensurePersonalOrganization(declaration);
+    expect(org).toEqual({ organizationId: expect.any(String), handle: declaration.handle, created: true });
+    const { users: [owner] } = await bridge.listPlatformUsers({ identitySource: "company" });
+    expect(owner).toMatchObject({ bindingState: "unbound", email: "user@example.test", providerCheckedAt: null });
+    const forwarded = vi.fn();
+    const runtime = creatingRuntime(new Map(), forwarded);
+    fetchMock.mockImplementation((url: string | URL | Request, init?: RequestInit) =>
+      new URL(url instanceof Request ? url.url : url).origin === issuer ? providerFetch(url, init) : runtime(url, init));
+    const { universe } = await bridge.createUniverse({ organizationId: org.organizationId!, handle: "ada-office", name: "Office" });
+    expect(universe.status).toBe("active");
+    await new LightspeedClient({ ...options, universe: universe.lightspeedUniverseId }).createEnvironment({
+      requestId: crypto.randomUUID(), environmentId: "office", providerId: "pods", templateId: "default",
+    });
+    expect(forwarded).toHaveBeenCalledWith(expect.objectContaining({
+      operation: "environments/create", universe: universe.lightspeedUniverseId,
+      params: expect.objectContaining({ environmentId: "office", providerId: "pods", templateId: "default" }),
+    }));
+    expect(await loginStatus(target, { groups: [] })).toBe(401);
+    expect(await loginStatus(target, { email_verified: false })).toBe(401);
+    const { cookie } = await login({}, {}, target);
+    const visible = await target.request("/api/ui/universes", undefined, cookie);
+    expect(await visible.json()).toEqual([expect.objectContaining({ handle: "ada-office", role: "owner" })]);
+    expect((await bridge.getPlatformUser({ userId: owner!.id })).user).toMatchObject({
+      bindingState: "bound", identity: { issuer, subject: "subject-1" },
+    });
+    expect(await bridge.ensurePersonalOrganization(declaration)).toEqual({ ...org, created: false });
+    expect(await bridge.ensurePersonalOrganization({ handle: "ada-by-subject", personal: { issuer, subject: "subject-1" } }))
+      .toEqual({ ...org, created: false });
+    expect(await target.db.select().from(schema.organization).where(eq(schema.organization.personalUserId, owner!.id)))
+      .toMatchObject([{ id: org.organizationId }]);
+  } finally {
+    await target.postgres.close();
+    await workload.close();
+  }
+}, 30000);
+
 it("shows the bridge's explicit grant on the very first browser login and preserves it across a rebind", async () => {
   const workload = await workloadIssuer();
   const federation = new WorkloadFederation(federationConfig.parse({
@@ -488,6 +548,86 @@ it("shows the bridge's explicit grant on the very first browser login and preser
     await workload.close();
   }
 }, 30000);
+
+it.each([
+  ["email", undefined, true],
+  ["email", false, false],
+  ["email", "true", false],
+  ["email", null, false],
+  ["exact", undefined, false],
+  ["claim", undefined, false],
+  ["exact", true, true],
+] as const)("matches declared email memberships in %s mode with email_verified=%s", async (bindingMode, email_verified, matches) => {
+  const target = await bindingApp(bindingMode === "claim" ? claimBinding : { bindingMode });
+  const organizationId = crypto.randomUUID();
+  const email = "USER@example.test";
+  await fixture.db.insert(schema.organization).values({
+    id: organizationId, name: "Declared", slug: organizationId, createdAt: new Date(),
+    membershipPolicy: { members: [{ email, role: "member" }] },
+  });
+  try {
+    await fixture.db.insert(schema.universes).values({
+      organizationId, lightspeedUniverseId: crypto.randomUUID(), name: "Research", handle: "research",
+      accessPolicy: { members: [{ email, role: "operator" }] },
+    });
+    const { cookie } = await login({ email_verified }, {}, target);
+    const visible = async () => {
+      const response = await target.request("/api/ui/universes", undefined, cookie);
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    expect((await companyUser()).emailVerified).toBe(matches);
+    const organization = await target.request(`/api/v1/platform/organizations/${organizationId}`, undefined, cookie);
+    expect(organization.status).toBe(matches ? 200 : 404);
+    expect(await visible()).toEqual(matches ? [expect.objectContaining({ handle: "research", role: "operator" })] : []);
+    if (bindingMode === "email" && email_verified === undefined) {
+      expect(await loginStatus(target, { email_verified: false })).toBe(200);
+      expect(await visible()).toEqual([]);
+      expect(await loginStatus(target)).toBe(200);
+      expect(await visible()).toMatchObject([{ role: "operator" }]);
+      expect(await loginStatus(await bindingApp({ bindingMode: "exact" }))).toBe(200);
+      expect(await visible()).toEqual([]);
+    }
+  } finally {
+    await fixture.db.delete(schema.organization).where(eq(schema.organization.id, organizationId));
+  }
+});
+
+it("applies directory and Platform IDs in either policy on first login and removes access when membership ends", async () => {
+  const target = await bindingApp({ bindingMode: "email" });
+  const { cookie: admin } = await login({ sub: "admin", email: "admin@example.test", groups: ["lightspeed-admins"] }, {}, target);
+  const pending = await provision();
+  const orgId = crypto.randomUUID();
+  const universe = crypto.randomUUID();
+  await fixture.db.insert(schema.organization).values({ id: orgId, name: "Directory", slug: orgId, createdAt: new Date(), baseUniverseRole: null });
+  try {
+    await fixture.db.insert(schema.universes).values({ organizationId: orgId, lightspeedUniverseId: universe, name: "Office", handle: "office" });
+    const organization = `/api/v1/platform/organizations/${orgId}`;
+    const access = `/api/v1/platform/universes/${universe}/access-policy`;
+    const directory = { externalId: pending.externalId! };
+    const platform = { userId: pending.id };
+    const policies = async (member: typeof directory | typeof platform, owner: typeof directory | typeof platform) => {
+      const membershipPolicy = { members: [{ ...member, role: "member" }] };
+      const policy = { members: [{ ...owner, role: "owner" }] };
+      expect(await (await target.request(organization, { membershipPolicy }, admin, "PATCH")).json()).toMatchObject({ organization: { membershipPolicy } });
+      expect(await (await target.request(access, { policy }, admin, "PUT")).json()).toEqual({ policy });
+    };
+    await policies(directory, platform);
+    const { cookie } = await login({}, {}, target);
+    const visible = async () => (await target.request("/api/ui/universes", undefined, cookie)).json();
+    expect(await visible()).toMatchObject([{ handle: "office", role: "owner" }]);
+    await policies(platform, directory);
+    expect(await visible()).toMatchObject([{ handle: "office", role: "owner" }]);
+    await policies(platform, { externalId: pending.externalId!.toLowerCase() });
+    expect(await visible()).toEqual([]);
+    await policies({ externalId: "another-person" }, platform);
+    expect((await target.request(organization, undefined, cookie)).status).toBe(404);
+    expect(await visible()).toEqual([]);
+    expect(await fixture.db.select().from(schema.member).where(eq(schema.member.organizationId, orgId))).toEqual([]);
+  } finally {
+    await fixture.db.delete(schema.organization).where(eq(schema.organization.id, orgId));
+  }
+});
 
 it("applies scoped directory roles from verified claims and removes them on the next login", async () => {
   const orgId = crypto.randomUUID();

@@ -101,14 +101,13 @@ function ApplicationDetails({ application, list, unpublishScope, showOAuth, canM
       <ApplicationAccessNote application={application} />
       {application.endpoint && application.canManage && unpublishScope && (
         <ResourceActions>
-          {unpublish.error && <p role="alert" className="basis-full text-sm text-destructive">{unpublish.error.message}</p>}
           <ConfirmDangerButton label="Unpublish" title={`Unpublish ${application.name}?`} pending={unpublish.isPending}
             description={keepsOAuth
               ? "Its address stops working. Its OAuth integration stays."
               : application.clientId
                 ? "Its address stops working. Publishing again gives it a new address."
                 : "Its address stops working and the application is removed. Publishing again gives it a new address."}
-            onConfirm={() => unpublish.mutate()} />
+            onConfirm={() => unpublish.mutateAsync()} />
         </ResourceActions>
       )}
       {showOAuth && canManageOAuth && (

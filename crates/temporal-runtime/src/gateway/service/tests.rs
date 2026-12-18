@@ -6,6 +6,83 @@ use tools::prompts::active_prompt_instruction_entries as active_prompt_context_e
 use tools::skills::SkillLocation;
 use vfs::VfsPath;
 
+#[tokio::test]
+async fn summaries_follow_name_writes_without_inheriting_creator_or_branch_source() {
+    use harness::storage::{
+        CreateClonedSession, CreateForkedSession, CreateSession, DisplayNameSource as Source,
+        InMemorySessionStore,
+    };
+    let store = InMemorySessionStore::new();
+    let id = SessionId::new("review");
+    let parent = store
+        .create_session(CreateSession {
+            session_id: id.clone(),
+            display_name: Some("Review".into()),
+            display_name_source: Some(Source::System),
+            metadata: Default::default(),
+            origin: None,
+            created_at_ms: 1,
+            delete_after_close_ms: None,
+        })
+        .await
+        .unwrap();
+    let summary = |record: harness::storage::SessionRecord| {
+        session_summary_view(
+            record.clone(),
+            &record,
+            ResourceAccessSummary {
+                visibility: Visibility::Universe,
+                created_by: Some(Attribution::Actor { id: "alice".into() }),
+            },
+        )
+    };
+    let initial = summary(parent);
+    assert_eq!(
+        initial.display_name_source,
+        Some(api::DisplayNameSource::System)
+    );
+    let renamed = summary(
+        store
+            .set_session_display_name(&id, initial.display_name.clone(), Some(Source::User))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(renamed.display_name, initial.display_name);
+    assert_eq!(
+        renamed.display_name_source,
+        Some(api::DisplayNameSource::User)
+    );
+    assert!(renamed.revision > initial.revision);
+
+    let cloned = store
+        .create_cloned_session(CreateClonedSession {
+            source_session_id: id.clone(),
+            session_id: SessionId::new("clone"),
+            created_at_ms: 2,
+            opening_events: vec![],
+        })
+        .await
+        .unwrap();
+    let forked = store
+        .create_forked_session(CreateForkedSession {
+            source_session_id: id.clone(),
+            session_id: SessionId::new("fork"),
+            created_at_ms: 2,
+            source_seq: harness::EventSeq::new(0),
+        })
+        .await
+        .unwrap();
+    let cleared = store
+        .set_session_display_name(&id, None, None)
+        .await
+        .unwrap();
+    for record in [cloned, forked, cleared] {
+        let view = summary(record);
+        assert_eq!(view.display_name, None);
+        assert_eq!(view.display_name_source, None);
+    }
+}
+
 fn active_entry(kind: ContextEntryKind) -> harness::ContextEntry {
     harness::ContextEntry {
         origin: Some("user:ada".to_owned()),
@@ -2049,6 +2126,62 @@ fn run_start_records_only_explicit_limit_overrides() {
     .expect("run config");
 
     assert_eq!(run_config.max_turns, Some(4));
+}
+
+#[test]
+fn materialized_detached_input_is_not_a_caller_submission() {
+    use harness::{CoreAgentEvent, RunEvent};
+    let promise_id = harness::PromiseId::from_number(1);
+    let id = promise_id.followup_submission_id();
+    let run_id = RunId::new(1);
+    let input = vec![test_user_message_input(BlobRef::from_bytes(b"result"))];
+    let mut state = harness::CoreAgentState::new();
+    let events = [
+        CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Opened {
+            config: temporal_workflow::default_session_config(openai_model()),
+        }),
+        CoreAgentEvent::Run(RunEvent::Accepted(harness::AcceptedRunEvent {
+            run_id,
+            submission_id: Some(id.clone()),
+            source: harness::RunSource::DetachedPromise {
+                promise_id,
+                status: harness::PromiseStatus::Resolved,
+                payload_ref: None,
+                error_ref: None,
+            },
+            run_config: Default::default(),
+            model_facts: Default::default(),
+            config_revision: 0,
+            notify_on_terminal: vec![],
+            requested_by: None,
+        })),
+        CoreAgentEvent::Run(RunEvent::Started { run_id }),
+        CoreAgentEvent::Run(RunEvent::Prepared {
+            run_id,
+            input: input.clone(),
+            model_facts: Default::default(),
+        }),
+    ];
+    for (index, event) in events.into_iter().enumerate() {
+        let seq = index as u64 + 1;
+        harness::apply_event(
+            &mut state,
+            &harness::CoreAgentEntry {
+                position: harness::session::SessionPosition {
+                    seq: harness::EventSeq::new(seq),
+                },
+                observed_at_ms: seq,
+                joins: Default::default(),
+                event,
+            },
+        )
+        .unwrap();
+    }
+    let source = harness::RunRequestSource::Input { input };
+    assert!(matches!(
+        existing_run_submission(&state, &id, &source, &RunConfig::default(), &[]),
+        Some(ExistingRunSubmission::Reject)
+    ));
 }
 
 #[test]

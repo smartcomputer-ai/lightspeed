@@ -12,8 +12,8 @@ import {
 } from "@/components/ui/card";
 import { Field, FieldDescription, FieldLabel } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
-import { CopiedIcon, CopyIcon } from "@/icons";
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
+import { CopyButton } from "@/components/ui/copy-button";
 
 /// Settings kept with the account: who you are, how you sign in, and the
 /// API keys that act as you.
@@ -206,15 +206,11 @@ function PasswordCard() {
 
 /// A read-only identifier with a button that copies it.
 function CopyableId({ id, value, label }: { id: string; value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
   return (
     <InputGroup>
       <InputGroupInput id={id} value={value} readOnly className="font-mono" onFocus={(event) => event.currentTarget.select()} />
       <InputGroupAddon align="inline-end">
-        <InputGroupButton size="icon-xs" aria-label={copied ? `Copied ${label}` : `Copy ${label}`} title={copied ? "Copied" : "Copy"}
-          onClick={() => void navigator.clipboard.writeText(value).then(() => setCopied(true)).catch(() => undefined)}>
-          {copied ? <CopiedIcon /> : <CopyIcon />}
-        </InputGroupButton>
+        <CopyButton text={value} label={`Copy ${label}`} copiedLabel={`Copied ${label}`} />
       </InputGroupAddon>
     </InputGroup>
   );

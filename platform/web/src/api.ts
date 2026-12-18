@@ -496,6 +496,7 @@ export interface SessionView {
   activity: SessionActivity;
   id: string;
   displayName?: string | null;
+  displayNameSource?: WireSessionView["displayNameSource"];
   metadata?: Record<string, string>;
   createdAtMs: number;
   updatedAtMs: number;
@@ -558,11 +559,9 @@ export interface SessionRunAccepted {
   run: { id: string; status: SessionRunStatus };
 }
 
-/// POST …/runs/:runId/steer — the steering was admitted into the active run
-/// and reaches the model at its next turn boundary.
-export interface SessionRunSteered {
-  steeringId: string;
-  run: { id: string; status: SessionRunStatus };
+/// POST …/runs/:runId/steer omits steeringId for a follow-up run.
+export interface SessionRunSteered extends SessionRunAccepted {
+  steeringId?: string;
 }
 
 /// POST …/runs/:runId/cancel — the cancel was admitted; `cancelling` for an

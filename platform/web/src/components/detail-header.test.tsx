@@ -71,3 +71,18 @@ it("puts subtools left of the main tools, folding them into a ⋯ menu where nar
   await act(async () => button("B")!.click());
   expect(choose).toHaveBeenCalledWith("b");
 });
+
+it("uses the active view's icon for a narrow view switch beside an actions menu", async () => {
+  await render(
+    [{ kind: "custom", key: "actions", node: <button aria-label="Actions">⋯</button> }],
+    [{
+      kind: "choice", key: "view", label: "View", value: "source", onChange: vi.fn(),
+      options: [
+        { value: "preview", label: "Preview", icon: <svg data-preview /> },
+        { value: "source", label: "Source", icon: <svg data-source /> },
+      ],
+    }],
+  );
+  expect(button("View: Source")?.querySelector("[data-source]")).toBeTruthy();
+  expect(button("More tools")).toBeUndefined();
+});

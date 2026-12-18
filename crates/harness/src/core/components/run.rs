@@ -20,6 +20,11 @@ pub enum Event {
     Started {
         run_id: RunId,
     },
+    Prepared {
+        run_id: RunId,
+        input: Vec<ContextEntryInput>,
+        model_facts: RunModelFacts,
+    },
     SteeringAccepted {
         run_id: RunId,
         steering_id: SteeringId,
@@ -81,6 +86,52 @@ pub struct AcceptedRun {
     pub accepted_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notify_on_terminal: Vec<RunTerminalNotifyIntent>,
+}
+
+impl AcceptedRun {
+    pub fn steerable_input(&self) -> Option<&[ContextEntryInput]> {
+        self.source
+            .steerable_input(self.submission_id.as_ref(), &self.notify_on_terminal)
+    }
+}
+
+impl RunSource {
+    /// Only caller messages can change delivery mode. Internal deliveries
+    /// retain their own lifecycle, receipt and terminal notification.
+    pub fn steerable_input(
+        &self,
+        submission_id: Option<&SubmissionId>,
+        notify: &[RunTerminalNotifyIntent],
+    ) -> Option<&[ContextEntryInput]> {
+        let RunSource::Input { input } = self else {
+            return None;
+        };
+        if !notify.is_empty()
+            || submission_id.is_some_and(|id| {
+                [
+                    "internal:",
+                    "detached_promise_",
+                    "answer-interaction_",
+                    "subagent_run_",
+                    "bot-event-v1-",
+                ]
+                .iter()
+                .any(|prefix| id.as_str().starts_with(*prefix))
+            })
+            || input.is_empty()
+            || !input.iter().all(|entry| {
+                matches!(
+                    entry.kind,
+                    crate::ContextEntryKind::Message {
+                        role: crate::ContextMessageRole::User,
+                    }
+                )
+            })
+        {
+            return None;
+        }
+        Some(input)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +221,11 @@ pub struct ContextRecoveryState {
 }
 
 impl ActiveRun {
+    pub fn needs_preparation(&self) -> bool {
+        self.status == RunStatus::Running
+            && matches!(self.source, RunSource::DetachedPromise { .. })
+    }
+
     pub fn open_interactions(&self) -> impl Iterator<Item = &InteractionRecord> {
         self.interactions
             .values()
@@ -391,7 +447,17 @@ pub enum RunRequestSource {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum RunSource {
-    Input { input: Vec<ContextEntryInput> },
+    Input {
+        input: Vec<ContextEntryInput>,
+    },
+    /// Accepted with settlement. Holds its own refs so promise pruning cannot
+    /// lose the result before the host prepares this run.
+    DetachedPromise {
+        promise_id: PromiseId,
+        status: crate::PromiseStatus,
+        payload_ref: Option<BlobRef>,
+        error_ref: Option<BlobRef>,
+    },
 }
 
 impl RunRequestSource {
@@ -405,6 +471,7 @@ impl RunRequestSource {
 impl RunSource {
     pub fn input(&self) -> &[ContextEntryInput] {
         match self {
+            Self::DetachedPromise { .. } => &[],
             Self::Input { input } => input,
         }
     }
@@ -412,6 +479,7 @@ impl RunSource {
     /// Whether this accepted source matches a client-requested source.
     pub fn matches_request(&self, request: &RunRequestSource) -> bool {
         match (self, request) {
+            (Self::DetachedPromise { .. }, _) => false,
             (Self::Input { input }, RunRequestSource::Input { input: requested }) => {
                 input == requested
             }
@@ -518,6 +586,10 @@ pub const MAX_RETAINED_STEERING_BATCHES: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunsState {
+    /// Preparation replaces the active source with materialized input. Its
+    /// receipt still describes what was accepted, including after a checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_submission_digest: Option<u64>,
     pub active: Option<ActiveRun>,
     pub queued: Vec<AcceptedRun>,
     /// Most recently terminal last. Run ids need not be in order: a queued run can
@@ -1007,6 +1079,26 @@ pub(crate) fn apply_event(
             });
             Ok(())
         }
+        Event::Prepared {
+            run_id,
+            input,
+            model_facts,
+        } => {
+            let run = active_run_mut(state, *run_id)?;
+            if !run.needs_preparation() || input.is_empty() {
+                return Err(DomainError::InvariantViolation(format!(
+                    "invalid preparation for run {run_id}"
+                )));
+            }
+            let digest =
+                accepted_submission_digest(&run.source, &run.run_config, &run.notify_on_terminal);
+            run.source = RunSource::Input {
+                input: input.clone(),
+            };
+            run.model_facts = model_facts.clone();
+            state.runs.prepared_submission_digest = Some(digest);
+            Ok(())
+        }
         Event::SteeringAccepted {
             run_id,
             steering_id,
@@ -1131,8 +1223,8 @@ pub(crate) fn apply_event(
                 )));
             };
             let queued = state.runs.queued.remove(position);
-            let submission_digest = request_run_submission_digest(
-                &source_request_equivalent(&queued.source),
+            let submission_digest = accepted_submission_digest(
+                &queued.source,
                 &queued.run_config,
                 &queued.notify_on_terminal,
             );
@@ -1215,6 +1307,7 @@ fn prune_terminal_run_records(runs: &mut RunsState) {
 /// [`accumulate_run_usage`] totals it from a whole run.
 pub fn run_record_from_entries(entries: &[crate::CoreAgentEntry]) -> Option<RunRecord> {
     let mut accepted = None;
+    let mut prepared = None;
     let mut started_at_ms = None;
     let mut terminal = None;
     for entry in entries {
@@ -1224,6 +1317,10 @@ pub fn run_record_from_entries(entries: &[crate::CoreAgentEntry]) -> Option<RunR
         let outcome = match event {
             Event::Accepted(event) => {
                 accepted = Some((event, entry.position.seq, entry.observed_at_ms));
+                continue;
+            }
+            Event::Prepared { input, .. } => {
+                prepared = Some(input);
                 continue;
             }
             Event::Started { .. } => {
@@ -1245,12 +1342,17 @@ pub fn run_record_from_entries(entries: &[crate::CoreAgentEntry]) -> Option<RunR
         run_id: accepted.run_id,
         status,
         submission_id: accepted.submission_id.clone(),
-        submission_digest: request_run_submission_digest(
-            &source_request_equivalent(&accepted.source),
+        submission_digest: accepted_submission_digest(
+            &accepted.source,
             &accepted.run_config,
             &accepted.notify_on_terminal,
         ),
-        source: compact_terminal_source(accepted.source.clone()),
+        source: compact_terminal_source(match prepared {
+            Some(input) => RunSource::Input {
+                input: input.clone(),
+            },
+            None => accepted.source.clone(),
+        }),
         first_seq,
         terminal_seq,
         accepted_at_ms,
@@ -1300,7 +1402,8 @@ pub(crate) fn match_existing_run_submission(
         .filter(|run| run.submission_id.as_ref() == Some(submission_id))
     {
         return Some(
-            if active.source.matches_request(source)
+            if state.runs.prepared_submission_digest.is_none()
+                && active.source.matches_request(source)
                 && &active.run_config == run_config
                 && active.notify_on_terminal == notify_on_terminal
             {
@@ -1370,12 +1473,14 @@ fn submission_digest_json<T: Serialize>(payload: &T) -> u64 {
     hash
 }
 
-pub(crate) fn source_request_equivalent(source: &RunSource) -> RunRequestSource {
-    match source {
-        RunSource::Input { input } => RunRequestSource::Input {
-            input: input.clone(),
-        },
-    }
+// Input has the same tagged encoding as RunRequestSource::Input. Detached
+// acceptances retain their distinct identity even if the prepared text matches.
+fn accepted_submission_digest(
+    source: &RunSource,
+    run_config: &RunConfig,
+    notify_on_terminal: &[RunTerminalNotifyIntent],
+) -> u64 {
+    submission_digest_json(&("request_run", source, run_config, notify_on_terminal))
 }
 
 pub(crate) fn active_run_mut(
@@ -1434,11 +1539,17 @@ fn finish_active_run(
         .active
         .take()
         .expect("active run checked before take");
-    let submission_digest = request_run_submission_digest(
-        &source_request_equivalent(&active_run.source),
-        &active_run.run_config,
-        &active_run.notify_on_terminal,
-    );
+    let submission_digest = state
+        .runs
+        .prepared_submission_digest
+        .take()
+        .unwrap_or_else(|| {
+            accepted_submission_digest(
+                &active_run.source,
+                &active_run.run_config,
+                &active_run.notify_on_terminal,
+            )
+        });
     state.runs.finished.push(RunRecord {
         run_id: active_run.run_id,
         status,
@@ -1461,7 +1572,9 @@ fn finish_active_run(
 }
 
 fn compact_terminal_source(mut source: RunSource) -> RunSource {
-    let RunSource::Input { input } = &mut source;
+    let RunSource::Input { input } = &mut source else {
+        return source;
+    };
     for entry in input {
         // A media entry's preview is small and is the only name its record has.
         if !crate::media::is_media_content(&entry.content) {

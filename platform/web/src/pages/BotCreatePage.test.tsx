@@ -241,6 +241,8 @@ it("rejects a daily run limit below one", async () => {
   await click(step("Guardrails"));
   await type("new-bot-runs", "0");
   expect(createButton()!.disabled).toBe(true);
+  await type("new-bot-runs", "1.5");
+  expect(createButton()!.disabled).toBe(true);
   await type("new-bot-runs", "");
   expect(createButton()!.disabled).toBe(false);
   await click(createButton());

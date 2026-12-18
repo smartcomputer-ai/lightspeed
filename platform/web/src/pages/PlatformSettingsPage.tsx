@@ -4,9 +4,10 @@ import type { PlatformOperationResult, PlatformSettingKey } from "@lightspeed-ai
 import { platformApi } from "@/lib/platform-api";
 import { LockedIcon } from "@/icons";
 import { Button } from "@/components/ui/button";
+import { InlineCode } from "@/components/ui/code-block";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Field, FieldLabel } from "@/components/ui/field";
-import { Input } from "@/components/ui/input";
+import { NumberInput, parseNumberDraft } from "@/components/ui/number-input";
 import { SaveButton } from "@/components/ui/save-button";
 import { Switch } from "@/components/ui/switch";
 import { LoadingNote, PageHeader } from "@/components/page";
@@ -74,7 +75,7 @@ function SettingSource({ setting, format, reset, resetting }: {
   if (setting.source === "environment") return (
     <p className="flex items-center gap-1.5 text-sm text-muted-foreground">
       <LockedIcon aria-hidden="true" className="size-3.5 shrink-0" />
-      <span>Set by <code className="font-mono text-xs">{setting.environmentVariable}</code> in the deployment's environment.</span>
+      <span>Set by <InlineCode>{setting.environmentVariable}</InlineCode> in the deployment's environment.</span>
     </p>
   );
   if (setting.source === "default") return <p className="text-sm text-muted-foreground">Using the default.</p>;
@@ -142,8 +143,8 @@ function LimitField({ setting, label }: { setting: Setting; label: ReactNode }) 
   const put = useSettingPut();
   const locked = setting.source === "environment";
   const [draft, setDraft] = useState(String(setting.value));
-  const value = Number(draft);
-  const valid = draft !== "" && Number.isInteger(value) && value >= 0 && value <= 100000;
+  const value = parseNumberDraft(draft);
+  const valid = Number.isInteger(value) && value >= 0 && value <= 100000;
   const dirty = valid && value !== setting.value;
   const id = `setting-${setting.key}`;
   const submit = (event: FormEvent) => {
@@ -156,8 +157,8 @@ function LimitField({ setting, label }: { setting: Setting; label: ReactNode }) 
       <form onSubmit={submit} className="flex max-w-md flex-wrap items-end gap-3">
         <Field className="flex-1">
           <FieldLabel htmlFor={id}>{label}</FieldLabel>
-          <Input id={id} type="number" min={0} max={100000} step={1} value={draft} disabled={locked}
-            onChange={(event) => setDraft(event.target.value)} required />
+          <NumberInput id={id} integer min={0} max={100000} value={draft} disabled={locked}
+            onDraftChange={setDraft} aria-invalid={!valid || undefined} required />
         </Field>
         {!locked && <SaveButton type="submit" dirty={dirty} saving={put.isPending} error={put.isError} />}
       </form>

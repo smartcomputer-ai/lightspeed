@@ -133,7 +133,9 @@ it("shows the document read-only, its rules and each universe it is installed in
   // Files kept in the template store are named by their snapshot.
   expect(container.querySelector('[aria-label="Workspaces"]')?.textContent).toContain(`Files in the template store, snapshot ${"ab".repeat(6)}`);
   expect(container.querySelector('[aria-label="Profiles"]')?.textContent).toContain("Starter starter");
-  const raw = JSON.parse(container.querySelector('[aria-label="Template document"]')!.textContent!) as Record<string, unknown>;
+  const block = container.querySelector('[aria-label="Template document"]')!;
+  const source = block.querySelector("pre code")!.textContent!;
+  const raw = JSON.parse(source) as Record<string, unknown>;
   expect(raw).toMatchObject({
     schemaVersion: 1, kind: "template", handle: "starter", tags: ["starter", "mcp"], vaults: ["analyst-keys"],
     appliesTo: [{ scope: "deployment", mode: "required" }, { scope: "personalOrganizations", mode: "offered", starter: true }],
@@ -141,6 +143,10 @@ it("shows the document read-only, its rules and each universe it is installed in
   });
   expect(raw.displayName).toBe("Starter kit");
   expect(JSON.stringify(raw)).not.toContain("plain English");
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { clipboard: { writeText } });
+  await click(block.querySelector<HTMLButtonElement>('button[aria-label="Copy"]'));
+  expect(writeText).toHaveBeenCalledWith(source);
   // Links with their status; the report names who holds a skipped id.
   const items = [...container.querySelectorAll('[aria-label="Installed in"] > li')];
   expect(items.map((item) => item.querySelector("[data-slot=badge]")?.textContent)).toEqual(["Removing…", "Incomplete", "Copied", "Out of date"]);
