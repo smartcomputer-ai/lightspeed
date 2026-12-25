@@ -28,9 +28,7 @@ Check-Exit 'Visual Studio discovery'
 if (!$vs) { throw 'Visual Studio C++ Build Tools are required' }
 Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
-$env:LIGHTSPEED_RELEASE_VERSION = $metadata.LIGHTSPEED_PRODUCT_VERSION
 $env:LIGHTSPEED_GIT_SHA = $ExpectedSha
-$env:LIGHTSPEED_ENVD_TARGETS = $metadata.LIGHTSPEED_ENVD_TARGETS
 # Keep release cache and dependencies inside the runner's own checkout/home.
 $env:CARGO_TARGET_DIR = Join-Path $repo 'target'
 # The standalone daemon must not depend on a separately installed VC runtime.
@@ -57,14 +55,14 @@ Copy-Item -LiteralPath "target/$target/release/lightspeed-envd.exe" -Destination
 $build = & $binary --print-build | ConvertFrom-Json
 Check-Exit 'Packaged build identity'
 if ($build.name -ne 'lightspeed-envd' -or $build.gitSha -ne $ExpectedSha -or
-    $build.version -ne $metadata.LIGHTSPEED_PRODUCT_VERSION -or $build.target -ne $target -or
+    $build.version -ne $metadata.LIGHTSPEED_ENVIRONMENTS_VERSION -or $build.target -ne $target -or
     $build.protocolVersion -ne [int]$metadata.LIGHTSPEED_ENVD_PROTOCOL_VERSION) { throw 'Packaged build identity mismatch' }
 & $binary --version
 Check-Exit 'Packaged version'
 $dependencies = & dumpbin /DEPENDENTS $binary | Out-String
 Check-Exit 'Executable dependencies'
 if ($dependencies -match '(?i)(VCRUNTIME|MSVCP|MSVCR)[0-9].*\.dll') { throw 'Executable depends on an external Visual C++ runtime' }
-$filename = "lightspeed-envd-$($metadata.LIGHTSPEED_PRODUCT_VERSION)-$target.tar.gz"
+$filename = "lightspeed-envd-$($metadata.LIGHTSPEED_ENVIRONMENTS_VERSION)-$target.tar.gz"
 & tar -czf "$($archives.FullName)/$filename" -C $staging.FullName lightspeed-envd.exe
 Check-Exit 'Windows archive'
 $extracted = New-Item -ItemType Directory -Path "$output/acceptance"

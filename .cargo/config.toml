@@ -1,0 +1,4 @@
+# A compromised release is usually found and withdrawn within days, so `cargo update`
+# takes only versions that have been public for a week. npm packages follow the same rule.
+[registry]
+global-min-publish-age = "7 days"

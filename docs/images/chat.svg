@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="779" height="649" viewBox="0 0 779 649" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="14">
+<rect width="779" height="649" rx="10" fill="#14161c"/>
+<circle cx="22" cy="18" r="5.5" fill="#ef6b73"/><circle cx="41" cy="18" r="5.5" fill="#e5c07b"/><circle cx="60" cy="18" r="5.5" fill="#8fcf7f"/>
+<text x="20.0" y="73" textLength="8.4" fill="#5fd1c9" xml:space="preserve">»</text>
+<text x="36.8" y="73" textLength="84.0" fill="#d6d9e0" font-weight="600" xml:space="preserve">Lightspeed</text>
+<text x="36.8" y="92" textLength="67.2" fill="#7a8194" xml:space="preserve">Universe</text>
+<text x="104.0" y="92" textLength="655.2" fill="#d6d9e0" xml:space="preserve">  development                                                                 </text>
+<text x="36.8" y="111" textLength="67.2" fill="#7a8194" xml:space="preserve">Server  </text>
+<text x="104.0" y="111" textLength="655.2" fill="#d6d9e0" xml:space="preserve">  http://127.0.0.1:18080/api/v1                                               </text>
+<text x="20.0" y="130" textLength="168.0" fill="#7a8194" xml:space="preserve">  /help for commands</text>
+<text x="20.0" y="168" textLength="16.8" fill="#5fd1c9" font-weight="600" xml:space="preserve">› </text>
+<text x="36.8" y="168" textLength="722.4" fill="#d6d9e0" xml:space="preserve">What happens to a running agent when a worker crashes? Answer in three short points   </text>
+<text x="20.0" y="187" textLength="739.2" fill="#d6d9e0" xml:space="preserve">  and name the page.                                                                    </text>
+<text x="20.0" y="225" textLength="16.8" fill="#8fcf7f" xml:space="preserve">✓ </text>
+<text x="36.8" y="225" textLength="378.0" fill="#c792ea" xml:space="preserve">Rename session Agent behavior on worker crash</text>
+<text x="20.0" y="263" textLength="16.8" fill="#8fcf7f" xml:space="preserve">✓ </text>
+<text x="36.8" y="263" textLength="126.0" fill="#5fd1c9" xml:space="preserve">List /workspace</text>
+<text x="20.0" y="301" textLength="16.8" fill="#8fcf7f" xml:space="preserve">✓ </text>
+<text x="36.8" y="301" textLength="369.6" fill="#5fd1c9" xml:space="preserve">Read /workspace/agent-loop-and-durability.md</text>
+<text x="20.0" y="320" textLength="16.8" fill="#8fcf7f" xml:space="preserve">✓ </text>
+<text x="36.8" y="320" textLength="319.2" fill="#5fd1c9" xml:space="preserve">Read /workspace/context-and-storage.md</text>
+<text x="20.0" y="339" textLength="16.8" fill="#8fcf7f" xml:space="preserve">✓ </text>
+<text x="36.8" y="339" textLength="411.6" fill="#5fd1c9" xml:space="preserve">Read /workspace/tools-and-controller-workflows.md</text>
+<text x="20.0" y="377" textLength="33.6" fill="#7a8194" xml:space="preserve">• - </text>
+<text x="53.6" y="377" textLength="705.6" fill="#d6d9e0" xml:space="preserve">The agent’s state is reconstructed from durable history, and the run can resume on  </text>
+<text x="20.0" y="396" textLength="739.2" fill="#d6d9e0" xml:space="preserve">    another worker.                                                                     </text>
+<text x="36.8" y="415" textLength="16.8" fill="#7a8194" xml:space="preserve">- </text>
+<text x="53.6" y="415" textLength="705.6" fill="#d6d9e0" xml:space="preserve">Completed activities and committed tool results aren’t repeated.                    </text>
+<text x="36.8" y="434" textLength="16.8" fill="#7a8194" xml:space="preserve">- </text>
+<text x="53.6" y="434" textLength="705.6" fill="#d6d9e0" xml:space="preserve">In-flight work may be retried or fail, depending on its retry policy; external      </text>
+<text x="20.0" y="453" textLength="739.2" fill="#d6d9e0" xml:space="preserve">    effects aren’t guaranteed exactly once.                                             </text>
+<text x="36.8" y="491" textLength="42.0" fill="#d6d9e0" font-weight="600" xml:space="preserve">Page:</text>
+<text x="87.2" y="491" textLength="243.6" fill="#d6d9e0" font-style="italic" xml:space="preserve">The agent loop and durability</text>
+<text x="330.8" y="491" textLength="16.8" fill="#d6d9e0" xml:space="preserve"> (</text>
+<text x="347.6" y="491" textLength="235.2" fill="#5fd1c9" xml:space="preserve">agent-loop-and-durability.md</text>
+<text x="582.8" y="491" textLength="176.4" fill="#d6d9e0" xml:space="preserve">).                   </text>
+<text x="20.0" y="567" textLength="739.2" fill="#7a8194" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────────</text>
+<rect x="20.0" y="572.0" width="8.4" height="19" fill="#d6d9e0"/>
+<text x="20.0" y="605" textLength="739.2" fill="#7a8194" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="20.0" y="624" textLength="579.6" fill="#7a8194" xml:space="preserve"> local / development · Agent behavior on worker crash · gpt-6.1-terra</text>
+</svg>

@@ -11,34 +11,14 @@ import { prepareCliConnection } from "./cli-connection.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
-for (const alias of ["docs", "doc", "documentation"]) {
-  for (const prefix of [[], ["start"]]) {
-    test(`documentation plan: ./dev.sh ${[...prefix, alias].join(" ")}`, () => {
-      const result = spawnSync("./dev.sh", [...prefix, alias, "--plan"], {
-        cwd: root,
-        env: { ...process.env, LIGHTSPEED_AUTH_MODE: "single", LIGHTSPEED_PG_UNIVERSE_ID: "00000000-0000-0000-0000-000000000001" },
-        encoding: "utf8",
-      });
-      assert.equal(result.status, 0, result.stderr);
-      assert.match(result.stdout, /^profile: docs$/m);
-      assert.match(result.stdout, /^infrastructure: none$/m);
-      const processes = result.stdout.split("\n").filter((line) => line.startsWith("process:"));
-      assert.equal(processes.length, 1);
-      assert.match(processes[0], /^process: docs -> .*docs\/site\/scripts\/dev\.mjs$/);
-      assert.doesNotMatch(result.stdout, /^prepare:/m);
-      assert.match(result.stdout, /^environment daemon: off$/m);
-    });
-  }
-}
-
 test("invalid configuration gets a summary, with launcher stack traces only on request", () => {
   for (const debug of [false, true]) {
-    const result = spawnSync(process.execPath, ["scripts/dev/stack.mjs", "docs", "--plan", ...(debug ? ["--debug"] : [])], {
-      cwd: root, encoding: "utf8", env: { ...process.env, PORT: "invalid", LIGHTSPEED_AUTH_MODE: "single", LIGHTSPEED_PG_UNIVERSE_ID: "00000000-0000-0000-0000-000000000001" },
+    const result = spawnSync(process.execPath, ["scripts/dev/stack.mjs", "runtime", "--plan", ...(debug ? ["--debug"] : [])], {
+      cwd: root, encoding: "utf8", env: { ...process.env, LIGHTSPEED_GATEWAY_BIND: "127.0.0.1:invalid", LIGHTSPEED_AUTH_MODE: "single", LIGHTSPEED_PG_UNIVERSE_ID: "00000000-0000-0000-0000-000000000001" },
     });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /Failed while configuring the docs profile/);
-    assert.match(result.stderr, /PORT must be an integer/);
+    assert.match(result.stderr, /Failed while configuring the runtime profile/);
+    assert.match(result.stderr, /LIGHTSPEED_GATEWAY_BIND must be an integer/);
     if (debug) assert.match(result.stderr, /at positivePort/);
     else assert.doesNotMatch(result.stderr, /at positivePort/);
   }
@@ -99,7 +79,7 @@ function launcherFixture(t) {
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   mkdirSync(path.join(directory, "scripts/dev/infra"), { recursive: true });
   mkdirSync(path.join(directory, "bin"));
-  for (const name of ["stack.mjs", "startup.mjs", "processes.mjs", "errors.mjs", "cli-connection.mjs"]) {
+  for (const name of ["stack.mjs", "launcher.mjs", "startup.mjs", "processes.mjs", "errors.mjs", "cli-connection.mjs"]) {
     copyFileSync(path.join(root, "scripts/dev", name), path.join(directory, "scripts/dev", name));
   }
   writeFileSync(path.join(directory, "scripts/dev/env.sh"), "true\n");

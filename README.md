@@ -1,207 +1,105 @@
 <p align="center">
-  <a href="https://ls.bot/" target="_blank" rel="noopener">
-    <img src="docs/images/ls-logo-2026-v1-ls.svg" alt="Lightspeed logo" width="92">
-  </a>
+  <a href="https://ls.bot/"><img src="docs/images/ls-logo-2026-v1-ls.svg" alt="Lightspeed logo" width="92"></a>
 </p>
 
 # Lightspeed
 
-<p align="center"><strong>Run thousands of agents. Efficient, durable, auditable.</strong></p>
+<p align="center"><strong>Run thousands of AI agents. Durable, efficient, secure.</strong></p>
 
 <p align="center">
-  <a href="https://ls.bot/" target="_blank">Website</a> ·
-  <a href="https://ls.bot/docs/" target="_blank">Documentation</a> ·
-  <a href="https://ls.bot/demo" target="_blank">Demo</a>
+  <a href="https://ls.bot/">Website</a> ·
+  <a href="https://ls.bot/docs/">Documentation</a> ·
+  <a href="docs/getting-started/quickstart.md">Get started</a>
 </p>
 
-Lightspeed is open-source infrastructure for running managed agent fleets as durable workflows.
+Lightspeed is an open source runtime for AI agents that work for minutes or for
+months. You run it on your own infrastructure and use it from the terminal, over
+HTTP, or with the TypeScript and Python SDKs.
 
-"Managed agents" is an emerging pattern that separates the core agent loops from the VM or sandbox they use. Agents survive restarts, can run for months, and stay cheap when idle. When they
-need an operating system, they borrow a real machine for as long as the task
-requires.
+Most agent harnesses live inside the machine they work on, so every agent needs
+one. Lightspeed separates the two. The agent loop, its context, and its history
+run as a durable workflow on [Temporal](https://temporal.io/). An agent gets a
+real machine only when a task needs a shell. One worker can run hundreds of
+agents, and they all continue after a restart.
 
 <p align="center">
-  <a href="https://ls.bot/demo/u/software-factory/bots/implementer" target="_blank" rel="noopener">
-    <img src="docs/images/ls-screenshot-factory.png" alt="Lightspeed software factory with a fleet of specialized bots and an implementer supervising a sub-agent" width="1100">
-  </a>
+  <img src="docs/images/readme-why-overview.png" alt="On the left, one agent per virtual machine with a full operating system. On the right, one Lightspeed worker with many agents, four of which use a machine or sandbox." width="720">
 </p>
-
-Lightspeed's Rust core runs on [Temporal](https://temporal.io/) today and stores
-production data in Postgres with optional S3. The frontend is TypeScript and
-React.
-
-## Why Lightspeed?
-
-Lightspeed aims for the capability of Claude Code, Codex, and OpenClaw without
-requiring one operating system per agent. 
-
-Most frontier harnesses live inside a guest OS, which makes them difficult to scale and secure. Hence the emerging pattern to
-["separate the harness from compute"](https://openai.com/index/the-next-evolution-of-the-agents-sdk/#:~:text=long%2Drunning%20task.-,Separating%20harness%20from%20compute%20for%20security%2C%20durability%2C%20and%20scale,-Agent%20systems%20should) or the [brain and hands split](https://www.anthropic.com/engineering/managed-agents). This is especially
-useful in enterprises with more stringent supervision and scaling requirements.
-
-So, in Lightspeed, the harness (the agent loop, context, and session state) runs as a lightweight
-durable workflow. Shells, code execution, and full filesystems run on machines
-attached only when needed. One worker can therefore manage hundreds of agents.
-
-<p align="center">
-  <img src="docs/images/readme-why-overview.png" alt="Comparison: traditional infrastructure runs one agent per full VM, while Lightspeed packs many durable agents into one worker and attaches VMs or sandboxes only when needed" width="900">
-</p>
-
-**What you can build with Lightspeed**:
-
-- **Personal assistants** for thousands of users without one idle VM per user
-  (<a href="https://ls.bot/demo/u/personal-assistant" target="_blank" rel="noopener">Assistant Demo</a>)
-- **Autonomous software factories** that coordinate agents to build, test, and
-  critique features for weeks at a time
-  (<a href="https://ls.bot/demo/u/software-factory" target="_blank" rel="noopener">Software Factory Demo</a>)
-- **On-call operations agents** that investigate alerts, propose fixes, and
-  report back through chat
-  (<a href="https://ls.bot/demo/u/technical-support" target="_blank" rel="noopener">Technical Support Demo</a>)
-- **Research agents** that spin up compute for long-running experiments, stay live for days, and supervise progress
-- and more...
 
 ## Quick start
 
-To run from source, install the Rust toolchain selected by `rust-toolchain.toml`,
-Node.js 24 or newer, Docker with Compose, and a native build toolchain with
-`protoc`. Then start the local product:
+You need Docker, Node.js 24, Rust, `protoc`, and an OpenAI or Anthropic API key.
 
 ```bash
-./dev.sh
+git clone https://github.com/smartcomputer-ai/lightspeed.git
+cd lightspeed
+cp .env.example .env    # add your API key
+./dev.sh                # starts the runtime; the first build takes several minutes
 ```
 
-When the readiness checks pass in the CLI, open
-[http://localhost:5173/app/](http://localhost:5173/app/) and sign in with the
-development account printed by the launcher. The defaults are
-`admin@lightspeed.dev` and `lightspeed-dev-password`.
+In a second terminal:
 
-Select the **Test** universe, open **Models → Add provider**, and connect an
-API key. Follow the [quickstart](docs/documentation/getting-started/quickstart.md)
-to choose a model and start your first session. You can also set
-`OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in a root `.env` as deployment defaults.
-
-The launcher installs dependencies, starts local infrastructure and application
-processes, applies migrations, and waits until the product is ready.
-
-For other development profiles, service addresses, resets, and live tests, see
-the [local development guide](docs/documentation/development/local-development.md). See
-[Environment variables](docs/documentation/reference/environment-variables.md) for exact settings and defaults.
-
-## Features
-
-The current implementation includes:
-
-**Models & providers**
-
-- [x] **OpenAI and Anthropic**: support for reasoning, compaction, tools,
-  files, images, and per-universe API credentials
-- [x] **Media from tools**: images and PDFs returned by MCP servers, read from
-  files, or handed up by sub-agents reach the model natively
-- [x] **OpenAI-compatible providers**: OpenRouter, DeepSeek, vLLM, Ollama, and
-  similar servers, each configured with its own endpoint and credential
-- [x] **Prompt caching**: automatic cache breakpoints and stable cache keys
-
-**Agent capabilities**
-
-- [x] **External agent sessions**: run installed agents such as Codex and
-  Claude on an attached environment through ACP
-- [x] **Virtual file system**: agents read and edit persistent files without an
-  OS attached
-- [x] **Web access**: provider-hosted search/fetch for Anthropic Messages,
-  hosted search for OpenAI Responses
-- [x] **Environment attachments**: a session attaches the machines it may use
-- [x] **Skills** are sourced from either virtual file system or the attached environment or both
-- [x] **MCP**: connect remote servers with API keys or OAuth, or run stdio
-  servers on the active environment. Lightspeed supports tool search and approvals.
-- [x] **Sub-agents**: delegate work to native or external agents, reuse their
-  conversations, and send them follow-up messages
-- [x] **Agent profiles**: reusable session setups, shared across clients and sub-agents
-
-**Bots**
-
-- [x] **Bots**: create always-on agents that wake up for scheduled tasks,
-  incoming webhooks, data changes, or chat messages; session instructions
-  identify their conversation, thread kind, and original routing key
-- [x] **Bot federation**: bots talk to each other and coordinate work
-- [x] **Triggers**: bots can create and manage their own schedules, webhooks,
-  and pollers
-
-**Durability & scale**
-
-- [x] **Long-running agents**: sessions last weeks to months and survive restarts
-- [x] **Active-run control**: cancel or steer a run, or queue the next message
-- [x] **Approvals and questions**: respond to permission requests and answer
-  structured questions in the session
-- [x] **Session fork & clone primitives**: share stored history for branches or start from copied configuration
-- [x] **Workflow-backed plugins**: external Temporal workflows can extend session with various tools and custom logic
-- [x] **One backend binary**: run every runtime role in one process or scale them independently across Temporal workers
-
-**Attached compute**
-
-- [x] **Dedicated VMs**: attach an existing machine or provision one through the
-  included Incus provider
-- [x] **Bring your own compute**: `lightspeed-envd` is the daemon that connects a running system with Lightspeed. Run it anywhere with a
-  registration key and it dials in and registers itself, so NATed VMs,
-  Kubernetes pods, and benchmark sandboxes need no inbound address
-- [x] **Power states and idle policy**: environments pause, suspend, or stop when
-  idle, then wake automatically when needed
-- [x] **VFS–environment transfer**: materialize and capture files or trees on Linux
-  and macOS, with whole-file reuse, bounded streaming, and atomic replacement
-- [x] **Environment jobs**: run downloads, experiments, or delegated coding work in the background and check the results later
-
-**Security & auth**
-
-- [x] **Encrypted secrets**: credentials are encrypted at rest, with automatic OAuth token refresh
-- [x] **Credential injection**: environments and jobs receive secrets without exposing them to the model
-- [x] **Role based access**: give users different responsibilities in the same universe: owner, operator, contributor, and viewer
-- [x] **Multi-tenant by default**: isolate tenants in universes on one deployment or run dedicated per-tenant deployments
-
-## Design
-
-Native Lightspeed sessions use an event-sourced, deterministic core. The runtime replays the session log, decides the next step, and emits effect _intents_ that adapters execute against LLM providers and tools. The core itself performs no I/O, which makes it a natural fit for durable workflow engines.
-
-Two more decisions make this practical inside a workflow engine:
-
-1. **Minimal provider abstraction.** The core extracts only the facts needed to make decisions; provider-native data stays opaque and blob-backed.
-2. **Offloading to CAS.** Large payloads live in content-addressed storage, keeping workflow histories small. Blobs nothing reaches any more are collected after a grace period, so deleting sessions frees their storage.
-
-The [architecture walkthrough](docs/documentation/how-it-works/architecture.md)
-introduces the system. Continue with the
-[agent loop and durability](docs/documentation/how-it-works/agent-loop-and-durability.md),
-[context and storage](docs/documentation/how-it-works/context-and-storage.md), and
-[tools and controller workflows](docs/documentation/how-it-works/tools-and-controller-workflows.md)
-to understand better how everything works and fits together.
+```bash
+npm ci
+npm run build --workspace @lightspeed-ai/cli
+alias lightspeed="$PWD/cli/dist/lightspeed.js"
+lightspeed connect dev
+lightspeed chat
+```
 
 <p align="center">
-  <img src="docs/images/readme-design-overview.svg" alt="Lightspeed architecture: clients reach a session workflow holding the deterministic core inside Temporal; thin effect intents and result refs cross to activities that talk to LLM providers and borrowed compute; both sides share a session log and CAS" width="750">
+  <img src="docs/images/chat.svg" alt="The Lightspeed chat in a terminal: an agent reads files in its workspace and answers a question about them" width="780">
 </p>
 
-## Development checks
+[Get started](docs/getting-started/quickstart.md) explains each step. Then
+[build your first agent](docs/getting-started/first-agent.md).
 
-```bash
-cargo test
-npm run check
-```
+## What it does
 
-See [Testing and evaluation](docs/documentation/development/testing-and-evaluation.md)
-for focused checks, replay coverage, live-test prerequisites, and model evaluations.
+- **Durable sessions.** Agents survive crashes and deployments. Follow, steer,
+  queue, or stop their work at any time.
+- **Many models.** OpenAI, Anthropic, and compatible servers such as OpenRouter,
+  DeepSeek, vLLM, and Ollama.
+- **Tools.** Files without a machine, web search, MCP servers, approvals, skills,
+  JavaScript code mode, and your own Temporal workflows.
+- **Machines on demand.** Connect any computer with a small daemon, or provision
+  VMs through Incus. Idle machines pause. Commands get the secrets they need
+  without having them in the prompt.
+- **Installed agents.** Run Codex or Claude Code on a machine, as sessions like
+  all others.
+- **Bots.** Agents that wake up for schedules, webhooks, polled data, and events
+  from other bots.
+- **Sub-agents.** Agents delegate work to other agents, within limits you set.
+- **Isolation.** Universes separate teams or customers on one deployment.
+  Credentials are encrypted.
 
-## Documentation
+## How it works
 
-- [Product documentation](docs/documentation/index.md) — concepts, first agent,
-  compute, and self-hosting
-- [Architecture and design](docs/documentation/how-it-works/architecture.md)
-- [Local development](docs/documentation/development/local-development.md)
-- [Environment variables](docs/documentation/reference/environment-variables.md)
-- [Access and security](docs/documentation/access-and-security/overview.md)
-- [HTTP API reference](crates/api/contract/api-reference.md)
-- [Contributing and releasing](docs/documentation/development/contributing-and-releasing.md)
+The core is a deterministic state machine. It reads the session's event log and
+decides the next step, but does no I/O itself. Temporal activities call the
+models and tools and record the results, so any worker can continue where another
+one stopped. Large content is stored once, by its hash, outside the workflow
+history. [Architecture](docs/how-it-works/architecture.md) has the details.
 
-Preview the Starlight manual with `./dev.sh docs`.
+| Folder | Content |
+| --- | --- |
+| [`harness/`](harness/) | The agent loop, model clients, tools, and files |
+| [`runtime/`](runtime/) | The server: API, workflows, database, bots, and credentials |
+| [`environments/`](environments/) | The machine protocol, the daemon, and the providers |
+| [`api/`](api/) | The public contract and its [reference](api/contract/api-reference.md) |
+| [`sdks/`](sdks/), [`cli/`](cli/) | TypeScript and Python clients, and the command line |
+| [`docs/`](docs/index.md) | The manual |
+
+## For teams
+
+[Lightspeed Platform](docs/platform.md) is a separate product on top of this
+runtime, with a web app, company sign-in, and roles. Try its
+[demo](https://ls.bot/demo).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md)
+See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[local development](docs/development/local-development.md).
 
 ## License
 

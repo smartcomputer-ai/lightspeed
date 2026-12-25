@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../lib/common.sh"
 
-for DATABASE in "${POSTGRES_DB}" "${LIGHTSPEED_PLATFORM_POSTGRES_DB}"; do
+for DATABASE in "${POSTGRES_DB}" ${LIGHTSPEED_DEV_DATABASES}; do
   compose exec -T postgres dropdb \
     --if-exists \
     --force \

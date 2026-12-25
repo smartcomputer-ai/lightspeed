@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-LIGHTSPEED_DEV_LAUNCHER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "${LIGHTSPEED_DEV_LAUNCHER_DIR}"
+# A product built on the runtime sets its own root and launcher.
+cd "${LIGHTSPEED_DEV_ROOT:-$(dirname "${BASH_SOURCE[0]}")}"
 
 fail() {
   printf '\ndev.sh: %s\n' "$1" >&2
@@ -23,77 +23,11 @@ if [[ ! "${node_major}" =~ ^[0-9]+$ ]] || (( node_major < 24 )); then
   fail "Node.js 24 or newer is required (found $(node --version))"
 fi
 
-action="start"
-profile="full"
-plan_only=false
-help_only=false
-positionals=()
-for argument in "$@"; do
-  case "${argument}" in
-    --plan) plan_only=true ;;
-    --help|-h) help_only=true ;;
-    --allow-missing-api-keys|--require-api-keys|--no-envd|--no-token-bootstrap|--debug) ;;
-    --volumes|-v) ;;
-    -*) fail "Unknown option: ${argument}" "Run ./dev.sh --help for supported options." ;;
-    *) positionals+=("${argument}") ;;
-  esac
-done
+stack="${LIGHTSPEED_DEV_STACK:-scripts/dev/stack.mjs}"
+# The launcher knows its profiles, and explains a wrong command line.
+needs="$(node "${stack}" --needs "$@")" || exit 1
 
-if (( ${#positionals[@]} > 0 )); then
-  case "${positionals[0]}" in
-    start|stop|down|reset|status)
-      action="${positionals[0]}"
-      if [[ "${action}" == "start" && ${#positionals[@]} -gt 1 ]]; then
-        profile="${positionals[1]}"
-      fi
-      ;;
-    full|platform|runtime|demo|docs|doc|documentation|infra)
-      profile="${positionals[0]}"
-      ;;
-    *) fail "Unknown command or profile: ${positionals[0]}" "Run ./dev.sh --help for supported commands." ;;
-  esac
-fi
-
-case "${profile}" in
-  full|platform|runtime|demo|docs|doc|documentation|infra) ;;
-  *) fail "Unknown profile: ${profile}" "Choose full, platform, runtime, demo, docs, or infra." ;;
-esac
-max_positionals=1
-if [[ "${positionals[0]:-}" == start ]]; then max_positionals=2; fi
-if (( ${#positionals[@]} > max_positionals )); then
-  fail "Too many command arguments." "Run ./dev.sh --help for supported commands."
-fi
-
-need_docker=false
-need_cargo=false
-need_node_dependencies=false
-if [[ "${help_only}" != true && "${plan_only}" != true ]]; then
-  case "${action}" in
-    start)
-      need_docker=true
-      case "${profile}" in
-        full)
-          need_cargo=true
-          need_node_dependencies=true
-          ;;
-        platform) need_node_dependencies=true ;;
-        runtime) need_cargo=true ;;
-        demo|docs|doc|documentation)
-          # Standalone web previews: nothing to run in Docker.
-          need_docker=false
-          need_node_dependencies=true
-          ;;
-      esac
-      ;;
-    status|down) need_docker=true ;;
-    reset)
-      need_docker=true
-      need_cargo=true
-      ;;
-  esac
-fi
-
-if [[ "${need_docker}" == true ]]; then
+if [[ " ${needs} " == *" docker "* ]]; then
   bootstrap_step="checking Docker"
   require_command docker
   if ! docker_check="$(docker compose version 2>&1)"; then
@@ -106,11 +40,11 @@ if [[ "${need_docker}" == true ]]; then
   fi
 fi
 
-if [[ "${need_cargo}" == true ]]; then
+if [[ " ${needs} " == *" cargo "* ]]; then
   require_command cargo
 fi
 
-if [[ "${need_node_dependencies}" == true ]]; then
+if [[ " ${needs} " == *" node "* ]]; then
   bootstrap_step="checking npm workspace dependencies"
   require_command npm
   lock_hash="$(node -e '
@@ -138,4 +72,4 @@ if [[ "${need_node_dependencies}" == true ]]; then
   fi
 fi
 
-exec node scripts/dev/stack.mjs "$@"
+exec node "${stack}" "$@"

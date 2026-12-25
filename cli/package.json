@@ -1,0 +1,39 @@
+{
+  "name": "@lightspeed-ai/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightspeed command line and terminal chat.",
+  "license": "Apache-2.0",
+  "bin": {
+    "lightspeed": "./dist/lightspeed.js"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./files": "./src/files/index.ts"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "1.10.0",
+    "@lightspeed-ai/sdk": "*",
+    "@lightspeed-ai/transcript": "*",
+    "commander": "15.1.0",
+    "undici": "7.30.1"
+  },
+  "devDependencies": {
+    "@xterm/headless": "5.5.0",
+    "esbuild": "0.28.2",
+    "vitest": "^5.0.3"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

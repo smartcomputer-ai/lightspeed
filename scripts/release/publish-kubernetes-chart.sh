@@ -2,16 +2,16 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-if [[ $# != 1 || ! $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-  echo "usage: publish-kubernetes-chart.sh VERSION" >&2
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+  echo "usage: publish-kubernetes-chart.sh VERSION [DIRECTORY]" >&2
   exit 2
 fi
 version=$1
+charts=${2:-dist/charts}
 root=${GHCR_ROOT:?GHCR_ROOT is required}
-tag=${STAGING_TAG:?STAGING_TAG is required}
-: "${GITHUB_ENV:?GITHUB_ENV is required}"
-if [[ ! $root =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+$ || ! $tag =~ ^staging-[a-zA-Z0-9._-]+$ ]]; then
-  echo "expected a GHCR repository and a staging tag" >&2
+tag=${CHART_TAG:?CHART_TAG is required}
+if [[ ! $root =~ ^ghcr\.io/[a-z0-9._-]+/[a-z0-9._-]+$ || ! $tag =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ ]]; then
+  echo "expected a GHCR repository and a tag" >&2
   exit 1
 fi
 
@@ -20,7 +20,7 @@ file="$chart-$version.tgz"
 repo="$root/charts/$chart"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-cp "dist/charts/$file" "$stage/"
+cp "$charts/$file" "$stage/"
 # Helm's OCI config is the chart metadata serialized as JSON.
 python3 - "$stage/$file" "$chart" "$version" "$root" > "$stage/config.json" <<'PY'
 import json
@@ -52,10 +52,10 @@ PY
   oras push --config config.json:application/vnd.cncf.helm.config.v1+json \
     --export-manifest manifest.json "$repo:$tag" \
     "$file:application/vnd.cncf.helm.chart.content.v1.tar+gzip"
-)
+) >&2
 digest="sha256:$(sha256sum "$stage/manifest.json" | cut -d' ' -f1)"
 if [[ $(oras resolve "$repo:$tag") != "$digest" ]]; then
   echo "staged Helm manifest digest mismatch" >&2
   exit 1
 fi
-echo "LIGHTSPEED_KUBERNETES_CHART_URL=oci://$repo@$digest" >> "$GITHUB_ENV"
+echo "$repo@$digest"

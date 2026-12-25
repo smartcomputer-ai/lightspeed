@@ -1,40 +1,42 @@
 # AGENTS.md
 
-Repository-specific guidance for coding agents. Keep this file short and
-durable: product behavior and feature-level design belong in the code and the
-linked documentation, not in an ever-growing list of historical decisions.
+Guidance for coding agents that work on Lightspeed's core: the harness, the
+runtime, environments, the SDKs and the CLI. Keep this file short and durable:
+product behavior and feature-level design belong in the code and the
+documentation, not in an ever-growing list of historical decisions.
 
 ## Start Here
 
-Read only the material relevant to the change:
+| Folder | What it is |
+| --- | --- |
+| `api/` | The public contract: types, operations, HTTP routes and their generated exports |
+| `environments/` | The environment protocol, the daemon and the providers |
+| `harness/` | The agent loop, model clients, tools, code mode and file snapshots |
+| `runtime/` | The hosted runtime: API service, workflows, database, bots, credentials and MCP |
+| `sdks/`, `cli/` | The TypeScript and Python clients and the command line |
+| `docs/` | The manual, in plain Markdown |
 
-- `README.md` — product overview, current capabilities, and basic setup.
-- `docs/documentation/how-it-works/architecture.md` — architecture overview and
-  links to the agent loop, context/storage, and controller workflow design.
-- `docs/documentation/development/local-development.md` — local edit loops;
-  neighboring guides cover tests, contracts, and releases. `scripts/dev/README.md`
-  retains launcher and service details.
-- `docs/documentation/reference/environment-variables.md` — authoritative environment-variable reference.
-- `platform/README.md` — TypeScript management server, web UI, demo backend,
-  connectors, and Configurator MCP.
-- `crates/api/contract/api-reference.md` — generated public API reference.
-- For issue and roadmap work, read any checkout-specific guidance found by
-  `git ls-files '*/AGENTS.local.md'`.
+A folder uses only folders above it in this list, also in tests. A Rust package has
+the name of its folder. Read what the change needs:
+
+- `docs/how-it-works/` — the agent loop, context and storage, and workflows.
+- `scripts/dev/README.md` — the development launcher and its services.
+- `api/contract/api-reference.md` — generated public API reference.
 
 When documentation disagrees with executable code or generated contracts,
-verify the intended behavior and propose the documentation fix as part of the
-change (see Maintenance for sign-off).
+verify the intended behavior and correct the documentation as part of the
+change.
 
 ## Architecture Boundaries
 
-- `crates/harness` is deterministic and event-sourced. It must not perform
+- `harness/harness` is deterministic and event-sourced. It must not perform
   network, provider, shell, filesystem, database, or workflow I/O. It emits
   intents that effectful adapters execute.
 - Keep provider request and response structures native to each provider. The
   harness may retain only the provider-neutral facts needed for deterministic
   branching; wire materialization and transport configuration belong outside
   the harness and outside durable session state.
-- Public clients depend on `crates/api`, never reducer internals. Keep public
+- Public clients depend on `api`, never reducer internals. Keep public
   wire documentation on the Rust manifest and DTOs so generated consumers stay
   aligned.
 - Side effects belong in runtime adapters, Temporal activities, stores, or tool
@@ -65,7 +67,7 @@ Before opening or updating a PR with Rust changes, run the exact CI Clippy
 command, including test targets and treating warnings as errors:
 
 ```bash
-cargo clippy --workspace --all-targets --locked -- -D warnings
+CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 Testing rules:
@@ -97,25 +99,16 @@ Avoid running `runs_live_slow`: it waits out production activity budgets and
 takes roughly 30 minutes. Ask for confirmation first if a change affects it
 directly, and then run it by itself.
 
-## Branches
-
-Every branch, whether a person or automation creates it, is named one of:
-
-- `fix/<topic>` for a bug fix.
-- `feat/<topic>` for any other change, including refactoring, documentation,
-  and CI.
-- `release/<version>` for preparing a versioned release, such as
-  `release/0.14.0`.
-
-The topic is lowercase kebab-case: a few words naming the outcome, with no
-roadmap numbers. `main` and `released` are reserved; only the release workflow
-writes `released`.
-
 ## Generated Artifacts
 
 After changing public API wire types or method metadata, regenerate the
-committed API contract and every TypeScript consumer, following
-[Regenerate the public API and consumers](docs/documentation/development/changing-contracts.md#regenerate-the-public-api-and-consumers).
+committed API contract and every client:
+
+```bash
+cargo run -p api --bin export-schema
+npm run generate --workspace @lightspeed-ai/sdk
+(cd sdks/python && uv run python scripts/generate.py)
+```
 
 After changing the workflow integration contract, regenerate it:
 
@@ -128,14 +121,14 @@ are stale. Never hand-edit generated contract or client files.
 
 ## Database and Development Runtime
 
-Use `./dev.sh` as the supported local entry point; profiles and lifecycle
-commands are in `docs/documentation/development/local-development.md`.
+Use `./dev.sh` as the supported local entry point; `./dev.sh --help` lists its
+profiles and commands.
 
 The Rust server never migrates PostgreSQL implicitly. Before manual startup
 against a new or upgraded database, run `cargo run -p temporal-runtime -- migrate`.
 
 When adding, removing, or renumbering Rust schema migrations, keep
-`crates/store-pg`'s `REQUIRED_SCHEMA_REVISION` and
+`runtime/store-pg`'s `REQUIRED_SCHEMA_REVISION` and
 `LIGHTSPEED_SCHEMA_REVISION` in `release/metadata.env` aligned. Verify the
 release boundary with `scripts/release/verify-metadata.sh`.
 
@@ -146,44 +139,18 @@ release boundary with `scripts/release/verify-metadata.sh`.
   `Cargo.lock` records the exact tested versions. Change manifest ranges for
   breaking upgrades or when a required API or fix needs a higher minimum,
   rather than expanding every range to the latest full version.
-- Edit the root `README.md` only with explicit user permission. General requests
-  to update documentation do not authorize changes to that file.
+- Keep the documentation current: when a change affects the architecture or
+  something people use, update its pages in the same change. Fix, move or
+  remove pages where that helps the reader. Try out the commands you write.
+- `docs/` is for people who have the runtime, the CLI, the API and the SDKs.
+  Pages say how to do a task with those.
+- Do not edit the main `README.md` on your own: suggest the change, because that
+  page easily grows too long. It introduces the project; details belong in
+  `docs/`.
 - Never cite letter-P numeric roadmap identifiers in source comments, symbols,
   API documentation, test names/data, or durable documentation.
   Roadmap numbering is unstable; explain the current invariant or rationale in
   self-contained domain language instead.
-- Update the relevant design or roadmap document when a high-level architecture
-  or public capability changes, but check with the user before changing any
-  documentation: the user validates and quality-checks every documentation
-  change.
-- Record implementation progress in an active roadmap document, but do not
-  promote completed roadmap detail into this file.
 - Add or update tests for behavioral changes. For deterministic harness changes,
   include replay coverage or vectors where appropriate.
 - When asked for repository line counts, use `cloc $(git ls-files)`.
-
-## GitHub Issues
-
-A triaged issue has an issue type and exactly one area label. An issue without
-an area label has not been triaged yet.
-
-- **Type** is GitHub's native issue type, not a label: `Bug`, `Feature`, or
-  `Task`.
-- **Area** names where the fix lands, not who asked for it:
-  - `area:runtime` — the Rust side: API, sessions, bots, MCP, environments,
-    workflows.
-  - `area:web` — Platform web UI and backend, including the demo.
-  - `area:sdk` — TypeScript and Python clients, the CLI, config documents.
-  - `area:ops` — deployment, releases, CI, packaging, the website.
-- **`security`** is added next to the area for security-relevant work.
-- **Priority** is `now` (blocks a client, or gets more expensive later; keep
-  this list short) or `next`. No priority label means backlog. Set or change
-  priority only when asked.
-- **Assignee** is whoever holds the next step; reassign when that changes.
-- **Titles** name the feature and the outcome, such as "Workspaces: show upload
-  progress". Do not prefix them with a discipline such as UI or DevOps.
-- **Bodies** follow Problem / Proposal / Pointer, where Pointer names the
-  files or symbols involved.
-
-Every other label (`engineer`, `developer`, `shepherd`, and their variants)
-authorizes or routes automation. Never add or remove one unless asked.

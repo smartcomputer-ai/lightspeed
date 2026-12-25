@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -16,7 +17,7 @@ const universe = 'quickstart';
 const sessions = `/api/v1/universes/${universe}/sessions`;
 
 async function extractQuickstart(sdk, language) {
-  const path = join(root, 'clients', sdk, 'README.md');
+  const path = join(root, 'sdks', sdk, 'README.md');
   const readme = await readFile(path, 'utf8');
   const section = readme.split(/^## Run an agent$/m)[1]?.split(/^#{2,3} /m)[0];
   assert.ok(section, `Missing "Run an agent" section in ${path}`);
@@ -88,7 +89,7 @@ try {
     NO_PROXY: '127.0.0.1',
     no_proxy: '127.0.0.1',
   };
-  const pythonArgs = ['run', '--locked', '--project', join(root, 'clients/python'), 'python'];
+  const pythonArgs = ['run', '--locked', '--project', join(root, 'sdks/python'), 'python'];
   const examples = [
     { sdk: 'python', language: 'python', file: 'release_notes.py', command: ['uv', ...pythonArgs] },
     { sdk: 'typescript', language: 'ts', file: 'release-notes.mts', command: [process.execPath] },
@@ -107,11 +108,11 @@ try {
   }
   await exec('uv', [...pythonArgs, '-m', 'mypy', '--strict', 'release_notes.py'], { cwd: directory });
   await writeFile(join(directory, 'tsconfig.json'), JSON.stringify({
-    extends: '../clients/typescript/tsconfig.json',
+    extends: '../sdks/typescript/tsconfig.json',
     compilerOptions: { types: ['node'], noEmit: true },
     include: ['release-notes.mts'],
   }));
-  await exec(join(root, 'node_modules/.bin/tsc'), ['-p', directory], { cwd: root });
+  await exec(process.execPath, [createRequire(import.meta.url).resolve('typescript/bin/tsc'), '-p', directory], { cwd: root });
   console.log('Both README quickstarts type-check');
 } finally {
   server.close();

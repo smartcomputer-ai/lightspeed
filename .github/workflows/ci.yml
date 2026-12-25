@@ -2,95 +2,20 @@ name: ci
 
 on:
   pull_request:
-    # Closing or merging a pull request starts a run that checks nothing. It
-    # joins the pull request's concurrency group, so it cancels the checks still
-    # running for it: once merged, the run on main checks the change.
-    types: [opened, synchronize, reopened, closed]
   push:
     branches: [main]
   workflow_dispatch: {}
-  # A snapshot build checks the commit it ships against the last release.
-  workflow_call:
-    inputs:
-      base:
-        description: Commit to compare with; 40 zeros checks everything.
-        required: true
-        type: string
-      head:
-        description: Commit to check out and test.
-        required: true
-        type: string
 
 permissions:
   contents: read
-  # Reads earlier runs to find the last commit on main that passed.
-  actions: read
 
-# A newer push replaces the running checks of the same pull request, and of
-# main. A run on main therefore checks everything since the last commit on main
-# that passed, so nothing a cancelled run skipped goes unchecked. Releases and
-# runs by hand are never cancelled.
 concurrency:
-  group: ci-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# Use GitHub-hosted runners for all public builds.
 jobs:
-  changes:
-    if: github.event.action != 'closed'
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
-    outputs:
-      rust: ${{ steps.classify.outputs.rust }}
-      operator: ${{ steps.classify.outputs.operator }}
-      consumers: ${{ steps.classify.outputs.consumers }}
-      docs: ${{ steps.classify.outputs.docs }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.head }}
-          fetch-depth: 0
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.21.0
-      - run: node --test scripts/ci/*.test.mjs
-      - name: Find the last commit on main that passed
-        id: last_passed
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          passed="$(node --input-type=module -e '
-            const url = `${process.env.GITHUB_API_URL}/repos/${process.env.GITHUB_REPOSITORY}`
-              + "/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=1";
-            const response = await fetch(url, { headers: {
-              authorization: `Bearer ${process.env.GH_TOKEN}`,
-              accept: "application/vnd.github+json",
-            } });
-            if (!response.ok) throw new Error(`${url}: ${response.status}`);
-            process.stdout.write((await response.json()).workflow_runs[0]?.head_sha ?? "");
-          ')"
-          # Without one, or after history was rewritten, everything is checked.
-          if [[ -n "$passed" ]] && git merge-base --is-ancestor "$passed" "$GITHUB_SHA" 2>/dev/null; then
-            echo "Checking everything since $passed, the last commit on main that passed."
-            echo "base=$passed" >> "$GITHUB_OUTPUT"
-          else
-            echo "No earlier commit on main passed; checking everything."
-            echo "base=0000000000000000000000000000000000000000" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Classify changed paths
-        id: classify
-        env:
-          # A release compares a range, as a push does.
-          EVENT_NAME: ${{ inputs.head && 'push' || github.event_name }}
-          BASE_SHA: ${{ inputs.base || steps.last_passed.outputs.base || github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ inputs.head || github.event.pull_request.head.sha || github.sha }}
-        run: node scripts/ci/classify-changes.mjs
-
   rust:
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     services:
       postgres:
         image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
@@ -107,8 +32,6 @@ jobs:
           --health-retries 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.head }}
       # protoc ships only as a zip on the protobuf releases page, which publishes
       # no checksum: the SHA-256 below was taken from the release asset.
       - name: Install Protocol Buffers compiler
@@ -130,11 +53,14 @@ jobs:
           echo "PROTOC_INCLUDE=$root/include" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          toolchain: 1.99.0
+          toolchain: 1.100.1
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        env:
+          # Cargo has warnings of its own, such as a dependency that nothing uses.
+          CARGO_BUILD_WARNINGS: deny
       - run: cargo test --workspace --locked
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -147,60 +73,34 @@ jobs:
           embedded_migrations_are_locked_idempotent_and_checksum_guarded
           -- --ignored --test-threads=1
       - run: scripts/release/verify-metadata.sh
-      - if: needs.changes.outputs.operator == 'true'
-        run: scripts/ci/install-helm.sh --with-kind
-      - if: needs.changes.outputs.operator == 'true'
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: 0.13.8
-          python-version: "3.12"
-      - name: Lint and test the Kubernetes operator chart
-        if: needs.changes.outputs.operator == 'true'
-        run: uv run --no-project --with PyYAML==6.0.3 python scripts/ci/test-kubernetes-operator.py
-      - name: Exercise the packaged operator on a disposable Kind cluster
-        if: needs.changes.outputs.operator == 'true'
-        timeout-minutes: 15
-        run: scripts/ci/test-kubernetes-kind.sh
-
-  consumers:
-    needs: changes
-    if: needs.changes.outputs.consumers == 'true'
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
-    services:
-      postgres:
-        image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
-        env:
-          POSTGRES_USER: lightspeed
-          POSTGRES_PASSWORD: lightspeed
-          POSTGRES_DB: lightspeed
-        ports:
-          - 5432
-        options: >-
-          --health-cmd "pg_isready -U lightspeed"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.head }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.21.0
-          cache: npm
-          cache-dependency-path: package-lock.json
+      - run: scripts/ci/install-helm.sh --with-kind
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: 0.13.8
           python-version: "3.12"
-          cache-dependency-glob: clients/python/uv.lock
-      # The development launcher's checks look for cargo before anything else.
-      # GitHub-hosted runners ship with it; the hz01 build VM does not.
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+      - name: Lint and test the Kubernetes operator chart
+        run: uv run --no-project --with PyYAML==6.0.3 python scripts/ci/test-kubernetes-operator.py
+      - name: Exercise the packaged operator on a disposable Kind cluster
+        timeout-minutes: 15
+        run: scripts/ci/test-kubernetes-kind.sh
+
+  clients:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          toolchain: 1.99.0
+          node-version: 24.21.0
+          cache: npm
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.8
+          python-version: "3.12"
+          cache-dependency-glob: sdks/python/uv.lock
+      - run: npm ci
+      - run: npm run check
       - name: Check the Python client against the API contract
-        working-directory: clients/python
+        working-directory: sdks/python
         run: |
           uv sync --locked
           uv run --locked python scripts/generate.py --check
@@ -208,53 +108,5 @@ jobs:
           uv run --locked pytest
       - name: Build and install the Python SDK distributions
         run: scripts/release/build-python-sdk.sh "$RUNNER_TEMP/python-dist"
-      - run: npm ci
-      - name: Check every Node consumer and integration boundary
-        env:
-          LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL: postgres://lightspeed:lightspeed@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/lightspeed
-        run: npm run check:ci
       - name: Run the Python and TypeScript README quickstarts
         run: node scripts/ci/check-sdk-quickstarts.mjs
-
-  docs:
-    needs: changes
-    if: needs.changes.outputs.docs == 'true'
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ inputs.head }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.21.0
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: npm ci --workspace @lightspeed-ai/docs --include-workspace-root
-      - run: npm run check:docs
-
-  required:
-    if: always() && github.event.action != 'closed'
-    needs: [changes, rust, consumers, docs]
-    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","x64","hz01","protected"]') || 'ubuntu-latest' }}
-    steps:
-      - name: Require every selected check to pass
-        env:
-          CHANGES_RESULT: ${{ needs.changes.result }}
-          RUST_NEEDED: ${{ needs.changes.outputs.rust }}
-          RUST_RESULT: ${{ needs.rust.result }}
-          CONSUMERS_NEEDED: ${{ needs.changes.outputs.consumers }}
-          CONSUMERS_RESULT: ${{ needs.consumers.result }}
-          DOCS_NEEDED: ${{ needs.changes.outputs.docs }}
-          DOCS_RESULT: ${{ needs.docs.result }}
-        run: |
-          set -euo pipefail
-          test "$CHANGES_RESULT" = success
-          if test "$RUST_NEEDED" = true; then
-            test "$RUST_RESULT" = success
-          fi
-          if test "$CONSUMERS_NEEDED" = true; then
-            test "$CONSUMERS_RESULT" = success
-          fi
-          if test "$DOCS_NEEDED" = true; then
-            test "$DOCS_RESULT" = success
-          fi

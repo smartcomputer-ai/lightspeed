@@ -1,8 +1,13 @@
 name: release tag
 
+# Runs for the tag of a published version, such as runtime-v0.17.0. The images and
+# programs are in the registry already; this makes the release on GitHub from them. The
+# SDKs are built here, so that npm and PyPI can confirm that they come from this source.
+#
+# PyPI trusts this file by its name. Do not rename it.
 on:
   push:
-    tags: ["v*"]
+    tags: ["environments-v*", "runtime-v*", "platform-v*", "packages-v*"]
 
 concurrency:
   group: release-${{ github.ref }}
@@ -12,374 +17,48 @@ permissions:
   contents: read
 
 jobs:
-  identity:
-    # Versioned releases are cut only from the public repository, whose main
-    # receives the published source; every later job depends on this one.
+  version:
     if: github.repository == 'smartcomputer-ai/lightspeed'
     runs-on: ubuntu-latest
     outputs:
-      sha: ${{ steps.identity.outputs.sha }}
-      version: ${{ steps.identity.outputs.version }}
-      rust_version: ${{ steps.identity.outputs.rust_version }}
-      staging_tag: ${{ steps.identity.outputs.staging_tag }}
-      tag: ${{ steps.identity.outputs.tag }}
+      part: ${{ steps.tag.outputs.part }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          ref: ${{ github.ref }}
-      - name: Validate the annotated SemVer tag
-        id: identity
+      - id: tag
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          # Publication assigns npm's latest tag; prereleases need a separate
-          # channel before they can be supported here.
-          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          test "$(git cat-file -t "$tag")" = tag
-          sha="$(git rev-parse HEAD^{commit})"
-          test "$(git rev-list -n 1 "$tag")" = "$sha"
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
-          git merge-base --is-ancestor "$sha" origin/main
-          source release/metadata.env
-          test "$tag" = "v$LIGHTSPEED_PRODUCT_VERSION"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "rust_version=$LIGHTSPEED_RELEASE_RUST_VERSION" >> "$GITHUB_OUTPUT"
-          echo "version=$LIGHTSPEED_PRODUCT_VERSION" >> "$GITHUB_OUTPUT"
-          echo "staging_tag=staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          [[ "$GITHUB_REF_NAME" =~ ^(environments|runtime|platform|packages)-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]
+          echo "part=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: version
+    if: needs.version.outputs.part == 'packages'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Compare the tag with the version in the source
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: grep -Fx "LIGHTSPEED_PACKAGES_VERSION=$VERSION" release/metadata.env
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.21.0
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: 0.13.8
+          python-version: "3.12"
+          enable-cache: false
+      - run: scripts/release/build-python-sdk.sh packages/python
+      - run: scripts/release/build-typescript-sdk.sh packages/npm
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packages
+          path: packages
+          if-no-files-found: error
 
   python:
-    needs: identity
-    runs-on: ubuntu-latest
-    outputs:
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.identity.outputs.sha }}
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: 0.13.8
-          python-version: "3.12"
-          cache-dependency-glob: clients/python/uv.lock
-      - run: scripts/release/build-python-sdk.sh "$RUNNER_TEMP/python-dist"
-      - id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: python-sdk-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/python-dist/*.whl
-            ${{ runner.temp }}/python-dist/*.tar.gz
-          if-no-files-found: error
-          retention-days: 30
-
-  linux:
-    needs: identity
-    runs-on: [self-hosted, linux, x64, hz01, protected]
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    outputs:
-      build_environment: ${{ steps.build_environment.outputs.digest }}
-      runtime: ${{ steps.runtime.outputs.digest }}
-      provider_kubernetes: ${{ steps.provider_kubernetes.outputs.digest }}
-      configurator: ${{ steps.configurator.outputs.digest }}
-      platform: ${{ steps.platform.outputs.digest }}
-    services:
-      postgres:
-        image: postgres:17-bookworm@sha256:84560e3b9c6874893fc4e2854f5dc3e7c1a37bc9d1dfd7a8c641310ae22ba5ad
-        env:
-          POSTGRES_USER: lightspeed
-          POSTGRES_PASSWORD: lightspeed
-          POSTGRES_DB: lightspeed
-        ports:
-          - 55432:5432
-        options: >-
-          --health-cmd "pg_isready -U lightspeed"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          ref: ${{ needs.identity.outputs.sha }}
-      # protoc ships only as a zip on the protobuf releases page, which publishes
-      # no checksum: the SHA-256 below was taken from the release asset.
-      - name: Install Protocol Buffers compiler
-        env:
-          PROTOC_VERSION: "29.3"
-          PROTOC_SHA256: 3e866620c5be27664f3d2fa2d656b5f3e09b5152b42f1bedbf427b333e90021a
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/protoc.zip"
-          root="$RUNNER_TEMP/protoc"
-          curl --fail --silent --show-error --location --retry 3 -o "$archive" \
-            "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-x86_64.zip"
-          echo "$PROTOC_SHA256  $archive" | sha256sum --check --strict
-          rm -rf "$root"
-          unzip -q "$archive" -d "$root"
-          "$root/bin/protoc" --version | grep -Fx "libprotoc $PROTOC_VERSION"
-          test -f "$root/include/google/protobuf/duration.proto"
-          echo "$root/bin" >> "$GITHUB_PATH"
-          echo "PROTOC_INCLUDE=$root/include" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
-        with:
-          toolchain: ${{ needs.identity.outputs.rust_version }}
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.21.0
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - name: Test the exact tagged source
-        env:
-          LIGHTSPEED_TEST_POSTGRES_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
-          LIGHTSPEED_PLATFORM_MIGRATION_TEST_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
-        run: |
-          set -euo pipefail
-          cargo test --workspace --locked
-          cargo test --locked -p store-pg --test migrations_live \
-            embedded_migrations_are_locked_idempotent_and_checksum_guarded \
-            -- --ignored --test-threads=1
-          npm ci
-          npm run check:ci
-          npm run check:docs
-          scripts/release/verify-metadata.sh
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
-      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - name: Publish the exact release build environment to staging
-        id: build_environment
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: release/build-env.Dockerfile
-          platforms: linux/amd64
-          push: true
-          tags: ghcr.io/${{ github.repository }}/build-env:${{ needs.identity.outputs.staging_tag }}
-          provenance: mode=max
-          sbom: true
-      - name: Build the coherent artifact set once
-        env:
-          LIGHTSPEED_GIT_SHA: ${{ needs.identity.outputs.sha }}
-          BUILD_IMAGE: ghcr.io/${{ github.repository }}/build-env@${{ steps.build_environment.outputs.digest }}
-        run: LIGHTSPEED_RELEASE_BUILD_IMAGE="$BUILD_IMAGE" scripts/release/run-build-env.sh "$BUILD_IMAGE"
-      - name: Build and publish the runtime image to staging
-        id: runtime
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: release/runtime.Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
-            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
-          tags: ghcr.io/${{ github.repository }}/runtime:${{ needs.identity.outputs.staging_tag }}
-          provenance: mode=max
-          sbom: true
-      - name: Build and publish the Kubernetes provider image to staging
-        id: provider_kubernetes
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: release/kubernetes-operator.Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
-            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
-          tags: ghcr.io/${{ github.repository }}/provider-kubernetes:${{ needs.identity.outputs.staging_tag }}
-          provenance: mode=max
-          sbom: true
-      - name: Build and publish Configurator MCP image to staging
-        id: configurator
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: release/configurator-mcp.Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
-            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
-          tags: ghcr.io/${{ github.repository }}/configurator-mcp:${{ needs.identity.outputs.staging_tag }}
-          provenance: mode=max
-          sbom: true
-      - name: Build and publish platform image to staging
-        id: platform
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: release/platform.Dockerfile
-          platforms: linux/amd64
-          push: true
-          build-args: |
-            LIGHTSPEED_RELEASE_VERSION=${{ needs.identity.outputs.version }}
-            LIGHTSPEED_GIT_SHA=${{ needs.identity.outputs.sha }}
-          tags: ghcr.io/${{ github.repository }}/platform:${{ needs.identity.outputs.staging_tag }}
-          provenance: mode=max
-          sbom: true
-      - name: Verify the staged runtime images
-        env:
-          LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ steps.provider_kubernetes.outputs.digest }}
-          RUNTIME_IMAGE: ghcr.io/${{ github.repository }}/runtime@${{ steps.runtime.outputs.digest }}
-          CONFIGURATOR_IMAGE: ghcr.io/${{ github.repository }}/configurator-mcp@${{ steps.configurator.outputs.digest }}
-          PLATFORM_IMAGE: ghcr.io/${{ github.repository }}/platform@${{ steps.platform.outputs.digest }}
-          PLATFORM_DATABASE_URL: postgres://lightspeed:lightspeed@127.0.0.1:55432/lightspeed
-          EXPECTED_SHA: ${{ needs.identity.outputs.sha }}
-        run: |
-          set -euo pipefail
-          docker pull "$RUNTIME_IMAGE"
-          container_id="$(docker create "$RUNTIME_IMAGE" --version)"
-          trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
-          mkdir image-check
-          docker cp "$container_id:/usr/local/bin/lightspeed-runtime" image-check/lightspeed-runtime
-          cmp dist/bin/lightspeed-runtime image-check/lightspeed-runtime
-          docker cp "$container_id:/usr/local/bin/lightspeed" image-check/lightspeed
-          cmp dist/bin/lightspeed image-check/lightspeed
-          docker run --rm "$RUNTIME_IMAGE" --version | grep -F "$EXPECTED_SHA"
-          # The CLI runs as the image's user, with no home directory and no
-          # connection, and is the same release as the server.
-          docker run --rm --entrypoint /usr/local/bin/lightspeed "$RUNTIME_IMAGE" --version | grep -F "$EXPECTED_SHA"
-          docker run --rm --entrypoint /usr/local/bin/lightspeed "$RUNTIME_IMAGE" config schema > /dev/null
-          scripts/release/smoke-images.sh
-      - name: Stage Linux build for assembly
-        run: |
-          set -euo pipefail
-          find dist/runtime -depth -delete
-          tar -czf linux-build.tar.gz dist
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: linux-build-${{ github.run_id }}-${{ github.run_attempt }}
-          path: linux-build.tar.gz
-          if-no-files-found: error
-          retention-days: 3
-
-  windows:
-    needs: identity
-    uses: ./.github/workflows/build-windows-envd.yml
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    with:
-      sha: ${{ needs.identity.outputs.sha }}
-
-  build:
-    needs: [identity, linux, windows]
-    runs-on: [self-hosted, linux, x64, hz01, protected]
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-    outputs:
-      bundle_digest: ${{ steps.release_bundle.outputs.digest }}
-      git_sha: ${{ needs.identity.outputs.sha }}
-      version: ${{ needs.identity.outputs.version }}
-      tag: ${{ needs.identity.outputs.tag }}
-    env:
-      LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE: ghcr.io/${{ github.repository }}/provider-kubernetes@${{ needs.linux.outputs.provider_kubernetes }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          ref: ${{ needs.identity.outputs.sha }}
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.21.0
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
-      - uses: imjasonh/setup-crane@31b88efe9de28ae0ffa220711af4b60be9435f6e # v0.4
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: linux-build-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: windows-envd-${{ github.run_id }}-${{ github.run_attempt }}
-          path: windows-build
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-        with:
-          version: 0.13.8
-          python-version: "3.12"
-          enable-cache: false
-      - name: Install Helm
-        run: scripts/ci/install-helm.sh
-      - name: Assemble both targets and package the Kubernetes chart
-        run: |
-          set -euo pipefail
-          tar -xzf linux-build.tar.gz
-          node scripts/release/import-windows.mjs windows-build "${{ needs.identity.outputs.sha }}"
-          scripts/release/package-kubernetes-chart.sh "${{ needs.identity.outputs.version }}" "$LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE"
-          node scripts/release/create-manifest.mjs "${{ needs.identity.outputs.version }}" "${{ needs.identity.outputs.sha }}"
-          node scripts/release/verify-manifest.mjs
-      - name: Publish standalone archives and the Kubernetes chart to staging
-        env:
-          GHCR_ROOT: ghcr.io/${{ github.repository }}
-          STAGING_TAG: ${{ needs.identity.outputs.staging_tag }}
-        run: |
-          set -euo pipefail
-          node scripts/release/publish-archives.mjs
-          uv run --no-project --with PyYAML==6.0.3 bash scripts/release/publish-kubernetes-chart.sh "${{ needs.identity.outputs.version }}"
-      - name: Finalize the digest-pinned manifest and staged bundle
-        id: release_bundle
-        env:
-          LIGHTSPEED_RUNTIME_IMAGE: ghcr.io/${{ github.repository }}/runtime@${{ needs.linux.outputs.runtime }}
-          LIGHTSPEED_CONFIGURATOR_MCP_IMAGE: ghcr.io/${{ github.repository }}/configurator-mcp@${{ needs.linux.outputs.configurator }}
-          LIGHTSPEED_PLATFORM_IMAGE: ghcr.io/${{ github.repository }}/platform@${{ needs.linux.outputs.platform }}
-          LIGHTSPEED_RELEASE_BUILD_IMAGE: ghcr.io/${{ github.repository }}/build-env@${{ needs.linux.outputs.build_environment }}
-          LIGHTSPEED_RELEASE_CHANNEL: release
-          LIGHTSPEED_ENVD_PUBLIC_URL_BASE: https://github.com/${{ github.repository }}/releases/download/${{ needs.identity.outputs.tag }}
-          STAGING_TAG: ${{ needs.identity.outputs.staging_tag }}
-        run: |
-          set -euo pipefail
-          scripts/release/create-manifest.mjs \
-            "${{ needs.identity.outputs.version }}" "${{ needs.identity.outputs.sha }}"
-          scripts/release/checksums.sh
-          scripts/release/verify-manifest.mjs --published
-          (cd dist && sha256sum --check checksums.txt)
-          tar --sort=name --mtime='UTC 1970-01-01' --owner=0 --group=0 --numeric-owner \
-            -czf release-bundle.tar.gz dist
-          bundle_ref="ghcr.io/${{ github.repository }}/release-bundle:$STAGING_TAG"
-          oras push "$bundle_ref" release-bundle.tar.gz:application/gzip
-          bundle_digest="$(oras resolve "$bundle_ref")"
-          [[ "$bundle_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          echo "digest=$bundle_digest" >> "$GITHUB_OUTPUT"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/archives/*.tar.gz
-            dist/npm/*.tgz
-            dist/charts/*.tgz
-            dist/checksums.txt
-            dist/release-manifest.json
-            dist/envd.json
-            dist/sbom.spdx.json
-            release-bundle.tar.gz
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: lightspeed-release-${{ needs.identity.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            dist/
-            release-bundle.tar.gz
-          if-no-files-found: error
-          retention-days: 30
-
-  publish-python:
-    needs: [build, python]
+    needs: [version, packages]
     runs-on: ubuntu-latest
     environment: official-release
     permissions:
@@ -387,139 +66,74 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          artifact-ids: ${{ needs.python.outputs.artifact_id }}
-          path: python-dist
-          merge-multiple: true
+          name: packages
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: 0.13.8
           enable-cache: false
-      - name: Publish the verified wheel and source distribution to PyPI
+      - name: Publish to PyPI
         env:
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           uv publish --trusted-publishing always --check-url https://pypi.org/simple/ \
-            "python-dist/lightspeed_ai_sdk-${VERSION}-py3-none-any.whl" \
-            "python-dist/lightspeed_ai_sdk-${VERSION}.tar.gz"
+            "python/lightspeed_ai_sdk-$VERSION-py3-none-any.whl" \
+            "python/lightspeed_ai_sdk-$VERSION.tar.gz"
 
-  publish-release:
-    needs: [build, publish-python]
-    runs-on: [self-hosted, linux, x64, hz01, protected]
+  npm:
+    needs: [version, packages]
+    runs-on: ubuntu-latest
     environment: official-release
     permissions:
-      contents: write
-      packages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          fetch-depth: 0
-          ref: ${{ needs.build.outputs.git_sha }}
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
-      - uses: imjasonh/setup-crane@31b88efe9de28ae0ffa220711af4b60be9435f6e # v0.4
+          name: packages
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 24.21.0
           registry-url: https://registry.npmjs.org
-      - name: Install Helm for the public chart check
-        run: scripts/ci/install-helm.sh
-      - name: Retrieve and verify this build's bundle by digest
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD^{commit})" = "${{ needs.build.outputs.git_sha }}"
-          root="ghcr.io/${{ github.repository }}/release-bundle"
-          oras pull "$root@${{ needs.build.outputs.bundle_digest }}"
-          tar -xzf release-bundle.tar.gz
-          scripts/release/verify-manifest.mjs --published
-          test "$(jq -r .gitSha dist/release-manifest.json)" = "${{ needs.build.outputs.git_sha }}"
-          test "$(jq -r .version dist/release-manifest.json)" = "${{ needs.build.outputs.version }}"
-          (cd dist && sha256sum --check checksums.txt)
-      - name: Publish SemVer aliases from exact manifest digests
-        env:
-          GHCR_ROOT: ghcr.io/${{ github.repository }}
-          BUNDLE_DIGEST: ${{ needs.build.outputs.bundle_digest }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          scripts/release/publish-aliases.sh "$VERSION" "$BUNDLE_DIGEST"
-          printf 'Release bundle: `%s`\n' \
-            "oci://$GHCR_ROOT/release-bundle@$BUNDLE_DIGEST" >> "$GITHUB_STEP_SUMMARY"
-      - name: Check anonymous access to the Kubernetes release
-        env:
-          GHCR_ROOT: ghcr.io/${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
-        run: |
-          set -euo pipefail
-          # Do not let the runner's GHCR login mask private package visibility.
-          scratch=$(mktemp -d)
-          trap 'rm -rf "$scratch"' EXIT
-          export HOME="$scratch" DOCKER_CONFIG="$scratch" HELM_REGISTRY_CONFIG="$scratch/config.json"
-          echo '{"auths":{}}' > "$HELM_REGISTRY_CONFIG"
-          chart="$GHCR_ROOT/charts/lightspeed-kubernetes-operator"
-          if helm pull "oci://$chart" --version "$VERSION" --destination "$scratch"; then
-            cmp "$scratch/lightspeed-kubernetes-operator-$VERSION.tgz" "dist/charts/lightspeed-kubernetes-operator-$VERSION.tgz"
-          else
-            echo "::warning::Anonymous Helm pull failed. Check public visibility of $chart."
-          fi
-          for package in provider-kubernetes provider-kubernetes-bundle; do
-            if ! oras resolve --registry-config "$HELM_REGISTRY_CONFIG" "$GHCR_ROOT/$package:$VERSION"; then
-              echo "::warning::Anonymous OCI lookup failed. Check public visibility of $GHCR_ROOT/$package."
-            fi
-          done
-      - name: Publish stable TypeScript client
+      - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          package_file="$(find dist/npm -maxdepth 1 -name '*.tgz' -print -quit)"
-          expected_integrity="$(node -e '
-            const crypto = require("node:crypto");
-            const fs = require("node:fs");
-            const digest = crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64");
-            process.stdout.write(`sha512-${digest}`);
-          ' "$package_file")"
-          if published_integrity="$(npm view "@lightspeed-ai/sdk@$VERSION" dist.integrity 2>/dev/null)"; then
-            test "$published_integrity" = "$expected_integrity" || {
-              echo "npm version $VERSION already exists with different bytes" >&2
-              exit 1
-            }
+          # A run that starts again finds the version published by the first one.
+          if npm view "@lightspeed-ai/sdk@$VERSION" version 2>/dev/null | grep -Fx "$VERSION"; then
+            echo "@lightspeed-ai/sdk $VERSION is published already"
           else
-            npm publish "$package_file" --access public --tag latest
+            npm publish "npm/lightspeed-ai-sdk-$VERSION.tgz" --access public --tag latest --provenance
           fi
-          npm dist-tag add "@lightspeed-ai/sdk@$VERSION" latest
-      - name: Create GitHub Release
+
+  release:
+    needs: [version, python, npm]
+    # Other parts have no packages, so those jobs are skipped.
+    if: always() && needs.version.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: oras-project/setup-oras@1d808f7d7f6995cc68b7bf507bfe5c5446e1dc9d # v2.0.1
+      - name: Create the release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.build.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PART: ${{ needs.version.outputs.part }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            mkdir existing-release
-            gh release download "$TAG" --pattern release-manifest.json --dir existing-release
-            cmp dist/release-manifest.json existing-release/release-manifest.json
-            published_assets="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-            for file in \
-              dist/archives/*.tar.gz \
-              dist/npm/*.tgz \
-              dist/charts/*.tgz \
-              dist/checksums.txt \
-              dist/release-manifest.json \
-              dist/envd.json \
-              dist/sbom.spdx.json; do
-              grep -Fx "$(basename "$file")" <<< "$published_assets"
-            done
-          else
-            gh release create "$TAG" --verify-tag --notes-from-tag \
-              dist/archives/*.tar.gz \
-              dist/npm/*.tgz \
-              dist/charts/*.tgz \
-              dist/checksums.txt \
-              dist/release-manifest.json \
-              dist/envd.json \
-              dist/sbom.spdx.json
+          oras pull --output release "ghcr.io/$GITHUB_REPOSITORY/release-bundle:$PART-$VERSION"
+          cd release
+          sha256sum --check --strict checksums.txt
+          jq -e --arg part "$PART" --arg version "$VERSION" '.part == $part and .version == $version' release.json
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "The release exists already."
+            exit 0
           fi
+          files=(release.json checksums.txt)
+          while IFS= read -r file; do files+=("$file"); done < <(jq -r '.files | keys[]' release.json)
+          latest=false
+          if [[ "$PART" == runtime ]]; then latest=true; fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest="$latest" \
+            --title "$(cat title.txt)" --notes-file notes.md "${files[@]}"

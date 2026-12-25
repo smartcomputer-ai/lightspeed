@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 source release/metadata.env
-version=$LIGHTSPEED_PRODUCT_VERSION
+version=$LIGHTSPEED_ENVIRONMENTS_VERSION
 sha=$(git rev-parse HEAD)
 cluster="ls-$(openssl rand -hex 6)"
 operator="local.test/provider-kubernetes:$cluster"
@@ -35,7 +35,7 @@ strip -o "$work/guest/lightspeed-envd" "$bin/lightspeed-envd"
 docker build -t "$operator" --build-arg "LIGHTSPEED_RELEASE_VERSION=$version" \
   --build-arg "LIGHTSPEED_GIT_SHA=$sha" -f release/kubernetes-operator.Dockerfile "$work/operator"
 docker run --rm "$operator" --version | grep -F "$sha"
-docker run --rm "$operator" export-crd | diff -u charts/lightspeed-kubernetes-operator/crds/lightspeedenvironments.yaml -
+docker run --rm "$operator" export-crd | diff -u environments/charts/lightspeed-kubernetes-operator/crds/lightspeedenvironments.yaml -
 # This fixture is local to the test and never published as a workload image.
 docker build -t "$guest" -f - "$work/guest" <<'DOCKER'
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
@@ -79,6 +79,8 @@ templates:
     ephemeralStorage: 100Mi
     workspace: {size: 1Gi, storageClassName: standard}
 VALUES
+# The file has to exist before the loop below reads it.
+: >"$work/forward.log"
 kubectl -n operator port-forward --address 127.0.0.1 svc/ls-test :8080 >"$work/forward.log" 2>&1 &
 forward=$!
 for _ in {1..50}; do

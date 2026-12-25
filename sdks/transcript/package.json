@@ -1,0 +1,25 @@
+{
+  "name": "@lightspeed-ai/transcript",
+  "private": true,
+  "type": "module",
+  "description": "Folds a session's events into the transcript that the web app and the CLI show.",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@lightspeed-ai/sdk": "*",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "unified": "^11.0.5"
+  },
+  "devDependencies": {
+    "vitest": "^5.0.3"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

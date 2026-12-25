@@ -12,7 +12,7 @@ import unittest
 import yaml
 
 
-CHART = Path(__file__).resolve().parents[2] / "charts/lightspeed-kubernetes-operator"
+CHART = Path(__file__).resolve().parents[2] / "environments/charts/lightspeed-kubernetes-operator"
 CONTROL = "operators"
 WORKLOAD = "environments"
 
@@ -289,23 +289,22 @@ class ChartRelease(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.chart = self.root / "charts" / CHART.name
+        self.chart = self.root / "environments/charts" / CHART.name
         shutil.copytree(CHART, self.chart)
         release = self.root / "scripts/release"
         release.mkdir(parents=True)
         for action in ("package", "publish"):
             name = f"{action}-kubernetes-chart.sh"
-            shutil.copy(CHART.parents[1] / "scripts/release" / name, release)
+            shutil.copy(CHART.parents[2] / "scripts/release" / name, release)
         self.package = release / "package-kubernetes-chart.sh"
         self.publish = release / "publish-kubernetes-chart.sh"
         self.version = "1.2.3"
         self.archive = self.root / "dist/charts" / f"{CHART.name}-{self.version}.tgz"
-        self.output = self.root / "github-env"
         self.registry = "ghcr.io/example/snapshot-builds"
         self.image = self.registry + "/provider-kubernetes@sha256:" + "b" * 64
         self.env = os.environ | {
-            "GHCR_ROOT": self.registry, "STAGING_TAG": "staging-123-1",
-            "PATH": f"{self.root}:{os.environ['PATH']}", "GITHUB_ENV": str(self.output),
+            "GHCR_ROOT": self.registry, "CHART_TAG": "staging-123-1",
+            "PATH": f"{self.root}:{os.environ['PATH']}",
             "LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE": self.image,
         }
         oras = self.root / "oras"
@@ -355,30 +354,29 @@ esac
 
     def test_stage_only_and_verify_digest(self):
         subprocess.run([self.package, self.version, self.image], check=True)
-        subprocess.run([self.publish, self.version], env=self.env, check=True)
+        result = subprocess.run([self.publish, self.version], env=self.env, check=True, stdout=subprocess.PIPE, text=True)
         metadata = json.loads((self.root / "pushed-config.json").read_text())
         self.assertEqual(metadata["name"], CHART.name)
         self.assertEqual(metadata["version"], self.version)
         self.assertEqual(metadata["appVersion"], self.version)
-        self.assertEqual(self.output.read_text(),
-                         f"LIGHTSPEED_KUBERNETES_CHART_URL=oci://{self.registry}/charts/{CHART.name}@{self.digest}\n")
+        self.assertEqual(result.stdout, f"{self.registry}/charts/{CHART.name}@{self.digest}\n")
 
-    def test_unsafe_publication_fails_without_exporting_a_url(self):
+    def test_unsafe_publication_fails_without_naming_a_chart(self):
         subprocess.run([self.package, self.version, self.image], check=True)
         for override in [
-            {"STAGING_TAG": self.version},
+            {"CHART_TAG": "with/slash"},
             {"LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE": self.image.replace("b" * 64, "c" * 64)},
             {"RESOLVED_DIGEST": "sha256:" + "0" * 64},
         ]:
             with self.subTest(override=override):
                 result = subprocess.run([self.publish, self.version], env=self.env | override, capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.output.exists())
+                self.assertEqual(result.stdout, b"")
         subprocess.run([self.package, self.version, "operator:local"], check=True)
         self.env.pop("LIGHTSPEED_PROVIDER_KUBERNETES_IMAGE")
         result = subprocess.run([self.publish, self.version], env=self.env, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.output.exists())
+        self.assertEqual(result.stdout, b"")
 
 
 TEMPLATE = {

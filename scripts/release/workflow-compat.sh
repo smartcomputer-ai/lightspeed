@@ -16,15 +16,28 @@ from=$(git rev-parse --verify "$1^{commit}")
 to=$(git rev-parse --verify "${2:-HEAD}^{commit}")
 
 # temporal-workflow and every workspace crate it depends on.
-crates=(crates/temporal-workflow crates/harness crates/api crates/bots)
+crates=(runtime/temporal-workflow harness/harness api runtime/bots)
 
 # A version bump leaves the package's name line unchanged, so compare whole
 # package stanzas rather than grepping the diff for temporalio.
 temporal_packages() {
-  git show "$1:Cargo.lock" | awk 'BEGIN { RS = ""; ORS = "\n\n" } /\nname = "temporalio/'
+  { git show "$1:./Cargo.lock" 2>/dev/null || git show "$1:Cargo.lock"; } | awk 'BEGIN { RS = ""; ORS = "\n\n" } /\nname = "temporalio/'
 }
 
-crate_diff=$(git diff --stat "$from" "$to" -- "${crates[@]}")
+# Compare the crates' contents, so that a release from before a crate was moved
+# still compares with its former place.
+crate_tree() {
+  git rev-parse --verify --quiet "$1:./$2" || git rev-parse --verify --quiet "$1:crates/$(basename "$2")" || {
+    echo "$1 has no crate $2" >&2
+    exit 1
+  }
+}
+crate_diff=""
+for crate in "${crates[@]}"; do
+  old=$(crate_tree "$from" "$crate")
+  new=$(crate_tree "$to" "$crate")
+  crate_diff+=$(git diff --stat "$old" "$new")
+done
 sdk_diff=$(diff <(temporal_packages "$from") <(temporal_packages "$to") || true)
 
 if [[ -n "$crate_diff" ]]; then

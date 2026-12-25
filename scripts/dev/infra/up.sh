@@ -11,16 +11,18 @@ until compose exec -T postgres pg_isready -U "${POSTGRES_USER}" -d "${POSTGRES_D
   sleep 1
 done
 
-echo "Ensuring Platform database..."
-if ! compose exec -T postgres psql \
-  -U "${POSTGRES_USER}" \
-  -d "${POSTGRES_DB}" \
-  -Atc "SELECT datname FROM pg_database WHERE datname = '${LIGHTSPEED_PLATFORM_POSTGRES_DB}'" \
-  | grep -Fxq "${LIGHTSPEED_PLATFORM_POSTGRES_DB}"; then
-  compose exec -T postgres createdb \
+for DATABASE in ${LIGHTSPEED_DEV_DATABASES}; do
+  echo "Ensuring database ${DATABASE}..."
+  if ! compose exec -T postgres psql \
     -U "${POSTGRES_USER}" \
-    "${LIGHTSPEED_PLATFORM_POSTGRES_DB}"
-fi
+    -d "${POSTGRES_DB}" \
+    -Atc "SELECT datname FROM pg_database WHERE datname = '${DATABASE}'" \
+    | grep -Fxq "${DATABASE}"; then
+    compose exec -T postgres createdb \
+      -U "${POSTGRES_USER}" \
+      "${DATABASE}"
+  fi
+done
 
 echo "Waiting for MinIO..."
 until "${SCRIPT_DIR}/minio-ensure.sh" >/dev/null 2>&1; do
@@ -63,7 +65,6 @@ Lightspeed local infra is up.
 
 Postgres:
   runtime:  ${LIGHTSPEED_TEST_POSTGRES_URL}
-  platform: ${LIGHTSPEED_PLATFORM_DATABASE_URL}
   pgAdmin:  http://localhost:${PGADMIN_PORT}
 
 Blobstore:
