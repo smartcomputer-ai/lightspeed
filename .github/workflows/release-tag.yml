@@ -4,14 +4,28 @@ name: release tag
 # programs are in the registry already; this makes the release on GitHub from them. The
 # SDKs are built here, so that npm and PyPI can confirm that they come from this source.
 #
+# Run it by hand to finish a version whose run failed. It then uses the workflow of main
+# with the source of the tag, and skips what is published:
+#
+#   gh workflow run release-tag.yml -f tag=packages-v0.20.0
+#
 # PyPI trusts this file by its name. Do not rename it.
 on:
   push:
     tags: ["environments-v*", "runtime-v*", "platform-v*", "packages-v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag of the version to finish.
+        required: true
+        type: string
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -27,7 +41,7 @@ jobs:
       - id: tag
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^(environments|runtime|platform|packages)-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]
+          [[ "$TAG" =~ ^(environments|runtime|platform|packages)-v((0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*))$ ]]
           echo "part=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
           echo "version=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
 
@@ -37,6 +51,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - name: Compare the tag with the version in the source
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -75,9 +91,16 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          uv publish --trusted-publishing always --check-url https://pypi.org/simple/ \
-            "python/lightspeed_ai_sdk-$VERSION-py3-none-any.whl" \
-            "python/lightspeed_ai_sdk-$VERSION.tar.gz"
+          set -euo pipefail
+          # Built again, the files have other bytes, which PyPI refuses.
+          files="$(curl --fail --silent "https://pypi.org/pypi/lightspeed-ai-sdk/$VERSION/json" | jq '.urls | length' || echo 0)"
+          if [[ "$files" == 2 ]]; then
+            echo "lightspeed-ai-sdk $VERSION is published already"
+          else
+            uv publish --trusted-publishing always --check-url https://pypi.org/simple/ \
+              "python/lightspeed_ai_sdk-$VERSION-py3-none-any.whl" \
+              "python/lightspeed_ai_sdk-$VERSION.tar.gz"
+          fi
 
   npm:
     needs: [version, packages]
@@ -103,7 +126,8 @@ jobs:
           if npm view "@lightspeed-ai/sdk@$VERSION" version 2>/dev/null | grep -Fx "$VERSION"; then
             echo "@lightspeed-ai/sdk $VERSION is published already"
           else
-            npm publish "npm/lightspeed-ai-sdk-$VERSION.tgz" --access public --tag latest --provenance
+            # Without ./ npm takes the folder for the owner of a repository on GitHub.
+            npm publish "./npm/lightspeed-ai-sdk-$VERSION.tgz" --access public --tag latest --provenance
           fi
 
   release:
@@ -127,7 +151,7 @@ jobs:
           cd release
           sha256sum --check --strict checksums.txt
           jq -e --arg part "$PART" --arg version "$VERSION" '.part == $part and .version == $version' release.json
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
             echo "The release exists already."
             exit 0
           fi
@@ -135,5 +159,5 @@ jobs:
           while IFS= read -r file; do files+=("$file"); done < <(jq -r '.files | keys[]' release.json)
           latest=false
           if [[ "$PART" == runtime ]]; then latest=true; fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest="$latest" \
+          gh release create "$TAG" --verify-tag --latest="$latest" \
             --title "$(cat title.txt)" --notes-file notes.md "${files[@]}"
