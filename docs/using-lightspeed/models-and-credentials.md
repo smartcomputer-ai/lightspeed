@@ -79,10 +79,9 @@ lightspeed model provider put ollama \
 ```
 
 - **ID**: you choose it, and sessions use it to select the provider. Use
-  `deepseek` and `openrouter` for these two services, because Lightspeed then
-  applies their own rules for requests. Use `trustedrouter` for TrustedRouter,
-  because Lightspeed then reads the limits, input types, tool support, and
-  prices in its model list.
+  `deepseek`, `openrouter`, and `trustedrouter` for these services, because
+  Lightspeed then applies their own rules for requests, and reads the limits and
+  other facts in their model lists.
 - **`--base-url`**: the API address, with its path. It must use HTTPS, except
   for loopback addresses such as `localhost`. It cannot contain a user name, a
   password, a query, or a fragment.

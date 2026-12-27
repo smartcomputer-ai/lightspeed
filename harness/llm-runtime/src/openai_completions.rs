@@ -60,6 +60,7 @@ enum CompletionDialect {
     OpenAi,
     DeepSeek,
     OpenRouter,
+    TrustedRouter,
     Compatible,
 }
 
@@ -69,6 +70,7 @@ impl CompletionDialect {
             "openai" => Self::OpenAi,
             "deepseek" => Self::DeepSeek,
             "openrouter" => Self::OpenRouter,
+            "trustedrouter" => Self::TrustedRouter,
             _ => Self::Compatible,
         }
     }
@@ -84,8 +86,8 @@ impl CompletionDialect {
     /// messages[0]: unknown variant`. A dotted path from them is not read: it is
     /// how Anthropic writes a position, and behind a compatible endpoint it may
     /// be an upstream's, counted in a request the endpoint rewrote. OpenRouter
-    /// always relays an upstream it translated the request for, so nothing it
-    /// cites is attributed.
+    /// and TrustedRouter always relay an upstream they translated the request
+    /// for, so nothing they cite is attributed.
     fn rejection_position_forms(self) -> &'static [PositionForm] {
         match self {
             Self::OpenAi => &[
@@ -96,14 +98,14 @@ impl CompletionDialect {
             Self::DeepSeek | Self::Compatible => {
                 &[PositionForm::Bracketed, PositionForm::DottedBracket]
             }
-            Self::OpenRouter => &[],
+            Self::OpenRouter | Self::TrustedRouter => &[],
         }
     }
 
     fn instruction_role(self) -> &'static str {
         match self {
             Self::OpenAi | Self::OpenRouter => "developer",
-            Self::DeepSeek | Self::Compatible => "system",
+            Self::DeepSeek | Self::TrustedRouter | Self::Compatible => "system",
         }
     }
 
@@ -117,14 +119,14 @@ impl CompletionDialect {
     /// default, see [`crate::media::route_for`].
     ///
     /// This is a fact about the endpoint's wire format, not about any model:
-    /// which models read images is the model catalog's to say. DeepSeek and
-    /// other compatible endpoints are not sent PDFs: the `file` content part
-    /// is OpenAI's own extension, which most compatible servers reject, while
-    /// `image_url` parts are widely accepted. OpenAI and OpenRouter take
-    /// both. Otherwise the provider judges what its model reads.
+    /// which models read images is the model catalog's to say. DeepSeek,
+    /// TrustedRouter and other compatible endpoints are not sent PDFs: the
+    /// `file` content part is OpenAI's own extension, which most compatible
+    /// servers reject, while `image_url` parts are widely accepted. OpenAI and
+    /// OpenRouter take both. Otherwise the provider judges what its model reads.
     fn media_route(self, model: &ModelSelection, current_run: Option<RunId>) -> MediaRoute<'_> {
         match self {
-            Self::DeepSeek | Self::Compatible => MediaRoute::Limited {
+            Self::DeepSeek | Self::TrustedRouter | Self::Compatible => MediaRoute::Limited {
                 model: &model.model,
                 accepts: MediaInputs::IMAGES,
                 current_run,
@@ -630,7 +632,7 @@ fn compaction_thinking_off(
     let disabled = || ("thinking", json!({"type": "disabled"}));
     match dialect {
         CompletionDialect::DeepSeek => return Some(disabled()),
-        CompletionDialect::Compatible => {}
+        CompletionDialect::TrustedRouter | CompletionDialect::Compatible => {}
         CompletionDialect::OpenAi | CompletionDialect::OpenRouter => return None,
     }
     let name = model
@@ -3367,6 +3369,7 @@ mod tests {
             ),
             ("litellm", "llama-4-maverick", None, None),
             ("openrouter", "z-ai/glm-4.6", None, None),
+            ("trustedrouter", "z-ai/glm-4.6", disabled.clone(), None),
             ("openai", "gpt-6.1-terra", None, None),
         ] {
             let task = compaction_task(&blobs, model_for(provider, name)).await;
@@ -3916,7 +3919,11 @@ mod tests {
         );
         // Which models read images is the catalog's to say; the endpoint
         // decides only that PDFs do not go as OpenAI's `file` part.
-        for dialect in [CompletionDialect::DeepSeek, CompletionDialect::Compatible] {
+        for dialect in [
+            CompletionDialect::DeepSeek,
+            CompletionDialect::TrustedRouter,
+            CompletionDialect::Compatible,
+        ] {
             assert_eq!(
                 dialect.media_route(&model, run),
                 MediaRoute::Limited {
@@ -4355,6 +4362,7 @@ mod tests {
             ("openai", "developer"),
             ("openrouter", "developer"),
             ("deepseek", "system"),
+            ("trustedrouter", "system"),
             ("local-qwen", "system"),
         ] {
             let dialect = CompletionDialect::for_provider(provider);
@@ -4589,14 +4597,16 @@ mod tests {
             "Invalid 'messages[3].content[1].image_url.url'.",
             "messages.1.content.0.image.source.base64: image exceeds 5 MB maximum",
         ] {
-            assert!(
-                rejected_message_positions(
-                    CompletionDialect::OpenRouter,
-                    &completions_rejection(message, json!("messages[3]"))
-                )
-                .is_empty(),
-                "{message}"
-            );
+            for provider in ["openrouter", "trustedrouter"] {
+                assert!(
+                    rejected_message_positions(
+                        CompletionDialect::for_provider(provider),
+                        &completions_rejection(message, json!("messages[3]"))
+                    )
+                    .is_empty(),
+                    "{provider}: {message}"
+                );
+            }
         }
     }
 
@@ -4626,6 +4636,7 @@ mod tests {
                 CompletionDialect::OpenAi,
                 CompletionDialect::DeepSeek,
                 CompletionDialect::OpenRouter,
+                CompletionDialect::TrustedRouter,
                 CompletionDialect::Compatible,
             ] {
                 assert!(
