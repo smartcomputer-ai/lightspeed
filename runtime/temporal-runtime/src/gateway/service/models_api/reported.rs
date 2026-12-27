@@ -1,8 +1,9 @@
 //! Facts providers report on their model lists, in the catalog's terms.
 //!
 //! Which mapping applies is chosen by provider id, as the completions dialect
-//! is: the built-in `anthropic` provider, and `openrouter` and `deepseek` as
-//! custom providers. OpenAI and generic compatible endpoints report none.
+//! is: the built-in `anthropic` provider, and `openrouter`, `trustedrouter`
+//! and `deepseek` as custom providers. OpenAI and generic compatible endpoints
+//! report none.
 
 use std::collections::BTreeSet;
 
@@ -18,6 +19,8 @@ use llm_clients::{
 use super::ListedModel;
 
 pub(super) const OPENROUTER_PROVIDER_ID: &str = "openrouter";
+/// Lists its models in OpenRouter's shape.
+pub(super) const TRUSTEDROUTER_PROVIDER_ID: &str = "trustedrouter";
 pub(super) const DEEPSEEK_PROVIDER_ID: &str = "deepseek";
 
 /// Whether the provider's model list reports facts this module maps.
@@ -25,6 +28,7 @@ pub(super) fn reports_facts(provider_id: &str) -> bool {
     [
         super::ANTHROPIC_PROVIDER_ID,
         OPENROUTER_PROVIDER_ID,
+        TRUSTEDROUTER_PROVIDER_ID,
         DEEPSEEK_PROVIDER_ID,
     ]
     .contains(&provider_id)
@@ -34,7 +38,9 @@ pub(super) fn reports_facts(provider_id: &str) -> bool {
 /// provider's).
 pub(super) fn openai_listed_model(provider_id: &str, model: &openai::Model) -> ListedModel {
     let reported = match provider_id {
-        OPENROUTER_PROVIDER_ID => openrouter_facts(&OpenRouterModel::from_model(model)),
+        OPENROUTER_PROVIDER_ID | TRUSTEDROUTER_PROVIDER_ID => {
+            openrouter_facts(&OpenRouterModel::from_model(model))
+        }
         DEEPSEEK_PROVIDER_ID => deepseek_facts(&DeepSeekModel::from_model(model)),
         _ => ModelFacts::default(),
     };
@@ -360,6 +366,43 @@ mod tests {
 
         // Another compatible provider's extra fields are not read.
         assert!(openai_listed_model("litellm", &model).reported.is_empty());
+    }
+
+    #[test]
+    fn trustedrouter_listing_maps_like_openrouters() {
+        assert!(reports_facts(TRUSTEDROUTER_PROVIDER_ID));
+        let model: openai::Model = serde_json::from_value(json!({
+            "id": "anthropic/claude-sonnet-5.6",
+            "name": "Anthropic: Claude Sonnet 5.6",
+            "created": 0,
+            "context_length": 1_000_000,
+            "architecture": { "input_modalities": ["text", "image"] },
+            "top_provider": { "max_completion_tokens": 128_000 },
+            "supported_parameters": ["tools", "tool_choice", "max_tokens"],
+            "reasoning": { "supported_efforts": ["max", "xhigh", "high", "medium", "low"] },
+            "pricing": { "prompt": "0.00000211", "completion": "0.00001055" }
+        }))
+        .unwrap();
+
+        let facts = openai_listed_model(TRUSTEDROUTER_PROVIDER_ID, &model).reported;
+
+        assert_eq!(
+            facts,
+            openai_listed_model(OPENROUTER_PROVIDER_ID, &model).reported
+        );
+        assert_eq!(facts.limits.context, Some(1_000_000));
+        assert_eq!(facts.limits.output, Some(128_000));
+        assert_eq!(facts.tools, Some(true));
+        assert_eq!(facts.pricing.input.as_ref().unwrap().as_str(), "2.11");
+
+        // An embedding model lists no `tools`, so it cannot run agents.
+        let embedding: openai::Model = serde_json::from_value(json!({
+            "id": "qwen/qwen3-embedding-8b",
+            "supported_parameters": ["dimensions", "encoding_format"]
+        }))
+        .unwrap();
+        let facts = openai_listed_model(TRUSTEDROUTER_PROVIDER_ID, &embedding).reported;
+        assert_eq!(facts.tools, Some(false));
     }
 
     #[test]
