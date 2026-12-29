@@ -81,7 +81,7 @@ export async function createReviewSession(client: LightspeedClient) {
 
   return client.startSession({
     sessionId: "acorn-review",
-    profile: { kind: "named", profileId: "release-editor" },
+    profile: { profileId: "release-editor" },
     integration: {
       version: 1,
       tools: [{
@@ -282,11 +282,11 @@ must progress independently of the wait for the run.
 Creating an integrated session validates tool identities, name collisions,
 schemas, and recipes before admitting the integration. Retrying the same session ID
 with an integration requires the same admitted integration; changing receiver,
-schema, recipe, or completion behavior requires a new session. A retry never
+schema, recipe, or completion behavior requires a new session. Neither a retry nor a message
 restarts an integrated session's stopped workflow execution, even without its
-integration: it answers `sessionExecutionStopped`, and `session/restart` is the
+integration: both answer `sessionExecutionStopped`, and `session/restart` is the
 way back. A session started without an integration cannot gain one, by retrying
-or through configuration replacement.
+or through a change of its configuration.
 
 A tools-only integration may omit the lifecycle controller. The controller tells
 the runtime where to send lifecycle notifications. It does not change which API

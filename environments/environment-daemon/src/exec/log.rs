@@ -63,38 +63,6 @@ pub(crate) struct OutputLog {
 }
 
 impl OutputLog {
-    /// A log rebuilt from persisted records, in offset order. Holes between
-    /// records, and a missing tail up to `end`, read as overflow.
-    pub fn from_records(
-        records: impl IntoIterator<Item = (u64, OutputStream, Vec<u8>)>,
-        end: u64,
-    ) -> Self {
-        let mut log = Self::default();
-        for (offset, stream, data) in records {
-            if data.is_empty() {
-                continue;
-            }
-            // Overlapping records (a tail that was compacted after a crash
-            // left a stale copy) keep the first copy of every byte.
-            let record_end = offset + data.len() as u64;
-            if record_end <= log.end {
-                continue;
-            }
-            let skip = log.end.saturating_sub(offset) as usize;
-            let offset = offset.max(log.end);
-            if offset > log.end {
-                log.add_overflow(log.end, offset);
-                log.end = offset;
-            }
-            log.append(stream, &data[skip..]);
-        }
-        if end > log.end {
-            log.add_overflow(log.end, end);
-            log.end = end;
-        }
-        log
-    }
-
     /// Bytes produced so far.
     pub fn end(&self) -> u64 {
         self.end
@@ -315,8 +283,8 @@ mod tests {
 
     #[test]
     fn pages_cut_at_max_bytes_and_continue_without_loss() {
-        // Job paging used to skip the remainder of a cut chunk: every byte
-        // of 20 000 must arrive through 100-byte pages.
+        // The remainder of a cut chunk is not skipped: every byte of
+        // 20 000 must arrive through 100-byte pages.
         let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
         let mut log = OutputLog::default();
         for chunk in data.chunks(8192) {
@@ -401,22 +369,5 @@ mod tests {
         assert_eq!(page.next, 2);
         let rest = log.page(page.next, 100, 2);
         assert_eq!(bytes(&rest), b"cd");
-    }
-
-    #[test]
-    fn records_rebuild_head_tail_and_the_gap_between() {
-        let log = OutputLog::from_records(
-            [
-                (0, OutputStream::Stdout, b"head".to_vec()),
-                (100, OutputStream::Stderr, b"tail".to_vec()),
-            ],
-            110,
-        );
-        assert_eq!(log.end(), 110);
-        let page = log.page(0, 100, 4096);
-        assert_eq!(bytes(&page), b"headtail");
-        assert_eq!(page.gaps.len(), 2);
-        assert_eq!((page.gaps[0].offset, page.gaps[0].omitted_bytes), (4, 96));
-        assert_eq!((page.gaps[1].offset, page.gaps[1].omitted_bytes), (104, 6));
     }
 }

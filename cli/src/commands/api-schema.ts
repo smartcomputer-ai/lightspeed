@@ -34,7 +34,9 @@ const EMPTY: Record<string, unknown> = { array: [], object: {}, boolean: false }
 
 /** The schema of the API's types. It is large, so only commands that check a document load it. */
 export async function loadApiSchema(): Promise<ApiSchema> {
-  const { default: { definitions } } = await import("@lightspeed-ai/sdk/schema/api.schema.json", { with: { type: "json" } }) as unknown as { default: { definitions: Record<string, Schema> } };
+  const { default: { definitions: exported } } = await import("@lightspeed-ai/sdk/schema/api.schema.json", { with: { type: "json" } }) as unknown as { default: { definitions: Record<string, Schema> } };
+  // The server refuses unknown fields here, which the exported schema does not say.
+  const definitions: Record<string, Schema> = { ...exported, AgentProfileInput: { ...exported.AgentProfileInput, additionalProperties: false } };
   const resolve = (schema: Schema): Schema => schema.$ref === undefined ? schema : resolve(definitions[schema.$ref.split("/").at(-1)!]!);
 
   /** Fields such as "type" that have only one possible value, and so tell the variants of a union apart. */
@@ -96,9 +98,12 @@ export async function loadApiSchema(): Promise<ApiSchema> {
       const property = Object.hasOwn(properties, key) ? properties[key]! : typeof additionalProperties === "object" ? additionalProperties : undefined;
       // The server ignores an unknown field where it does not refuse it.
       if (!property) return [];
-      const { type, default: fallback = EMPTY[String(type)] } = resolve(property);
-      const omitted = Object.hasOwn(properties, key) && !required.includes(key) && (field === null || isDeepStrictEqual(field, fallback));
-      return omitted ? [] : [[key, canonical(field, property)]];
+      const { default: given, allOf: [only, ...others] = [] } = resolve(property);
+      // A reference with a description of its own is written as the only part of allOf.
+      const { type, default: fallback = given ?? EMPTY[String(type)] } = resolve(only && !others.length ? only : property);
+      const reduced = canonical(field, property);
+      const omitted = Object.hasOwn(properties, key) && !required.includes(key) && (field === null || isDeepStrictEqual(reduced, fallback));
+      return omitted ? [] : [[key, reduced]];
     }));
   }
 

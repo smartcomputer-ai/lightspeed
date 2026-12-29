@@ -1,43 +1,114 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreAgentState, DomainError, ModelSelection, ProviderApiKind, ToolChoice};
+use crate::{
+    CoreAgentState, DomainError, EnvironmentId, ModelSelection, ProviderApiKind, ToolChoice,
+};
 
 const MIN_OPENAI_RESPONSES_COMPACT_THRESHOLD: u32 = 1000;
 const MIN_ANTHROPIC_MESSAGES_COMPACT_THRESHOLD: u32 = 50_000;
 
-/// Current version of every feature block. Bumps per feature once a breaking
-/// behavior revision ships; `validate_feature_version` then becomes a
-/// per-feature match over the supported set.
-pub const CURRENT_FEATURE_VERSION: u32 = 1;
-
-/// Declared session configuration.
+/// Configuration of a session: complete, with defaults filled in. The runtime makes it from the
+/// session's profile or configuration. The harness never sees those, and records where a
+/// configuration came from only as [`ConfigOrigin`].
 ///
-/// The document is sparse: everything except `model` is optional, and an
-/// omitted section means "defaults". Features follow capability semantics —
-/// an absent feature is not granted (no tools, no access); a present feature
-/// is granted with the defaults documented on its struct. The stored document
-/// is this declaration itself; effective behavior is materialized outside the
-/// harness.
+/// Everything is off unless it is named: an absent section grants no tools and no access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConfig {
     pub model: ModelSelection,
-    #[serde(default, skip_serializing_if = "GenerationConfig::is_default")]
-    pub generation: GenerationConfig,
-    #[serde(default, skip_serializing_if = "LimitsConfig::is_default")]
-    pub limits: LimitsConfig,
-    #[serde(default, skip_serializing_if = "ContextConfig::is_default")]
-    pub context: ContextConfig,
-    #[serde(default, skip_serializing_if = "FeaturesConfig::is_default")]
-    pub features: FeaturesConfig,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_default")]
+    pub options: ModelOptions,
+    /// The machine that the session works on. Only together with `environment_use`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SessionEnvironment>,
+    /// How the agent may use a machine. It can be there without one, and then grants nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_use: Option<EnvironmentUse>,
+    /// Workspaces that the session works in without a machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<WorkspacesConfig>,
+    /// Servers of the universe's MCP catalog, by their unique ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<SubagentsConfig>,
+    #[serde(default, skip_serializing_if = "ToolsConfig::is_default")]
+    pub tools: ToolsConfig,
 }
 
 impl SessionConfig {
-    pub fn validate(&self) -> Result<(), DomainError> {
-        validate_max_turns(self.limits.max_turns)?;
-        validate_generation(&self.generation, &self.model)?;
-        validate_context_config(&self.context, &self.model.api_kind)?;
-        validate_features(&self.features, &self.model.api_kind)
+    /// A configuration in which everything but the model is off.
+    pub fn new(model: ModelSelection) -> Self {
+        Self {
+            model,
+            options: ModelOptions::default(),
+            environment: None,
+            environment_use: None,
+            workspaces: None,
+            mcp_servers: Vec::new(),
+            subagents: None,
+            tools: ToolsConfig::default(),
+        }
     }
+
+    pub fn validate(&self) -> Result<(), DomainError> {
+        validate_options(&self.options, &self.model)?;
+        validate_environment(self.environment.as_ref(), self.environment_use.as_ref())?;
+        if let Some(workspaces) = &self.workspaces {
+            if self.environment_use.is_some() {
+                return Err(invalid(
+                    "a session works on a machine or in attached workspaces, not both",
+                ));
+            }
+            validate_workspace_attachments(&workspaces.attached)?;
+        }
+        validate_ids("MCP server", &self.mcp_servers)?;
+        if let Some(subagents) = &self.subagents {
+            validate_subagents(subagents)?;
+        }
+        if let Some(search) = &self.tools.web_search {
+            validate_web_search(search, &self.model.api_kind)?;
+        }
+        if let Some(code_mode) = &self.tools.code_mode {
+            code_mode.limits().validate()?;
+        }
+        Ok(())
+    }
+
+    /// The machine and how the agent may use it, if the session has one.
+    pub fn machine(&self) -> Option<(&SessionEnvironment, &EnvironmentUse)> {
+        self.environment.as_ref().zip(self.environment_use.as_ref())
+    }
+
+    /// The grant to delegate work: to the listed profiles, to the agents of the machine, or
+    /// both. `None` if there is nobody to delegate to.
+    pub fn delegation(&self) -> Option<SubagentsConfig> {
+        let machine = self
+            .machine()
+            .is_some_and(|(_, environment_use)| environment_use.agents);
+        let grant = self.subagents.clone().unwrap_or_default();
+        (machine || !grant.agents.is_empty()).then_some(grant)
+    }
+}
+
+/// What a configuration was made from. The runtime compares it with what the database wants
+/// before a run, and the harness only records it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigOrigin {
+    /// Revision of the session's own row: its profile or configuration, and its environment.
+    pub config_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_revision: Option<u64>,
+}
+
+/// A newer configuration that did not fit. The session goes on with the one it has.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigRefusal {
+    pub origin: ConfigOrigin,
+    pub message: String,
 }
 
 pub(crate) fn validate_config_update_for_state(
@@ -60,30 +131,36 @@ pub(crate) fn validate_recorded_config_update(
     validate_session_provider_is_pinned(&current.model, &config.model)
 }
 
-/// Turn-shaping defaults applied to every LLM generation. Per-run overrides
-/// ride [`RunConfig`] on run requests.
+/// Options that apply to every request of the session. Per-run overrides ride [`RunConfig`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GenerationConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_output_tokens: Option<u32>,
-    /// Reasoning effort tier as a provider-native string (e.g. "none",
-    /// "high", "xhigh", "max"). The harness carries it opaquely; the LLM
-    /// runtime validates it against the provider and materializes the
-    /// request params. Never stored as provider JSON.
+pub struct ModelOptions {
+    /// Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh",
+    /// "max"). The harness carries it opaquely; the LLM runtime validates it against the
+    /// provider and materializes the request params. Never stored as provider JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<ToolChoice>,
-    /// Whether the model may call several tools in one turn. `None` leaves
-    /// the provider default; materialized provider-natively by the LLM
-    /// runtime (OpenAI `parallel_tool_calls`, Anthropic
-    /// `disable_parallel_tool_use`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parallel_tool_use: Option<bool>,
-    /// Neutral processing class inherited by every generation in the session.
-    /// Provider adapters lower it into their native request vocabulary.
+    pub max_output_tokens: Option<u32>,
+    /// Neutral processing class. Provider adapters lower it into their native vocabulary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processing_tier: Option<ModelProcessingTier>,
+    /// Whether the model may call several tools in one turn. `None` leaves the provider
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_use: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limit_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionPolicy>,
+    /// Not part of the public API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+}
+
+impl ModelOptions {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,115 +171,83 @@ pub enum ModelProcessingTier {
     Flex,
 }
 
-impl GenerationConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-/// Run budget defaults. Per-run overrides ride [`RunConfig`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitsConfig {
-    /// Model turns a run may start. Unset means unbounded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_turns: Option<u32>,
-}
-
-impl LimitsConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ContextConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction: Option<CompactionPolicy>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input_limit_tokens: Option<u32>,
-}
-
-impl ContextConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Features
-//
-// Capability grants: an absent feature is not granted; `{}` grants it with
-// defaults. Every block carries a behavior `version`. Omitted input decodes
-// to the current default and the field always serializes, so stored documents
-// pin the version they were admitted with even when the default later moves.
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FeaturesConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vfs: Option<VfsFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub web: Option<WebFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<SubagentsFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_mode: Option<CodeModeFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timers: Option<TimersFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environments: Option<EnvironmentsFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mcp: Option<McpFeature>,
-}
-
-impl FeaturesConfig {
-    pub fn is_default(&self) -> bool {
-        self == &Self::default()
-    }
-}
-
-/// Grants the session virtual filesystem. Workspace attachments declare the
-/// session-visible namespace and the VFS catalog is surfaced to the session.
-/// The agent tool surface is derived from the attachments: any attachment
-/// installs the read tools and any `edit` attachment adds the write tools.
-/// Prompt/skill sourcing is granted independently.
+/// The machine and the directory that a session works in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VfsFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-    /// Absolute VFS tool working directory; absent uses /.
+pub struct SessionEnvironment {
+    pub environment_id: String,
+    /// Relative to the root directory of the machine, or absolute. Absent means the root
+    /// directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_directory: Option<String>,
-    /// Catalog resources exposed in the session's workspace namespace.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workspaces: Vec<WorkspaceAttachment>,
-    /// Prompt-instruction sourcing from the VFS; absent = prompts are not
-    /// sourced from the VFS.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompts: Option<VfsPromptsConfig>,
-    /// Skill discovery sourcing from the VFS; absent = skills are not
-    /// sourced from the VFS.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills: Option<VfsSkillsConfig>,
+    pub directory: Option<String>,
 }
 
-impl Default for VfsFeature {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_FEATURE_VERSION,
-            workspaces: Vec::new(),
-            working_directory: None,
-            prompts: None,
-            skills: None,
+impl SessionEnvironment {
+    pub fn id(&self) -> EnvironmentId {
+        EnvironmentId::new(self.environment_id.clone())
+    }
+}
+
+/// How an agent may use its machine. Nothing here is about one certain machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentUse {
+    pub access: EnvironmentAccess,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
+    /// Offer the MCP servers that the machine advertises. Needs `exec`: a server runs code
+    /// with the machine's variables.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_servers: bool,
+    /// Offer the agents that the machine advertises as sub-agents. Needs `exec`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agents: bool,
+}
+
+/// Ordered: each level implies the ones before it. `exec` grants processes, which can write
+/// files regardless of the file tools, so read-only files with commands is not a meaningful
+/// restriction and is not expressible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentAccess {
+    Read,
+    Edit,
+    Exec,
+}
+
+impl EnvironmentAccess {
+    pub fn allows_edit(self) -> bool {
+        self >= Self::Edit
+    }
+
+    pub fn allows_exec(self) -> bool {
+        self >= Self::Exec
+    }
+
+    /// The ladder as the model sees it, e.g. `read, edit, exec`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Edit => "read, edit",
+            Self::Exec => "read, edit, exec",
         }
     }
 }
 
-impl VfsFeature {
-    /// The widest access any workspace attachment grants; `None` without
-    /// attachments, which installs no filesystem tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacesConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached: Vec<WorkspaceAttachment>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
+}
+
+impl WorkspacesConfig {
+    /// The widest access of all attachments. `None` without any, which installs no file tools.
     pub fn tool_access(&self) -> Option<WorkspaceAccess> {
-        self.workspaces
+        self.attached
             .iter()
             .map(|attachment| attachment.access)
             .max()
@@ -212,18 +257,11 @@ impl VfsFeature {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceAttachment {
     pub path: String,
-    pub target: WorkspaceAttachmentTarget,
+    pub workspace_id: String,
     pub access: WorkspaceAccess,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", tag = "type")]
-pub enum WorkspaceAttachmentTarget {
-    Workspace { workspace_id: String },
-    Snapshot { snapshot_ref: crate::BlobRef },
-}
-
-/// Per-attachment VFS access. Ordered: `edit` implies `read`.
+/// Access to an attached workspace. Ordered: `edit` implies `read`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceAccess {
@@ -237,80 +275,138 @@ impl WorkspaceAccess {
     }
 }
 
+/// Delegation to profiles, and the limits of all delegated work. Descendants inherit the
+/// root's limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VfsPromptsConfig {
-    /// Absent searches .agents/prompts and .lightspeed/prompts beneath each
-    /// workspace attachment. Explicit roots replace these defaults and must be
-    /// non-empty absolute paths contained in workspace attachments.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roots: Option<Vec<String>>,
+pub struct SubagentsConfig {
+    /// Ids of profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    #[serde(flatten)]
+    pub limits: SubagentLimits,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VfsSkillsConfig {
-    /// Absent searches .agents/skills and .lightspeed/skills beneath each
-    /// workspace attachment. Explicit roots replace these defaults and must be
-    /// non-empty absolute paths contained in workspace attachments.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roots: Option<Vec<String>>,
+impl SubagentsConfig {
+    pub fn agent_allowed(&self, profile_id: &str) -> bool {
+        self.agents.iter().any(|agent| agent == profile_id)
+    }
 }
 
-/// Grants network access through the web toolset. `fetch` and `search` are
-/// independently granted sub-capabilities; a web block granting neither is
-/// rejected.
+/// Identifies an advertised agent on its environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fetch: Option<WebFetchFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub search: Option<WebSearchFeature>,
+pub struct SubagentExternalConfig {
+    pub environment_id: String,
+    pub agent_id: String,
 }
 
-impl Default for WebFeature {
+/// Root-scoped sub-agent limits. Every descendant of a root session counts
+/// against the root; a nested grant attenuates (element-wise minimum with
+/// the limits pinned on its origin) and never widens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentLimits {
+    /// A child at depth `d` may spawn only while `d + 1 <= max_depth`.
+    #[serde(default = "default_subagent_max_depth")]
+    pub max_depth: u32,
+    /// Outstanding assignments across the entire delegation tree.
+    #[serde(default = "default_subagent_max_concurrent")]
+    pub max_concurrent: u32,
+    /// Per-child run deadline. `None` means a child's run has no time limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout_ms: Option<u64>,
+}
+
+pub const SUBAGENT_DEFAULT_MAX_DEPTH: u32 = 2;
+pub const SUBAGENT_DEFAULT_MAX_CONCURRENT: u32 = 8;
+
+impl Default for SubagentLimits {
     fn default() -> Self {
         Self {
-            version: CURRENT_FEATURE_VERSION,
-            fetch: None,
-            search: None,
+            max_depth: SUBAGENT_DEFAULT_MAX_DEPTH,
+            max_concurrent: SUBAGENT_DEFAULT_MAX_CONCURRENT,
+            run_timeout_ms: None,
         }
     }
 }
 
+impl SubagentLimits {
+    /// Element-wise minimum: the effective limits of a nested grant. An unset
+    /// run timeout is no limit, so the other side's value stands.
+    pub fn attenuated_by(self, outer: SubagentLimits) -> Self {
+        Self {
+            max_depth: self.max_depth.min(outer.max_depth),
+            max_concurrent: self.max_concurrent.min(outer.max_concurrent),
+            run_timeout_ms: match (self.run_timeout_ms, outer.run_timeout_ms) {
+                (Some(inner), Some(outer)) => Some(inner.min(outer)),
+                (inner, outer) => inner.or(outer),
+            },
+        }
+    }
+}
+
+fn default_subagent_max_depth() -> u32 {
+    SUBAGENT_DEFAULT_MAX_DEPTH
+}
+
+fn default_subagent_max_concurrent() -> u32 {
+    SUBAGENT_DEFAULT_MAX_CONCURRENT
+}
+
+/// What Lightspeed itself brings.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebFetchFeature {}
+pub struct ToolsConfig {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_fetch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearchConfig>,
+    /// Timer promises through the sleep tool, plus await, cancel and detach.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode: Option<CodeModeConfig>,
+}
+
+impl ToolsConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebSearchFeature {
-    /// `None` means all domains are searchable; an explicit list must be
-    /// non-empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_domains: Option<Vec<String>>,
+pub struct WebSearchConfig {
+    /// Empty means all domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_domains: Vec<String>,
 }
 
-/// Grants JavaScript composition of the session's ordinary callable tools.
-/// An optional allowlist only narrows those grants; it never adds authority.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CodeModeFeature {
-    pub version: u32,
-    /// Logical tool ids (for example vfs.read_file), not provider wire names.
-    /// Absent permits every currently callable grant; an empty list permits none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub allowed_tools: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub limits: CodeModeLimits,
+/// JavaScript over the session's own callable tools. The other limits of the interpreter are
+/// the same for everyone, see [`CodeModeLimits`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeModeConfig {
+    pub timeout_ms: u64,
+    pub max_tool_calls: u32,
 }
 
-impl Default for CodeModeFeature {
+impl Default for CodeModeConfig {
     fn default() -> Self {
+        let limits = CodeModeLimits::default();
         Self {
-            version: CURRENT_FEATURE_VERSION,
-            allowed_tools: None,
-            limits: CodeModeLimits::default(),
+            timeout_ms: limits.timeout_ms,
+            max_tool_calls: limits.max_tool_calls,
+        }
+    }
+}
+
+impl CodeModeConfig {
+    /// All limits of an execution.
+    pub fn limits(&self) -> CodeModeLimits {
+        let limits = CodeModeLimits::default();
+        CodeModeLimits {
+            timeout_ms: self.timeout_ms,
+            max_tool_calls: self.max_tool_calls,
+            max_outstanding_tool_calls: limits.max_outstanding_tool_calls.min(self.max_tool_calls),
+            ..limits
         }
     }
 }
@@ -385,371 +481,6 @@ impl CodeModeLimits {
     }
 }
 
-impl CodeModeFeature {
-    pub fn validate(&self) -> Result<(), DomainError> {
-        validate_feature_version("code_mode", self.version)?;
-        self.limits.validate()?;
-        if let Some(allowed) = &self.allowed_tools {
-            let mut seen = std::collections::BTreeSet::new();
-            if allowed.len() > 4096
-                || allowed.iter().any(|name| {
-                    crate::ToolName::try_new(name.clone()).is_err() || !seen.insert(name)
-                })
-            {
-                return Err(DomainError::InvariantViolation("code mode allowed tools must contain at most 4096 unique valid logical tool ids".to_owned()));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Grants joined and promise-based delegation to named profiles and
-/// environment agents. Descendants inherit the root's work limits.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentsFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-    /// Native profiles the parent may delegate to.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<SubagentAgentConfig>,
-    /// Allow delegation to advertised agents on attachments that grant execution.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub allow_environment_agents: bool,
-    #[serde(flatten)]
-    pub limits: SubagentLimits,
-}
-
-impl Default for SubagentsFeature {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_FEATURE_VERSION,
-            agents: Vec::new(),
-            allow_environment_agents: false,
-            limits: SubagentLimits::default(),
-        }
-    }
-}
-
-impl SubagentsFeature {
-    pub fn can_delegate(&self) -> bool {
-        !self.agents.is_empty() || self.allow_environment_agents
-    }
-
-    pub fn agent_allowed(&self, name: &str) -> bool {
-        self.agents.iter().any(|agent| agent.profile_id == name)
-    }
-
-    pub fn environment_agent_allowed(
-        &self,
-        environment_id: &str,
-        environments: Option<&EnvironmentsFeature>,
-    ) -> bool {
-        self.allow_environment_agents
-            && environments
-                .and_then(|feature| feature.attachment(environment_id))
-                .is_some_and(|attachment| attachment.access.allows_exec())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentAgentConfig {
-    pub profile_id: String,
-}
-
-/// Identifies an advertised agent on its environment.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentExternalConfig {
-    pub environment_id: String,
-    pub agent_id: String,
-}
-
-/// Root-scoped sub-agent limits. Every descendant of a root session counts
-/// against the root; a nested grant attenuates (element-wise minimum with
-/// the limits pinned on its origin) and never widens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentLimits {
-    /// A child at depth `d` may spawn only while `d + 1 <= max_depth`.
-    #[serde(default = "default_subagent_max_depth")]
-    pub max_depth: u32,
-    /// Outstanding assignments across the entire delegation tree.
-    #[serde(default = "default_subagent_max_concurrent")]
-    pub max_concurrent: u32,
-    /// Per-child run deadline. `None` means a child's run has no time limit.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_timeout_ms: Option<u64>,
-}
-
-pub const SUBAGENT_DEFAULT_MAX_DEPTH: u32 = 2;
-pub const SUBAGENT_DEFAULT_MAX_CONCURRENT: u32 = 8;
-
-impl Default for SubagentLimits {
-    fn default() -> Self {
-        Self {
-            max_depth: SUBAGENT_DEFAULT_MAX_DEPTH,
-            max_concurrent: SUBAGENT_DEFAULT_MAX_CONCURRENT,
-            run_timeout_ms: None,
-        }
-    }
-}
-
-impl SubagentLimits {
-    /// Element-wise minimum: the effective limits of a nested grant. An unset
-    /// run timeout is no limit, so the other side's value stands.
-    pub fn attenuated_by(self, outer: SubagentLimits) -> Self {
-        Self {
-            max_depth: self.max_depth.min(outer.max_depth),
-            max_concurrent: self.max_concurrent.min(outer.max_concurrent),
-            run_timeout_ms: match (self.run_timeout_ms, outer.run_timeout_ms) {
-                (Some(inner), Some(outer)) => Some(inner.min(outer)),
-                (inner, outer) => inner.or(outer),
-            },
-        }
-    }
-}
-
-fn default_subagent_max_depth() -> u32 {
-    SUBAGENT_DEFAULT_MAX_DEPTH
-}
-
-fn default_subagent_max_concurrent() -> u32 {
-    SUBAGENT_DEFAULT_MAX_CONCURRENT
-}
-
-/// Grants timer promises through the sleep tool plus the base concurrency
-/// tools (await/cancel/detach).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TimersFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-}
-
-impl Default for TimersFeature {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_FEATURE_VERSION,
-        }
-    }
-}
-
-/// Grants session environments. The attachment list is the allowed set:
-/// the session can only select, read, or run jobs on a listed machine, and
-/// each attachment carries its own access grant and working directory. The
-/// installed tool surface is the union of every attachment's grant; a call
-/// the active machine's grant does not cover is rejected at execution, so
-/// switching machines never changes the toolset.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentsFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-    /// Installs model-facing list/activate/deactivate tools. Environment read
-    /// is present whenever the environments feature is granted.
-    #[serde(default)]
-    pub selection: bool,
-    /// Independent environment prompt loading; absent disables sourced instructions.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompts: Option<EnvironmentPromptsConfig>,
-    /// Independent environment skill discovery. Absent disables discovery.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skills: Option<EnvironmentSkillsConfig>,
-    /// The environments this session may use, each with its own grant.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub environments: Vec<EnvironmentAttachment>,
-}
-
-impl Default for EnvironmentsFeature {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_FEATURE_VERSION,
-            selection: false,
-            prompts: None,
-            skills: None,
-            environments: Vec::new(),
-        }
-    }
-}
-
-impl EnvironmentsFeature {
-    pub fn attachment(&self, environment_id: &str) -> Option<&EnvironmentAttachment> {
-        self.environments
-            .iter()
-            .find(|attachment| attachment.environment_id == environment_id)
-    }
-
-    pub fn is_attached(&self, environment_id: &str) -> bool {
-        self.attachment(environment_id).is_some()
-    }
-
-    /// The attachment selected when introducing a default to an unselected
-    /// session or applying a profile; validation admits at most one.
-    pub fn default_attachment(&self) -> Option<&EnvironmentAttachment> {
-        self.environments
-            .iter()
-            .find(|attachment| attachment.default)
-    }
-
-    /// The widest grant across attachments; the installed tool surface.
-    pub fn tool_access(&self) -> Option<EnvironmentAccess> {
-        self.environments
-            .iter()
-            .map(|attachment| attachment.access)
-            .max()
-    }
-}
-
-/// One environment the session may use. Access and working directory are
-/// properties of the pairing, not of the machine.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentAttachment {
-    pub environment_id: String,
-    /// Activated when a profile is applied while nothing is active; never
-    /// overrides a live selection.
-    #[serde(default)]
-    pub default: bool,
-    pub access: EnvironmentAccess,
-    /// Absolute machine working directory for file tools, commands, jobs,
-    /// and sources; absent uses the machine's advertised default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub working_directory: Option<String>,
-}
-
-/// Per-attachment environment access. Ordered: each level implies the ones
-/// before it. `exec` grants processes, which can write files regardless of
-/// file-tool level, so a read-only file surface with commands is not a
-/// meaningful restriction and is not expressible.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EnvironmentAccess {
-    Read,
-    Edit,
-    Exec,
-    Jobs,
-}
-
-impl EnvironmentAccess {
-    pub fn allows_edit(self) -> bool {
-        self >= Self::Edit
-    }
-
-    pub fn allows_exec(self) -> bool {
-        self >= Self::Exec
-    }
-
-    pub fn allows_jobs(self) -> bool {
-        self >= Self::Jobs
-    }
-
-    /// The ladder as the model sees it, e.g. `read, edit, exec`.
-    pub fn describe(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Edit => "read, edit",
-            Self::Exec => "read, edit, exec",
-            Self::Jobs => "read, edit, exec, jobs",
-        }
-    }
-}
-
-/// Prompt loading scope resolved on the selected machine, never on the worker.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentPromptsConfig {
-    /// Optional source directories, absolute or relative to the environment
-    /// working directory. Explicit nonempty lists replace all defaults,
-    /// including home roots. Defaults are .agents/prompts and
-    /// .lightspeed/prompts under working directory and execution home.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roots: Option<Vec<String>>,
-}
-
-/// Skill discovery scope resolved on the selected machine, never on the worker.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentSkillsConfig {
-    /// Optional source directories, absolute or relative to the environment
-    /// working directory. Explicit nonempty lists replace all defaults,
-    /// including home roots. Defaults are .agents/skills and
-    /// .lightspeed/skills under working directory and execution home.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub roots: Option<Vec<String>>,
-}
-
-/// Grants remote MCP tools by declaring attached servers from the universe MCP
-/// catalog. Reconciliation into tool specs happens in the runtime
-/// materialization layer, not in the harness.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpFeature {
-    #[serde(default = "default_feature_version")]
-    pub version: u32,
-    /// Attached servers have unique ids. An empty list grants no MCP tools.
-    #[serde(default)]
-    pub servers: Vec<McpServerAttachment>,
-    /// Offers the MCP servers installed on the session's active environment.
-    /// Absent offers none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<EnvironmentMcpConfig>,
-}
-
-impl Default for McpFeature {
-    fn default() -> Self {
-        Self {
-            version: CURRENT_FEATURE_VERSION,
-            servers: Vec::new(),
-            environment: None,
-        }
-    }
-}
-
-/// How a session uses the MCP servers its active environment advertises.
-/// They have no catalog record, so exposure and approval are set here for all
-/// of them. They run on the environment and are always called by the runtime,
-/// never by a model provider. Using them needs `exec` access to the
-/// environment: a server runs code with the environment's credentials.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentMcpConfig {
-    #[serde(default = "search_exposure")]
-    pub exposure: crate::RemoteMcpExposure,
-    #[serde(default = "never_approve")]
-    pub approval: crate::RemoteMcpApprovalPolicy,
-    /// Non-empty subset of the advertised server names offered to this
-    /// session; absent offers every advertised server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub servers: Option<Vec<String>>,
-}
-
-impl Default for EnvironmentMcpConfig {
-    fn default() -> Self {
-        Self {
-            exposure: search_exposure(),
-            approval: never_approve(),
-            servers: None,
-        }
-    }
-}
-
-/// Search needs no tool list until the model asks for one, so the environment
-/// is not woken and no server is started just to build a request.
-fn search_exposure() -> crate::RemoteMcpExposure {
-    crate::RemoteMcpExposure::Search
-}
-
-fn never_approve() -> crate::RemoteMcpApprovalPolicy {
-    crate::RemoteMcpApprovalPolicy::Never
-}
-
-/// A selected universe MCP server. Its catalog record owns connection,
-/// execution, exposure, approval, and auth; the attachment may only narrow the
-/// record's tool allowlist for this session.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpServerAttachment {
-    pub server_id: String,
-    /// Subset of the record's allowed tools exposed to this session; absent
-    /// exposes the record's full allowlist.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<String>>,
-}
-
-fn default_feature_version() -> u32 {
-    CURRENT_FEATURE_VERSION
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "mode")]
 pub enum CompactionPolicy {
@@ -771,14 +502,14 @@ pub enum CompactionPolicy {
 // ---------------------------------------------------------------------------
 
 /// Per-run overrides carried on run requests. Not part of [`SessionConfig`]:
-/// session-level defaults live in [`GenerationConfig`] and [`LimitsConfig`].
+/// session-level defaults live in [`ModelOptions`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunConfig {
     /// Original target of a steer admitted as a new run after that target
     /// finished. Part of submission identity, never a provider setting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steering_target: Option<crate::RunId>,
-    /// Model turns this run may start, in place of the session's limit.
+    /// Model turns this run may start. Unset means unbounded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -870,20 +601,21 @@ fn validate_max_turns(max_turns: Option<u32>) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn validate_generation(
-    generation: &GenerationConfig,
-    model: &ModelSelection,
-) -> Result<(), DomainError> {
-    if generation
+fn invalid(message: impl Into<String>) -> DomainError {
+    DomainError::InvariantViolation(message.into())
+}
+
+fn validate_options(options: &ModelOptions, model: &ModelSelection) -> Result<(), DomainError> {
+    if options
         .reasoning_effort
         .as_ref()
         .is_some_and(|effort| effort.trim().is_empty())
     {
-        return Err(DomainError::InvariantViolation(
-            "reasoning_effort must be a non-empty string when set".to_owned(),
+        return Err(invalid(
+            "reasoning_effort must be a non-empty string when set",
         ));
     }
-    if generation.processing_tier.is_some()
+    if options.processing_tier.is_some()
         && (model.provider_id != "openai"
             || !matches!(
                 model.api_kind,
@@ -894,161 +626,86 @@ fn validate_generation(
             "processing tier is supported only by the built-in openai provider".to_owned(),
         ));
     }
-    Ok(())
+    if options.input_limit_tokens == Some(0) {
+        return Err(DomainError::ProviderCompatibility(
+            "input_limit_tokens must be positive".into(),
+        ));
+    }
+    match &options.compaction {
+        None => Ok(()),
+        Some(policy) => validate_compaction_for_api_kind(policy, &model.api_kind),
+    }
 }
 
-fn validate_features(
-    features: &FeaturesConfig,
-    api_kind: &ProviderApiKind,
+fn validate_environment(
+    environment: Option<&SessionEnvironment>,
+    environment_use: Option<&EnvironmentUse>,
 ) -> Result<(), DomainError> {
-    if let Some(vfs) = &features.vfs {
-        validate_feature_version("vfs", vfs.version)?;
-        let attachment_paths = validate_workspace_attachments(&vfs.workspaces)?;
-        if let Some(cwd) = &vfs.working_directory
-            && cwd != "/"
-        {
-            validate_source_roots(
-                "vfs working directory",
-                Some(std::slice::from_ref(cwd)),
-                &attachment_paths,
-            )?;
-        }
-        if let Some(prompts) = &vfs.prompts {
-            validate_source_roots("vfs prompts", prompts.roots.as_deref(), &attachment_paths)?;
-        }
-        if let Some(skills) = &vfs.skills {
-            validate_source_roots("vfs skills", skills.roots.as_deref(), &attachment_paths)?;
-        }
-    }
-    if let Some(web) = &features.web {
-        validate_feature_version("web", web.version)?;
-        validate_web_feature(web, api_kind)?;
-    }
-    if let Some(subagents) = &features.subagents {
-        validate_feature_version("subagents", subagents.version)?;
-        validate_subagents_feature(subagents)?;
-    }
-    if let Some(code_mode) = &features.code_mode {
-        code_mode.validate()?;
-    }
-    if let Some(timers) = &features.timers {
-        validate_feature_version("timers", timers.version)?;
-    }
-    if let Some(environments) = &features.environments {
-        validate_feature_version("environments", environments.version)?;
-        validate_environment_attachments(&environments.environments)?;
-        for roots in [
-            environments
-                .skills
-                .as_ref()
-                .and_then(|source| source.roots.as_deref()),
-            environments
-                .prompts
-                .as_ref()
-                .and_then(|source| source.roots.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if roots.is_empty()
-                || roots
-                    .iter()
-                    .any(|root| root.trim().is_empty() || root.contains('\0'))
-            {
-                return Err(DomainError::InvariantViolation(
-                    "environment source root overrides must be nonempty paths".into(),
-                ));
-            }
-        }
-    }
-    if let Some(mcp) = &features.mcp {
-        validate_feature_version("mcp", mcp.version)?;
-        validate_mcp_feature(mcp)?;
-        if mcp.environment.is_some() && features.environments.is_none() {
-            return Err(DomainError::InvariantViolation(
-                "mcp environment servers require the environments feature".to_owned(),
+    if let Some(environment) = environment {
+        if environment_use.is_none() {
+            return Err(invalid(
+                "a session can only have an environment together with environment_use",
             ));
+        }
+        EnvironmentId::try_new(environment.environment_id.clone())
+            .map_err(|error| invalid(format!("invalid environment: {error}")))?;
+        if environment
+            .directory
+            .as_ref()
+            .is_some_and(|directory| directory.trim().is_empty() || directory.contains('\0'))
+        {
+            return Err(invalid(
+                "the directory of an environment must be a nonempty path when set",
+            ));
+        }
+    }
+    if let Some(environment_use) = environment_use
+        && (environment_use.mcp_servers || environment_use.agents)
+        && !environment_use.access.allows_exec()
+    {
+        return Err(invalid(
+            "the MCP servers and agents of an environment need exec access",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_ids(what: &str, ids: &[String]) -> Result<(), DomainError> {
+    let mut seen = BTreeSet::new();
+    for id in ids {
+        if id.trim().is_empty() {
+            return Err(invalid(format!("{what} id must be non-empty")));
+        }
+        if !seen.insert(id) {
+            return Err(invalid(format!("{what} {id} is listed more than once")));
         }
     }
     Ok(())
 }
 
-fn validate_subagents_feature(subagents: &SubagentsFeature) -> Result<(), DomainError> {
-    let mut seen = std::collections::BTreeSet::new();
-    for agent in &subagents.agents {
-        if agent.profile_id.trim().is_empty() {
-            return Err(DomainError::InvariantViolation(
-                "subagents agent profile id must be non-empty".to_owned(),
-            ));
-        }
-        if !seen.insert(agent.profile_id.as_str()) {
-            return Err(DomainError::InvariantViolation(format!(
-                "subagents agent profile id is listed twice: {}",
-                agent.profile_id
-            )));
-        }
-    }
+fn validate_subagents(subagents: &SubagentsConfig) -> Result<(), DomainError> {
+    validate_ids("sub-agent profile", &subagents.agents)?;
     let limits = &subagents.limits;
     if limits.max_depth == 0 || limits.max_concurrent == 0 {
-        return Err(DomainError::InvariantViolation(
-            "subagents limits maxDepth and maxConcurrent must be at least 1".to_owned(),
+        return Err(invalid(
+            "subagents limits maxDepth and maxConcurrent must be at least 1",
         ));
     }
     if limits.run_timeout_ms == Some(0) {
-        return Err(DomainError::InvariantViolation(
-            "subagents runTimeoutMs must be at least 1 when set".to_owned(),
+        return Err(invalid(
+            "subagents runTimeoutMs must be at least 1 when set",
         ));
     }
     Ok(())
 }
 
-fn validate_environment_attachments(
-    attachments: &[EnvironmentAttachment],
-) -> Result<(), DomainError> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut defaults = 0;
+fn validate_workspace_attachments(attachments: &[WorkspaceAttachment]) -> Result<(), DomainError> {
+    let mut paths: Vec<&str> = Vec::with_capacity(attachments.len());
     for attachment in attachments {
-        crate::EnvironmentId::try_new(attachment.environment_id.clone()).map_err(|error| {
-            DomainError::InvariantViolation(format!("invalid environment attachment: {error}"))
-        })?;
-        if !seen.insert(attachment.environment_id.as_str()) {
-            return Err(DomainError::InvariantViolation(format!(
-                "environment {} is attached more than once",
-                attachment.environment_id
-            )));
-        }
-        if attachment.default {
-            defaults += 1;
-        }
-        if let Some(cwd) = &attachment.working_directory
-            && (!(cwd.starts_with('/')
-                || matches!(cwd.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()))
-                || cwd.contains('\0'))
-        {
-            return Err(DomainError::InvariantViolation(format!(
-                "environment {} working directory must be absolute",
-                attachment.environment_id
-            )));
-        }
-    }
-    if defaults > 1 {
-        return Err(DomainError::InvariantViolation(
-            "at most one environment attachment may be the default".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_workspace_attachments(
-    attachments: &[WorkspaceAttachment],
-) -> Result<Vec<String>, DomainError> {
-    let mut paths = Vec::with_capacity(attachments.len());
-    for attachment in attachments {
-        let path = canonical_workspace_attachment_path(&attachment.path)?;
-        if paths.iter().any(|existing: &String| {
-            existing == &path
-                || existing == "/"
-                || path == "/"
+        let path = attachment.path.as_str();
+        validate_workspace_path(path)?;
+        if paths.iter().any(|existing| {
+            *existing == path
                 || existing.starts_with(&format!("{path}/"))
                 || path.starts_with(&format!("{existing}/"))
         }) {
@@ -1056,28 +713,17 @@ fn validate_workspace_attachments(
                 "workspace attachment path {path:?} overlaps another workspace attachment"
             )));
         }
-        match &attachment.target {
-            WorkspaceAttachmentTarget::Workspace { workspace_id } => {
-                if workspace_id.trim().is_empty() {
-                    return Err(DomainError::InvariantViolation(
-                        "workspace attachment workspace_id must not be empty".to_owned(),
-                    ));
-                }
-            }
-            WorkspaceAttachmentTarget::Snapshot { .. } => {
-                if attachment.access != WorkspaceAccess::Read {
-                    return Err(DomainError::InvariantViolation(format!(
-                        "snapshot workspace attachment at {path:?} must be read"
-                    )));
-                }
-            }
+        if attachment.workspace_id.trim().is_empty() {
+            return Err(invalid(
+                "workspace attachment workspace_id must not be empty",
+            ));
         }
         paths.push(path);
     }
-    Ok(paths)
+    Ok(())
 }
 
-fn canonical_workspace_attachment_path(path: &str) -> Result<String, DomainError> {
+fn validate_workspace_path(path: &str) -> Result<(), DomainError> {
     if path.is_empty() || !path.starts_with('/') {
         return Err(DomainError::InvariantViolation(format!(
             "workspace attachment path {path:?} must be absolute"
@@ -1097,167 +743,36 @@ fn canonical_workspace_attachment_path(path: &str) -> Result<String, DomainError
             "workspace attachment path {path:?} must be canonical"
         )));
     }
-    Ok(path.to_owned())
+    Ok(())
 }
 
-fn validate_feature_version(feature: &str, version: u32) -> Result<(), DomainError> {
-    if version == CURRENT_FEATURE_VERSION {
-        Ok(())
-    } else {
-        Err(DomainError::InvariantViolation(format!(
-            "unsupported {} feature version {}; supported: {}",
-            feature, version, CURRENT_FEATURE_VERSION
-        )))
-    }
-}
-
-fn validate_source_roots(
-    feature: &str,
-    roots: Option<&[String]>,
-    attachment_paths: &[String],
+fn validate_web_search(
+    search: &WebSearchConfig,
+    api_kind: &ProviderApiKind,
 ) -> Result<(), DomainError> {
-    let Some(roots) = roots else {
-        return Ok(());
-    };
-    if roots.is_empty() {
-        return Err(DomainError::InvariantViolation(format!(
-            "explicit {} roots must be non-empty; omit the sourcing block to disable it",
-            feature
+    if !matches!(
+        api_kind,
+        ProviderApiKind::OpenAiResponses | ProviderApiKind::AnthropicMessages
+    ) {
+        return Err(DomainError::ProviderCompatibility(format!(
+            "web search requires OpenAI Responses or Anthropic Messages api kind, got {api_kind:?}"
         )));
     }
-    let mut seen = std::collections::BTreeSet::new();
-    for root in roots {
-        let root = canonical_workspace_attachment_path(root)?;
-        if !seen.insert(root.clone()) {
-            return Err(DomainError::InvariantViolation(format!(
-                "{feature} root {root:?} is declared more than once"
-            )));
-        }
-        if !attachment_paths.iter().any(|attachment_path| {
-            root == *attachment_path
-                || attachment_path == "/"
-                || root.starts_with(&format!("{attachment_path}/"))
-        }) {
-            return Err(DomainError::InvariantViolation(format!(
-                "{feature} root {root:?} is not under a workspace attachment"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn validate_web_feature(web: &WebFeature, api_kind: &ProviderApiKind) -> Result<(), DomainError> {
-    if web.fetch.is_none() && web.search.is_none() {
-        return Err(DomainError::InvariantViolation(
-            "web feature grants neither fetch nor search; omit the feature instead".to_owned(),
-        ));
-    }
-    if let Some(search) = &web.search {
-        if !matches!(
-            api_kind,
-            ProviderApiKind::OpenAiResponses | ProviderApiKind::AnthropicMessages
-        ) {
-            return Err(DomainError::ProviderCompatibility(format!(
-                "web search requires OpenAI Responses or Anthropic Messages api kind, got {:?}",
-                api_kind
-            )));
-        }
-        if let Some(allowed) = &search.allowed_domains {
-            if allowed.is_empty() {
-                return Err(DomainError::InvariantViolation(
-                    "explicit web search allowed_domains must be non-empty; omit for all domains"
-                        .to_owned(),
-                ));
-            }
-            if allowed.iter().any(|domain| domain.trim().is_empty()) {
-                return Err(DomainError::InvariantViolation(
-                    "web search allowed_domains must not contain empty entries".to_owned(),
-                ));
-            }
-        }
-        if search
-            .blocked_domains
-            .iter()
-            .any(|domain| domain.trim().is_empty())
-        {
-            return Err(DomainError::InvariantViolation(
-                "web search blocked_domains must not contain empty entries".to_owned(),
-            ));
-        }
-        if api_kind == &ProviderApiKind::AnthropicMessages
-            && search.allowed_domains.is_some()
-            && !search.blocked_domains.is_empty()
-        {
-            return Err(DomainError::ProviderCompatibility(
-                "Anthropic web search accepts allowedDomains or blockedDomains, not both"
-                    .to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn validate_mcp_feature(mcp: &McpFeature) -> Result<(), DomainError> {
-    let mut seen = std::collections::BTreeSet::new();
-    for attachment in &mcp.servers {
-        if attachment.server_id.trim().is_empty() {
-            return Err(DomainError::InvariantViolation(
-                "mcp server attachment requires a non-empty server_id".to_owned(),
-            ));
-        }
-        if !seen.insert(attachment.server_id.as_str()) {
-            return Err(DomainError::InvariantViolation(format!(
-                "mcp server {} is attached more than once",
-                attachment.server_id
-            )));
-        }
-        if let Some(tools) = &attachment.tools {
-            if tools.is_empty() {
-                return Err(DomainError::InvariantViolation(format!(
-                    "mcp server {} tools subset must be non-empty; omit it to expose the record's allowlist",
-                    attachment.server_id
-                )));
-            }
-            let mut names = std::collections::BTreeSet::new();
-            for tool in tools {
-                if tool.trim().is_empty() {
-                    return Err(DomainError::InvariantViolation(format!(
-                        "mcp server {} tools subset contains an empty tool name",
-                        attachment.server_id
-                    )));
-                }
-                if !names.insert(tool.as_str()) {
-                    return Err(DomainError::InvariantViolation(format!(
-                        "mcp server {} tools subset lists {tool} twice",
-                        attachment.server_id
-                    )));
-                }
-            }
-        }
-    }
-    if let Some(servers) = mcp
-        .environment
-        .as_ref()
-        .and_then(|environment| environment.servers.as_ref())
+    if search
+        .allowed_domains
+        .iter()
+        .chain(&search.blocked_domains)
+        .any(|domain| domain.trim().is_empty())
     {
-        if servers.is_empty() {
-            return Err(DomainError::InvariantViolation(
-                "mcp environment servers subset must be non-empty; omit it to offer every advertised server".to_owned(),
-            ));
-        }
-        let mut names = std::collections::BTreeSet::new();
-        for server in servers {
-            if server.trim().is_empty() {
-                return Err(DomainError::InvariantViolation(
-                    "mcp environment servers subset contains an empty server name".to_owned(),
-                ));
-            }
-            if !names.insert(server.as_str()) {
-                return Err(DomainError::InvariantViolation(format!(
-                    "mcp environment servers subset lists {server} twice"
-                )));
-            }
-        }
+        return Err(invalid("web search domains must not contain empty entries"));
+    }
+    if api_kind == &ProviderApiKind::AnthropicMessages
+        && !search.allowed_domains.is_empty()
+        && !search.blocked_domains.is_empty()
+    {
+        return Err(DomainError::ProviderCompatibility(
+            "Anthropic web search accepts allowedDomains or blockedDomains, not both".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1278,21 +793,6 @@ pub fn validate_tool_choice_for_tools(
             "tool_choice references missing active tool {}",
             tool_id
         )))
-    }
-}
-
-fn validate_context_config(
-    context: &ContextConfig,
-    api_kind: &ProviderApiKind,
-) -> Result<(), DomainError> {
-    if context.input_limit_tokens == Some(0) {
-        return Err(DomainError::ProviderCompatibility(
-            "input_limit_tokens must be positive".into(),
-        ));
-    }
-    match &context.compaction {
-        None => Ok(()),
-        Some(policy) => validate_compaction_for_api_kind(policy, api_kind),
     }
 }
 
@@ -1387,12 +887,12 @@ fn current_config(state: &CoreAgentState) -> Result<&SessionConfig, DomainError>
 }
 
 fn validate_session_is_idle_for_config_update(state: &CoreAgentState) -> Result<(), DomainError> {
-    if state.runs.active.is_some() || !state.runs.queued.is_empty() {
+    if state.runs.between_runs() {
+        Ok(())
+    } else {
         Err(DomainError::InvariantViolation(
             "session config can only change while no run is active or queued".to_owned(),
         ))
-    } else {
-        Ok(())
     }
 }
 
@@ -1423,18 +923,15 @@ mod tests {
 
     fn config(api_kind: ProviderApiKind, compaction: Option<CompactionPolicy>) -> SessionConfig {
         SessionConfig {
-            model: ModelSelection {
+            options: ModelOptions {
+                compaction,
+                ..Default::default()
+            },
+            ..SessionConfig::new(ModelSelection {
                 api_kind,
                 provider_id: "provider".to_owned(),
                 model: "model".to_owned(),
-            },
-            generation: GenerationConfig::default(),
-            limits: LimitsConfig::default(),
-            context: ContextConfig {
-                input_limit_tokens: None,
-                compaction,
-            },
-            features: FeaturesConfig::default(),
+            })
         }
     }
 
@@ -1489,7 +986,10 @@ mod tests {
                 supersedes: None,
             };
             let events = [
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: original }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    origin: Default::default(),
+                    config: original,
+                }),
                 CoreAgentEvent::Context(ContextEvent::entries_applied(0, vec![native])),
             ];
             let entry = |seq, event| CoreAgentEntry {
@@ -1525,6 +1025,7 @@ mod tests {
             }];
             for command in [
                 CoreAgentCommand::ReplaceSessionConfig {
+                    origin: Default::default(),
                     expected_revision: None,
                     config: changed.clone(),
                 },
@@ -1535,6 +1036,7 @@ mod tests {
                     },
                     run_config: run_config.clone(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     notify_on_terminal: vec![],
                     requested_by: None,
                 }),
@@ -1545,6 +1047,7 @@ mod tests {
             }
             for recorded in [
                 CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::ConfigChanged {
+                    origin: Default::default(),
                     config: changed.clone(),
                     revision: 1,
                 }),
@@ -1554,6 +1057,7 @@ mod tests {
                     source: RunSource::Input { input },
                     run_config,
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     config_revision: 0,
                     notify_on_terminal: vec![],
                     requested_by: None,
@@ -1595,9 +1099,11 @@ mod tests {
         let mut history = Vec::new();
         for command in [
             CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: original.clone(),
             },
             CoreAgentCommand::ReplaceSessionConfig {
+                origin: Default::default(),
                 expected_revision: None,
                 config: {
                     let mut changed = original.clone();
@@ -1606,6 +1112,7 @@ mod tests {
                 },
             },
             CoreAgentCommand::ReplaceSessionConfig {
+                origin: Default::default(),
                 expected_revision: None,
                 config: original.clone(),
             },
@@ -1653,7 +1160,7 @@ mod tests {
                     ..original.clone()
                 };
                 assert!(
-                    matches!(admit_command(pinned_state, CoreAgentCommand::ReplaceSessionConfig {
+                    matches!(admit_command(pinned_state, CoreAgentCommand::ReplaceSessionConfig { origin: Default::default(),
                     expected_revision: None, config: proposed.clone()
                 }, 2), Err(CommandError::Rejected(rejection)) if rejection.kind == CommandRejectionKind::ProviderCompatibility)
                 );
@@ -1677,6 +1184,7 @@ mod tests {
                     observed_at_ms: 2,
                     joins: Default::default(),
                     event: CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::ConfigChanged {
+                        origin: Default::default(),
                         config: proposed,
                         revision: pinned_state.lifecycle.config_revision + 1,
                     }),
@@ -1827,208 +1335,268 @@ mod tests {
             .expect("provider-standalone compaction supports OpenAI Completions");
     }
 
-    #[test]
-    fn web_search_accepts_anthropic_messages() {
-        let mut config = config(ProviderApiKind::AnthropicMessages, None);
-        config.features.web = Some(WebFeature {
-            search: Some(WebSearchFeature::default()),
-            ..WebFeature::default()
-        });
-
-        config
-            .validate()
-            .expect("Anthropic web search is supported");
-    }
-
-    #[test]
-    fn anthropic_web_search_rejects_mixed_domain_filters() {
-        let mut config = config(ProviderApiKind::AnthropicMessages, None);
-        config.features.web = Some(WebFeature {
-            search: Some(WebSearchFeature {
-                allowed_domains: Some(vec!["docs.rs".to_owned()]),
-                blocked_domains: vec!["example.com".to_owned()],
+    fn on_machine(access: EnvironmentAccess) -> SessionConfig {
+        SessionConfig {
+            environment: Some(SessionEnvironment {
+                environment_id: "env-a".to_owned(),
+                directory: Some("shop".to_owned()),
             }),
-            ..WebFeature::default()
-        });
-
-        let error = config
-            .validate()
-            .expect_err("Anthropic should reject mixed domain filters");
-
-        assert!(matches!(error, DomainError::ProviderCompatibility(_)));
+            environment_use: Some(EnvironmentUse {
+                access,
+                instructions: true,
+                skills: true,
+                mcp_servers: false,
+                agents: false,
+            }),
+            ..config(ProviderApiKind::OpenAiResponses, None)
+        }
     }
 
-    #[test]
-    fn web_feature_granting_nothing_is_rejected() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.web = Some(WebFeature::default());
-
-        let error = config
-            .validate()
-            .expect_err("empty web grant must fail validation");
-
-        assert!(matches!(error, DomainError::InvariantViolation(_)));
+    fn workspace(path: &str, access: WorkspaceAccess) -> WorkspaceAttachment {
+        WorkspaceAttachment {
+            path: path.to_owned(),
+            workspace_id: "notes".to_owned(),
+            access,
+        }
     }
 
-    #[test]
-    fn unsupported_feature_version_is_rejected() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.vfs = Some(VfsFeature {
-            version: CURRENT_FEATURE_VERSION + 1,
-            ..VfsFeature::default()
-        });
-
-        let error = config
-            .validate()
-            .expect_err("unknown feature version must fail validation");
-
-        assert!(matches!(error, DomainError::InvariantViolation(_)));
-    }
-
-    #[test]
-    fn code_mode_defaults_are_pinned_and_partial_limits_retain_defaults() {
-        let feature: CodeModeFeature = serde_json::from_str("{}").unwrap();
-        assert_eq!(feature, CodeModeFeature::default());
-        assert_eq!(feature.limits.timeout_ms, 60_000);
-        feature.validate().unwrap();
-        let partial: CodeModeFeature =
-            serde_json::from_str(r#"{"timeout_ms":45,"allowed_tools":[]}"#).unwrap();
-        assert_eq!(partial.limits.timeout_ms, 45);
-        assert_eq!(
-            partial.limits.max_memory_bytes,
-            CodeModeLimits::default().max_memory_bytes
+    fn assert_invalid(config: &SessionConfig) {
+        assert!(
+            matches!(config.validate(), Err(DomainError::InvariantViolation(_))),
+            "{config:?}"
         );
-        assert_eq!(partial.allowed_tools, Some(vec![]));
-        partial.validate().unwrap();
-        let persisted = serde_json::to_value(partial).unwrap();
-        assert_eq!(persisted["version"], CURRENT_FEATURE_VERSION);
-        assert_eq!(persisted["max_tool_calls"], 128);
     }
 
     #[test]
-    fn code_mode_rejects_unsupported_versions_and_unbounded_execution() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        let mut feature = CodeModeFeature::default();
-        for invalid in [
-            CodeModeLimits {
-                timeout_ms: 0,
-                ..Default::default()
-            },
-            CodeModeLimits {
-                timeout_ms: CODE_MODE_TIMEOUT_CEILING_MS + 1,
-                ..Default::default()
-            },
-            CodeModeLimits {
-                max_memory_bytes: u64::MAX,
-                ..Default::default()
-            },
-            CodeModeLimits {
-                max_tool_calls: 1025,
-                ..Default::default()
-            },
-            CodeModeLimits {
-                max_outstanding_tool_calls: 65,
-                ..Default::default()
-            },
-            CodeModeLimits {
-                max_tool_calls: 1,
-                max_outstanding_tool_calls: 2,
-                ..Default::default()
-            },
-        ] {
-            feature.limits = invalid;
-            config.features.code_mode = Some(feature.clone());
-            assert!(matches!(
-                config.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
+    fn a_machine_needs_its_use_and_a_sound_directory() {
+        let valid = on_machine(EnvironmentAccess::Read);
+        for directory in [None, Some("shop/api"), Some("/srv/shop"), Some("C:/shop")] {
+            let mut config = valid.clone();
+            config.environment.as_mut().unwrap().directory = directory.map(str::to_owned);
+            config.validate().expect("relative and absolute both count");
         }
-        feature = CodeModeFeature::default();
-        feature.version = CURRENT_FEATURE_VERSION + 1;
-        assert!(feature.validate().is_err());
-        feature.version = CURRENT_FEATURE_VERSION;
-        feature.allowed_tools = Some(vec!["read_file".into(), "read_file".into()]);
-        assert!(feature.validate().is_err());
-        for invalid in ["x".repeat(65), "tool with spaces".into(), "".into()] {
-            feature.allowed_tools = Some(vec![invalid]);
-            assert!(matches!(
-                feature.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
+        for directory in ["", "  ", "a\0b"] {
+            let mut config = valid.clone();
+            config.environment.as_mut().unwrap().directory = Some(directory.to_owned());
+            assert_invalid(&config);
         }
+        let mut config = valid.clone();
+        config.environment.as_mut().unwrap().environment_id = String::new();
+        assert_invalid(&config);
+
+        // The use can be there without a machine, but not the other way round.
+        let mut config = valid.clone();
+        config.environment = None;
+        config.validate().unwrap();
+        assert_eq!(config.machine(), None);
+        let mut config = valid;
+        config.environment_use = None;
+        assert_invalid(&config);
     }
 
     #[test]
-    fn environment_delegation_can_be_enabled_without_a_native_profile() {
-        let mut policy = SubagentsFeature::default();
-        validate_subagents_feature(&policy).expect("a grant with no enabled targets is inert");
-        assert!(!policy.can_delegate());
-        policy.allow_environment_agents = true;
-        assert!(policy.can_delegate());
-        validate_subagents_feature(&policy).expect("an environment-only grant is valid");
-        assert!(!policy.environment_agent_allowed("dev", None));
-        let mut environments = EnvironmentsFeature {
-            environments: vec![EnvironmentAttachment {
-                environment_id: "dev".into(),
-                default: false,
-                access: EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-            ..Default::default()
-        };
+    fn a_session_works_on_a_machine_or_in_workspaces() {
+        let mut config = on_machine(EnvironmentAccess::Exec);
+        config.environment = None;
+        config.workspaces = Some(WorkspacesConfig::default());
+        assert_invalid(&config);
+        config.environment_use = None;
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn servers_and_agents_of_a_machine_need_exec() {
         for access in [
             EnvironmentAccess::Read,
             EnvironmentAccess::Edit,
             EnvironmentAccess::Exec,
-            EnvironmentAccess::Jobs,
         ] {
-            environments.environments[0].access = access;
-            assert_eq!(
-                policy.environment_agent_allowed("dev", Some(&environments)),
-                access.allows_exec()
-            );
-            assert!(!policy.environment_agent_allowed("other", Some(&environments)));
+            for (mcp_servers, agents) in [(true, false), (false, true)] {
+                let mut config = on_machine(access);
+                let environment_use = config.environment_use.as_mut().unwrap();
+                environment_use.mcp_servers = mcp_servers;
+                environment_use.agents = agents;
+                assert_eq!(config.validate().is_ok(), access.allows_exec());
+            }
         }
-        policy.allow_environment_agents = false;
-        validate_subagents_feature(&policy).expect("the switch can be turned off independently");
-        assert!(!policy.can_delegate());
-        assert!(!policy.environment_agent_allowed("dev", Some(&environments)));
     }
 
     #[test]
-    fn subagent_run_timeout_is_unset_by_default_unbounded_when_set_and_never_zero() {
-        assert_eq!(SubagentLimits::default().run_timeout_ms, None);
+    fn delegation_needs_a_profile_or_the_agents_of_a_machine() {
+        let mut config = on_machine(EnvironmentAccess::Exec);
+        config.subagents = Some(SubagentsConfig::default());
+        config.validate().expect("a grant without agents is inert");
+        assert_eq!(config.delegation(), None);
 
+        config.environment_use.as_mut().unwrap().agents = true;
+        config.subagents = None;
+        assert_eq!(config.delegation(), Some(SubagentsConfig::default()));
+        config.environment = None;
+        assert_eq!(config.delegation(), None);
+
+        let grant = SubagentsConfig {
+            agents: vec!["reviewer".to_owned()],
+            limits: SubagentLimits {
+                max_depth: 1,
+                ..Default::default()
+            },
+        };
+        config.subagents = Some(grant.clone());
+        assert_eq!(config.delegation(), Some(grant));
+    }
+
+    #[test]
+    fn listed_ids_are_unique_and_not_empty() {
+        for (ids, valid) in [
+            (vec![], true),
+            (vec!["github", "wiki"], true),
+            (vec!["github", "github"], false),
+            (vec![" "], false),
+        ] {
+            let ids: Vec<String> = ids.into_iter().map(str::to_owned).collect();
+            let mut config = config(ProviderApiKind::OpenAiResponses, None);
+            config.mcp_servers = ids.clone();
+            assert_eq!(config.validate().is_ok(), valid, "{ids:?}");
+            config.mcp_servers.clear();
+            config.subagents = Some(SubagentsConfig {
+                agents: ids.clone(),
+                ..Default::default()
+            });
+            assert_eq!(config.validate().is_ok(), valid, "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn workspace_paths_are_canonical_and_do_not_overlap() {
+        for (paths, valid) in [
+            (vec!["/notes", "/docs"], true),
+            (vec!["/notes", "/notes-old"], true),
+            (vec!["/"], false),
+            (vec!["/notes", "/notes"], false),
+            (vec!["/notes", "/notes/old"], false),
+            (vec!["notes"], false),
+            (vec!["/notes/"], false),
+            (vec!["/notes/../docs"], false),
+            (vec![""], false),
+        ] {
+            let mut config = config(ProviderApiKind::OpenAiResponses, None);
+            config.workspaces = Some(WorkspacesConfig {
+                attached: paths
+                    .iter()
+                    .map(|path| workspace(path, WorkspaceAccess::Read))
+                    .collect(),
+                ..Default::default()
+            });
+            assert_eq!(config.validate().is_ok(), valid, "{paths:?}");
+        }
         let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.subagents = Some(SubagentsFeature {
-            agents: vec![SubagentAgentConfig {
-                profile_id: "reviewer".to_owned(),
-            }],
-            ..SubagentsFeature::default()
+        let mut unnamed = workspace("/notes", WorkspaceAccess::Read);
+        unnamed.workspace_id = String::new();
+        config.workspaces = Some(WorkspacesConfig {
+            attached: vec![unnamed],
+            ..Default::default()
         });
-        config.validate().expect("no time limit is the default");
+        assert_invalid(&config);
+    }
 
-        let limits = &mut config
-            .features
-            .subagents
-            .as_mut()
-            .expect("subagents feature")
-            .limits;
-        limits.run_timeout_ms = Some(30 * 24 * 60 * 60 * 1_000);
-        config
-            .validate()
-            .expect("no ceiling applies to a set value");
+    #[test]
+    fn workspace_tools_follow_the_widest_access() {
+        let mut workspaces = WorkspacesConfig::default();
+        assert_eq!(workspaces.tool_access(), None);
+        workspaces
+            .attached
+            .push(workspace("/docs", WorkspaceAccess::Read));
+        assert_eq!(workspaces.tool_access(), Some(WorkspaceAccess::Read));
+        workspaces
+            .attached
+            .push(workspace("/notes", WorkspaceAccess::Edit));
+        assert_eq!(workspaces.tool_access(), Some(WorkspaceAccess::Edit));
+    }
 
-        config
-            .features
-            .subagents
-            .as_mut()
-            .expect("subagents feature")
-            .limits
-            .run_timeout_ms = Some(0);
+    #[test]
+    fn web_search_depends_on_the_api_kind() {
+        let search = |api_kind, allowed: &[&str], blocked: &[&str]| {
+            let list = |domains: &[&str]| domains.iter().map(|domain| domain.to_string()).collect();
+            let mut config = config(api_kind, None);
+            config.tools.web_search = Some(WebSearchConfig {
+                allowed_domains: list(allowed),
+                blocked_domains: list(blocked),
+            });
+            config.validate()
+        };
+        let openai = ProviderApiKind::OpenAiResponses;
+        let anthropic = ProviderApiKind::AnthropicMessages;
+        search(openai.clone(), &["docs.rs"], &["example.com"]).unwrap();
+        search(anthropic.clone(), &[], &[]).unwrap();
+        search(anthropic.clone(), &[], &["example.com"]).unwrap();
+        for refused in [
+            search(anthropic, &["docs.rs"], &["example.com"]),
+            search(ProviderApiKind::OpenAiCompletions, &[], &[]),
+        ] {
+            assert!(matches!(
+                refused,
+                Err(DomainError::ProviderCompatibility(_))
+            ));
+        }
         assert!(matches!(
-            config.validate(),
+            search(openai, &[""], &[]),
             Err(DomainError::InvariantViolation(_))
+        ));
+    }
+
+    #[test]
+    fn code_mode_has_two_settings_and_the_other_limits_are_fixed() {
+        let defaults = CodeModeConfig::default();
+        assert_eq!(defaults.limits(), CodeModeLimits::default());
+        let few = CodeModeConfig {
+            max_tool_calls: 3,
+            ..defaults
+        };
+        assert_eq!(few.limits().max_outstanding_tool_calls, 3);
+        for (timeout_ms, max_tool_calls, valid) in [
+            (60_000, 128, true),
+            (CODE_MODE_TIMEOUT_CEILING_MS, 1024, true),
+            (1, 1, true),
+            (0, 128, false),
+            (CODE_MODE_TIMEOUT_CEILING_MS + 1, 128, false),
+            (60_000, 0, false),
+            (60_000, 1025, false),
+        ] {
+            let mut config = config(ProviderApiKind::OpenAiResponses, None);
+            config.tools.code_mode = Some(CodeModeConfig {
+                timeout_ms,
+                max_tool_calls,
+            });
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn limits_are_positive_when_set() {
+        let mut valid = config(ProviderApiKind::OpenAiResponses, None);
+        valid.subagents = Some(SubagentsConfig {
+            agents: vec!["reviewer".to_owned()],
+            limits: SubagentLimits {
+                run_timeout_ms: Some(30 * 24 * 60 * 60 * 1_000),
+                ..Default::default()
+            },
+        });
+        valid.validate().unwrap();
+        let changes: [fn(&mut SessionConfig); 4] = [
+            |config| config.subagents.as_mut().unwrap().limits.max_depth = 0,
+            |config| config.subagents.as_mut().unwrap().limits.max_concurrent = 0,
+            |config| config.subagents.as_mut().unwrap().limits.run_timeout_ms = Some(0),
+            |config| config.options.reasoning_effort = Some("  ".to_owned()),
+        ];
+        for change in changes {
+            let mut config = valid.clone();
+            change(&mut config);
+            assert_invalid(&config);
+        }
+        valid.options.input_limit_tokens = Some(0);
+        assert!(matches!(
+            valid.validate(),
+            Err(DomainError::ProviderCompatibility(_))
         ));
     }
 
@@ -2055,547 +1623,33 @@ mod tests {
     }
 
     #[test]
-    fn domain_working_directories_and_source_overrides_validate_independently() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.environments = Some(EnvironmentsFeature {
-            prompts: Some(Default::default()),
-            skills: Some(EnvironmentSkillsConfig {
-                roots: Some(vec!["./custom".into()]),
-            }),
-            environments: vec![EnvironmentAttachment {
-                environment_id: "env_a".into(),
-                default: true,
-                access: EnvironmentAccess::Exec,
-                working_directory: Some("/project".into()),
-            }],
-            ..Default::default()
-        });
-        config.features.vfs = Some(VfsFeature {
-            working_directory: Some("/".into()),
-            ..Default::default()
-        });
-        config.validate().unwrap();
-        config.features.environments.as_mut().unwrap().environments[0].working_directory =
-            Some("relative".into());
-        assert!(config.validate().is_err());
-        config.features.environments.as_mut().unwrap().environments[0].working_directory = None;
-        config.features.environments.as_mut().unwrap().prompts = Some(EnvironmentPromptsConfig {
-            roots: Some(vec![]),
-        });
-        assert!(config.validate().is_err());
-        config.features.environments.as_mut().unwrap().prompts = None;
-        config.features.vfs.as_mut().unwrap().working_directory = Some("/unattached".into());
-        assert!(config.validate().is_err());
-    }
-
-    #[test]
-    fn empty_vfs_source_blocks_enable_defaults_without_attachments() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.vfs = Some(VfsFeature {
-            skills: Some(VfsSkillsConfig::default()),
-            prompts: Some(VfsPromptsConfig::default()),
-            ..Default::default()
-        });
-        config.validate().unwrap();
-        let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["features"]["vfs"]["skills"], serde_json::json!({}));
-        assert_eq!(json["features"]["vfs"]["prompts"], serde_json::json!({}));
-        assert_eq!(
-            serde_json::from_value::<SessionConfig>(json).unwrap(),
-            config
-        );
-    }
-
-    #[test]
-    fn explicit_empty_source_roots_are_rejected() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.vfs = Some(VfsFeature {
-            skills: Some(VfsSkillsConfig {
-                roots: Some(Vec::new()),
-            }),
-            ..VfsFeature::default()
-        });
-
-        let error = config
-            .validate()
-            .expect_err("explicit empty roots must fail validation");
-
-        assert!(matches!(error, DomainError::InvariantViolation(_)));
-    }
-
-    #[test]
-    fn vfs_skills_require_attached_roots_and_are_independent_of_environment_skills() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.environments = Some(EnvironmentsFeature {
-            skills: Some(EnvironmentSkillsConfig::default()),
-            ..Default::default()
-        });
-        config.features.vfs = Some(VfsFeature {
-            workspaces: vec![WorkspaceAttachment {
-                path: "/workspace".into(),
-                target: WorkspaceAttachmentTarget::Workspace {
-                    workspace_id: "project".into(),
-                },
-                access: WorkspaceAccess::Read,
-            }],
-            ..Default::default()
-        });
-        config.validate().unwrap();
-        assert!(config.features.vfs.as_ref().unwrap().skills.is_none());
-        for roots in [
-            vec![],
-            vec!["relative"],
-            vec!["/outside"],
-            vec!["/workspace/../skills"],
-            vec!["/workspace/skills", "/workspace/skills"],
-        ] {
-            config.features.vfs.as_mut().unwrap().skills = Some(VfsSkillsConfig {
-                roots: Some(roots.into_iter().map(String::from).collect()),
-            });
-            assert!(matches!(
-                config.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
-        }
-        config.features.vfs.as_mut().unwrap().skills = Some(VfsSkillsConfig {
-            roots: Some(vec!["/workspace/team-skills".into()]),
-        });
-        config.validate().unwrap();
-        config.features.environments = None;
-        config.validate().unwrap();
-        assert_eq!(
-            serde_json::from_str::<VfsSkillsConfig>("{}").unwrap(),
-            VfsSkillsConfig::default()
-        );
-    }
-
-    #[test]
-    fn workspace_attachments_validate_topology_access_and_explicit_roots() {
-        let workspace = WorkspaceAttachment {
-            path: "/workspace".to_owned(),
-            target: WorkspaceAttachmentTarget::Workspace {
-                workspace_id: "workspace_1".to_owned(),
-            },
-            access: WorkspaceAccess::Edit,
-        };
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.vfs = Some(VfsFeature {
-            workspaces: vec![workspace.clone()],
-            prompts: Some(VfsPromptsConfig {
-                roots: Some(vec!["/workspace/.agents/prompts".to_owned()]),
-            }),
-            ..VfsFeature::default()
-        });
-        config
-            .validate()
-            .expect("valid workspace attachment topology");
-
-        config
-            .features
-            .vfs
-            .as_mut()
-            .unwrap()
-            .workspaces
-            .push(WorkspaceAttachment {
-                path: "/workspace/nested".to_owned(),
-                ..workspace.clone()
-            });
-        assert!(matches!(
-            config.validate(),
-            Err(DomainError::InvariantViolation(_))
-        ));
-
-        config.features.vfs.as_mut().unwrap().workspaces = vec![WorkspaceAttachment {
-            path: "/skills".to_owned(),
-            target: WorkspaceAttachmentTarget::Snapshot {
-                snapshot_ref: crate::BlobRef::from_bytes(b"snapshot"),
-            },
-            access: WorkspaceAccess::Edit,
-        }];
-        assert!(matches!(
-            config.validate(),
-            Err(DomainError::InvariantViolation(_))
-        ));
-
-        config.features.vfs.as_mut().unwrap().workspaces = vec![workspace];
-        config.features.vfs.as_mut().unwrap().prompts = Some(VfsPromptsConfig {
-            roots: Some(vec!["/outside/prompts".to_owned()]),
-        });
-        assert!(matches!(
-            config.validate(),
-            Err(DomainError::InvariantViolation(_))
-        ));
-    }
-
-    #[test]
-    fn empty_reasoning_effort_is_rejected() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.generation.reasoning_effort = Some("  ".to_owned());
-
-        let error = config
-            .validate()
-            .expect_err("blank reasoning effort must fail validation");
-
-        assert!(matches!(error, DomainError::InvariantViolation(_)));
-    }
-
-    #[test]
-    fn mcp_feature_requires_unique_nonempty_server_ids() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.mcp = Some(McpFeature::default());
-        config
-            .validate()
-            .expect("an empty attachment list is valid");
-
-        let attachment = McpServerAttachment {
-            server_id: "linear".to_owned(),
-            tools: None,
-        };
-        let mut duplicated = config.clone();
-        duplicated.features.mcp = Some(McpFeature {
-            servers: vec![attachment.clone(), attachment.clone()],
-            ..McpFeature::default()
-        });
-        let error = duplicated
-            .validate()
-            .expect_err("duplicate server attachments must fail");
-        assert!(matches!(error, DomainError::InvariantViolation(_)));
-
-        let mut blank = config.clone();
-        blank
-            .features
-            .mcp
-            .as_mut()
-            .unwrap()
-            .servers
-            .push(McpServerAttachment {
-                server_id: " ".to_owned(),
-                tools: None,
-            });
-        assert!(matches!(
-            blank.validate(),
-            Err(DomainError::InvariantViolation(_))
-        ));
-
-        for tools in [vec![], vec![""], vec!["search", "search"]] {
-            let mut narrowed = config.clone();
-            narrowed.features.mcp = Some(McpFeature {
-                servers: vec![McpServerAttachment {
-                    tools: Some(tools.into_iter().map(String::from).collect()),
-                    ..attachment.clone()
-                }],
-                ..McpFeature::default()
-            });
-            assert!(matches!(
-                narrowed.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
-        }
-        let mut narrowed = config;
-        narrowed.features.mcp = Some(McpFeature {
-            servers: vec![McpServerAttachment {
-                tools: Some(vec!["search".to_owned()]),
-                ..attachment
-            }],
-            ..McpFeature::default()
-        });
-        narrowed
-            .validate()
-            .expect("a non-empty unique subset is valid");
-    }
-
-    #[test]
-    fn mcp_environment_servers_need_the_environments_feature_and_a_sound_subset() {
-        let with = |environment: EnvironmentMcpConfig, environments: bool| {
-            let mut config = config(ProviderApiKind::OpenAiResponses, None);
-            config.features.environments = environments.then(EnvironmentsFeature::default);
-            config.features.mcp = Some(McpFeature {
-                environment: Some(environment),
-                ..Default::default()
-            });
-            config.validate()
-        };
-        with(EnvironmentMcpConfig::default(), true).expect("defaults are valid");
-        assert!(
-            with(EnvironmentMcpConfig::default(), false).is_err(),
-            "the servers belong to an attached environment"
-        );
-        for servers in [
-            vec![],
-            vec!["".to_owned()],
-            vec!["browser".to_owned(), "browser".to_owned()],
-        ] {
-            let subset = EnvironmentMcpConfig {
-                servers: Some(servers.clone()),
-                ..Default::default()
-            };
-            assert!(with(subset, true).is_err(), "{servers:?}");
-        }
-        let default = EnvironmentMcpConfig::default();
-        assert_eq!(default.exposure, crate::RemoteMcpExposure::Search);
-        assert_eq!(default.approval, crate::RemoteMcpApprovalPolicy::Never);
-        assert_eq!(
-            serde_json::from_value::<EnvironmentMcpConfig>(serde_json::json!({})).unwrap(),
-            default,
-            "an empty setting takes the defaults"
-        );
-    }
-
-    #[test]
-    fn mcp_empty_attachments_survive_lifecycle_replay() {
-        use crate::core::components::lifecycle::{Event, apply_event};
-
-        let mut empty = config(ProviderApiKind::OpenAiResponses, None);
-        empty.features.mcp = Some(McpFeature::default());
-        let mut attached = empty.clone();
-        attached
-            .features
-            .mcp
-            .as_mut()
-            .unwrap()
-            .servers
-            .push(McpServerAttachment {
-                server_id: "catalog".to_owned(),
-                tools: None,
-            });
-        let events = [
-            Event::Opened {
-                config: empty.clone(),
-            },
-            Event::ConfigChanged {
-                config: attached,
-                revision: 1,
-            },
-            Event::ConfigChanged {
-                config: empty.clone(),
-                revision: 2,
-            },
-        ];
-        let mut original = CoreAgentState::new();
-        let mut replayed = CoreAgentState::new();
-        for event in events {
-            apply_event(&mut original, &event).expect("apply lifecycle event");
-            let bytes = serde_json::to_vec(&event).expect("encode event");
-            let decoded: Event = serde_json::from_slice(&bytes).expect("decode event");
-            apply_event(&mut replayed, &decoded).expect("replay lifecycle event");
-        }
-        assert_eq!(original, replayed);
-        assert_eq!(replayed.lifecycle.config, Some(empty.clone()));
-        assert_eq!(replayed.lifecycle.config_revision, 2);
-        assert_eq!(
-            serde_json::to_value(empty).unwrap()["features"]["mcp"]["servers"],
-            serde_json::json!([])
-        );
-    }
-
-    #[test]
-    fn environment_attachments_validate_identity_default_and_working_directory() {
-        fn attachment(id: &str) -> EnvironmentAttachment {
-            EnvironmentAttachment {
-                environment_id: id.to_owned(),
-                default: false,
-                access: EnvironmentAccess::Read,
-                working_directory: None,
-            }
-        }
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.features.environments = Some(EnvironmentsFeature {
-            environments: vec![
-                EnvironmentAttachment {
-                    default: true,
-                    access: EnvironmentAccess::Jobs,
-                    working_directory: Some("/srv/app".to_owned()),
-                    ..attachment("env_a")
-                },
-                attachment("env_b"),
-            ],
-            ..EnvironmentsFeature::default()
-        });
-        config.validate().expect("two attachments with one default");
-        let feature = config.features.environments.as_ref().unwrap();
-        assert_eq!(
-            feature
-                .default_attachment()
-                .map(|a| a.environment_id.as_str()),
-            Some("env_a")
-        );
-        assert_eq!(feature.tool_access(), Some(EnvironmentAccess::Jobs));
-        assert!(feature.is_attached("env_b"));
-        assert!(!feature.is_attached("env_c"));
-
-        // Configuration is host-independent. The selected environment validates
-        // its own path grammar when resolving this absolute working directory.
-        for cwd in ["C:/work", r"c:\work\日本語", "/srv/app"] {
-            config.features.environments.as_mut().unwrap().environments[0].working_directory =
-                Some(cwd.to_owned());
-            config
-                .validate()
-                .expect("absolute remote working directory");
-        }
-        for cwd in [
-            "C:relative",
-            r"\rooted",
-            r"\\server\share",
-            r"\\?\C:\work",
-            "C:/bad\0",
-        ] {
-            config.features.environments.as_mut().unwrap().environments[0].working_directory =
-                Some(cwd.to_owned());
-            assert!(matches!(
-                config.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
-        }
-
-        let invalid = [
-            vec![attachment("env_a"), attachment("env_a")],
-            vec![
-                EnvironmentAttachment {
-                    default: true,
-                    ..attachment("env_a")
-                },
-                EnvironmentAttachment {
-                    default: true,
-                    ..attachment("env_b")
-                },
-            ],
-            vec![attachment(" ")],
-            vec![attachment("env/bad")],
-            vec![attachment("env bad")],
-            vec![attachment("-invalid-start")],
-            vec![attachment(&"a".repeat(129))],
-            vec![EnvironmentAttachment {
-                working_directory: Some("relative".to_owned()),
-                ..attachment("env_a")
-            }],
-        ];
-        for environments in invalid {
-            config.features.environments = Some(EnvironmentsFeature {
-                environments,
-                ..EnvironmentsFeature::default()
-            });
-            assert!(matches!(
-                config.validate(),
-                Err(DomainError::InvariantViolation(_))
-            ));
-        }
-
-        config.features.environments = Some(EnvironmentsFeature::default());
-        config
-            .validate()
-            .expect("an environments grant without attachments is valid");
-        assert_eq!(
-            config.features.environments.as_ref().unwrap().tool_access(),
-            None
-        );
-    }
-
-    #[test]
     fn access_ladders_are_ordered_and_implied() {
         assert!(WorkspaceAccess::Edit > WorkspaceAccess::Read);
         assert!(WorkspaceAccess::Edit.allows_edit());
         assert!(!WorkspaceAccess::Read.allows_edit());
-        assert!(EnvironmentAccess::Jobs > EnvironmentAccess::Exec);
         assert!(EnvironmentAccess::Exec > EnvironmentAccess::Edit);
         assert!(EnvironmentAccess::Edit > EnvironmentAccess::Read);
         assert!(EnvironmentAccess::Exec.allows_edit());
         assert!(EnvironmentAccess::Exec.allows_exec());
-        assert!(!EnvironmentAccess::Exec.allows_jobs());
-        assert!(EnvironmentAccess::Jobs.allows_jobs());
         assert!(!EnvironmentAccess::Read.allows_edit());
         assert_eq!(EnvironmentAccess::Exec.describe(), "read, edit, exec");
-        assert_eq!(
-            serde_json::to_value(EnvironmentAccess::Jobs).unwrap(),
-            serde_json::json!("jobs")
-        );
     }
 
     #[test]
-    fn minimal_config_serializes_to_model_only() {
-        let config = config(ProviderApiKind::OpenAiResponses, None);
-
-        let value = serde_json::to_value(&config).expect("serialize");
-
+    fn what_is_off_is_not_written_and_the_rest_round_trips() {
+        let minimal = config(ProviderApiKind::OpenAiResponses, None);
+        let value = serde_json::to_value(&minimal).expect("serialize");
         let object = value.as_object().expect("config must serialize as object");
         assert_eq!(object.keys().collect::<Vec<_>>(), vec!["model"]);
-    }
 
-    #[test]
-    fn omitted_feature_version_decodes_and_reserializes_pinned() {
-        let feature: VfsFeature = serde_json::from_value(serde_json::json!({}))
-            .expect("empty vfs grant decodes with defaults");
-        assert_eq!(feature.version, CURRENT_FEATURE_VERSION);
-        assert!(feature.workspaces.is_empty());
-        assert_eq!(feature.tool_access(), None);
-
-        let value = serde_json::to_value(&feature).expect("serialize");
-        assert_eq!(
-            value,
-            serde_json::json!({ "version": CURRENT_FEATURE_VERSION })
-        );
-    }
-
-    #[test]
-    fn environment_grant_is_default_off_with_no_attachments() {
-        let feature: EnvironmentsFeature = serde_json::from_value(serde_json::json!({}))
-            .expect("empty environment grant decodes with defaults");
-
-        assert!(!feature.selection);
-        assert!(feature.environments.is_empty());
-        assert_eq!(
-            serde_json::to_value(feature).expect("serialize"),
-            serde_json::json!({
-                "version": CURRENT_FEATURE_VERSION,
-                "selection": false,
-            })
-        );
-    }
-
-    #[test]
-    fn vfs_tool_access_is_the_widest_attachment_grant() {
-        let read = WorkspaceAttachment {
-            path: "/ref".to_owned(),
-            target: WorkspaceAttachmentTarget::Workspace {
-                workspace_id: "ref".to_owned(),
-            },
-            access: WorkspaceAccess::Read,
-        };
-        let edit = WorkspaceAttachment {
-            path: "/workspace".to_owned(),
-            target: WorkspaceAttachmentTarget::Workspace {
-                workspace_id: "app".to_owned(),
-            },
-            access: WorkspaceAccess::Edit,
-        };
-        let feature = VfsFeature {
-            workspaces: vec![read.clone()],
-            ..VfsFeature::default()
-        };
-        assert_eq!(feature.tool_access(), Some(WorkspaceAccess::Read));
-        let feature = VfsFeature {
-            workspaces: vec![read, edit],
-            ..VfsFeature::default()
-        };
-        assert_eq!(feature.tool_access(), Some(WorkspaceAccess::Edit));
-    }
-
-    #[test]
-    fn sparse_config_round_trips() {
-        let mut config = config(ProviderApiKind::OpenAiResponses, None);
-        config.generation.reasoning_effort = Some("high".to_owned());
-        config.features.vfs = Some(VfsFeature {
-            prompts: Some(VfsPromptsConfig::default()),
-            ..VfsFeature::default()
-        });
-        config.features.web = Some(WebFeature {
-            fetch: Some(WebFetchFeature::default()),
-            ..WebFeature::default()
-        });
-
-        let value = serde_json::to_value(&config).expect("serialize");
+        let mut full = on_machine(EnvironmentAccess::Exec);
+        full.options.reasoning_effort = Some("high".to_owned());
+        full.tools.timers = true;
+        full.subagents = Some(SubagentsConfig::default());
+        let value = serde_json::to_value(&full).expect("serialize");
+        assert_eq!(value["subagents"]["max_depth"], 2);
         let decoded: SessionConfig = serde_json::from_value(value).expect("deserialize");
-
-        assert_eq!(decoded, config);
+        assert_eq!(decoded, full);
     }
 
     #[test]

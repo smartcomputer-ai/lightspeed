@@ -12,8 +12,29 @@
         "RUST_LOG": "debug"
       },
       "secretEnv": {
-        "API_TOKEN": "s3cr3t"
+        "API_TOKEN": {
+          "value": "s3cr3t"
+        },
+        "LEDGER_KEYTAB": {
+          "value": "a2V5dGFi",
+          "as": "file",
+          "encoding": "base64",
+          "audience": [
+            "https://ledger.example.com"
+          ]
+        }
       },
+      "secretFiles": [
+        "LEDGER_KEYTAB",
+        "TLS_KEY"
+      ],
+      "folders": [
+        {
+          "folderId": "ws-skills",
+          "connection": 7,
+          "state": 18
+        }
+      ],
       "input": {
         "kind": "bytes",
         "data": "aGVsbG8="
@@ -23,10 +44,34 @@
     "pty": {
       "rows": 40,
       "cols": 120
+    },
+    "read": {
+      "maxBytes": 65536,
+      "waitMs": 10000,
+      "returnOn": "exit"
     }
   },
   "response": {
-    "pid": 4242
+    "pid": 4242,
+    "read": {
+      "output": {
+        "chunks": [
+          {
+            "offset": 0,
+            "stream": "pty",
+            "data": "aGVsbG8="
+          }
+        ],
+        "next": 5,
+        "end": 5
+      },
+      "state": "exited",
+      "exit": {
+        "kind": "code",
+        "code": 0
+      },
+      "pid": 4242
+    }
   },
   "error": {
     "code": -32009,

@@ -395,7 +395,7 @@ mod tests {
             })
             .await
             .expect("create session");
-        let config = temporal_workflow::default_session_config(ModelSelection {
+        let config = harness::SessionConfig::new(ModelSelection {
             api_kind: ProviderApiKind::OpenAiResponses,
             provider_id: "test".to_owned(),
             model: "test".to_owned(),
@@ -405,7 +405,10 @@ mod tests {
                 session_id: session_id.clone(),
                 expected_head: None,
                 events: vec![stored_event(
-                    CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config }),
+                    CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                        config,
+                        origin: Default::default(),
+                    }),
                     2,
                 )],
             })

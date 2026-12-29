@@ -261,8 +261,8 @@ impl EnvironmentPath {
 
 /// A relative, normalized path below a selected root: segments joined by
 /// `/`, without empty, `.` or `..` segments. The single segment `.` names
-/// the root itself. At most 4096 bytes. Used for scan, inventory and
-/// transfer entries.
+/// the root itself. At most 4096 bytes. Used for the entries
+/// of scans and folders.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TreePath(

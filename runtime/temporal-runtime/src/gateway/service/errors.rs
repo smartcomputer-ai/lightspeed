@@ -25,7 +25,7 @@ pub(in crate::gateway) fn map_blob_read_error(error: BlobStoreError) -> AgentApi
 pub(super) fn map_vfs_manifest_blob_error(error: BlobStoreError) -> AgentApiError {
     match error {
         BlobStoreError::NotFound { blob_ref } => AgentApiError::invalid_request(format!(
-            "vfs manifest references missing blob: {blob_ref}"
+            "a file's content is a missing blob: {blob_ref}"
         )),
         BlobStoreError::Store { message } => AgentApiError::internal(message),
     }
@@ -53,7 +53,9 @@ pub(super) fn map_vfs_catalog_error(error: VfsCatalogError) -> AgentApiError {
         VfsCatalogError::NotFound { kind, id } => {
             AgentApiError::not_found(format!("vfs catalog {kind} not found: {id}"))
         }
-        VfsCatalogError::RevisionConflict { .. } => AgentApiError::conflict(error.to_string()),
+        VfsCatalogError::RevisionConflict { .. } | VfsCatalogError::Connected { .. } => {
+            AgentApiError::conflict(error.to_string())
+        }
         VfsCatalogError::InvalidInput { message } => AgentApiError::invalid_request(message),
         VfsCatalogError::Store { message } => AgentApiError::internal(message),
     }

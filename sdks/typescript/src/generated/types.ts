@@ -9,6 +9,34 @@
  * else is shared.
  */
 export type Visibility = "universe" | "restricted";
+/**
+ * What an agent may do on its machine, an ordered ladder: `edit` adds file editing to
+ * `read`, `exec` adds commands. Processes can write files regardless of the file tools, so
+ * read-only files with commands are deliberately not expressible.
+ */
+export type EnvironmentAccess = "read" | "edit" | "exec";
+export type CompactionPolicy =
+  | {
+      mode: "disabled";
+    }
+  | {
+      compactThresholdTokens?: number | null;
+      mode: "providerTriggered";
+    }
+  | {
+      compactThresholdTokens?: number | null;
+      mode: "providerStandalone";
+      targetTokens?: number | null;
+    };
+/**
+ * Provider processing class used by session defaults and per-run overrides.
+ */
+export type ModelProcessingTier = "standard" | "fast" | "flex";
+export type ProfileId = string;
+/**
+ * Access to an attached workspace; `edit` implies `read`.
+ */
+export type WorkspaceAccess = "read" | "edit";
 export type ToolKindView =
   | {
       settings: unknown;
@@ -139,7 +167,6 @@ export type SessionActivity = "idle" | "working" | "waiting";
  * Who chose the session's current display name, independent of its creator.
  */
 export type DisplayNameSource = "user" | "agent" | "system";
-export type SessionEngine = "core" | "external";
 /**
  * How an open session's workflow execution stopped. A session that closed
  * normally never reports one.
@@ -174,7 +201,6 @@ export type SubagentAgentPin =
   | {
       external: SubagentEnvironmentAgent;
     };
-export type ProfileId = string;
 export type SessionOriginKind = "subagent";
 export type BotId = string;
 /**
@@ -206,6 +232,7 @@ export type EnvironmentCloseReasonView =
   | "departed"
   | "offlineTimeout"
   | "providerEnded";
+export type EnvironmentOsView = "linux" | "macos" | "windows" | "other";
 export type EnvironmentSourceView =
   | {
       /**
@@ -273,6 +300,7 @@ export type EnvironmentSourceView =
       type: "registered";
     };
 export type EnvironmentIngressAccess = "universe" | "public";
+export type EnvironmentMountAccessView = "readOnly" | "readWrite";
 /**
  * Lifecycle phase of a provider target, as the provider reports it.
  */
@@ -304,58 +332,6 @@ export type EnvironmentStatusView =
   | "stopped"
   | "unknown"
   | "away";
-export type CompactionPolicy =
-  | {
-      mode: "disabled";
-    }
-  | {
-      compactThresholdTokens?: number | null;
-      mode: "providerTriggered";
-    }
-  | {
-      compactThresholdTokens?: number | null;
-      mode: "providerStandalone";
-      targetTokens?: number | null;
-    };
-/**
- * Per-attachment environment access, an ordered ladder: `edit` adds file
- * editing to `read`, `exec` adds processes, `jobs` adds durable jobs.
- * Processes can write files regardless of the file-tool level, so
- * read-only files with commands is deliberately not expressible.
- */
-export type EnvironmentAccess = "read" | "edit" | "exec" | "jobs";
-export type RemoteMcpExposure = "inject" | "search";
-/**
- * Per-attachment VFS access; `edit` implies `read`.
- */
-export type WorkspaceAccess = "read" | "edit";
-/**
- * Provider processing class used by session defaults and per-run overrides.
- */
-export type ModelProcessingTier = "standard" | "fast" | "flex";
-export type ToolChoice =
-  | {
-      type: "auto";
-    }
-  | {
-      type: "none";
-    }
-  | {
-      type: "requiredAny";
-    }
-  | {
-      toolId: string;
-      type: "specific";
-    };
-export type ProfileInstructions =
-  | {
-      text: string;
-      type: "text";
-    }
-  | {
-      blobRef: string;
-      type: "textRef";
-    };
 export type BotControllerStatus =
   | "initializing"
   | "degraded"
@@ -476,35 +452,19 @@ export type PollCursorSpec =
 /**
  * Where a poll trigger reads from.
  */
-export type PollSource =
-  | {
-      auth?: PollHttpAuth | null;
-      body?: string | null;
-      /**
-       * Non-secret headers only; credentials come from `auth`.
-       */
-      headers?: {
-        [k: string]: string;
-      };
-      kind: "http";
-      method?: PollHttpMethod & string;
-      url: string;
-    }
-  | {
-      argv: string[];
-      cwd?: string | null;
-      /**
-       * Universe environment the command runs in (woken on use); absent
-       * runs in the bot's own environment (the profile's `existing`
-       * one), resolved at fire time.
-       */
-      environmentId?: string | null;
-      kind: "exec";
-      /**
-       * Job wall-clock budget; also bounds the fire activity's wait.
-       */
-      timeoutMs?: number | null;
-    };
+export type PollSource = {
+  auth?: PollHttpAuth | null;
+  body?: string | null;
+  /**
+   * Non-secret headers only; credentials come from `auth`.
+   */
+  headers?: {
+    [k: string]: string;
+  };
+  kind: "http";
+  method?: PollHttpMethod & string;
+  url: string;
+};
 export type PollHttpMethod = "GET" | "POST";
 /**
  * The whole configuration of one trigger, replaced with an expected
@@ -880,34 +840,7 @@ export type UniverseDeletionStep = "intake" | "workflows" | "environments" | "st
  * Current state after the immediate deletion fence has been applied.
  */
 export type UniverseDeletionState = "deleting" | "deleted";
-export type EnvironmentCredentialSourceView =
-  | {
-      credentialId: string;
-      type: "credential";
-      /**
-       * The vault that holds the credential: a shared vault's id or
-       * handle, or the universe's id for its own vault. Omit it to have
-       * the credential looked up through the universe's vaults when it is
-       * bound. Reads return the vault id.
-       */
-      vault?: string | null;
-    }
-  | {
-      providerId: string;
-      type: "providerKey";
-      /**
-       * The vault that holds the provider: a shared vault's id or
-       * handle, or the universe's id for its own vault. Omit it to have
-       * the provider looked up through the universe's vaults when it is
-       * bound. Reads return the vault id.
-       */
-      vault?: string | null;
-    };
-export type SessionJobCancelScopeView = "job" | "dependents";
-/**
- * How a job's root process ended.
- */
-export type SessionJobExitView =
+export type EnvironmentCommandExitView =
   | {
       code: number;
       type: "code";
@@ -917,31 +850,91 @@ export type SessionJobExitView =
       signal: string;
       type: "signal";
     };
+export type EnvironmentCommandOutputStreamView = "stdout" | "stderr";
+export type EnvironmentCommandReasonView =
+  | "commandNotFound"
+  | "notExecutable"
+  | "workingDirectory"
+  | "expired"
+  | "daemonRestarted"
+  | "asleep"
+  | "away";
+export type EnvironmentCommandStatusView =
+  "running" | "exited" | "notStarted" | "lost" | "unavailable";
+export type EnvironmentCommandStoppedByView = "timeout" | "cancel" | "forcedCancel";
+export type EnvironmentCommandSecretSet = "all" | "none";
+export type EnvironmentCommandSecrets = EnvironmentCommandSecretSet | string[];
+export type EnvironmentNetworkAccessView = "open" | "restricted";
+export type EnvironmentVariableDeliveryView = "value" | "file";
 /**
- * Job lifecycle. `queued` and `running` are live; the rest are terminal.
+ * Where the content of a variable comes from.
  */
-export type SessionJobStatusView =
-  | "running"
-  | "queued"
-  | "succeeded"
-  | "failed"
-  | "timedOut"
-  | "cancelled"
-  | "dependencyFailed"
-  | "interrupted";
+export type EnvironmentVariableSourceView =
+  | {
+      type: "value";
+      value: string;
+    }
+  | {
+      credentialId: string;
+      type: "credential";
+      /**
+       * The vault that holds the credential: a shared vault's id or
+       * handle, or the universe's id for its own vault. Omit it to have
+       * the credential looked up through the universe's vaults when the
+       * variable is set. Reads return the vault id.
+       */
+      vault?: string | null;
+    }
+  | {
+      providerId: string;
+      type: "providerKey";
+      /**
+       * The vault that holds the provider: a shared vault's id or
+       * handle, or the universe's id for its own vault. Omit it to have
+       * the provider looked up through the universe's vaults when the
+       * variable is set. Reads return the vault id.
+       */
+      vault?: string | null;
+    };
 /**
- * Why Lightspeed stopped a running job.
+ * Which changes a connected workspace takes over.
  */
-export type SessionJobStoppedByView = "timeout" | "terminate" | "kill";
-export type SessionJobDependencyPolicyView = "allSucceeded" | "allTerminal";
-export type SessionJobOutputStreamView = "stdout" | "stderr";
-export type SessionJobOutputGapReasonView = "overflow" | "expired";
+export type EnvironmentWorkspaceAccess = "read" | "edit";
+export type EnvironmentDestinationStateView = "active" | "pending" | "blocked";
+export type EnvironmentNetworkEnforcementView =
+  | {
+      message: string;
+      status: "notEnforced";
+    }
+  | {
+      message?: string | null;
+      status: "pending";
+    }
+  | {
+      status: "enforced";
+    };
+/**
+ * What the network rules of a template's machines can express.
+ */
+export type EnvironmentNetworkSupportView = "addresses" | "names";
 export type EnvironmentRegistrationKeyStatusView = "active" | "revoked" | "expired";
 /**
  * A freshly minted registration secret. `Debug` output is redacted so the
  * plaintext cannot leak through derived logging; it is shown once.
  */
 export type EnvironmentRegistrationSecretView = string;
+export type EnvironmentWorkspaceLeftBehindReason =
+  | "generated"
+  | "ignored"
+  | "tooManyNew"
+  | "tooLarge"
+  | "changesTooOften"
+  | "notAFile"
+  | "unsupportedName"
+  | "unreadable"
+  | "notStorable"
+  | "other";
+export type EnvironmentWorkspaceSyncStatus = "upToDate" | "syncing" | "waiting" | "stopped";
 /**
  * What the supervisor observed about an external session's agent process.
  * Diagnostic only: the transcript and the run lifecycle never depend on it.
@@ -980,8 +973,46 @@ export type ExternalAgentDiagnosticView =
       through: number;
       type: "journalGap";
     };
+export type ExternalOption =
+  | {
+      category?: string | null;
+      currentValue: string;
+      description?: string | null;
+      id: string;
+      name: string;
+      options: ExternalOptionEntry[];
+      type: "select";
+    }
+  | {
+      category?: string | null;
+      currentValue: boolean;
+      description?: string | null;
+      id: string;
+      name: string;
+      type: "boolean";
+    };
+export type ExternalOptionEntry =
+  | ExternalOptionChoice
+  | {
+      group: string;
+      name: string;
+      options: ExternalOptionChoice[];
+    };
 export type ExternalOptionValue = string | boolean;
-export type ExternalSessionConfigKind = "external";
+/**
+ * What a path of a workspace holds.
+ */
+export type VfsWorkspaceEntryState =
+  | {
+      blobRef: string;
+      type: "file";
+    }
+  | {
+      type: "directory";
+    }
+  | {
+      type: "nothing";
+    };
 /**
  * A universe's model selection for a particular use. Protocol and purpose
  * are separate: several purposes may use the same provider API.
@@ -1098,6 +1129,7 @@ export type McpServerCredential = {
  * can run again with its side effects, and the transcript shows at most one run.
  */
 export type RemoteMcpExecution = "provider" | "runtime";
+export type RemoteMcpExposure = "inject" | "search";
 export type McpServerStatus = "active" | "needsAuthConfig" | "unverified" | "disabled";
 /**
  * The result of one live MCP `tools/list` exchange. Operational connection
@@ -1223,106 +1255,10 @@ export type ModelSource = "provider";
 export type ModelVisibility = "shown" | "hidden";
 export type ModelProviderCredentialStatus = "configured" | "missing" | "invalid" | "notRequired";
 export type ModelProviderCredentialSource = "universe" | "vault" | "none";
-export type ProfileSource =
-  | {
-      kind: "named";
-      profileId: ProfileId;
-    }
-  | {
-      kind: "inline";
-      profile: InlineAgentProfile;
-    };
-export type RunSummarySourceView =
-  | {
-      promiseId: string;
-      type: "detachedPromise";
-    }
-  | {
-      blobRef?: string | null;
-      preview?: string | null;
-      previewTruncated?: boolean;
-      type: "input";
-    };
-/**
- * A session's configuration. The Lightspeed engine uses its existing sparse
- * document. An external engine stores selected values by the harness's option ID.
- */
-export type SessionConfigDocument = ExternalSessionConfig | SessionConfig;
-/**
- * Completion contract for one workflow-tool invocation. Joined tools park
- * the original call on one runtime-owned reply; Promises exposes handles for
- * model-controlled concurrency.
- */
-export type WorkflowToolCompletionInput =
-  | {
-      type: "accepted";
-    }
-  | {
-      /**
-       * Hard deadline for the reply, in milliseconds. Required for a bound
-       * receiver, which has no other way to free a caller it never answers.
-       * A started execution may omit it, because the recovery poll detects
-       * an execution that died.
-       */
-      deadlineAfterMs?: number | null;
-      replySchemaRef?: string | null;
-      type: "joined";
-    }
-  | {
-      deadlineAfterMs?: number | null;
-      keySource: WorkflowToolCompletionKeySourceInput;
-      maxPromises: number;
-      replySchemaRef?: string | null;
-      type: "promises";
-    };
-/**
- * Declarative promise-key derivation over schema-validated tool arguments.
- */
-export type WorkflowToolCompletionKeySourceInput =
-  | {
-      type: "reply";
-    }
-  | {
-      pointer: string;
-      type: "stringArray";
-    }
-  | {
-      field: string;
-      pointer: string;
-      type: "arrayItemField";
-    }
-  | {
-      pointer: string;
-      prefix: string;
-      type: "arrayIndices";
-    };
-export type WorkflowToolKindInput = {
-  descriptionRef?: string | null;
-  inputSchemaRef: string;
-  outputSchemaRef?: string | null;
-  providerOptionsRef?: string | null;
-  strict?: boolean | null;
-  type: "function";
-};
-/**
- * Lifecycle target of a workflow-backed tool. Bound tools deliver to an
- * existing execution; start tools create an execution from an immutable,
- * CAS-backed recipe for every invocation.
- */
-export type WorkflowToolTargetInput =
-  | {
-      dispatch: BoundWorkflowToolDispatchInput;
-      receiver: WorkflowEndpointInput;
-      type: "bound";
-    }
-  | {
-      start: WorkflowStartRefInput;
-      type: "start";
-    };
 /**
  * Where a promise's answer comes from.
  */
-export type PromiseSourceKind = "timer" | "workflow";
+export type PromiseSourceKind = ("timer" | "workflow") | "command";
 /**
  * Universe roles as gates built on this contract name them. Core holds no
  * roles; this is metadata only.
@@ -1335,6 +1271,17 @@ export type RunAcceptedSourceView =
     }
   | {
       entries: ContextEntryInputView[];
+      type: "input";
+    };
+export type RunSummarySourceView =
+  | {
+      promiseId: string;
+      type: "detachedPromise";
+    }
+  | {
+      blobRef?: string | null;
+      preview?: string | null;
+      previewTruncated?: boolean;
       type: "input";
     };
 export type RunViewSource =
@@ -1350,31 +1297,6 @@ export type RunStartSource = {
   items: InputItem[];
   type: "input";
 };
-export type SessionConfigOption =
-  | {
-      category?: string | null;
-      currentValue: string;
-      description?: string | null;
-      id: string;
-      name: string;
-      options: SessionConfigSelectEntry[];
-      type: "select";
-    }
-  | {
-      category?: string | null;
-      currentValue: boolean;
-      description?: string | null;
-      id: string;
-      name: string;
-      type: "boolean";
-    };
-export type SessionConfigSelectEntry =
-  | SessionConfigChoice
-  | {
-      group: string;
-      name: string;
-      options: SessionConfigChoice[];
-    };
 export type SessionDraftChange =
   | {
       item: SessionDraftItemView;
@@ -1402,22 +1324,6 @@ export type SessionDraftChange =
       type: "remove";
     };
 export type SessionDraftKind = "assistant" | "reasoning" | "tool";
-/**
- * The external launch is owned and advertised by the selected environment.
- */
-export type SessionEngineInput =
-  | {
-      type: "core";
-    }
-  | {
-      agentId: string;
-      /**
-       * Absolute path in the environment. Omit to use envd's working directory.
-       */
-      cwd?: string | null;
-      environmentId: string;
-      type: "external";
-    };
 export type SessionEventDirection = "forward" | "backward";
 export type SessionEventKindView =
   | {
@@ -1430,7 +1336,7 @@ export type SessionEventKindView =
     }
   | {
       agentId: string;
-      cwd?: string | null;
+      directory?: string | null;
       driver: string;
       environmentId: string;
       type: "externalSessionOpened";
@@ -1449,9 +1355,19 @@ export type SessionEventKindView =
       type: "sessionOpened";
     }
   | {
+      environmentId?: string | null;
       model?: ModelConfig | null;
+      /**
+       * What the configuration was made from.
+       */
+      origin?: ConfigOriginView | null;
       revision: number;
       type: "sessionConfigChanged";
+    }
+  | {
+      message: string;
+      origin: ConfigOriginView;
+      type: "sessionConfigRefused";
     }
   | {
       creationFingerprint: string;
@@ -1589,6 +1505,11 @@ export type SessionEventKindView =
       type: "interactionExpired";
     }
   | {
+      promiseIds: string[];
+      runId: string;
+      type: "runRunningCommandsRaised";
+    }
+  | {
       output?: ContentRefView | null;
       runId: string;
       type: "runCompleted";
@@ -1617,6 +1538,10 @@ export type SessionEventKindView =
       type: "runCancelled";
     }
   | {
+      /**
+       * The start of the command, for a promise that stands for one.
+       */
+      command?: string | null;
       promiseId: string;
       source: PromiseSourceKind;
       type: "promiseCreated";
@@ -1624,11 +1549,16 @@ export type SessionEventKindView =
   | {
       payloadRef?: string | null;
       promiseId: string;
+      /**
+       * How the work ended, such as "finished with exit code 1".
+       */
+      summary?: string | null;
       type: "promiseResolved";
     }
   | {
       errorRef?: string | null;
       promiseId: string;
+      summary?: string | null;
       type: "promiseFailed";
     }
   | {
@@ -1636,8 +1566,16 @@ export type SessionEventKindView =
       type: "promiseCancelled";
     }
   | {
+      /**
+       * Whether a run starts when the work ends.
+       */
+      notify: boolean;
       promiseId: string;
       type: "promiseDetached";
+    }
+  | {
+      promiseIds: string[];
+      type: "promiseDelivered";
     }
   | {
       runId: string;
@@ -1742,10 +1680,6 @@ export type SessionEventKindView =
       upserted: string[];
     }
   | {
-      environmentId?: string | null;
-      type: "activeEnvironmentChanged";
-    }
-  | {
       batchId: string;
       calls: ToolCallEventView[];
       runId: string;
@@ -1812,6 +1746,77 @@ export type SessionFollowNotification =
       method: "session/follow/read";
       params: SessionFollowRead;
     };
+/**
+ * Completion contract for one workflow-tool invocation. Joined tools park
+ * the original call on one runtime-owned reply; Promises exposes handles for
+ * model-controlled concurrency.
+ */
+export type WorkflowToolCompletionInput =
+  | {
+      type: "accepted";
+    }
+  | {
+      /**
+       * Hard deadline for the reply, in milliseconds. Required for a bound
+       * receiver, which has no other way to free a caller it never answers.
+       * A started execution may omit it, because the recovery poll detects
+       * an execution that died.
+       */
+      deadlineAfterMs?: number | null;
+      replySchemaRef?: string | null;
+      type: "joined";
+    }
+  | {
+      deadlineAfterMs?: number | null;
+      keySource: WorkflowToolCompletionKeySourceInput;
+      maxPromises: number;
+      replySchemaRef?: string | null;
+      type: "promises";
+    };
+/**
+ * Declarative promise-key derivation over schema-validated tool arguments.
+ */
+export type WorkflowToolCompletionKeySourceInput =
+  | {
+      type: "reply";
+    }
+  | {
+      pointer: string;
+      type: "stringArray";
+    }
+  | {
+      field: string;
+      pointer: string;
+      type: "arrayItemField";
+    }
+  | {
+      pointer: string;
+      prefix: string;
+      type: "arrayIndices";
+    };
+export type WorkflowToolKindInput = {
+  descriptionRef?: string | null;
+  inputSchemaRef: string;
+  outputSchemaRef?: string | null;
+  providerOptionsRef?: string | null;
+  strict?: boolean | null;
+  type: "function";
+};
+/**
+ * Lifecycle target of a workflow-backed tool. Bound tools deliver to an
+ * existing execution; start tools create an execution from an immutable,
+ * CAS-backed recipe for every invocation.
+ */
+export type WorkflowToolTargetInput =
+  | {
+      dispatch: BoundWorkflowToolDispatchInput;
+      receiver: WorkflowEndpointInput;
+      type: "bound";
+    }
+  | {
+      start: WorkflowStartRefInput;
+      type: "start";
+    };
 export type SkillCatalogAvailability = "available" | "stale" | "unavailable";
 export type SkillCatalogSource =
   | {
@@ -1829,6 +1834,74 @@ export type TranscriptionStatus =
  * Collections whose list rows can be watched. Each publishes its API family.
  */
 export type WatchKind = "session" | "bot" | "environment" | "workspace";
+/**
+ * One change of a workspace's files. Every path is absolute.
+ */
+export type VfsWorkspaceFileChange =
+  | {
+      /**
+       * The content, which has to be uploaded already.
+       */
+      blobRef: string;
+      /**
+       * Absent keeps what the file at the path has. A new file is not executable.
+       */
+      executable?: boolean | null;
+      /**
+       * What has to be at the path. Absent replaces any file.
+       */
+      expected?: VfsWorkspaceEntryState | null;
+      /**
+       * Absent keeps what the file at the path has.
+       */
+      mediaType?: string | null;
+      path: string;
+      type: "put";
+    }
+  | {
+      path: string;
+      type: "createDirectory";
+    }
+  | {
+      /**
+       * What has to be at the path.
+       */
+      expected?: VfsWorkspaceEntryState | null;
+      path: string;
+      type: "remove";
+    }
+  | {
+      /**
+       * What has to be at the old path.
+       */
+      expected?: VfsWorkspaceEntryState | null;
+      newPath: string;
+      path: string;
+      type: "move";
+    };
+/**
+ * Who made a revision.
+ */
+export type VfsWorkspaceRevisionAuthor =
+  | {
+      id: string;
+      kind: "principal";
+    }
+  | {
+      id: string;
+      kind: "session";
+    }
+  | {
+      id: string;
+      kind: "environment";
+    }
+  | {
+      kind: "system";
+    };
+/**
+ * Why a revision exists.
+ */
+export type VfsWorkspaceRevisionKind = "change" | "keptVersion" | "restore";
 
 /**
  * Logical operation inputs and direct response types for Lightspeed clients.
@@ -1845,6 +1918,195 @@ export interface LightspeedHTTPAPI {
 export interface AccessInput {
   visibility?: Visibility | null;
 }
+/**
+ * The configuration that the runs of a session use: what its profile or its own
+ * comes to, with defaults filled in. It is only read. Change it with `session/config/put` and
+ * `session/environment/put`. The instructions are in the session's context.
+ */
+export interface ActiveConfig {
+  /**
+   * The machine that the session works on. Absent if it has none.
+   */
+  environment?: SessionEnvironment | null;
+  environmentUse?: EnvironmentUse | null;
+  mcpServers?: string[];
+  model: AgentModel;
+  subagents?: Subagents | null;
+  tools?: Tools;
+  workspaces?: Workspaces | null;
+}
+/**
+ * Where a session works: a machine, a directory, or both.
+ *
+ * The machine is the session's, else the profile's. The directory is the session's; else the
+ * profile's, but only on the profile's own machine; else the machine's root directory. So a
+ * session that sets only a directory stays on the machine of its profile.
+ */
+export interface SessionEnvironment {
+  /**
+   * Where commands start and relative paths point. A relative one is below the root
+   * directory of the machine. It has to exist.
+   */
+  directory?: string | null;
+  environmentId?: string | null;
+}
+/**
+ * How an agent may use whichever machine it works on. Nothing here is about one certain
+ * machine.
+ */
+export interface EnvironmentUse {
+  access: EnvironmentAccess;
+  /**
+   * Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
+   */
+  agents?: boolean;
+  /**
+   * Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's
+   * directory, the home folder on the machine, and every connected workspace.
+   */
+  instructions?: boolean;
+  /**
+   * Offer the MCP servers that are installed on the machine. The model searches for their
+   * tools, which are named `<server>__<tool>`. Needs `exec`.
+   *
+   * A server's process is shared by the session's calls and keeps its state, such as an
+   * open browser page, until it has been unused for a while.
+   */
+  mcpServers?: boolean;
+  /**
+   * Find skills in `.agents/skills` and `.lightspeed/skills` in the same places.
+   */
+  skills?: boolean;
+}
+/**
+ * A model and the options chosen for it. The provider and the API kind are fixed for the
+ * lifetime of a session; the model may change.
+ */
+export interface AgentModel {
+  apiKind: string;
+  model: string;
+  options?: ModelOptions;
+  providerId: string;
+}
+/**
+ * Options that apply to every request of the session. A run can set some of them for itself.
+ */
+export interface ModelOptions {
+  /**
+   * Omitted, the model's default applies, else compaction managed by the harness.
+   * Disabled permits explicit API compaction but never automatic compaction or
+   * context-limit recovery.
+   */
+  compaction?: CompactionPolicy | null;
+  /**
+   * Input capacity of the model. Omitted, the limit known for the model applies (built-in
+   * data, the provider, or the deployment); unknown limits recover from context-length
+   * errors. Where a limit is known, a run start or steering holding one text entry over it
+   * is refused with `invalidRequest`.
+   */
+  inputLimitTokens?: number | null;
+  /**
+   * Omitted, the model's default applies, else the adapter's.
+   */
+  maxOutputTokens?: number | null;
+  /**
+   * Whether the model may call several tools in one turn; absent leaves the provider
+   * default.
+   */
+  parallelToolUse?: boolean | null;
+  /**
+   * Provider processing class. Supported only by the built-in OpenAI provider.
+   */
+  processingTier?: ModelProcessingTier | null;
+  /**
+   * Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh",
+   * "max"); validated against the model's `reasoningEfforts` when known, else the API
+   * kind's vocabulary. Omitted, the model's default applies, else the provider's.
+   */
+  reasoningEffort?: string | null;
+}
+/**
+ * Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
+ * delegated work, also that of agents on the machine. Every outstanding assignment counts
+ * against the root session's limit. Nested grants can only narrow the limits.
+ */
+export interface Subagents {
+  /**
+   * IDs of profiles.
+   */
+  agents?: ProfileId[];
+  /**
+   * Outstanding assignments across the delegation tree. 8 unless given.
+   */
+  maxConcurrent?: number | null;
+  /**
+   * A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
+   */
+  maxDepth?: number | null;
+  /**
+   * Deadline for each run of a child in milliseconds. No limit unless given.
+   */
+  runTimeoutMs?: number | null;
+}
+/**
+ * What Lightspeed itself brings. Each is off unless named.
+ */
+export interface Tools {
+  /**
+   * Lets the agent write JavaScript that calls the session's tools.
+   */
+  codeMode?: CodeMode | null;
+  /**
+   * Lets the agent wait for a time with `sleep`.
+   */
+  timers?: boolean;
+  webFetch?: boolean;
+  webSearch?: WebSearch | null;
+}
+export interface CodeMode {
+  /**
+   * Calls per script, at most 1,024. 128 unless given.
+   */
+  maxToolCalls?: number | null;
+  /**
+   * Total time of a script, including the tools it waits for; at most 600,000. 60,000
+   * unless given.
+   */
+  timeoutMs?: number | null;
+}
+/**
+ * Searches with the model provider. Anthropic accepts only one of the two lists.
+ */
+export interface WebSearch {
+  /**
+   * Empty means all domains.
+   */
+  allowedDomains?: string[];
+  blockedDomains?: string[];
+}
+/**
+ * Workspaces attached to a session without a machine. The file tools work in them: any
+ * attachment installs the read tools, and one with `edit` adds the write tools.
+ */
+export interface Workspaces {
+  attached?: WorkspaceAttachment[];
+  /**
+   * Load instructions from `.agents/prompts` and `.lightspeed/prompts` in each workspace.
+   */
+  instructions?: boolean;
+  /**
+   * Find skills in `.agents/skills` and `.lightspeed/skills` in each workspace.
+   */
+  skills?: boolean;
+}
+export interface WorkspaceAttachment {
+  access: WorkspaceAccess;
+  /**
+   * Absolute path that the agent sees. Paths must not overlap.
+   */
+  path: string;
+  workspaceId: string;
+}
 export interface ActiveToolsView {
   revision: number;
   tools?: ToolView[];
@@ -1855,6 +2117,44 @@ export interface ToolView {
   toolId: string;
 }
 /**
+ * The settings of an agent: the reusable part of a profile, or all of a session that has
+ * no profile. Everything may be left out. What is stored is what somebody wrote; defaults
+ * are filled in for the session's configuration.
+ */
+export interface AgentConfig {
+  /**
+   * How the agent may use its machine. Without it, a session can't have one.
+   * Excludes `workspaces`.
+   */
+  environmentUse?: EnvironmentUse | null;
+  /**
+   * The agent's role and the rules that always apply.
+   */
+  instructions?: string | null;
+  /**
+   * IDs of servers from the universe's MCP catalog. A server's record says which tools it
+   * offers and whether calls need approval. One that is disabled or gone later is left out
+   * of the runs, and the model is told.
+   */
+  mcpServers?: string[];
+  /**
+   * Omitted, the session keeps the universe's default model from its start.
+   */
+  model?: AgentModel | null;
+  /**
+   * Profiles that the agent can delegate work to.
+   */
+  subagents?: Subagents | null;
+  /**
+   * What Lightspeed itself brings.
+   */
+  tools?: Tools;
+  /**
+   * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+   */
+  workspaces?: Workspaces | null;
+}
+/**
  * Display fields materialized with the session log.
  */
 export interface SessionSummaryView {
@@ -1863,10 +2163,6 @@ export interface SessionSummaryView {
    * universe, and who created it.
    */
   access: ResourceAccessSummary;
-  /**
-   * Environment selected by the session event log.
-   */
-  activeEnvironmentId?: string | null;
   /**
    * What the session is doing now: idle, working on a run, or waiting for
    * a response to a blocking interaction.
@@ -1891,7 +2187,10 @@ export interface SessionSummaryView {
    * Absent when the session is unnamed or the name's origin is unknown.
    */
   displayNameSource?: DisplayNameSource | null;
-  engine?: SessionEngine & string;
+  /**
+   * The machine that the session works on.
+   */
+  environmentId?: string | null;
   /**
    * Last observed stopped workflow execution, cleared on recovery.
    */
@@ -1936,6 +2235,10 @@ export interface SessionSummaryView {
    * Sub-agent lineage; absent for root sessions.
    */
   origin?: SessionOriginView | null;
+  /**
+   * The profile that the session uses.
+   */
+  profile?: SessionProfileSummary | null;
   retention: SessionRetentionView;
   /**
    * Monotonic revision of visible summary fields; log-only appends do not advance it.
@@ -2005,6 +2308,14 @@ export interface SubagentLimitsView {
    * Absent when a child's run has no time limit.
    */
   runTimeoutMs?: number | null;
+}
+export interface SessionProfileSummary {
+  follow?: boolean;
+  profileId?: string;
+  /**
+   * The revision that the session's configuration was made from.
+   */
+  revision?: number | null;
 }
 /**
  * Effective tree-owned retention for a session. Delegated children name their
@@ -2205,6 +2516,11 @@ export interface EnvironmentView {
     [k: string]: string;
   };
   /**
+   * The operating system of the machine, as its daemon reports it; absent
+   * until known.
+   */
+  os?: EnvironmentOsView | null;
+  /**
    * The caller's retry identity; absent for registered environments.
    */
   requestId?: string | null;
@@ -2228,12 +2544,19 @@ export interface EnvironmentView {
  */
 export interface EnvironmentDaemonView {
   gitSha?: string | null;
+  /**
+   * Counts additions to that version. It may differ from the runtime's.
+   */
+  protocolRevision?: number;
+  /**
+   * Must equal the runtime's.
+   */
   protocolVersion: number;
   version?: string | null;
 }
 /**
  * Staged idle policy the provider applies. Thresholds are milliseconds of
- * envd-reported idle time (running processes, jobs and leftover process
+ * envd-reported idle time (running processes and leftover process
  * groups hold it at zero) and must be non-decreasing in the order pause,
  * suspend, stop, close. Stages whose power state the template does not
  * support are skipped.
@@ -2251,12 +2574,31 @@ export interface EnvironmentIdlePolicyView {
  */
 export interface EnvironmentObservedTargetView {
   message?: string | null;
+  /**
+   * Folders of the host that the machine sees.
+   */
+  mounts?: EnvironmentMountView[];
   observedAtMs: number;
   phase: EnvironmentTargetPhaseView;
   /**
    * Present only while `phase` is `active`.
    */
   power?: EnvironmentPowerStateView | null;
+}
+/**
+ * A folder of the host that a machine sees.
+ */
+export interface EnvironmentMountView {
+  access: EnvironmentMountAccessView;
+  guestPath: string;
+  /**
+   * Where the folder is on the host, if the provider tells.
+   */
+  hostPath?: string | null;
+  /**
+   * The provider's name for the shared folder.
+   */
+  share?: string | null;
 }
 export interface VfsWorkspaceView {
   baseSnapshotRef?: string | null;
@@ -2275,465 +2617,137 @@ export interface VfsWorkspaceView {
   updatedAtMs: number;
   workspaceId: string;
 }
+/**
+ * A reusable configuration, and what a session gets from it when it starts.
+ */
 export interface AgentProfile {
-  config?: SessionConfig | null;
   createdAtMs: number;
   description?: string | null;
   displayName?: string | null;
-  instructions?: ProfileInstructions | null;
   /**
-   * Descriptive metadata defaults copied to a session when it is created
-   * from this profile. Explicit `session/start` metadata wins key by key.
-   * Applying the profile to an existing session does not change metadata.
+   * Where sessions with this profile work, unless they choose themselves. Needs
+   * `environmentUse`. If the machine changes here, every session that follows the profile
+   * and has not chosen one works there from its next run on.
+   */
+  environment?: SessionEnvironment | null;
+  /**
+   * How the agent may use its machine. Without it, a session can't have one.
+   * Excludes `workspaces`.
+   */
+  environmentUse?: EnvironmentUse | null;
+  /**
+   * The agent's role and the rules that always apply.
+   */
+  instructions?: string | null;
+  /**
+   * What happens to a session over time. Copied when it starts, so that a later change
+   * never deletes a session that exists.
+   */
+  lifecycle?: ProfileLifecycle | null;
+  /**
+   * IDs of servers from the universe's MCP catalog. A server's record says which tools it
+   * offers and whether calls need approval. One that is disabled or gone later is left out
+   * of the runs, and the model is told.
+   */
+  mcpServers?: string[];
+  /**
+   * Descriptive metadata defaults copied to a session when it starts with this profile.
+   * Explicit `session/start` metadata wins key by key. Later changes have no effect on it.
    */
   metadata?: {
     [k: string]: string;
   };
-  profileId: ProfileId;
   /**
-   * Creation-time session retention default. Absence keeps the tree until
-   * manual deletion. Applying a profile to an existing session does not
-   * change retention.
+   * Omitted, the session keeps the universe's default model from its start.
    */
-  retention?: ProfileSessionRetention | null;
+  model?: AgentModel | null;
+  profileId: ProfileId;
   revision: number;
+  /**
+   * Profiles that the agent can delegate work to.
+   */
+  subagents?: Subagents | null;
+  /**
+   * What Lightspeed itself brings.
+   */
+  tools?: Tools;
   updatedAtMs: number;
+  /**
+   * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+   */
+  workspaces?: Workspaces | null;
+}
+export interface ProfileLifecycle {
+  /**
+   * Hide a session this long after it was closed. Absent keeps it until somebody deletes it.
+   */
+  deleteAfterCloseMs?: number | null;
 }
 /**
- * Session configuration document.
- *
- * Sparse and capability-oriented: an omitted section means defaults, an
- * absent feature is not granted (no tools, no access). The document is
- * replaced whole via `session/config/put`; reads return exactly the stored
- * document, so read-modify-write round-trips.
+ * A reusable configuration, and what a session gets from it when it starts.
  */
-export interface SessionConfig {
-  context?: ContextConfig | null;
-  features?: FeaturesConfig | null;
-  generation?: GenerationConfig | null;
-  limits?: LimitsConfig | null;
-  /**
-   * At creation, omission uses the profile model or universe agentRun
-   * default. On configuration replacement or profile application to an
-   * existing session, omission preserves its current model. Documents read
-   * back from a session always carry the model. Provider identity and API
-   * kind are fixed for the session lifetime. The model name may change at
-   * any time: retained reasoning and compaction state goes to the new model
-   * unchanged, and the provider keeps or drops it. A combination the provider
-   * refuses fails that run as `requestRejected`, and the session stays open.
-   */
-  model?: ModelConfig | null;
-}
-export interface ContextConfig {
-  /**
-   * Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
-   */
-  compaction?: CompactionPolicy | null;
-  /**
-   * Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
-   */
-  inputLimitTokens?: number | null;
-}
-/**
- * Capability grants. An absent feature is not granted; `{}` grants it with
- * defaults. Every block carries a behavior `version` that pins semantics.
- */
-export interface FeaturesConfig {
-  codeMode?: CodeModeFeature | null;
-  environments?: EnvironmentsFeature | null;
-  mcp?: McpFeature | null;
-  subagents?: SubagentsFeature | null;
-  timers?: TimersFeature | null;
-  vfs?: VfsFeature | null;
-  web?: WebFeature | null;
-}
-/**
- * Grants JavaScript composition through `code_execute`. Available script tools
- * are the session's ordinary callable tools, optionally narrowed by allowedTools.
- * TypeScript, ambient filesystem/network access, and recursive code execution
- * are unavailable. An empty allowedTools list grants pure computation only.
- */
-export interface CodeModeFeature {
-  /**
-   * Logical tool ids (for example vfs.read_file), not provider wire names.
-   * Absent permits every currently callable grant; an empty list permits none.
-   */
-  allowedTools?: string[] | null;
-  /**
-   * Pinned callable catalog bytes, at most 8 MiB.
-   */
-  maxCatalogBytes?: number;
-  /**
-   * Interpreter heap, at most 512 MiB.
-   */
-  maxMemoryBytes?: number;
-  /**
-   * Combined text() output and return value, at most 8 MiB.
-   */
-  maxOutputBytes?: number;
-  /**
-   * Concurrent pending calls, at most 64 and no greater than maxToolCalls.
-   */
-  maxOutstandingToolCalls?: number;
-  /**
-   * Serialized arguments per tool request, at most 8 MiB.
-   */
-  maxRequestBytes?: number;
-  /**
-   * Serialized completion per tool request, at most 8 MiB.
-   */
-  maxResultBytes?: number;
-  /**
-   * UTF-8 source bytes, at most 1 MiB.
-   */
-  maxSourceBytes?: number;
-  /**
-   * Interpreter native stack, at most 8 MiB.
-   */
-  maxStackBytes?: number;
-  /**
-   * Calls per script, at most 1,024.
-   */
-  maxToolCalls?: number;
-  /**
-   * Total attempt time including input loading, interpreter capacity waits,
-   * JavaScript evaluation, and tool waits; at most 600,000 milliseconds.
-   */
-  timeoutMs?: number;
-  version?: number;
-}
-/**
- * Grants session environments. The `environments` list is the allowed set:
- * the session can select, read, and run work only on a listed machine, each
- * with its own access grant and working directory. The installed tool
- * surface is the union of every attachment's grant; a call the active
- * machine's grant does not cover fails at execution, so switching machines
- * never changes the toolset. `{}` grants the feature with no reachable
- * machine.
- */
-export interface EnvironmentsFeature {
-  /**
-   * The environments this session may use; unique ids, at most one
-   * default, at most one `inherit` (profiles only).
-   */
-  environments?: EnvironmentAttachment[];
-  /**
-   * Independent environment prompt loading; absent disables sourced instructions.
-   */
-  prompts?: EnvironmentPromptsConfig | null;
-  /**
-   * Exposes `environment_list`, `environment_activate`, and
-   * `environment_deactivate` over the attached environments.
-   * `environment_read` is available whenever environments are enabled, and
-   * external API/profile activation remains available when this is false.
-   */
-  selection?: boolean;
-  /**
-   * Independent environment skill discovery. Absent disables discovery.
-   */
-  skills?: EnvironmentSkillsConfig | null;
-  version?: number;
-}
-/**
- * One environment the session may use. Exactly one of `environmentId` and
- * `inherit` identifies the machine. `inherit` is valid only in a profile
- * document applied to a sub-agent: it resolves to the delegating parent's
- * active environment at spawn and is stored on the child as a concrete id.
- * If the parent's environment is also listed explicitly, the explicit
- * attachment wins; if the parent has none, the inherit attachment is dropped.
- */
-export interface EnvironmentAttachment {
-  access: EnvironmentAccess;
-  /**
-   * Activated when a profile is applied while the session has no active
-   * environment; creation is the trivial case. A `session/config/put` that
-   * changes the default activates it when the put leaves nothing active, and
-   * refuses a default that cannot be selected. Never overrides a live selection,
-   * and an unchanged default never undoes a deliberate deactivation.
-   */
-  default?: boolean;
-  environmentId?: string | null;
-  inherit?: boolean;
-  /**
-   * Absolute machine working directory for file tools, commands, jobs,
-   * and sources; absent uses the machine's advertised default.
-   */
-  workingDirectory?: string | null;
-}
-/**
- * Prompt loading scope resolved on the selected machine, never on the worker.
- */
-export interface EnvironmentPromptsConfig {
-  /**
-   * Optional source directories, absolute or relative to the environment
-   * working directory. Explicit nonempty lists replace all defaults,
-   * including home roots. Defaults are .agents/prompts and
-   * .lightspeed/prompts under working directory and execution home.
-   *
-   * @minItems 1
-   */
-  roots?: [string, ...string[]] | null;
-}
-/**
- * Skill discovery scope resolved on the selected machine, never on the worker.
- */
-export interface EnvironmentSkillsConfig {
-  /**
-   * Optional source directories, absolute or relative to the environment
-   * working directory. Explicit nonempty lists replace all defaults,
-   * including home roots. Defaults are .agents/skills and
-   * .lightspeed/skills under working directory and execution home.
-   *
-   * @minItems 1
-   */
-  roots?: [string, ...string[]] | null;
-}
-/**
- * Grants remote MCP tools by declaring attached servers from the universe MCP
- * catalog. Server ids must be unique; an empty list grants no MCP tools.
- */
-export interface McpFeature {
-  /**
-   * Offers the MCP servers installed on the session's active environment.
-   * Absent offers none. Requires the `environments` feature.
-   */
-  environment?: EnvironmentMcpConfig | null;
-  servers?: McpServerAttachment[];
-  version?: number;
-}
-/**
- * How a session uses the MCP servers its active environment advertises:
- * the stdio servers an operator installed on the machine. They are not in
- * the universe catalog, so exposure and approval are set here for all of
- * them.
- *
- * Lightspeed always runs these servers on the environment and calls them
- * itself, so they work with every model provider. A server's process is
- * shared by the session's calls and keeps its state, such as an open browser
- * page, until it has been unused for a while. The next call then starts a
- * new process and tells the model that the earlier state is gone.
- *
- * The servers belong to the active environment and need `exec` access to it.
- * Their tools are named `<server>__<tool>`.
- */
-export interface EnvironmentMcpConfig {
-  approval?: RemoteMcpApprovalPolicy & string;
-  /**
-   * `search`, the default, lets the model find tools on demand and starts
-   * a server only when one is used. `inject` puts every tool into each
-   * request, which starts the servers when a turn begins.
-   */
-  exposure?: RemoteMcpExposure & string;
-  /**
-   * Non-empty subset of the advertised server names offered to this
-   * session; absent offers every advertised server.
-   */
-  servers?: string[] | null;
-}
-/**
- * A selected universe MCP server. Its catalog record owns connection,
- * execution, exposure, approval, and auth; the attachment may only narrow the
- * record's tool allowlist for this session. A request that newly names a
- * server it cannot resolve is refused. Once attached, or when brought in by a
- * profile, a server that is disabled, deleted, or otherwise unusable is left out
- * of later runs and the model is told, so a catalog action never stops the
- * session.
- */
-export interface McpServerAttachment {
-  serverId: string;
-  /**
-   * Non-empty subset of the record's allowed tools exposed to this
-   * session, under both injection and search; absent exposes the record's
-   * full allowlist.
-   */
-  tools?: string[] | null;
-}
-/**
- * Grants `agent_run` and `agent_delegate` over the listed profiles and
- * environment agents. Every outstanding assignment counts against the root
- * session's concurrency limit. Nested grants can further narrow the limits.
- */
-export interface SubagentsFeature {
-  /**
-   * Native delegates available by profile ID.
-   */
-  agents?: SubagentAgentRef[];
-  /**
-   * Allow delegation to agents advertised by attached environments with exec or jobs access.
-   */
-  allowEnvironmentAgents?: boolean;
-  /**
-   * Maximum outstanding assignments across the delegation tree.
-   */
-  maxConcurrent?: number;
-  /**
-   * A child at depth `d` may spawn only while `d + 1 <= maxDepth`.
-   */
-  maxDepth?: number;
-  /**
-   * Per-child run deadline in milliseconds. Omit it for no time limit.
-   */
-  runTimeoutMs?: number | null;
-  version?: number;
-}
-export interface SubagentAgentRef {
-  profileId: ProfileId;
-}
-/**
- * Grants timer promises through the sleep tool plus the base concurrency
- * tools (await/cancel/detach).
- */
-export interface TimersFeature {
-  version?: number;
-}
-/**
- * Grants the session virtual filesystem. Workspace attachments declare the
- * session-visible namespace and the VFS catalog is surfaced. The file tool
- * surface is derived from the attachments: any attachment installs the read
- * tools, any `edit` attachment adds the write tools, and with the
- * environments feature granted the matching transfer tools appear. `{}`
- * grants a VFS with no attachments, no tools, and no sourcing.
- */
-export interface VfsFeature {
-  /**
-   * Prompt-instruction sourcing from the VFS. Absent disables loading;
-   * an empty block discovers conventional attached roots.
-   */
-  prompts?: VfsPromptsConfig | null;
-  /**
-   * Independent VFS skill discovery. Absent disables discovery and removes
-   * its runtime catalog; an empty block discovers conventional attached roots.
-   */
-  skills?: VfsSkillsConfig | null;
-  version?: number;
-  /**
-   * Absolute VFS tool working directory; absent uses /.
-   */
-  workingDirectory?: string | null;
-  /**
-   * Catalog resources exposed in the session's workspace namespace at
-   * disjoint absolute paths.
-   */
-  workspaces?: WorkspaceAttachment[];
-}
-export interface VfsPromptsConfig {
-  /**
-   * Absent searches .agents/prompts and .lightspeed/prompts beneath each
-   * workspace attachment. Explicit roots replace these defaults and must be
-   * non-empty absolute paths contained in workspace attachments.
-   */
-  roots?: string[] | null;
-}
-export interface VfsSkillsConfig {
-  /**
-   * Absent searches .agents/skills and .lightspeed/skills beneath each
-   * workspace attachment. Explicit roots replace these defaults and must be
-   * non-empty absolute paths contained in workspace attachments.
-   *
-   * @minItems 1
-   */
-  roots?: [string, ...string[]] | null;
-}
-/**
- * One catalog resource mounted into the session namespace. Exactly one of
- * `workspaceId` and `snapshotRef` names the resource; snapshots are
- * immutable and must be attached with `read` access.
- */
-export interface WorkspaceAttachment {
-  access: WorkspaceAccess;
-  path: string;
-  snapshotRef?: string | null;
-  workspaceId?: string | null;
-}
-/**
- * Grants network access through the web toolset; `fetch` and `search` are
- * independently granted, and a web block granting neither is rejected.
- */
-export interface WebFeature {
-  fetch?: WebFetchFeature | null;
-  search?: WebSearchFeature | null;
-  version?: number;
-}
-export interface WebFetchFeature {}
-export interface WebSearchFeature {
-  /**
-   * Absent means all domains; an explicit list must be non-empty.
-   */
-  allowedDomains?: string[] | null;
-  blockedDomains?: string[];
-}
-/**
- * Turn-shaping defaults applied to every LLM generation. Per-run overrides
- * ride `session/runs/start`.
- */
-export interface GenerationConfig {
-  /**
-   * Omitted, the model's default applies, else the adapter's.
-   */
-  maxOutputTokens?: number | null;
-  /**
-   * Whether the model may call several tools in one turn; absent leaves
-   * the provider default.
-   */
-  parallelToolUse?: boolean | null;
-  /**
-   * Provider processing class. In session/profile config this becomes the
-   * default for every run; in run config it overrides that run. Currently
-   * supported only by the built-in OpenAI provider.
-   */
-  processingTier?: ModelProcessingTier | null;
-  /**
-   * Reasoning effort tier as a provider-native string (e.g. "none",
-   * "high", "xhigh", "max"); validated against the model's
-   * `reasoningEfforts` when known, else the API kind's vocabulary. Omitted,
-   * the model's default applies, else the provider's.
-   */
-  reasoningEffort?: string | null;
-  toolChoice?: ToolChoice | null;
-}
-/**
- * Limits applied to every run of the session unless the run sets its own.
- */
-export interface LimitsConfig {
-  /**
-   * Model turns a run may start, at least 1. A run that needs another turn past this fails with `limitExceeded` once its tool calls have results; a final answer on the last allowed turn completes normally. Each run counts from zero, and omission means no limit.
-   */
-  maxTurns?: number | null;
-}
-export interface ModelConfig {
-  apiKind: string;
-  model: string;
-  providerId: string;
-}
-/**
- * Root-session retention policy supplied by a profile at session creation.
- */
-export interface ProfileSessionRetention {
-  /**
-   * Positive close-relative automatic-deletion duration.
-   */
-  deleteAfterCloseMs: number;
-}
 export interface AgentProfileInput {
-  config?: SessionConfig | null;
   description?: string | null;
   displayName?: string | null;
-  instructions?: ProfileInstructions | null;
   /**
-   * Descriptive metadata defaults copied to a session when it is created
-   * from this profile. Explicit `session/start` metadata wins key by key.
-   * Applying the profile to an existing session does not change metadata.
+   * Where sessions with this profile work, unless they choose themselves. Needs
+   * `environmentUse`. If the machine changes here, every session that follows the profile
+   * and has not chosen one works there from its next run on.
+   */
+  environment?: SessionEnvironment | null;
+  /**
+   * How the agent may use its machine. Without it, a session can't have one.
+   * Excludes `workspaces`.
+   */
+  environmentUse?: EnvironmentUse | null;
+  /**
+   * The agent's role and the rules that always apply.
+   */
+  instructions?: string | null;
+  /**
+   * What happens to a session over time. Copied when it starts, so that a later change
+   * never deletes a session that exists.
+   */
+  lifecycle?: ProfileLifecycle | null;
+  /**
+   * IDs of servers from the universe's MCP catalog. A server's record says which tools it
+   * offers and whether calls need approval. One that is disabled or gone later is left out
+   * of the runs, and the model is told.
+   */
+  mcpServers?: string[];
+  /**
+   * Descriptive metadata defaults copied to a session when it starts with this profile.
+   * Explicit `session/start` metadata wins key by key. Later changes have no effect on it.
    */
   metadata?: {
     [k: string]: string;
   };
+  /**
+   * Omitted, the session keeps the universe's default model from its start.
+   */
+  model?: AgentModel | null;
   profileId: ProfileId;
   /**
-   * Creation-time session retention default. Absence keeps the tree until
-   * manual deletion. Applying a profile to an existing session does not
-   * change retention.
+   * Profiles that the agent can delegate work to.
    */
-  retention?: ProfileSessionRetention | null;
+  subagents?: Subagents | null;
+  /**
+   * What Lightspeed itself brings.
+   */
+  tools?: Tools;
+  /**
+   * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+   */
+  workspaces?: Workspaces | null;
+}
+/**
+ * One saved state of a profile, without its document.
+ */
+export interface AgentProfileRevisionSummary {
+  description?: string | null;
+  displayName?: string | null;
+  revision: number;
+  savedAtMs: number;
 }
 export interface AgentProfileSummary {
   description?: string | null;
@@ -3356,6 +3370,15 @@ export interface CitationView {
   title?: string | null;
   url: string;
 }
+export interface ConfigOriginView {
+  configRevision: number;
+  profileId?: ProfileId | null;
+  profileRevision?: number | null;
+}
+export interface ConfigRefusalView {
+  message: string;
+  origin: ConfigOriginView;
+}
 export interface ConnectionParams {}
 /**
  * Connection discovery through the resource HTTP API.
@@ -3477,6 +3500,10 @@ export interface ContextCompactResponse {
  */
 export interface SessionMutationView {
   activity: SessionActivity;
+  /**
+   * Goes up with every change of the session's profile, configuration or environment, or of
+   * an external agent's options. A new revision of the profile doesn't change it.
+   */
   configRevision: number;
   contextRevision: number;
   headCursor?: EventCursor | null;
@@ -4775,10 +4802,191 @@ export interface EnvironmentCloseParams {
 export interface EnvironmentCloseResponse {
   environment: EnvironmentView;
 }
+export interface EnvironmentCommandCancelParams {
+  commandId: string;
+  environmentId: string;
+  /**
+   * End it at once, without a grace period.
+   */
+  force?: boolean;
+}
+export interface EnvironmentCommandCancelResponse {
+  command: EnvironmentCommandView;
+}
+/**
+ * A command as its machine knows it now.
+ */
+export interface EnvironmentCommandView {
+  commandId: string;
+  environmentId: string;
+  /**
+   * How the command ended. Present exactly while `status` is `exited`.
+   */
+  exit?: EnvironmentCommandExitView | null;
+  /**
+   * The command has ended, and processes that it started go on.
+   */
+  leftRunning?: boolean;
+  /**
+   * The reason for people.
+   */
+  message?: string | null;
+  /**
+   * Variables of the environment that this start could not deliver, with the
+   * reason. The command runs without them.
+   */
+  missingVariables?: EnvironmentMissingVariableView[];
+  /**
+   * Present while `status` is `running` or `exited`.
+   */
+  output?: EnvironmentCommandOutputView | null;
+  /**
+   * Why there is no result, with `notStarted`, `lost` and `unavailable`;
+   * absent for a reason that has no name here.
+   */
+  reason?: EnvironmentCommandReasonView | null;
+  status: EnvironmentCommandStatusView;
+  /**
+   * Set when the command did not end by itself.
+   */
+  stoppedBy?: EnvironmentCommandStoppedByView | null;
+  /**
+   * What is worth knowing about the folders of connected workspaces, one
+   * sentence each, such as one that was not up to date at the start.
+   */
+  workspaceNotices?: string[];
+}
+/**
+ * A variable that a command was started without, and why.
+ */
+export interface EnvironmentMissingVariableView {
+  name: string;
+  reason: string;
+}
+/**
+ * A page of what the command has written so far.
+ */
+export interface EnvironmentCommandOutputView {
+  /**
+   * In the order of their offsets.
+   */
+  chunks?: EnvironmentCommandOutputChunkView[];
+  /**
+   * Bytes written so far. The page has everything if it equals `next`.
+   */
+  end: number;
+  /**
+   * Output between the start of the page and `next` that the machine did
+   * not keep.
+   */
+  gaps?: EnvironmentCommandOutputGapView[];
+  /**
+   * Where to read on: pass it as `after`.
+   */
+  next: number;
+}
+export interface EnvironmentCommandOutputChunkView {
+  dataBase64: string;
+  /**
+   * Offset of the first byte in the whole output, both streams together.
+   */
+  offset: number;
+  stream: EnvironmentCommandOutputStreamView;
+}
+export interface EnvironmentCommandOutputGapView {
+  offset: number;
+  omittedBytes: number;
+}
+export interface EnvironmentCommandReadParams {
+  /**
+   * Byte offset to read the output from, such as `output.next` of the page
+   * before. Without it and `tailBytes`, the output is read from its beginning.
+   */
+  after?: number | null;
+  commandId: string;
+  environmentId: string;
+  /**
+   * Most output bytes to return; 65536 by default.
+   */
+  maxBytes?: number | null;
+  /**
+   * Read the last bytes of the output instead; excludes `after`.
+   */
+  tailBytes?: number | null;
+  /**
+   * Wait this long for the end of the command, at most 30 seconds.
+   */
+  waitMs?: number;
+  /**
+   * Whether to wake a machine that is asleep.
+   */
+  wake?: boolean;
+}
+export interface EnvironmentCommandReadResponse {
+  command: EnvironmentCommandView;
+}
+/**
+ * Run one command on an environment, without a session.
+ */
+export interface EnvironmentCommandStartParams {
+  /**
+   * The program and its arguments. No shell reads them.
+   *
+   * @minItems 1
+   */
+  argv: [string, ...string[]];
+  /**
+   * Chosen by the caller, for this command alone: 1 to 120 letters, digits,
+   * `_`, `-`, `.` or `:`, with a letter or digit first. Whoever repeats a
+   * start with the same ID and command gets the command that is already
+   * there. Another command under the ID is a conflict.
+   */
+  commandId: string;
+  /**
+   * Absolute directory on the machine; absent uses the daemon's default.
+   */
+  cwd?: string | null;
+  /**
+   * Counts before a variable of the environment with the same name.
+   */
+  env?: {
+    [k: string]: string;
+  };
+  environmentId: string;
+  /**
+   * Most output bytes to return; 65536 by default.
+   */
+  maxBytes?: number | null;
+  /**
+   * Which secrets of the environment the command gets: `all`, `none`, or
+   * their names. Absent means `all`. Plain variables are always there.
+   */
+  secrets?: EnvironmentCommandSecrets | null;
+  /**
+   * Everything the command can read from its standard input.
+   */
+  stdin?: string | null;
+  /**
+   * Stop the command after this time. Absent means no limit.
+   */
+  timeoutMs?: number | null;
+  /**
+   * Wait this long for the end of the command, at most 30 seconds.
+   */
+  waitMs?: number;
+  /**
+   * Whether to wake a machine that is asleep. With false, nothing is started
+   * there, and the answer says `unavailable`.
+   */
+  wake?: boolean;
+}
+export interface EnvironmentCommandStartResponse {
+  command: EnvironmentCommandView;
+}
 export interface EnvironmentCreateParams {
   displayName?: string | null;
   /**
-   * The id profiles and bindings use for the environment. Omit it to have
+   * The id profiles use for the environment. Omit it to have
    * one allocated. An id already in use is a conflict.
    */
   environmentId?: string | null;
@@ -4790,6 +4998,12 @@ export interface EnvironmentCreateParams {
   metadata?: {
     [k: string]: string;
   };
+  /**
+   * Where its programs may connect to, from their start. If the template
+   * cannot enforce a `restricted` network, the environment becomes
+   * `failed` and nothing runs in it. Omit it for an open one.
+   */
+  network?: EnvironmentNetworkInput | null;
   /**
    * The provider to create the environment with; it must be available to
    * the universe.
@@ -4804,37 +5018,161 @@ export interface EnvironmentCreateParams {
    * The provider template to create the environment from.
    */
   templateId: string;
+  /**
+   * Variables the environment starts with, by name. Like `network`, they
+   * are set when the environment is created; a retry changes neither.
+   */
+  variables?: {
+    [k: string]: EnvironmentVariableInput;
+  };
+  /**
+   * Workspaces that are folders on the machine, by workspace id. Commands
+   * wait until each has been complete once.
+   */
+  workspaces?: {
+    [k: string]: EnvironmentWorkspaceInput;
+  };
+}
+/**
+ * The network a new environment starts with.
+ */
+export interface EnvironmentNetworkInput {
+  /**
+   * Required, so that destinations alone are never mistaken for a
+   * restriction.
+   */
+  access: EnvironmentNetworkAccessView;
+  /**
+   * The destinations, by name.
+   */
+  destinations?: {
+    [k: string]: EnvironmentDestinationInput;
+  };
+}
+/**
+ * One destination to set. It replaces the destination of that name as a
+ * whole.
+ */
+export interface EnvironmentDestinationInput {
+  /**
+   * What the destination is for, in at most 1,000 bytes.
+   */
+  description?: string | null;
+  /**
+   * A DNS name, `*.` and a name for everything below it, an IP address,
+   * or a range such as `10.20.0.0/16`. Lowercase, without scheme, port or
+   * path.
+   */
+  host: string;
+  /**
+   * Caller metadata, for whoever wrote the destination.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * TCP ports; omit them for 443.
+   */
+  ports?: number[];
+}
+/**
+ * One variable to set. It replaces the variable of that name as a whole.
+ */
+export interface EnvironmentVariableInput {
+  /**
+   * How a program gets the value; omit it for the value itself.
+   */
+  as?: EnvironmentVariableDeliveryView;
+  /**
+   * What the variable is for, in at most 1,000 bytes. People see it, and
+   * so does an agent that may run commands on the machine.
+   */
+  description?: string | null;
+  /**
+   * Caller metadata, for whoever wrote the variable.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  source: EnvironmentVariableSourceView;
+}
+/**
+ * One workspace to connect. For one that is connected already, it replaces the
+ * settings as a whole, and only the path cannot change.
+ */
+export interface EnvironmentWorkspaceInput {
+  /**
+   * Changing it from `edit` to `read` syncs a last time first. If that is not
+   * possible, for example because the machine is asleep, the call fails and
+   * nothing is changed. What a program writes on the machine in that very moment
+   * can be undone.
+   */
+  access: EnvironmentWorkspaceAccess;
+  /**
+   * What the folder is for, in at most 1,000 bytes. People see it, and so does
+   * an agent that may use the machine.
+   */
+  description?: string | null;
+  limits?: EnvironmentWorkspaceLimitsInput | null;
+  /**
+   * Caller metadata, for whoever connected the workspace.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * Where the folder is: an absolute path, or one below the directory that
+   * commands start in. It has to be empty or new. Omit it for a folder with the
+   * name of the workspace, or to keep the one it has.
+   */
+  path?: string | null;
+  /**
+   * What stays on the machine, in the syntax of a `.gitignore`. `!pattern`
+   * brings something back that would stay. Only files that the workspace does
+   * not have yet can stay behind.
+   */
+  patterns?: string[];
+}
+/**
+ * From which size on new files on the machine are held back, until somebody
+ * excludes them with a pattern or lets them through.
+ */
+export interface EnvironmentWorkspaceLimitsInput {
+  /**
+   * Size of one file, 1 GiB unless given.
+   */
+  maxFileBytes?: number | null;
+  /**
+   * New bytes below one folder, 2 GiB unless given.
+   */
+  maxNewBytes?: number | null;
+  /**
+   * New files below one folder, 5,000 unless given and at most 100,000.
+   */
+  maxNewFiles?: number | null;
 }
 export interface EnvironmentCreateResponse {
   environment: EnvironmentView;
 }
-export interface EnvironmentCredentialBindParams {
-  envName: string;
-  environmentId: string;
-  source: EnvironmentCredentialSourceView;
-}
-export interface EnvironmentCredentialBindResponse {
-  credential: EnvironmentCredentialView;
-}
-export interface EnvironmentCredentialView {
+export interface EnvironmentDestinationView {
   createdAtMs: number;
-  envName: string;
-  environmentId: string;
-  source: EnvironmentCredentialSourceView;
+  description?: string | null;
+  host: string;
+  /**
+   * Why it is blocked, or what is worth knowing if it is not.
+   */
+  message?: string | null;
+  metadata?: {
+    [k: string]: string;
+  };
+  name: string;
+  ports: number[];
+  /**
+   * What the provider last reported about this destination; absent when
+   * nothing enforces the network.
+   */
+  state?: EnvironmentDestinationStateView | null;
   updatedAtMs: number;
-}
-export interface EnvironmentCredentialListParams {
-  environmentId: string;
-}
-export interface EnvironmentCredentialListResponse {
-  credentials?: EnvironmentCredentialView[];
-}
-export interface EnvironmentCredentialUnbindParams {
-  envName: string;
-  environmentId: string;
-}
-export interface EnvironmentCredentialUnbindResponse {
-  credential: EnvironmentCredentialView;
 }
 export interface EnvironmentExternalCreateParams {
   displayName?: string | null;
@@ -4844,7 +5182,7 @@ export interface EnvironmentExternalCreateParams {
    */
   endpoint: string;
   /**
-   * The id profiles and bindings use for the environment. Omit it to have
+   * The id profiles use for the environment. Omit it to have
    * one allocated. An id already in use is a conflict.
    */
   environmentId?: string | null;
@@ -4872,169 +5210,6 @@ export interface EnvironmentIngressPutParams {
 }
 export interface EnvironmentIngressPutResponse {
   environment: EnvironmentView;
-}
-export interface EnvironmentJobCancelParams {
-  force?: boolean;
-  jobs: SessionJobHandleInput[];
-  scope?: SessionJobCancelScopeView & string;
-}
-export interface SessionJobHandleInput {
-  environmentId: string;
-  jobId: string;
-}
-export interface EnvironmentJobCancelResponse {
-  jobs?: SessionJobCancelEntryView[];
-}
-export interface SessionJobCancelEntryView {
-  error?: string | null;
-  handle?: SessionJobHandleView | null;
-  summary?: SessionJobSummaryView | null;
-}
-export interface SessionJobHandleView {
-  environmentId: string;
-  jobId: string;
-}
-/**
- * What a job is and how it ended. Instants are the environment's wall
- * clock.
- */
-export interface SessionJobSummaryView {
-  /**
-   * When a cancel reached the job while it ran.
-   */
-  cancelRequestedAtMs?: number | null;
-  createdAtMs: number;
-  dependencies?: string[];
-  /**
-   * Run time from start to finish, immune to clock jumps.
-   */
-  durationMs?: number | null;
-  /**
-   * How the job's root process ended, once it ran and exited.
-   */
-  exit?: SessionJobExitView | null;
-  failure?: string | null;
-  finishedAtMs?: number | null;
-  jobId: string;
-  name?: string | null;
-  /**
-   * True when the job's root process exited while descendants it spawned
-   * were still running; the host terminated them best-effort at job
-   * completion.
-   */
-  orphanedDescendants?: boolean;
-  queueKey?: string | null;
-  queuedAtMs?: number | null;
-  /**
-   * The start request that created the job; part of its identity.
-   */
-  requestId: string;
-  startedAtMs?: number | null;
-  status: SessionJobStatusView;
-  /**
-   * Set when Lightspeed stopped the running job.
-   */
-  stoppedBy?: SessionJobStoppedByView | null;
-}
-export interface EnvironmentJobCreateParams {
-  environmentId: string;
-  jobs: SessionJobStartSpecInput[];
-  requestId: string;
-}
-export interface SessionJobStartSpecInput {
-  argv: string[];
-  cwd?: string | null;
-  dependencyPolicy?: SessionJobDependencyPolicyView & string;
-  dependsOn?: SessionJobDependencyInput[];
-  env?: {
-    [k: string]: string;
-  };
-  jobId?: string | null;
-  name?: string | null;
-  queueKey?: string | null;
-  stdin?: string | null;
-  timeoutMs?: number | null;
-}
-export interface SessionJobDependencyInput {
-  jobId?: string | null;
-  name?: string | null;
-}
-export interface EnvironmentJobCreateResponse {
-  environmentId: string;
-  jobGroupId: string;
-  jobs?: SessionJobStartedView[];
-}
-export interface SessionJobStartedView {
-  dependencies?: string[];
-  handle: SessionJobHandleView;
-  jobId: string;
-  name?: string | null;
-  promiseId?: string | null;
-  queueKey?: string | null;
-  status: SessionJobStatusView;
-}
-export interface EnvironmentJobReadParams {
-  /**
-   * Byte offset to read each job's output from: a previous entry's
-   * `outputNext`. Omitted with `tailBytes` omitted reads from the start.
-   */
-  after?: number | null;
-  jobs: SessionJobHandleInput[];
-  /**
-   * Most output bytes per job; omit for the server's default page.
-   */
-  maxBytes?: number | null;
-  /**
-   * Read each job's last `tailBytes` of output instead; excludes `after`.
-   */
-  tailBytes?: number | null;
-}
-export interface EnvironmentJobReadResponse {
-  jobs?: SessionJobReadEntryView[];
-}
-/**
- * One job's summary and output page, or why it could not be read: an
- * entry with `error` and no summary names a job the environment does not
- * know (never created, or garbage-collected).
- */
-export interface SessionJobReadEntryView {
-  error?: string | null;
-  handle?: SessionJobHandleView | null;
-  /**
-   * Output in offset order.
-   */
-  outputChunks?: SessionJobOutputChunkView[];
-  /**
-   * Output bytes the job produced so far; final once it is terminal.
-   */
-  outputEnd: number;
-  /**
-   * Output ranges between the requested start and `outputNext` that
-   * cannot be returned.
-   */
-  outputGaps?: SessionJobOutputGapView[];
-  /**
-   * Byte offset to continue reading from: pass it as `after`.
-   */
-  outputNext: number;
-  summary?: SessionJobSummaryView | null;
-}
-export interface SessionJobOutputChunkView {
-  dataBase64: string;
-  /**
-   * Byte offset of the chunk's first byte in the job's combined output.
-   */
-  offset: number;
-  stream: SessionJobOutputStreamView;
-}
-/**
- * Output bytes in `[offset, offset + omittedBytes)` that cannot be
- * returned.
- */
-export interface SessionJobOutputGapView {
-  offset: number;
-  omittedBytes: number;
-  reason: SessionJobOutputGapReasonView;
 }
 export interface EnvironmentListParams {
   /**
@@ -5080,6 +5255,62 @@ export interface EnvironmentListResponse {
    */
   nextAfter?: string | null;
 }
+export interface EnvironmentNetworkReadParams {
+  environmentId: string;
+}
+export interface EnvironmentNetworkReadResponse {
+  network: EnvironmentNetworkView;
+}
+/**
+ * Where the programs of an environment may connect to. Outgoing connections
+ * only.
+ */
+export interface EnvironmentNetworkView {
+  access: EnvironmentNetworkAccessView;
+  /**
+   * In name order.
+   */
+  destinations: EnvironmentDestinationView[];
+  /**
+   * Whether the restriction is in place. Present exactly while `access`
+   * is `restricted`.
+   */
+  enforcement?: EnvironmentNetworkEnforcementView | null;
+  environmentId: string;
+  /**
+   * Goes up with every change.
+   */
+  revision: number;
+}
+/**
+ * Changes to an environment's network. All of them are applied or none, as
+ * one revision. Whatever is not named stays as it is.
+ */
+export interface EnvironmentNetworkUpdateParams {
+  /**
+   * Omit it to keep the current access.
+   */
+  access?: EnvironmentNetworkAccessView | null;
+  /**
+   * Refuse the request as a conflict if one of the destinations to set
+   * exists already.
+   */
+  createOnly?: boolean;
+  /**
+   * Destinations to set, by name.
+   */
+  destinations?: {
+    [k: string]: EnvironmentDestinationInput;
+  };
+  environmentId: string;
+  /**
+   * Names of destinations to remove. Each must exist.
+   */
+  removeDestinations?: string[];
+}
+export interface EnvironmentNetworkUpdateResponse {
+  network: EnvironmentNetworkView;
+}
 export interface EnvironmentPowerPutParams {
   environmentId: string;
   /**
@@ -5111,7 +5342,7 @@ export interface EnvironmentReadResponse {
 export interface EnvironmentRegisteredPutParams {
   displayName?: string | null;
   /**
-   * The id profiles and bindings use for the environment.
+   * The id profiles use for the environment.
    */
   environmentId: string;
   metadata?: {
@@ -5375,6 +5606,11 @@ export interface EnvironmentTemplateView {
     [k: string]: string;
   };
   /**
+   * What the network rules of this template's machines can express;
+   * absent if its provider cannot enforce a restricted network.
+   */
+  network?: EnvironmentNetworkSupportView | null;
+  /**
    * Power states `environments/power/put` can move targets of this
    * template to; empty without power control.
    */
@@ -5427,6 +5663,211 @@ export interface EnvironmentUpdateParams {
 export interface EnvironmentUpdateResponse {
   environment: EnvironmentView;
 }
+export interface EnvironmentVariableDeleteParams {
+  environmentId: string;
+  name: string;
+}
+export interface EnvironmentVariableDeleteResponse {
+  variable: EnvironmentVariableView;
+}
+export interface EnvironmentVariableView {
+  /**
+   * How a program gets the value.
+   */
+  as?: EnvironmentVariableDeliveryView;
+  createdAtMs: number;
+  description?: string | null;
+  environmentId: string;
+  metadata?: {
+    [k: string]: string;
+  };
+  name: string;
+  /**
+   * Why commands start without this variable at the moment, such as an
+   * expired credential. Absent if nothing stands in the way.
+   */
+  problem?: string | null;
+  source: EnvironmentVariableSourceView;
+  updatedAtMs: number;
+}
+export interface EnvironmentVariableListParams {
+  environmentId: string;
+}
+export interface EnvironmentVariableListResponse {
+  /**
+   * In name order.
+   */
+  variables: EnvironmentVariableView[];
+}
+export interface EnvironmentVariablePutParams {
+  /**
+   * Refuse the request as a conflict if one of the names exists already.
+   */
+  createOnly?: boolean;
+  environmentId: string;
+  /**
+   * The variables to set, by name. Either all of them are set or none.
+   * Variables that are not named stay as they are.
+   */
+  variables: {
+    [k: string]: EnvironmentVariableInput;
+  };
+}
+export interface EnvironmentVariablePutResponse {
+  /**
+   * The variables as stored, in name order.
+   */
+  variables: EnvironmentVariableView[];
+}
+export interface EnvironmentWorkspaceDeleteParams {
+  environmentId: string;
+  /**
+   * Disconnect at once, without a last sync. What was changed on the machine
+   * and has not been synced stays only there.
+   */
+  force?: boolean;
+  workspaceId: string;
+}
+export interface EnvironmentWorkspaceDeleteResponse {
+  /**
+   * The connection as it was at its end.
+   */
+  workspace: EnvironmentWorkspaceView;
+}
+/**
+ * A workspace that is a folder on the machine.
+ */
+export interface EnvironmentWorkspaceView {
+  access: EnvironmentWorkspaceAccess;
+  /**
+   * The machine may have changes from before `edit` became `read`. They are in no
+   * revision until the first complete sync since, which keeps those that it replaces.
+   */
+  awaitsEarlierChanges?: boolean;
+  createdAtMs: number;
+  description?: string | null;
+  /**
+   * It is being disconnected, after a last sync.
+   */
+  disconnecting?: boolean;
+  environmentId: string;
+  /**
+   * Where the folder is on the machine, once the machine has said so.
+   */
+  folderPath?: string | null;
+  limits: EnvironmentWorkspaceLimitsView;
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * As it was asked for: absolute, or below the directory that commands
+   * start in.
+   */
+  path: string;
+  patterns?: string[];
+  sync: EnvironmentWorkspaceSyncView;
+  updatedAtMs: number;
+  workspaceId: string;
+}
+export interface EnvironmentWorkspaceLimitsView {
+  maxFileBytes: number;
+  maxNewBytes: number;
+  maxNewFiles: number;
+}
+/**
+ * How far the two sides are the same.
+ */
+export interface EnvironmentWorkspaceSyncView {
+  /**
+   * What stays on the machine only.
+   */
+  leftBehind?: EnvironmentWorkspaceLeftBehindView[];
+  /**
+   * Why it waits or has stopped.
+   */
+  message?: string | null;
+  /**
+   * Files of the workspace that the machine could not take. Lightspeed tries
+   * them again.
+   */
+  refused?: EnvironmentWorkspaceRefusedView[];
+  /**
+   * The revision of the workspace that the folder has. Absent until the folder
+   * was complete once, and while a new disk is filled.
+   */
+  revision?: number | null;
+  /**
+   * Since when it has this status.
+   */
+  sinceMs: number;
+  status: EnvironmentWorkspaceSyncStatus;
+  /**
+   * When the last sync finished.
+   */
+  syncedAtMs?: number | null;
+}
+/**
+ * A file or a whole folder that stays on the machine only.
+ */
+export interface EnvironmentWorkspaceLeftBehindView {
+  /**
+   * Files below it, or 1.
+   */
+  files: number;
+  /**
+   * There are more files than were counted.
+   */
+  filesTruncated?: boolean;
+  /**
+   * Relative to the folder.
+   */
+  path: string;
+  reason: EnvironmentWorkspaceLeftBehindReason;
+}
+export interface EnvironmentWorkspaceRefusedView {
+  message: string;
+  /**
+   * Relative to the folder.
+   */
+  path: string;
+}
+export interface EnvironmentWorkspaceListParams {
+  environmentId: string;
+}
+export interface EnvironmentWorkspaceListResponse {
+  /**
+   * In the order of the workspace ids.
+   */
+  workspaces: EnvironmentWorkspaceView[];
+}
+export interface EnvironmentWorkspacePutParams {
+  /**
+   * Refuse the request as a conflict if one of them is connected already.
+   */
+  createOnly?: boolean;
+  environmentId: string;
+  /**
+   * Switch from `edit` to `read` without a last sync, also while the machine is
+   * away, cannot save everything, or is being disconnected. From then on, nothing that was changed on the
+   * machine gets into the workspace. When the machine is back, its versions of the
+   * workspace's files are replaced and kept as an earlier revision, and its other
+   * files stay in the folder.
+   */
+  force?: boolean;
+  /**
+   * The workspaces to connect, by workspace id. Either all of them are written
+   * or none. Connections that are not named stay as they are.
+   */
+  workspaces: {
+    [k: string]: EnvironmentWorkspaceInput;
+  };
+}
+export interface EnvironmentWorkspacePutResponse {
+  /**
+   * The connections as stored, in the order of the workspace ids.
+   */
+  workspaces: EnvironmentWorkspaceView[];
+}
 export interface EventJoinsView {
   runId?: string | null;
   /**
@@ -5439,14 +5880,109 @@ export interface EventJoinsView {
   toolCallId?: string | null;
   turnId?: string | null;
 }
-export interface ExternalSessionConfig {
+export interface ExternalOptionChoice {
+  description?: string | null;
+  name: string;
+  value: string;
+}
+/**
+ * Replaces the options of an idle session. Leaving one out releases it, and the agent may keep
+ * its current value. The same options leave the revision untouched.
+ */
+export interface ExternalSessionPutParams {
   /**
-   * Explicit overrides. Omitted IDs follow the harness's settings.
+   * Refuse if the options have another revision; absent replaces unconditionally.
+   */
+  expectedRevision?: number | null;
+  options: {
+    [k: string]: ExternalOptionValue;
+  };
+  sessionId: string;
+}
+export interface ExternalSessionPutResponse {
+  session: SessionMutationView;
+}
+export interface ExternalSessionReadParams {
+  sessionId: string;
+}
+export interface ExternalSessionReadResponse {
+  /**
+   * What the agent offers, with the current values, in its preferred order.
+   */
+  available: ExternalOption[];
+  /**
+   * The options that somebody set.
    */
   options: {
     [k: string]: ExternalOptionValue;
   };
-  type: ExternalSessionConfigKind;
+  /**
+   * A previous write may have changed the agent before it failed. Save the wanted options
+   * successfully before starting another run.
+   */
+  requiresConfirmation?: boolean;
+  revision: number;
+}
+/**
+ * Start a conversation with an agent that is installed on a machine. It has settings of its
+ * own, so there is no profile and no configuration of ours.
+ */
+export interface ExternalSessionStartParams {
+  /**
+   * Audience of the new session. Absent means unshared until `session/share`; a retry keeps
+   * the original.
+   */
+  access?: AccessInput | null;
+  /**
+   * One of the agents that `environments/agents/list` names.
+   */
+  agentId: string;
+  /**
+   * Hide the session this long after it was closed. Absent keeps it.
+   */
+  deleteAfterCloseMs?: number | null;
+  /**
+   * Where the agent works. A relative one is below the root directory of the machine, and
+   * absent means that directory. It can't be changed later.
+   */
+  directory?: string | null;
+  /**
+   * Cannot contain NUL.
+   */
+  displayName?: string | null;
+  environmentId: string;
+  /**
+   * Like the metadata of `session/start`.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * Options of the agent, by the ids that `session/external/read` names. Applied when the
+   * conversation starts.
+   */
+  options?: {
+    [k: string]: ExternalOptionValue;
+  };
+  /**
+   * Retrying an id returns the session that is there.
+   */
+  sessionId?: string | null;
+}
+/**
+ * The agent of an external session.
+ */
+export interface ExternalSessionView {
+  agentId: string;
+  directory?: string | null;
+  environmentId: string;
+  /**
+   * The options that somebody set. The others follow the agent's own settings; see
+   * `session/external/read`.
+   */
+  options?: {
+    [k: string]: ExternalOptionValue;
+  };
 }
 export interface GitHubInstallationView {
   accountLogin?: string | null;
@@ -5466,6 +6002,11 @@ export interface GitHubInstallationView {
 export interface HttpProblem {
   deletedUniverse?: DeletedUniverseView | null;
   detail: string;
+  /**
+   * Present for a conflict of vfs/workspaces/files/update with files that somebody
+   * else changed. Absent if the workspace's revision is another one than expected.
+   */
+  fileConflicts?: VfsWorkspaceFileConflict[] | null;
   kind: AgentApiErrorKind;
   modelDefaultSlot?: ModelDefaultSlot | null;
   /**
@@ -5476,6 +6017,16 @@ export interface HttpProblem {
   submissionId?: string | null;
   title: string;
   type: string;
+}
+/**
+ * A path that holds something else than a change expects.
+ */
+export interface VfsWorkspaceFileConflict {
+  /**
+   * What is there now.
+   */
+  found: VfsWorkspaceEntryState;
+  path: string;
 }
 /**
  * A model the deployment's catalog does not allow for the requested use.
@@ -5490,26 +6041,6 @@ export interface ModelRefusalView {
    * `inDenyList`, the deny pattern the model matched.
    */
   reason?: string | null;
-}
-export interface InlineAgentProfile {
-  config?: SessionConfig | null;
-  description?: string | null;
-  displayName?: string | null;
-  instructions?: ProfileInstructions | null;
-  /**
-   * Descriptive metadata defaults copied to a session when it is created
-   * from this profile. Explicit `session/start` metadata wins key by key.
-   * Applying the profile to an existing session does not change metadata.
-   */
-  metadata?: {
-    [k: string]: string;
-  };
-  /**
-   * Creation-time session retention default. Absence keeps the tree until
-   * manual deletion. Applying a profile to an existing session does not
-   * change retention.
-   */
-  retention?: ProfileSessionRetention | null;
 }
 export interface InteractionChoiceView {
   label?: string | null;
@@ -5728,6 +6259,11 @@ export interface ModelCapabilitiesView {
    */
   reasoningEfforts?: string[] | null;
 }
+export interface ModelConfig {
+  apiKind: string;
+  model: string;
+  providerId: string;
+}
 /**
  * Persisted universe defaults. Revision zero means no update has been made.
  * Clearing a slot still advances the revision, so setup cannot undo a clear.
@@ -5872,114 +6408,107 @@ export interface ModelProviderDiscoveryView {
    */
   vault?: string | null;
 }
-export interface ProfileApplyParams {
-  expectedConfigRevision?: number | null;
-  expectedToolsRevision?: number | null;
-  profile: ProfileSource;
+export interface ProfileCreateParams {
+  profile: AgentProfileInput;
+}
+export interface ProfileCreateResponse {
+  profile: AgentProfile;
+}
+export interface ProfileDeleteParams {
+  profileId: ProfileId;
+}
+export interface ProfileDeleteResponse {
+  profile: AgentProfile;
+}
+export interface ProfileListParams {}
+export interface ProfileListResponse {
+  profiles?: AgentProfileSummary[];
+}
+export interface ProfilePutParams {
+  /**
+   * Checked only when the profile already exists; absent replaces (or
+   * creates) unconditionally.
+   */
+  expectedRevision?: number | null;
+  profile: AgentProfileInput;
+}
+export interface ProfilePutResponse {
+  profile: AgentProfile;
+}
+export interface ProfileReadParams {
+  profileId: ProfileId;
+  /**
+   * Absent reads the current revision. With a revision, a deleted profile can be
+   * read too.
+   */
+  revision?: number | null;
+}
+export interface ProfileReadResponse {
+  profile: AgentProfile;
+}
+export interface ProfileRevisionListParams {
+  /**
+   * Only revisions older than this one. Pass nextBefore of the previous page.
+   */
+  before?: number | null;
+  /**
+   * At most this many revisions, 50 unless given and never more than 200.
+   */
+  limit?: number | null;
+  profileId: ProfileId;
+}
+export interface ProfileRevisionListResponse {
+  /**
+   * Present when there are older revisions.
+   */
+  nextBefore?: number | null;
+  /**
+   * Newest first.
+   */
+  revisions?: AgentProfileRevisionSummary[];
+}
+export interface ProviderInstallationConnectParams {
+  /**
+   * The installation to connect, by the login of the GitHub user or
+   * organization the App is installed on (case-insensitive).
+   */
+  account?: string | null;
+  credentialId?: string | null;
+  displayName?: string | null;
+  exposure?: CredentialExposure & string;
+  /**
+   * The installation to connect, by GitHub's installation id. With
+   * neither this nor `account`, the App's only installation is connected,
+   * and an App installed on several accounts is refused, naming them.
+   */
+  installationId?: number | null;
+  providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface ProviderInstallationConnectResponse {
+  credential: CredentialView;
+}
+export interface ProviderInstallationListParams {
+  providerId: string;
+  /**
+   * The vault: a universe's id for the universe's own vault, or a shared
+   * vault's UUID or handle.
+   */
+  vault: string;
+}
+export interface ProviderInstallationListResponse {
+  installations?: GitHubInstallationView[];
+}
+export interface RunCancelParams {
+  runId: string;
   sessionId: string;
 }
-export interface ProfileApplyResponse {
-  applied?: ProfileApplySummary;
-  session: SessionView;
-}
-export interface ProfileApplySummary {
-  activeEnvironmentChanged: boolean;
-  configChanged: boolean;
-  instructionsChanged: boolean;
-}
-export interface SessionView {
-  /**
-   * The audience of the session's root: whether it is shared with the
-   * universe, and who created it.
-   */
-  access: ResourceAccessSummary;
-  activeContext: ContextView;
-  /**
-   * The universe environment selected by the session event log.
-   */
-  activeEnvironmentId?: string | null;
-  /**
-   * The currently executing run, always present when one exists — the
-   * paged `runs` window can omit it behind newer queued runs, so control
-   * surfaces (steering, status) must read it from here.
-   */
-  activeRun?: RunSummaryView | null;
-  activeTools?: ActiveToolsView;
-  /**
-   * What the session is doing now: idle, working on a run, or waiting for
-   * a response to a blocking interaction. Lists carry the same value.
-   */
-  activity: SessionActivity;
-  closedAtMs?: number | null;
-  /**
-   * The stored sparse config document. Core sessions materialize the model
-   * and feature versions at admission. External sessions carry only explicit
-   * overrides. Discover their effective values with `session/config/options`.
-   */
-  config?: SessionConfigDocument | null;
-  configRevision: number;
-  createdAtMs: number;
-  displayName?: string | null;
-  /**
-   * Absent when the session is unnamed or the name's origin is unknown.
-   */
-  displayNameSource?: DisplayNameSource | null;
-  engine?: SessionEngine & string;
-  /**
-   * Set by `session/read` when the session is still open but its workflow
-   * execution has stopped. Nothing is running and the rest of the view is
-   * the stored log, so `activity` can still say what it last did. Lists do not check
-   * the execution, so a list and a read of the same session can differ.
-   */
-  executionFailure?: SessionExecutionFailureView | null;
-  /**
-   * Environment-defined agent ID selected when an external session opened.
-   */
-  externalAgentId?: string | null;
-  /**
-   * Working directory an external session's agent was launched in. Absent
-   * when the launch left it to the environment daemon.
-   */
-  externalCwd?: string | null;
-  id: string;
-  /**
-   * Immutable workflow integration. A lifecycle controller indicates external
-   * session ownership; a tools-only integration does not.
-   */
-  integration?: SessionIntegrationInput | null;
-  /**
-   * True only when the session's integration names a lifecycle controller.
-   */
-  lifecycleControlled: boolean;
-  /**
-   * Whether the session has opened or closed. What it is doing while open is
-   * `activity`, and whether its workflow is still there is `executionFailure`.
-   */
-  lifecycleStatus: SessionLifecycleStatus;
-  /**
-   * Descriptive key/value metadata; empty when none was set.
-   */
-  metadata?: {
-    [k: string]: string;
-  };
-  /**
-   * Sub-agent lineage; absent for root sessions.
-   */
-  origin?: SessionOriginView | null;
-  /**
-   * Every open interaction of the session, oldest first: the blocking ones
-   * holding the active run and the non-blocking ones still awaiting an
-   * answer. Answer them with `session/interactions/respond`.
-   */
-  pendingInteractions?: InteractionView[];
-  retention: SessionRetentionView;
-  runs?: RunSummaryView[];
-  /**
-   * Whether this engine can inject user input into its active run. External
-   * sessions acquire this capability when the current agent negotiates it.
-   */
-  supportsSteering?: boolean;
-  updatedAtMs: number;
+export interface RunCancelResponse {
+  run: RunSummaryView;
 }
 /**
  * Bounded run metadata projected from reducer state. Transcript entries and
@@ -6027,128 +6556,11 @@ export interface RunFailureView {
   message: string;
   messageTruncated?: boolean;
 }
-export interface SessionIntegrationInput {
-  lifecycleController?: WorkflowEndpointInput | null;
-  tools: WorkflowToolDeclarationInput[];
-  version: number;
-}
-export interface WorkflowEndpointInput {
-  workflowId: string;
-  workflowKind: string;
-}
-export interface WorkflowToolDeclarationInput {
-  completion: WorkflowToolCompletionInput;
-  definition: WorkflowToolDefinitionInput;
-  target: WorkflowToolTargetInput;
-}
-export interface WorkflowToolDefinitionInput {
-  schemaRevision: number;
-  semanticType: string;
-  tool: WorkflowToolSpecInput;
-  /**
-   * The workflow-tool namespace: what invocations and bindings are keyed on. The
-   * registry identity the model sees through `activeTools` is `tool.name`.
-   */
-  workflowToolId: string;
-}
-export interface WorkflowToolSpecInput {
-  kind: WorkflowToolKindInput;
-  /**
-   * Function name exposed to the model and used as its registry identity.
-   */
-  name: string;
-  parallelism?: ToolParallelismView & string;
-}
-/**
- * Opaque reference to a workflow-substrate recipe already stored through
- * the blob API. The fingerprint authenticates the exact recipe bytes used
- * by the workflow-start adapter.
- */
-export interface WorkflowStartRefInput {
-  recipeFingerprint: string;
-  recipeFormat: number;
-  recipeRef: string;
-  recipeRevision: number;
-}
-export interface ProfileCreateParams {
-  profile: AgentProfileInput;
-}
-export interface ProfileCreateResponse {
-  profile: AgentProfile;
-}
-export interface ProfileDeleteParams {
-  profileId: ProfileId;
-}
-export interface ProfileDeleteResponse {
-  profile: AgentProfile;
-}
-export interface ProfileListParams {}
-export interface ProfileListResponse {
-  profiles?: AgentProfileSummary[];
-}
-export interface ProfilePutParams {
-  /**
-   * Checked only when the profile already exists; absent replaces (or
-   * creates) unconditionally.
-   */
-  expectedRevision?: number | null;
-  profile: AgentProfileInput;
-}
-export interface ProfilePutResponse {
-  profile: AgentProfile;
-}
-export interface ProfileReadParams {
-  profileId: ProfileId;
-}
-export interface ProfileReadResponse {
-  profile: AgentProfile;
-}
-export interface ProviderInstallationConnectParams {
-  /**
-   * The installation to connect, by the login of the GitHub user or
-   * organization the App is installed on (case-insensitive).
-   */
-  account?: string | null;
-  credentialId?: string | null;
-  displayName?: string | null;
-  exposure?: CredentialExposure & string;
-  /**
-   * The installation to connect, by GitHub's installation id. With
-   * neither this nor `account`, the App's only installation is connected,
-   * and an App installed on several accounts is refused, naming them.
-   */
-  installationId?: number | null;
-  providerId: string;
-  /**
-   * The vault: a universe's id for the universe's own vault, or a shared
-   * vault's UUID or handle.
-   */
-  vault: string;
-}
-export interface ProviderInstallationConnectResponse {
-  credential: CredentialView;
-}
-export interface ProviderInstallationListParams {
-  providerId: string;
-  /**
-   * The vault: a universe's id for the universe's own vault, or a shared
-   * vault's UUID or handle.
-   */
-  vault: string;
-}
-export interface ProviderInstallationListResponse {
-  installations?: GitHubInstallationView[];
-}
-export interface RunCancelParams {
-  runId: string;
-  sessionId: string;
-}
-export interface RunCancelResponse {
-  run: RunSummaryView;
-}
 export interface RunLimitsConfig {
   /**
-   * Model turns this run may start, at least 1, in place of the session's `maxTurns`.
+   * Model turns this run may start, at least 1. If it needs another one, it fails with
+   * `limitExceeded` once its tool calls have results; a final answer on the last allowed
+   * turn completes normally. Omitted, there is no limit.
    */
   maxTurns?: number | null;
 }
@@ -6166,7 +6578,7 @@ export interface RunListResponse {
   runs?: RunSummaryView[];
 }
 /**
- * Model facts a run recorded when it was accepted. Later catalog changes
+ * Model facts a run recorded when it started. Later catalog changes
  * apply from the next run on.
  */
 export interface RunModelFactsView {
@@ -6185,6 +6597,15 @@ export interface RunModelFactsView {
    * when unknown.
    */
   inputTypes?: ModelInputType[] | null;
+}
+/**
+ * See [`ModelOptions`].
+ */
+export interface RunModelOptions {
+  maxOutputTokens?: number | null;
+  parallelToolUse?: boolean | null;
+  processingTier?: ModelProcessingTier | null;
+  reasoningEffort?: string | null;
 }
 export interface RunReadParams {
   runId: string;
@@ -6360,7 +6781,6 @@ export interface ToolCallMediaView {
   name?: string | null;
 }
 export interface RunStartConfig {
-  generation?: GenerationConfig | null;
   limits?: RunLimitsConfig | null;
   /**
    * Optional model override within the session's provider identity and API
@@ -6370,6 +6790,10 @@ export interface RunStartConfig {
    * `modelNotAllowed`.
    */
   model?: ModelConfig | null;
+  /**
+   * Options of the model for this run, in place of the session's.
+   */
+  options?: RunModelOptions | null;
 }
 export interface RunStartParams {
   config?: RunStartConfig | null;
@@ -6455,45 +6879,64 @@ export interface SessionCloseParams {
 export interface SessionCloseResponse {
   session: SessionMutationView;
 }
-export interface SessionConfigChoice {
-  description?: string | null;
-  name: string;
-  value: string;
-}
-export interface SessionConfigOptionsParams {
-  sessionId: string;
-}
-export interface SessionConfigOptionsResponse {
-  config: ExternalSessionConfig;
-  configRevision: number;
-  /**
-   * Settings advertised by this harness session, in its preferred order.
-   */
-  options: SessionConfigOption[];
-  /**
-   * A previous write may have changed the harness before it failed. Save
-   * the desired configuration successfully before starting another run.
-   */
-  requiresConfirmation?: boolean;
-}
 /**
- * Replace the configuration of an idle session. For core sessions, an
- * absent feature is revoked and an omitted model preserves the current model.
- * For external sessions, removing an option releases the override. The harness
- * determines its effective value and can retain its current setting.
- * Putting an identical document leaves the revision untouched.
+ * Exactly one of `profile` and `config`. A session can go from one to the other at any time,
+ * also to another profile. It takes effect in the next run that starts, also if a run is
+ * active or queued. What doesn't fit is refused, and nothing is saved.
  */
 export interface SessionConfigPutParams {
-  config: SessionConfigDocument;
   /**
-   * Checked against the session's current config revision when present;
-   * absent replaces unconditionally.
+   * Replaces everything that the session had from its profile, also the machine of the
+   * profile.
+   */
+  config?: AgentConfig | null;
+  /**
+   * Also choose where the session works, checked and saved together with the rest. Absent
+   * keeps the session's own choice, and null removes it.
+   */
+  environment?: SessionEnvironment | null;
+  /**
+   * Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
    */
   expectedConfigRevision?: number | null;
+  profile?: SessionProfile | null;
   sessionId: string;
+}
+/**
+ * The profile that a session uses. With neither `revision` nor `follow`, it stays on the
+ * revision that is current at that moment.
+ */
+export interface SessionProfile {
+  /**
+   * Always use the latest revision, from the next run after it was saved.
+   */
+  follow?: boolean;
+  profileId: ProfileId;
+  /**
+   * Stay on this revision. Excludes `follow`.
+   */
+  revision?: number | null;
 }
 export interface SessionConfigPutResponse {
   session: SessionMutationView;
+}
+/**
+ * How the active configuration of a session relates to what somebody chose.
+ */
+export interface SessionConfigStatus {
+  /**
+   * What the active configuration was made from.
+   */
+  applied?: ConfigOriginView | null;
+  /**
+   * Something newer is there, and the next run looks at it.
+   */
+  pending?: boolean;
+  /**
+   * What did not fit. The session continues with its last working configuration and tries
+   * again with every run.
+   */
+  refused?: ConfigRefusalView | null;
 }
 export interface SessionDeleteParams {
   /**
@@ -6538,18 +6981,22 @@ export interface SessionDraftItemView {
   text: string;
   turnId?: string | null;
 }
-export interface SessionEnvironmentActivateParams {
-  environmentId: string;
+/**
+ * Chooses where the session works. It takes effect in the next run that starts.
+ */
+export interface SessionEnvironmentPutParams {
+  /**
+   * Null removes the session's own choice, so that the one of its profile counts again.
+   */
+  environment: SessionEnvironment | null;
+  /**
+   * Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
+   */
+  expectedConfigRevision?: number | null;
   sessionId: string;
 }
-export interface SessionEnvironmentActivateResponse {
-  session: SessionView;
-}
-export interface SessionEnvironmentDeactivateParams {
-  sessionId: string;
-}
-export interface SessionEnvironmentDeactivateResponse {
-  session: SessionView;
+export interface SessionEnvironmentPutResponse {
+  session: SessionMutationView;
 }
 export interface ToolCallEventView {
   arguments?: string | null;
@@ -6649,6 +7096,49 @@ export interface SessionFollowParams {
   after?: number | null;
   sessionId: string;
 }
+export interface SessionIntegrationInput {
+  lifecycleController?: WorkflowEndpointInput | null;
+  tools: WorkflowToolDeclarationInput[];
+  version: number;
+}
+export interface WorkflowEndpointInput {
+  workflowId: string;
+  workflowKind: string;
+}
+export interface WorkflowToolDeclarationInput {
+  completion: WorkflowToolCompletionInput;
+  definition: WorkflowToolDefinitionInput;
+  target: WorkflowToolTargetInput;
+}
+export interface WorkflowToolDefinitionInput {
+  schemaRevision: number;
+  semanticType: string;
+  tool: WorkflowToolSpecInput;
+  /**
+   * The workflow-tool namespace: what invocations and bindings are keyed on. The
+   * registry identity the model sees through `activeTools` is `tool.name`.
+   */
+  workflowToolId: string;
+}
+export interface WorkflowToolSpecInput {
+  kind: WorkflowToolKindInput;
+  /**
+   * Function name exposed to the model and used as its registry identity.
+   */
+  name: string;
+  parallelism?: ToolParallelismView & string;
+}
+/**
+ * Opaque reference to a workflow-substrate recipe already stored through
+ * the blob API. The fingerprint authenticates the exact recipe bytes used
+ * by the workflow-start adapter.
+ */
+export interface WorkflowStartRefInput {
+  recipeFingerprint: string;
+  recipeFormat: number;
+  recipeRef: string;
+  recipeRevision: number;
+}
 /**
  * Filters for `session/list`. An unknown field is refused, so a misspelled
  * filter fails rather than returning a wider list.
@@ -6682,6 +7172,10 @@ export interface SessionListParams {
    * Only sub-agent sessions this session delegated directly.
    */
   parent?: string | null;
+  /**
+   * Only sessions that use this profile, on whichever revision.
+   */
+  profileId?: ProfileId | null;
   /**
    * Only sub-agent sessions (`true`), or only root sessions (`false`).
    * Absent lists both.
@@ -6738,6 +7232,109 @@ export interface SessionReadResponse {
   nextRunCursor?: string | null;
   session: SessionView;
 }
+export interface SessionView {
+  /**
+   * The audience of the session's root: whether it is shared with the
+   * universe, and who created it.
+   */
+  access: ResourceAccessSummary;
+  /**
+   * What the session's runs really use, with all defaults.
+   */
+  activeConfig?: ActiveConfig | null;
+  activeContext: ContextView;
+  /**
+   * The currently executing run, always present when one exists — the
+   * paged `runs` window can omit it behind newer queued runs, so control
+   * surfaces (steering, status) must read it from here.
+   */
+  activeRun?: RunSummaryView | null;
+  activeTools?: ActiveToolsView;
+  /**
+   * What the session is doing now: idle, working on a run, or waiting for
+   * a response to a blocking interaction. Lists carry the same value.
+   */
+  activity: SessionActivity;
+  closedAtMs?: number | null;
+  config?: AgentConfig | null;
+  /**
+   * Goes up with every change of the session's profile, configuration or environment, or of
+   * an external agent's options. A new revision of the profile doesn't change it.
+   */
+  configRevision: number;
+  configStatus?: SessionConfigStatus | null;
+  createdAtMs: number;
+  displayName?: string | null;
+  /**
+   * Absent when the session is unnamed or the name's origin is unknown.
+   */
+  displayNameSource?: DisplayNameSource | null;
+  /**
+   * What the session chose itself, if anything. Where it really works is in its active
+   * configuration.
+   */
+  environment?: SessionEnvironment | null;
+  /**
+   * Set by `session/read` when the session is still open but its workflow
+   * execution has stopped. Nothing is running and the rest of the view is
+   * the stored log, so `activity` can still say what it last did. Lists do not check
+   * the execution, so a list and a read of the same session can differ.
+   */
+  executionFailure?: SessionExecutionFailureView | null;
+  /**
+   * The installed agent that this session talks to. Absent for a session of Lightspeed's own
+   * agent, and there only is a profile or a configuration without it.
+   */
+  external?: ExternalSessionView | null;
+  id: string;
+  /**
+   * Immutable workflow integration. A lifecycle controller indicates external
+   * session ownership; a tools-only integration does not.
+   */
+  integration?: SessionIntegrationInput | null;
+  /**
+   * True only when the session's integration names a lifecycle controller.
+   */
+  lifecycleControlled: boolean;
+  /**
+   * Whether the session has opened or closed. What it is doing while open is
+   * `activity`, and whether its workflow is still there is `executionFailure`.
+   */
+  lifecycleStatus: SessionLifecycleStatus;
+  /**
+   * Descriptive key/value metadata; empty when none was set.
+   */
+  metadata?: {
+    [k: string]: string;
+  };
+  /**
+   * Sub-agent lineage; absent for root sessions.
+   */
+  origin?: SessionOriginView | null;
+  /**
+   * Every open interaction of the session, oldest first: the blocking ones
+   * holding the active run and the non-blocking ones still awaiting an
+   * answer. Answer them with `session/interactions/respond`.
+   */
+  pendingInteractions?: InteractionView[];
+  /**
+   * What somebody chose, as given to `session/start` and `session/config/put`: a profile or
+   * a configuration.
+   */
+  profile?: SessionProfile | null;
+  retention: SessionRetentionView;
+  runs?: RunSummaryView[];
+  /**
+   * The model that the session started with. A configuration without a model uses it.
+   */
+  startModel?: ModelConfig | null;
+  /**
+   * Whether the agent takes user input during its active run. External
+   * sessions acquire this capability when the current agent negotiates it.
+   */
+  supportsSteering?: boolean;
+  updatedAtMs: number;
+}
 export interface SessionRenameParams {
   /**
    * New display name; absent clears it. Cannot contain NUL.
@@ -6781,10 +7378,9 @@ export interface SessionStartParams {
    */
   access?: AccessInput | null;
   /**
-   * Must match the selected engine. External overrides are stored at creation
-   * and applied when the harness conversation runs.
+   * A configuration of the session's own.
    */
-  config?: SessionConfigDocument | null;
+  config?: AgentConfig | null;
   /**
    * Root-owned automatic soft deletion measured from close. Absent inherits a
    * profile default, explicit null keeps the tree, and a duration overrides
@@ -6796,15 +7392,13 @@ export interface SessionStartParams {
    */
   displayName?: string | null;
   /**
-   * Immutable engine selection. A new session defaults to the Lightspeed core.
-   * A named retry may omit the engine to observe the existing session.
+   * Where the session works, if not where its profile says.
    */
-  engine?: SessionEngineInput | null;
+  environment?: SessionEnvironment | null;
   /**
    * Immutable lifecycle controller and workflow tools connecting this session
    * to outside workflows, admitted only when it is first created, with bound
-   * dispatch stated explicitly. This document is not part of `SessionConfig`
-   * and cannot be changed through `session/config/put`. Retrying an id with an
+   * dispatch stated explicitly. It can't be changed later. Retrying an id with an
    * integration requires the same one, and a session started without one
    * cannot gain one. Any retry of an integrated session answers
    * `sessionExecutionStopped` for a stopped workflow execution instead of
@@ -6821,7 +7415,11 @@ export interface SessionStartParams {
   metadata?: {
     [k: string]: string;
   };
-  profile?: ProfileSource | null;
+  /**
+   * The profile that the session uses. Excludes `config`. With neither, the session has the
+   * defaults.
+   */
+  profile?: SessionProfile | null;
   sessionId?: string | null;
 }
 export interface SessionStartResponse {
@@ -6997,12 +7595,39 @@ export interface VfsWorkspaceDeleteParams {
 export interface VfsWorkspaceDeleteResponse {
   workspace: VfsWorkspaceView;
 }
+export interface VfsWorkspaceEnvironmentListParams {
+  workspaceId: string;
+}
+export interface VfsWorkspaceEnvironmentListResponse {
+  /**
+   * In the order of the environment ids.
+   */
+  connections: EnvironmentWorkspaceView[];
+}
 /**
  * Read a file from a workspace's current head, by path.
  */
 export interface VfsWorkspaceFileReadParams {
   path: string;
   workspaceId: string;
+}
+export interface VfsWorkspaceFilesUpdateParams {
+  /**
+   * Applied in this order, each to the result of those before it.
+   */
+  changes: VfsWorkspaceFileChange[];
+  /**
+   * Fail if the workspace has another revision, whichever files changed. Usually
+   * `expected` of each change is what you want.
+   */
+  expectedRevision?: number | null;
+  workspaceId: string;
+}
+export interface VfsWorkspaceFilesUpdateResponse {
+  /**
+   * The workspace afterwards. It has the old revision if nothing changed.
+   */
+  workspace: VfsWorkspaceView;
 }
 export interface VfsWorkspaceListParams {}
 export interface VfsWorkspaceListResponse {
@@ -7012,6 +7637,63 @@ export interface VfsWorkspaceReadParams {
   workspaceId: string;
 }
 export interface VfsWorkspaceReadResponse {
+  workspace: VfsWorkspaceView;
+}
+export interface VfsWorkspaceRevisionListParams {
+  /**
+   * Only revisions older than this one. Pass nextBefore of the previous page.
+   */
+  before?: number | null;
+  /**
+   * At most this many revisions, 50 unless given and never more than 200.
+   */
+  limit?: number | null;
+  workspaceId: string;
+}
+export interface VfsWorkspaceRevisionListResponse {
+  /**
+   * Present when there are older revisions.
+   */
+  nextBefore?: number | null;
+  /**
+   * Newest first.
+   */
+  revisions?: VfsWorkspaceRevisionView[];
+}
+/**
+ * One state that a workspace had.
+ */
+export interface VfsWorkspaceRevisionView {
+  author: VfsWorkspaceRevisionAuthor;
+  /**
+   * Total byte size of the state.
+   */
+  bytes: number;
+  createdAtMs: number;
+  /**
+   * File count of the state.
+   */
+  files: number;
+  kind: VfsWorkspaceRevisionKind;
+  revision: number;
+  snapshotRef: string;
+  /**
+   * The revision that a restore brought back.
+   */
+  sourceRevision?: number | null;
+}
+export interface VfsWorkspaceRevisionRestoreParams {
+  /**
+   * The current revision of the workspace, to fail if somebody changed it.
+   */
+  expectedRevision?: number | null;
+  /**
+   * The revision whose state becomes the newest one.
+   */
+  revision: number;
+  workspaceId: string;
+}
+export interface VfsWorkspaceRevisionRestoreResponse {
   workspace: VfsWorkspaceView;
 }
 export interface VfsWorkspaceUpdateParams {

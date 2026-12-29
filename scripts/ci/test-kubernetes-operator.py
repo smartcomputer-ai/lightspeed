@@ -86,6 +86,7 @@ class OperatorChart(unittest.TestCase):
             ("", "persistentvolumeclaims"): {"get", "list", "watch", "create", "patch", "delete"},
             ("", "services"): {"get", "list", "watch", "create", "delete"},
             ("apps", "statefulsets"): {"get", "list", "watch", "create", "delete"},
+            ("networking.k8s.io", "networkpolicies"): {"get", "list", "watch", "create", "patch", "delete"},
         })
         deployment = objects["Deployment", CONTROL]["spec"]
         self.assertEqual(deployment["replicas"], 1)
@@ -119,6 +120,8 @@ class OperatorChart(unittest.TestCase):
         config = json.loads(objects["ConfigMap", CONTROL]["data"]["config.json"])
         self.assertEqual(config, {
             "workloadImagePullSecrets": [],
+            "workloadEgress": [],
+            "networkPolicies": {"enforced": False},
             "namespace": WORKLOAD, "listen": "0.0.0.0:8080",
             "credentialFile": "/etc/lightspeed/secret/credential", "templates": [TEMPLATE],
         })
@@ -251,12 +254,18 @@ class OperatorChart(unittest.TestCase):
             },
             {"to": [{"ipBlock": {"cidr": "192.0.2.1/32"}}], "ports": [{"port": 443}]},
         ]
-        objects = self.render(VALUES | {"workloadEgress": rules, "workloadImagePullSecrets": secrets})
+        objects = self.render(VALUES | {
+            "workloadEgress": rules, "workloadImagePullSecrets": secrets,
+            "networkPolicies": {"enforced": True},
+        })
         policy = objects["NetworkPolicy", WORKLOAD]["spec"]
         self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
-        self.assertEqual(policy["egress"], rules)
+        # A shared allowance would apply to every restricted machine.
+        self.assertEqual(policy["egress"], [])
         self.assertNotIn("egress", objects["NetworkPolicy", CONTROL]["spec"])
         config = json.loads(objects["ConfigMap", CONTROL]["data"]["config.json"])
+        self.assertEqual(config["workloadEgress"], rules)
+        self.assertEqual(config["networkPolicies"], {"enforced": True})
         self.assertEqual(config["workloadImagePullSecrets"], secrets)
         pod = objects["Deployment", CONTROL]["spec"]["template"]["spec"]
         self.assertEqual(pod["imagePullSecrets"], VALUES["imagePullSecrets"])
@@ -270,6 +279,11 @@ class OperatorChart(unittest.TestCase):
             {"workloadEgress": [{"from": []}]},
             {"workloadEgress": [{"ports": [53]}]},
             {"workloadEgress": [{"to": [{"podSelektor": {}}]}]},
+            {"workloadEgress": [{"to": [{"podSelector": {"matchLabel": {}}}]}]},
+            {"workloadEgress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0"}}]}]},
+            {"workloadEgress": [{"to": [{"ipBlock": {"cidr": "10.0.0.0/8", "exept": []}}]}]},
+            {"networkPolicies": {"enforced": "false"}},
+            {"networkPolicies": {"enforce": True}},
             {"credentialSecret": {"name": ""}},
             {"workloadNamespace": CONTROL},
             {"clientNamespace": WORKLOAD},

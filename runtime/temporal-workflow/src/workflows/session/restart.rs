@@ -26,13 +26,16 @@ pub(super) async fn recover_interrupted_work(
 ) -> anyhow::Result<()> {
     // Before the failure below, whose own notification goes out with its append.
     ctx.state_mut(AgentSessionWorkflow::queue_recent_run_terminals)?;
+    ctx.state_mut(command_watch::queue_recent_stops);
     let failed_code_tool_calls = fail_unsafe_code_tool_calls(ctx).await?;
     let interrupted = ctx.state(|state| interrupted_run(&state.core_state));
     if let Some(run_id) = interrupted {
+        ctx.state_mut(command_watch::give_up_unfinished_starts);
         let message_ref = activity_calls::put_refusal_blob(ctx, INTERRUPTED_RUN_MESSAGE).await;
         let mut drive = drive_from_state(ctx)?;
         let command = CoreAgentCommand::FailRun {
             run_id,
+            kind: harness::RunFailureKind::Internal,
             message_ref,
         };
         match admit_and_append_command(ctx, &mut drive, command, None).await? {
@@ -52,11 +55,11 @@ pub(super) async fn recover_interrupted_work(
     Ok(())
 }
 
-/// A parked run can keep waiting. A detached run still carrying its source
-/// has never reached a model or tool dispatch, so preparation is safe to retry.
+/// A parked run can keep waiting. A run that is not prepared yet has never reached a
+/// model or tool, so it is simply prepared again.
 pub(super) fn interrupted_run(state: &CoreAgentState) -> Option<RunId> {
     let run = state.runs.active.as_ref()?;
-    if matches!(run.source, harness::RunSource::DetachedPromise { .. }) {
+    if run.awaiting_preparation {
         return None;
     }
     let parked = run.status == RunStatus::Parked
@@ -215,20 +218,11 @@ mod tests {
     };
 
     fn config() -> SessionConfig {
-        SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
-                provider_id: "p".to_owned(),
-                model: "m".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: harness::ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: Default::default(),
-        }
+        SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiCompletions,
+            provider_id: "p".to_owned(),
+            model: "m".to_owned(),
+        })
     }
 
     /// A session log and the drive of the execution writing it. Once frozen, `replayed`
@@ -247,7 +241,10 @@ mod tests {
                 log: Vec::new(),
                 now: 10,
             };
-            session.admit(CoreAgentCommand::OpenSession { config: config() });
+            session.admit(CoreAgentCommand::OpenSession {
+                config: config(),
+                origin: Default::default(),
+            });
             let tools = tools
                 .into_iter()
                 .map(|tool| (tool.id.clone(), tool))
@@ -350,6 +347,7 @@ mod tests {
             self.admit(CoreAgentCommand::FailRun {
                 run_id,
                 message_ref: BlobRef::from_bytes(b"interrupted"),
+                kind: harness::RunFailureKind::Internal,
             });
         }
 
@@ -406,6 +404,7 @@ mod tests {
             },
             run_config: RunConfig::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
         })
     }
 
@@ -940,6 +939,9 @@ mod tests {
             payload_ref: None,
             error_ref: None,
             deadline_at_ms: None,
+            delivered: false,
+            notify: true,
+            summary: None,
         }
     }
 
@@ -1010,9 +1012,13 @@ mod tests {
         );
         assert!(recovered.drive.state().runs.active.is_none());
         let now = recovered.tick();
-        let reopened = recovered
-            .drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, now);
+        let reopened = recovered.drive.admit_command(
+            CoreAgentCommand::OpenSession {
+                config: config(),
+                origin: Default::default(),
+            },
+            now,
+        );
         assert!(reopened.is_err());
     }
 }

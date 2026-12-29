@@ -338,6 +338,7 @@ impl Fixture {
         let snapshot = self.snapshot().await?;
         let Some(PromiseResolution::Resolved {
             payload_ref: Some(reference),
+            ..
         }) = snapshot.resolution
         else {
             anyhow::bail!("workflow has no resolved report: {snapshot:?}")
@@ -437,7 +438,7 @@ impl Fixture {
 
 async fn scenario<F, Fut>(
     arguments: Value,
-    feature: api::CodeModeFeature,
+    code_mode: api::CodeMode,
     lose_receipt: bool,
     check: F,
 ) -> anyhow::Result<()>
@@ -447,7 +448,7 @@ where
 {
     scenario_with_fault(
         arguments,
-        feature,
+        code_mode,
         if lose_receipt {
             Fault::LoseRunReceipt
         } else {
@@ -460,7 +461,7 @@ where
 
 async fn scenario_with_fault<F, Fut>(
     arguments: Value,
-    feature: api::CodeModeFeature,
+    code_mode: api::CodeMode,
     fault: Fault,
     check: F,
 ) -> anyhow::Result<()>
@@ -502,13 +503,13 @@ where
             tokio::pin!(worker_run);
             let body = Box::pin(async {
                 api.start_session(api::SessionStartParams {
-                    engine: None,
                     session_id: Some(session_id.to_string()), display_name: None, access: None,
                     metadata: Default::default(), profile: None, delete_after_close_ms: None,
-                    config: Some(api::SessionConfig { features: Some(api::FeaturesConfig {
-                        code_mode: Some(feature), timers: Some(api::TimersFeature { version: api::CURRENT_FEATURE_VERSION }),
+                    environment: None,
+                    config: Some(api::AgentConfig {
+                        tools: api::Tools { timers: true, code_mode: Some(code_mode), ..Default::default() },
                         ..Default::default()
-                    }), ..Default::default() }.into()),
+                    }),
                     integration: None,
                 }).await?;
                 let run = start_text_run(&api, &session_id, "compose the granted tools using JavaScript").await?;
@@ -542,7 +543,7 @@ async fn admitted_code_tool_runs_on_separate_queue_and_returns_selected_output()
         const results = await tools.await({promises, mode: "all", timeout_ms: 5000});
         text({count: results.results.length});
         return {statuses: results.results.map(item => item.status), recursive: typeof tools.code_execute};
-    "#}), api::CodeModeFeature::default(), false, |fixture| async move {
+    "#}), api::CodeMode::default(), false, |fixture| async move {
         let (model, detail) = fixture.completed().await?;
         assert_eq!(model["status"], "succeeded", "{model}");
         assert_eq!(model["output_available"], true);
@@ -572,7 +573,7 @@ async fn code_blob_tools_round_trip_descriptors_and_new_file_handles_with_retent
             text({direct: direct.json, aliased: aliased.json});
             return {content_ref: stored.content_ref, handle: file.handle, name: file.name};
         "#}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         false,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -628,40 +629,6 @@ async fn assert_contains_edge(
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_blob_tools_obey_the_code_mode_allowlist() -> anyhow::Result<()> {
-    scenario(
-        json!({"code": r#"
-            return {
-                read: typeof tools.blob_read,
-                put: typeof tools.blob_put,
-                info: typeof tools.blob_info,
-                sleep: typeof tools.sleep
-            };
-        "#}),
-        api::CodeModeFeature {
-            allowed_tools: Some(vec!["blob.read".into()]),
-            ..Default::default()
-        },
-        false,
-        |fixture| async move {
-            let (model, detail) = fixture.completed().await?;
-            assert_eq!(model["status"], "succeeded", "{model}");
-            assert_eq!(
-                model["return_value"],
-                json!({
-                    "read":"function", "put":"undefined", "info":"undefined", "sleep":"undefined"
-                })
-            );
-            assert!(detail["scope"]["calls"].as_object().unwrap().is_empty());
-            assert_eq!(detail["scope"]["bindings"].as_object().unwrap().len(), 1);
-            Ok(())
-        },
-    )
-    .await
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires local Temporal and PostgreSQL; run serially"]
 async fn code_media_and_file_helpers_select_outputs_without_promoting_intermediate_or_forged_media()
 -> anyhow::Result<()> {
     let selected_bytes = code_media::png(false);
@@ -681,7 +648,7 @@ async fn code_media_and_file_helpers_select_outputs_without_promoting_intermedia
         hidden = json!(hidden_bytes),
         selected = json!(selected_bytes)
     );
-    scenario(json!({"code":code}), api::CodeModeFeature::default(), false, move |fixture| async move {
+    scenario(json!({"code":code}), api::CodeMode::default(), false, move |fixture| async move {
         let (model, detail) = fixture.completed().await?;
         assert_eq!(model["status"], "succeeded", "{model}");
         let media_ref = BlobRef::from_bytes(&selected_bytes);
@@ -737,7 +704,7 @@ async fn code_media_helper_accepts_existing_descriptors_and_full_references() ->
         pdf = json!(pdf),
         download_only = json!(download_only)
     );
-    scenario(json!({"code":code}), api::CodeModeFeature::default(), false, move |fixture| async move {
+    scenario(json!({"code":code}), api::CodeMode::default(), false, move |fixture| async move {
         let (model, _) = fixture.completed().await?;
         assert_eq!(model["status"], "succeeded", "{model}");
         assert_eq!(model["return_value"], "selected");
@@ -886,9 +853,9 @@ async fn verify_selected_provider_input(
                 }
                 .into(),
                 model: if api_kind == ProviderApiKind::AnthropicMessages {
-                    "claude-opus-4-8"
+                    "claude-opus-5-6"
                 } else {
-                    "gpt-6.1-terra"
+                    "gpt-6.2-sol"
                 }
                 .into(),
                 api_kind: api_kind.clone(),
@@ -1009,7 +976,7 @@ async fn code_selected_files_survive_a_failed_media_sibling_and_later_script_err
         text(completed.map(item => item.status));
         throw new Error("stop after completed selections");
     "#}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         false,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1051,14 +1018,12 @@ async fn code_selected_files_survive_a_failed_media_sibling_and_later_script_err
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_output_helpers_obey_tool_allowlists_and_return_catchable_errors() -> anyhow::Result<()>
-{
+async fn code_output_helpers_return_catchable_errors() -> anyhow::Result<()> {
     let missing = BlobRef::from_bytes(b"missing helper input");
     let code = format!(
         r#"
         const rejected = [];
         for (const operation of [
-            () => file({{text:"cannot store without blob.put"}}, {{name:"blocked.txt"}}),
             () => media({missing}),
             () => file({missing}, {{name:"missing.txt"}})
         ]) {{
@@ -1072,27 +1037,20 @@ async fn code_output_helpers_obey_tool_allowlists_and_return_catchable_errors() 
     );
     scenario(
         json!({"code":code}),
-        api::CodeModeFeature {
-            allowed_tools: Some(vec!["blob.info".into()]),
-            ..Default::default()
-        },
+        api::CodeMode::default(),
         false,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
             assert_eq!(model["status"], "succeeded", "{model}");
-            assert_eq!(model["output"], json!([[true, true, true]]));
+            assert_eq!(model["output"], json!([[true, true]]));
             assert_eq!(
                 model["return_value"],
                 json!({"media":"function","file":"function"})
             );
             assert!(fixture.outer_result().await?.attachments.is_empty());
             let calls = detail["scope"]["calls"].as_object().unwrap();
-            assert_eq!(
-                calls.len(),
-                1,
-                "ungranted helper effects are never dispatched"
-            );
-            assert_eq!(calls.values().next().unwrap()["status"], "failed");
+            assert_eq!(calls.len(), 2);
+            assert!(calls.values().all(|call| call["status"] == "failed"));
             Ok(())
         },
     )
@@ -1104,7 +1062,7 @@ async fn code_output_helpers_obey_tool_allowlists_and_return_catchable_errors() 
 async fn script_failure_returns_partial_effects_to_the_parent_model() -> anyhow::Result<()> {
     scenario(
         json!({"code":"text(await tools.sleep({ms:1})); throw new Error('stop after effect');"}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         false,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1124,7 +1082,7 @@ async fn code_deadline_returns_a_report_without_repeating_completed_effects() ->
 {
     scenario(
         json!({"code":"text(await tools.sleep({ms:1})); for (;;) {}", "timeout_ms":1500}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         false,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1144,7 +1102,7 @@ async fn lost_runner_receipt_recovers_effect_outcomes_without_reexecuting_source
 -> anyhow::Result<()> {
     scenario(
         json!({"code":"text(await tools.sleep({ms:1})); return 'done';"}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         true,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1162,20 +1120,6 @@ async fn lost_runner_receipt_recovers_effect_outcomes_without_reexecuting_source
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn empty_capability_selection_allows_only_local_computation() -> anyhow::Result<()> {
-    scenario(json!({"code":"return {value:6*7, sleep:typeof tools.sleep, recursive:typeof tools.code_execute};"}),
-        api::CodeModeFeature { allowed_tools: Some(Vec::new()), ..Default::default() }, false, |fixture| async move {
-            let (model, detail) = fixture.completed().await?;
-            assert_eq!(model["status"], "succeeded", "{model}");
-            assert_eq!(model["return_value"], json!({"value":42,"sleep":"undefined","recursive":"undefined"}));
-            assert!(detail["scope"]["calls"].as_object().unwrap().is_empty());
-            assert!(detail["scope"]["bindings"].as_object().unwrap().is_empty());
-            Ok(())
-        }).await
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires local Temporal and PostgreSQL; run serially"]
 async fn cancelling_parent_run_closes_the_code_scope_and_pending_wait() -> anyhow::Result<()> {
     scenario(
         json!({"code":r#"
@@ -1189,9 +1133,9 @@ async fn cancelling_parent_run_closes_the_code_scope_and_pending_wait() -> anyho
             while (true) {}
         }
     "#}),
-        api::CodeModeFeature {
-            timeout_ms: 90_000,
-            ..Default::default()
+        api::CodeMode {
+            timeout_ms: Some(90_000),
+            max_tool_calls: None,
         },
         false,
         |fixture| async move {
@@ -1260,7 +1204,7 @@ async fn cancelling_parent_run_closes_the_code_scope_and_pending_wait() -> anyho
 async fn lifecycle_receipts_retry_without_reopening_or_reexecuting_source() -> anyhow::Result<()> {
     scenario_with_fault(
         json!({"code":"text(await tools.sleep({ms:1})); return 42;"}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         Fault::RetryLifecycleReceipts,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1288,7 +1232,7 @@ async fn missing_runner_report_still_closes_scope_and_retains_known_effects() ->
 {
     scenario_with_fault(
         json!({"code":"text(await tools.sleep({ms:1})); return 42;"}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         Fault::MissingRunReport,
         |fixture| async move {
             let (model, detail) = fixture.completed().await?;
@@ -1310,7 +1254,7 @@ async fn cancellation_during_finalization_rewrites_report_without_reexecuting_so
 -> anyhow::Result<()> {
     scenario_with_fault(
         json!({"code":"text(await tools.sleep({ms:1})); return 42;"}),
-        api::CodeModeFeature::default(),
+        api::CodeMode::default(),
         Fault::PauseFinalization,
         |fixture| async move {
             wait_until("first finalization", Duration::from_secs(20), async || {

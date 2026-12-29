@@ -7,7 +7,7 @@ import type { WorkspaceFile } from "./upload.js";
 
 export interface SnapshotLimits { maxFiles: number; maxTotalBytes: number; maxFileBytes: number; maxDepth: number }
 
-export const SNAPSHOT_LIMITS: SnapshotLimits = { maxFiles: 10_000, maxTotalBytes: 1024 ** 4, maxFileBytes: 1024 ** 4, maxDepth: 64 };
+export const SNAPSHOT_LIMITS: SnapshotLimits = { maxFiles: 100_000, maxTotalBytes: 1024 ** 4, maxFileBytes: 1024 ** 4, maxDepth: 64 };
 
 /** Something in a directory that a snapshot cannot hold. */
 export interface Skipped { path: string; message: string }

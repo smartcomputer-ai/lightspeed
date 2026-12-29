@@ -66,7 +66,7 @@ const client = new LightspeedClient({
 const { session } = await client.startSession({
   sessionId: `release-${jobId}`,
   displayName: "Acorn 1.2 release notes",
-  profile: { kind: "named", profileId: "release-editor" },
+  profile: { profileId: "release-editor" },
 });
 
 const { run: started } = await client.startRun(
@@ -107,7 +107,7 @@ submission, it returns the original run and rejects changed inputs under the
 same ID. Call `readRun` once you know the run ID. The run-submission cache is
 bounded, so use the saved run ID for recovery after long delays.
 
-A repeated session ID identifies the existing session. To change its setup,
+A repeated session ID identifies the existing session. To change its configuration,
 update that session or use a new ID. `startRun` and `steerRun` generate
 submission IDs when omitted. Pass your own IDs when work must survive a client
 restart. `awaitRun` retries its reads; application code owns mutation retries.
@@ -194,7 +194,7 @@ same credential and error handling.
 
 Use `listEnvironmentAgents` to discover the agents configured on an
 environment. Pass the environment and an advertised `agentId` to
-`startSession`. Discovery can wake a powered-down environment.
+`startExternalSession`. Discovery can wake a powered-down environment.
 
 ```ts
 const environmentId = "devbox";
@@ -202,36 +202,37 @@ const { agents } = await client.listEnvironmentAgents(environmentId);
 const agent = agents.find(({ agentId }) => agentId === "codex");
 if (!agent) throw new Error("The environment does not advertise codex");
 
-const { session } = await client.startSession({
-  engine: { type: "external", environmentId, agentId: agent.agentId },
+const { session } = await client.startExternalSession({
+  environmentId, agentId: agent.agentId, directory: "shop",
 });
 ```
 
-Set `engine.cwd` to an absolute path on the environment to choose a working
-directory. The engine is fixed when you create the session. External sessions
-use the agent's own settings. Lightspeed profiles and workflow integrations
-are available for sessions using the Lightspeed engine.
+`directory` is where the agent works. A relative path starts at the root directory of the
+machine, and without one the agent works there. The agent and its place are fixed when you
+create the session. An external session uses the agent's own settings, so it takes no profile,
+no configuration, and no workflow integration. After the start, runs, events, and everything
+else work as in other sessions. `readSession` returns `external` for such a session only.
 
-Call `getSessionConfigOptions` to see what this agent can configure. This can
-start the agent or load its conversation. Save overrides while the session is
+Call `readExternalSession` to see what this agent can configure. This can
+start the agent or load its conversation. Save values while the session is
 idle. Use the advertised option ID and one of its choices for a select control,
 or a boolean for a toggle. In this example, `optionId` and `selectedValue` come
 from your application's settings form.
 
 ```ts
-const { config, configRevision } = await client.getSessionConfigOptions(session.id);
-await client.putSessionConfig(session.id, {
-  expectedConfigRevision: configRevision,
-  config: { ...config, options: { ...config.options, [optionId]: selectedValue } },
+const { options, revision } = await client.readExternalSession(session.id);
+await client.putExternalSession(session.id, {
+  expectedRevision: revision,
+  options: { ...options, [optionId]: selectedValue },
 });
 ```
 
-`putSessionConfig` replaces the saved overrides. Omit an option to release its
-override and let the agent manage the value. Reload the options after saving
+`putExternalSession` replaces the saved values. Omit an option to release it and let the agent
+manage the value. Reload the options after saving
 because changing the model can change the available reasoning levels. If the
 revision has changed, reload before retrying. If discovery returns
 `requiresConfirmation`, a failed save may have changed some of the agent's
-settings. Save your overrides again or release them before starting another
+settings. Save your values again or release them before starting another
 run.
 
 Submit text with `startRun(session.id, "What is in this directory?")`. Use the
@@ -309,7 +310,10 @@ activity, and duration. An external run reports its conversation as entries
 and has no tool batches or token usage. Read an external tool's arguments
 and output from the `text` of its call and result entries.
 
-Use `outputText` for visible terminal text. For a full result behind a content
+**A run's answer is its `outputText`, not its last message.** After the answer, the agent
+can say a few more words when it is asked about
+[commands that still run](../environments/commands.md#keep-a-command-running).
+For a full result behind a content
 reference, call `readBlobBytes` with its `blobRef` and decode the bytes according
 to their declared representation. A tool result can expose an `outputRef` when
 its preview is truncated. Read a known UTF-8 result with `readBlobText`.
@@ -323,6 +327,10 @@ Recompute when more events arrive, since an older page can supply the original
 acceptance time of a message that waited in a queue. `transcriptAuthor` applies
 the same author rule to a single entry. Resolve actor IDs to names in your
 application. Treat message origin as display metadata.
+
+**Not every message with the role `user` was written by somebody.** If its `source` has
+the type `runtime`, Lightspeed wrote it for the agent, for example with the `label`
+`running_commands` to say which commands still run or were stopped. Show it as a note.
 
 ## Keep session and resource lists current
 
@@ -351,6 +359,22 @@ Call `transcriptions/cancel` to stop a job.
 Unsubmitted audio and transcripts can expire. Submit or preserve any results
 you need to keep.
 
+## Run a command on a machine
+
+A program can [run a command on an environment](../environments/commands.md#run-a-command-from-a-program)
+without a session, for example to check a machine before an agent uses it:
+
+```ts
+const { command } = await client.startEnvironmentCommand("workstation", "driver-check-1", {
+  argv: ["oracle-check", "driver"],
+  secrets: "none",
+  waitMs: 10_000,
+});
+const fine = command.status === "exited" && command.exit?.type === "code" && command.exit.code === 0;
+```
+
+Every other `status` than `exited` means that there is no result.
+
 ## Serve a browser UI
 
 Never send the runtime token to a browser. Keep it on your server, sign people
@@ -377,7 +401,7 @@ retry with the original identity before submitting new work.
 | `unauthenticated` | Check that the credential is valid for the endpoint. |
 | `notFound` | Check the selected universe and the resource's ID. |
 | `operationPending` | Keep the request and retry identity. The command can still be accepted. For run start or steering, use the `submissionId` returned in the error data. |
-| `sessionExecutionStopped` | Read the stored session and decide whether to call `restartSession` or close it. |
+| `sessionExecutionStopped` | Read the stored session and decide whether to call `restartSession` or close it. A message to a session whose workflow is only `missing` doesn't get this error, because it restarts the session. |
 | `conversationLost` | The external agent can no longer load the session's conversation. The session stays readable and closable. Start a new session to continue the work. |
 | Aborted wait or timeout | Resume observation by run ID, or explicitly cancel the run. |
 

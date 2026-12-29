@@ -1,5 +1,5 @@
 //! Run with `cargo test -p llm-runtime --test openai_completions_live qwen:: -- --ignored --nocapture`.
-//! `OPENROUTER_QWEN_PROVIDER` selects the pinned OpenRouter endpoint (default `parasail/bf16`).
+//! `OPENROUTER_QWEN_PROVIDER` selects the pinned OpenRouter endpoint (default `coreweave/bf16`).
 //! For LiteLLM, set `QWEN_LIVE_BASE_URL` to its API base and `QWEN_LIVE_MODEL` to the deployment
 //! name. Direct endpoints use `QWEN_LIVE_API_KEY` if supplied and otherwise use anonymous auth.
 
@@ -24,7 +24,7 @@ use llm_runtime::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const MODEL: &str = "qwen/qwen3.5-9b";
+const MODEL: &str = "qwen/qwen4-35b-a3b";
 // The provider ID selects Lightspeed's Compatible dialect for either destination.
 const PROVIDER_ID: &str = "qwen-compatible";
 
@@ -164,7 +164,7 @@ fn adapter_via(
                 .expect("set OPENROUTER_API_KEY in env or root .env");
             let upstream = openrouter_upstream.map(str::to_owned).unwrap_or_else(|| {
                 env_or_dotenv_var("OPENROUTER_QWEN_PROVIDER")
-                    .unwrap_or_else(|_| "parasail/bf16".into())
+                    .unwrap_or_else(|_| "coreweave/bf16".into())
             });
             (
                 custom_model_provider(PROVIDER_ID, "https://openrouter.ai/api/v1", Some(key)),
@@ -586,12 +586,9 @@ async fn run_continues_after_a_call_with_malformed_arguments() {
         tool_result(&blobs, 5, "call_zurich", "Zurich: 14.3 degrees Celsius").await,
     ];
     let mut request = qwen_request(entries, 1);
-    if env_or_dotenv_var("QWEN_LIVE_BASE_URL").is_err() {
-        request.request.model.model = "qwen/qwen3.6-35b-a3b".into();
-    }
     request.turn_id = TurnId::new(3);
     request.request.tools = vec![super::weather_tool(&blobs).await];
-    let execution = adapter_via(blobs.clone(), Some("coreweave/fp8"))
+    let execution = adapter_via(blobs.clone(), None)
         .generate(request)
         .await
         .unwrap_or_else(|error| panic!("Qwen generation: {error}"));

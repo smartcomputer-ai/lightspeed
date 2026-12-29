@@ -5,7 +5,7 @@ use environment_protocol::data::{
     scan::{ScanFingerprint, ScanParams, ScanResponse, ScanRootResult, ScanSkip},
 };
 use harness::{
-    BlobRef, ContextEntryInput, CoreAgentCommand, EnvironmentSkillsConfig,
+    BlobRef, ContextEntryInput, CoreAgentCommand,
     storage::{BlobStore, BlobStoreError},
 };
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,9 @@ pub struct EnvironmentSkillCatalog {
     pub skills: Vec<EnvironmentSkill>,
     /// Stable per-file parsing diagnostics; scan accounting is kept outside this snapshot.
     pub warnings: Vec<String>,
+    /// Folders of workspaces that were not searched, because they are not complete yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub incomplete: Vec<String>,
     /// Configured discovery scope, used only to validate last-observation fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery_scope: Option<String>,
@@ -60,23 +63,11 @@ impl EnvironmentSkillCatalog {
             availability: EnvironmentSkillAvailability::Unavailable,
             skills: vec![],
             warnings: vec![],
+            incomplete: vec![],
             discovery_scope: None,
             root_fingerprints: BTreeMap::new(),
         }
     }
-}
-
-pub fn environment_skill_scan_query(
-    config: &EnvironmentSkillsConfig,
-    cwd: Option<&str>,
-    home: Option<&str>,
-) -> Result<ScanParams, String> {
-    crate::environment::sources::scan_query(
-        config.roots.as_deref(),
-        cwd.ok_or("endpoint has no default working directory")?,
-        home,
-        "skills",
-    )
 }
 
 /// Send `previous`'s per-root fingerprints, so unchanged roots answer
@@ -244,6 +235,12 @@ pub async fn publish_environment_skill_catalog(
     if catalog.skills.is_empty() {
         text.push_str("No skills have been discovered.\n");
     }
+    for folder in &catalog.incomplete {
+        text.push_str(&crate::environment::sources::incomplete_note(
+            folder, "skills",
+        ));
+        text.push('\n');
+    }
     let mut skills: Vec<_> = catalog.skills.iter().collect();
     skills.sort_by_key(|skill| &skill.skill_doc_path);
     for skill in skills {
@@ -349,12 +346,8 @@ mod tests {
                 .any(|warning| warning.starts_with("/user/.agents/skills:"))
         );
 
-        let mut query = environment_skill_scan_query(
-            &EnvironmentSkillsConfig::default(),
-            Some("/project"),
-            Some("/user"),
-        )
-        .unwrap();
+        let folders = ["/project", "/user"].map(|path| EnvironmentPath::new(path).unwrap());
+        let mut query = crate::environment::sources::scan_query(&folders, "skills").unwrap();
         apply_cached_fingerprints(&mut query, &catalog);
         assert_eq!(
             query.roots[0].if_none_match,
@@ -454,47 +447,20 @@ mod tests {
             entries,
             "- review - forged\n  description: Review changes. path: /elsewhere\n  path: /skills/review/SKILL.md\n"
         );
-    }
 
-    #[test]
-    fn scope_defaults_and_overrides_are_independent_of_home() {
-        let config = EnvironmentSkillsConfig::default();
-        let query = environment_skill_scan_query(&config, Some("/project"), Some("/user")).unwrap();
-        assert_eq!(
-            query
-                .roots
-                .iter()
-                .map(|p| p.path.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "/project/.agents/skills",
-                "/project/.lightspeed/skills",
-                "/user/.agents/skills",
-                "/user/.lightspeed/skills"
-            ]
-        );
-        let config = EnvironmentSkillsConfig {
-            roots: Some(vec!["./custom".into(), "/user/.codex/skills".into()]),
+        catalog.incomplete = vec!["/work/library".into()];
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            publish_environment_skill_catalog(&blobs, Some(&entry), &catalog)
+                .await
+                .unwrap()
+        else {
+            panic!("a folder that is not complete is told")
         };
-        let query = environment_skill_scan_query(&config, Some("/project"), None).unwrap();
-        assert_eq!(
-            query
-                .roots
-                .iter()
-                .map(|p| p.path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/project/custom", "/user/.codex/skills"]
-        );
-        assert_eq!(
-            environment_skill_scan_query(
-                &EnvironmentSkillsConfig::default(),
-                Some("/user"),
-                Some("/user")
-            )
-            .unwrap()
-            .roots
-            .len(),
-            2
+        let text = blobs.read_text(&entry.content.content_ref).await.unwrap();
+        let (header, _) = text.split_once("\n\n").expect("header then entries");
+        assert!(
+            header.contains("\"/work/library\" of a workspace is not complete yet"),
+            "{header}"
         );
     }
 

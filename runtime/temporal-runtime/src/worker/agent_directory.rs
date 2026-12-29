@@ -1,41 +1,35 @@
 //! Scoped projections of the direct sessions that a native agent can reach.
 use harness::{
-    EnvironmentsFeature, FeaturesConfig, SessionId, SubagentsFeature,
+    EnvironmentUse, SessionConfig, SessionEnvironment, SessionId, SubagentsConfig,
     storage::{BlobStore, SessionEngine, SessionLifecycleStatus, SessionRecord, SessionStore},
 };
 use tools::agent_list::{AgentDirectoryEntry, AgentListEntry, AgentListOutput, AgentRelation};
 
 const PAGE_SIZE: usize = 100;
 
+/// The machine of a session and how its agent may use it.
+type Machine<'a> = (&'a SessionEnvironment, &'a EnvironmentUse);
+
 /// A prepared catalog uses the proposed own grant. A live tool also intersects its
 /// pinned invocation grant with the session's current grant.
 pub(super) enum OwnGrant<'a> {
-    Prepared(
-        Option<&'a SubagentsFeature>,
-        Option<&'a EnvironmentsFeature>,
-    ),
-    Invocation(
-        Option<&'a SubagentsFeature>,
-        Option<&'a EnvironmentsFeature>,
-    ),
+    Prepared(Option<&'a SubagentsConfig>, Option<Machine<'a>>),
+    Invocation(Option<&'a SubagentsConfig>, Option<Machine<'a>>),
 }
 
 #[derive(Clone, Copy)]
 struct Grant<'a> {
-    subagents: &'a SubagentsFeature,
-    environments: Option<&'a EnvironmentsFeature>,
+    subagents: &'a SubagentsConfig,
+    machine: Option<Machine<'a>>,
 }
 
 impl<'a> Grant<'a> {
-    fn from_features(features: &'a FeaturesConfig) -> Option<Self> {
-        Some(Self {
-            subagents: features.subagents.as_ref()?,
-            environments: features.environments.as_ref(),
-        })
+    fn new(subagents: &'a SubagentsConfig, machine: Option<Machine<'a>>) -> Self {
+        Self { subagents, machine }
     }
 
     fn permits(self, agent: &harness::storage::SubagentOriginAgent) -> bool {
-        agent.permitted_by(self.subagents, self.environments)
+        agent.permitted_by(self.subagents, self.machine)
     }
 }
 
@@ -56,26 +50,22 @@ pub(super) async fn list(
     }
     let mut entries = Vec::new();
     let current;
+    let current_subagents;
     let grants = match own {
-        OwnGrant::Prepared(subagents, environments) => subagents.map(|subagents| {
-            let grant = Grant {
-                subagents,
-                environments,
-            };
+        OwnGrant::Prepared(subagents, machine) => subagents.map(|subagents| {
+            let grant = Grant::new(subagents, machine);
             (grant, grant)
         }),
-        OwnGrant::Invocation(Some(pinned), environments) => {
-            current = session_features(sessions, blobs, &actor).await?;
+        OwnGrant::Invocation(Some(pinned), machine) => {
+            current = session_config(sessions, blobs, &actor).await?;
+            current_subagents = current.as_ref().and_then(SessionConfig::delegation);
             current
                 .as_ref()
-                .and_then(Grant::from_features)
-                .map(|current| {
+                .zip(current_subagents.as_ref())
+                .map(|(config, subagents)| {
                     (
-                        Grant {
-                            subagents: pinned,
-                            environments,
-                        },
-                        current,
+                        Grant::new(pinned, machine),
+                        Grant::new(subagents, config.machine()),
                     )
                 })
         }
@@ -96,8 +86,9 @@ pub(super) async fn list(
         && let Some(parent) = sessions.load_session(&origin.parent_session_id).await?
         && parent.engine == SessionEngine::Core
         && parent.lifecycle_status == SessionLifecycleStatus::Open
-        && let Some(features) = session_features(sessions, blobs, &parent).await?
-        && let Some(grant) = Grant::from_features(&features)
+        && let Some(config) = session_config(sessions, blobs, &parent).await?
+        && let Some(subagents) = config.delegation()
+        && let grant = Grant::new(&subagents, config.machine())
         && grant.permits(&origin.agent)
     {
         entries.extend(
@@ -124,18 +115,17 @@ pub(super) async fn list(
     })
 }
 
-async fn session_features(
+async fn session_config(
     sessions: &dyn SessionStore,
     blobs: &dyn BlobStore,
     record: &SessionRecord,
-) -> anyhow::Result<Option<FeaturesConfig>> {
+) -> anyhow::Result<Option<SessionConfig>> {
     Ok(crate::checkpoint::load_reduction(sessions, blobs, record)
         .await?
         .reduced
         .core_state
         .lifecycle
-        .config
-        .map(|c| c.features))
+        .config)
 }
 
 async fn related_children(
@@ -217,7 +207,7 @@ pub(super) mod tests {
         sessions: &InMemorySessionStore,
         id: &str,
         origin: Option<(&str, SubagentOriginAgent)>,
-        grant: Option<SubagentsFeature>,
+        grant: Option<SubagentsConfig>,
         time: u64,
     ) {
         let session_id = SessionId::new(id);
@@ -265,29 +255,35 @@ pub(super) mod tests {
             .uncommitted(time)
             .unwrap()
         } else {
-            let mut config = crate::worker::default_session_config(harness::ModelSelection {
+            let mut config = SessionConfig::new(harness::ModelSelection {
                 api_kind: harness::ProviderApiKind::OpenAiResponses,
                 provider_id: "test".into(),
                 model: "test".into(),
             });
-            if grant.as_ref().is_some_and(|g| g.allow_environment_agents) {
-                config.features.environments = Some(EnvironmentsFeature {
-                    environments: vec![harness::EnvironmentAttachment {
-                        environment_id: "dev".into(),
-                        default: false,
-                        access: harness::EnvironmentAccess::Exec,
-                        working_directory: None,
-                    }],
-                    ..Default::default()
+            // Whoever may delegate has a machine, too.
+            if grant.is_some() {
+                config.environment = Some(SessionEnvironment {
+                    environment_id: "dev".into(),
+                    directory: None,
+                });
+                config.environment_use = Some(EnvironmentUse {
+                    access: harness::EnvironmentAccess::Exec,
+                    instructions: false,
+                    skills: false,
+                    mcp_servers: false,
+                    agents: true,
                 });
             }
-            config.features.subagents = grant;
+            config.subagents = grant;
             harness::CoreAgentCodec
                 .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
                     observed_at_ms: time,
                     joins: Default::default(),
                     event: harness::CoreAgentEvent::Lifecycle(
-                        harness::CoreAgentLifecycleEvent::Opened { config },
+                        harness::CoreAgentLifecycleEvent::Opened {
+                            config,
+                            origin: Default::default(),
+                        },
                     ),
                 })
                 .unwrap()
@@ -310,11 +306,8 @@ pub(super) mod tests {
             environment_id: "dev".into(),
             agent_id: "acp".into(),
         };
-        let grant = SubagentsFeature {
-            agents: vec![harness::SubagentAgentConfig {
-                profile_id: "engineer".into(),
-            }],
-            allow_environment_agents: true,
+        let grant = SubagentsConfig {
+            agents: vec!["engineer".into()],
             ..Default::default()
         };
         open(&sessions, "root", None, Some(grant.clone()), 1).await;
@@ -495,10 +488,8 @@ pub(super) mod tests {
     async fn directory_pages_sort_by_id_before_truncation_and_filter_revoked_bindings() {
         let sessions = InMemorySessionStore::new();
         let blobs = InMemoryBlobStore::new();
-        let grant = SubagentsFeature {
-            agents: vec![harness::SubagentAgentConfig {
-                profile_id: "engineer".into(),
-            }],
+        let grant = SubagentsConfig {
+            agents: vec!["engineer".into()],
             ..Default::default()
         };
         open(&sessions, "root", None, Some(grant.clone()), 1).await;
@@ -547,10 +538,8 @@ pub(super) mod tests {
         assert_eq!(second.agents.len(), 1);
         assert_eq!(second.agents[0].session.session_id, "agent_100");
         assert_eq!(second.next_after, None);
-        let old_pin = SubagentsFeature {
-            agents: vec![harness::SubagentAgentConfig {
-                profile_id: "old".into(),
-            }],
+        let old_pin = SubagentsConfig {
+            agents: vec!["old".into()],
             ..Default::default()
         };
         assert!(

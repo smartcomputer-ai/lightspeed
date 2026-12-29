@@ -12,34 +12,20 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::{sleep, timeout};
 
 use environment_client::{
-    ConnectOptions, ControllerClient, DataClient,
+    ControllerClient,
     conformance::controller::{ControllerConformance, run},
 };
 use environment_protocol::{
     bytes::ByteChunk,
-    control::target::{CloseTargetParams, CreateTargetParams, TargetOwner, TargetPhase, TargetRef},
+    control::target::{CloseTargetParams, CreateTargetParams, TargetPhase, TargetRef},
     data::fs::{ReadFileParams, WriteCondition, WriteFileParams},
-    handshake::ImplementationInfo,
-    ids::{EnvironmentId, TemplateId, UniverseId},
+    ids::TemplateId,
     paths::EnvironmentPath,
     routes::{DataRouteBase, provider_data_route},
 };
 
-fn owner() -> TargetOwner {
-    TargetOwner {
-        universe_id: UniverseId::new("lightspeed-conformance").expect("valid universe"),
-        environment_id: EnvironmentId::new(uuid::Uuid::new_v4().to_string())
-            .expect("valid environment"),
-    }
-}
-async fn connection() -> anyhow::Result<(String, ConnectOptions)> {
-    let endpoint = std::env::var("LIGHTSPEED_KUBERNETES_CONTROLLER_URL")?;
-    let credential =
-        tokio::fs::read_to_string(std::env::var("LIGHTSPEED_KUBERNETES_CREDENTIAL_FILE")?).await?;
-    let options = ConnectOptions::new(ImplementationInfo::new("kubernetes-provider-live")?)
-        .with_bearer_token(credential.trim_end().to_owned());
-    Ok((endpoint, options))
-}
+mod live;
+use live::{connection, dial, owner};
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a test Kubernetes provider, credential file, and disposable template"]
@@ -51,18 +37,6 @@ async fn operator_controller_and_data_routes_conform() -> anyhow::Result<()> {
     suite.data_route_base = Some(routes);
     run(&suite).await.into_result()?;
     Ok(())
-}
-
-async fn dial(route: &str, options: &ConnectOptions) -> anyhow::Result<DataClient> {
-    loop {
-        match DataClient::connect_initialized(route, options.clone()).await {
-            Ok((client, _)) => return Ok(client),
-            Err(e) if e.data_route_refusal().is_some_and(|r| r.is_retryable()) => {
-                sleep(Duration::from_millis(e.retry_after_ms().unwrap_or(2000))).await;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -83,6 +57,7 @@ async fn workspace_survives_replacement_but_not_close() -> anyhow::Result<()> {
         )?)?,
         display_name: None,
         idle: None,
+        network: None,
     };
     let exercise = async {
         let id = controller
@@ -105,6 +80,7 @@ async fn workspace_survives_replacement_but_not_close() -> anyhow::Result<()> {
             .write_file(&WriteFileParams {
                 path: path.clone(),
                 data: data.clone(),
+                part: None,
                 create: WriteCondition::IfAbsent,
                 if_match: None,
                 executable: false,

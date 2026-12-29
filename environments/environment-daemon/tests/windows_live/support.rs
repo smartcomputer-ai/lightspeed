@@ -1,8 +1,8 @@
 use environment_client::{ConnectOptions, DataClient};
 use environment_protocol::{
-    data::{exec::*, job::*, process::*},
+    data::{exec::*, process::*},
     handshake::ImplementationInfo,
-    ids::{JobId, ProcessId},
+    ids::ProcessId,
     paths::{EnvironmentPath, PathConvention},
 };
 use std::{
@@ -206,8 +206,10 @@ pub fn spec(argv: Vec<String>) -> CommandSpec {
         cwd: None,
         env: BTreeMap::new(),
         secret_env: BTreeMap::new(),
+        secret_files: None,
         input: ExecInput::None {},
         timeout_ms: Some(20_000),
+        folders: Vec::new(),
     }
 }
 pub fn pid(id: &str) -> ProcessId {
@@ -233,6 +235,7 @@ pub fn read(id: &str, after: u64) -> ReadProcessParams {
         after: Some(after),
         tail_bytes: None,
         ack: None,
+        series_id: None,
         max_bytes: 65536,
         wait_ms: 100,
         return_on: ReturnOn::AnyOutput,
@@ -283,35 +286,6 @@ pub async fn contains(client: &DataClient, id: &str, needle: &str) -> String {
     })
     .await
     .expect("expected process output")
-}
-pub async fn job(client: &DataClient, id: &str, terminal: bool) -> (JobSummary, Vec<u8>) {
-    tokio::time::timeout(DEADLINE, async {
-        loop {
-            let response = client
-                .read_jobs(&ReadJobsParams {
-                    jobs: vec![JobReadRequest {
-                        job_id: JobId::new(id).unwrap(),
-                        after: None,
-                        tail_bytes: None,
-                        max_bytes: None,
-                    }],
-                    max_bytes: 65536,
-                    wait_ms: 100,
-                    return_on: ReturnOn::Exit,
-                })
-                .await
-                .unwrap();
-            let JobReadEntry::Job { summary, output } = response.jobs.into_iter().next().unwrap()
-            else {
-                panic!("job disappeared");
-            };
-            if !terminal || summary.status.is_terminal() {
-                return (*summary, bytes(&output));
-            }
-        }
-    })
-    .await
-    .expect("job failed to settle")
 }
 pub struct ObservedProcess(OwnedHandle);
 impl ObservedProcess {

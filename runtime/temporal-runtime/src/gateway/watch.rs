@@ -379,7 +379,7 @@ fn row_key(change: Change) -> Option<RowKey> {
         ChangeKind::Session if change.rev.is_none() => return None,
         ChangeKind::Session => WatchKind::Session,
         ChangeKind::Bot => WatchKind::Bot,
-        ChangeKind::Environment => WatchKind::Environment,
+        ChangeKind::Environment | ChangeKind::EnvironmentSync => WatchKind::Environment,
         ChangeKind::Workspace => WatchKind::Workspace,
     };
     Some((kind, change.id))
@@ -457,13 +457,15 @@ async fn load_changes(
     let mut updates = Vec::new();
     let sessions = ids(WatchKind::Session);
     if !sessions.is_empty() {
-        for (record, access) in store
+        for listed in store
             .session_summaries_by_ids(&sessions)
             .await
             .map_err(|e| AgentApiError::internal(e.to_string()))?
         {
-            let key = (WatchKind::Session, record.session_id.to_string());
-            let session = session_summary_view(record.clone(), &record, access.clone());
+            let key = (WatchKind::Session, listed.record.session_id.to_string());
+            let access = listed.access.clone();
+            let root = listed.record.clone();
+            let session = session_summary_view(listed, &root);
             missing.remove(&key);
             updates.push(update(
                 key,

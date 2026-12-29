@@ -10,23 +10,44 @@ const entry = (id: string, kind: ContextEntryView["kind"], fields: Partial<Conte
 const usage = { code: "commander.conflictingOption" };
 
 describe("starting a session", () => {
-  const start = async () => commandRuntime(sessionCommand, { "session/start": ({ sessionId }) => ({ session: { id: sessionId ?? "minted" } }) });
+  const start = async () => commandRuntime(sessionCommand, { "session/start": ({ sessionId }) => ({ session: { id: sessionId ?? "minted" } }), "session/external/start": () => ({ session: { id: "ext" } }) });
 
   it("starts from a profile, with everything that can be set", async () => {
     const { calls, run, json } = await start();
     expect(await run("session", "start")).toBe("Started session minted.\nContinue with: lightspeed chat --session minted\n");
-    expect(await json("sessions", "start", "--id", "s1", "--display-name", "Review", "--profile", "support", "--metadata", "url=https://x/?a=b", "--metadata", "job=1", "--delete-after", "24h")).toEqual({ session: { id: "s1" } });
+    expect(await json("sessions", "start", "--id", "s1", "--display-name", "Review", "--profile", "support", "--follow", "--directory", "worktrees/a", "--metadata", "url=https://x/?a=b", "--metadata", "job=1", "--delete-after", "24h")).toEqual({ session: { id: "s1" } });
     expect(calls.map(({ params }) => params)).toEqual([{}, {
-      sessionId: "s1", displayName: "Review", profile: { kind: "named", profileId: "support" }, metadata: { url: "https://x/?a=b", job: "1" }, deleteAfterCloseMs: 86_400_000,
+      sessionId: "s1", displayName: "Review", profile: { profileId: "support", follow: true }, environment: { directory: "worktrees/a" }, metadata: { url: "https://x/?a=b", job: "1" }, deleteAfterCloseMs: 86_400_000,
     }]);
+  });
+
+  it("starts from one revision, or with a configuration of its own, on the environment it names", async () => {
+    const { calls, run, runWith, write } = await start();
+    const config = { instructions: "Help.", environmentUse: { access: "read" } };
+    await write("config.json", JSON.stringify(config));
+    await run("session", "start", "--profile", "support", "--revision", "3", "--environment", "devbox");
+    await run("session", "start", "--config", "config.json", "--environment", "devbox", "--directory", ".");
+    await run("session", "start", "--config", "{}");
+    await runWith({ stdin: JSON.stringify(config) }, "session", "start", "--config", "-");
+    expect(calls.map(({ params }) => params)).toEqual([
+      { profile: { profileId: "support", revision: 3 }, environment: { environmentId: "devbox" } },
+      { config, environment: { environmentId: "devbox", directory: "." } }, { config: {} }, { config },
+    ]);
+    for (const flags of [["--revision", "3"], ["--follow"]]) await expect(run("session", "start", ...flags)).rejects.toThrow("need --profile");
+    for (const flags of [["--profile", "a", "--follow", "--revision", "3"], ["--profile", "a", "--config", "{}"]]) {
+      await expect(run("session", "start", ...flags)).rejects.toMatchObject(usage);
+    }
+    await expect(run("session", "start", "--config", '{"features":{}}')).rejects.toThrow("The configuration is not valid: features is not a known field.");
+    await expect(run("session", "start", "--config", '{"tools":{"webFetch":1}}')).rejects.toThrow("tools.webFetch must be true or false");
+    expect(calls).toHaveLength(4);
   });
 
   it("starts an installed agent, and refuses half of one before it sends anything", async () => {
     const { calls, run } = await start();
-    await run("session", "start", "--env", "devbox", "--agent", "codex", "--cwd", "/work");
-    expect(calls.map(({ params }) => params)).toEqual([{ engine: { type: "external", environmentId: "devbox", agentId: "codex", cwd: "/work" } }]);
-    for (const flags of [["--agent", "codex"], ["--env", "devbox"], ["--cwd", "/work"]]) await expect(run("session", "start", ...flags)).rejects.toThrow(UsageError);
-    await expect(run("session", "start", "--env", "devbox", "--agent", "codex", "--profile", "default")).rejects.toMatchObject(usage);
+    expect(await run("session", "external", "start", "--environment", "devbox", "--agent", "codex", "--directory", "shop", "--options", '{"model":"fast"}', "--metadata", "job=1")).toContain("Started session ext.");
+    expect(calls).toMatchObject([{ operation: "session/external/start", params: { environmentId: "devbox", agentId: "codex", directory: "shop", options: { model: "fast" }, metadata: { job: "1" } } }]);
+    for (const flags of [["--agent", "codex"], ["--environment", "devbox"]]) await expect(run("session", "external", "start", ...flags)).rejects.toMatchObject({ code: "commander.missingMandatoryOptionValue" });
+    await expect(run("session", "external", "start", "--environment", "devbox", "--agent", "codex", "--options", '{"model":1}')).rejects.toThrow("The document with the options is not valid");
     for (const flags of [["--metadata", "novalue"], ["--metadata", "=v"], ["--metadata", "k="], ["--delete-after", "0"], ["--delete-after", "1month"]]) {
       await expect(run("session", "start", ...flags)).rejects.toMatchObject({ code: "commander.invalidArgument" });
     }
@@ -38,7 +59,7 @@ describe("starting a session", () => {
 
 describe("many sessions", () => {
   const PAGES = [
-    { sessions: [summary("s1", { displayName: "Task\x1b[2J", metadata: { job: "nightly", area: "docs" } }), summary("s2", { lifecycleStatus: "closed" })], nextCursor: "next" },
+    { sessions: [summary("s1", { displayName: "Task\x1b[2J", metadata: { job: "nightly", area: "docs" }, profile: { profileId: "coder", revision: 3, follow: true } }), summary("s2", { lifecycleStatus: "closed", profile: { profileId: "coder", revision: 2, follow: false } })], nextCursor: "next" },
     { sessions: [summary("s3"), summary("s4", { lifecycleStatus: "closed" })] },
   ];
   const many = async () => commandRuntime(sessionCommand, {
@@ -49,10 +70,12 @@ describe("many sessions", () => {
 
   it("lists every page", async () => {
     const { calls, run, json } = await many();
-    expect(await run("session", "list", "--metadata", "job=nightly", "--parent", "root", "--limit", "2")).toBe([
-      "ID  STATUS  NAME           METADATA", "s1  open    Task\\u{1b}[2J  area=docs,job=nightly", "s2  closed  -              -", "s3  open    -              -", "s4  closed  -              -", "",
+    expect(await run("session", "list", "--metadata", "job=nightly", "--parent", "root", "--profile", "coder", "--limit", "2")).toBe([
+      "ID  STATUS  NAME           PROFILE            METADATA", "s1  open    Task\\u{1b}[2J  coder@3 (follows)  area=docs,job=nightly", "s2  closed  -              coder@2            -",
+      "s3  open    -              -                  -", "s4  closed  -              -                  -", "",
     ].join("\n"));
-    expect(calls.map(({ params }) => params)).toEqual([{ metadata: { job: "nightly" }, parent: "root", limit: "2" }, { metadata: { job: "nightly" }, parent: "root", limit: "2", cursor: "next" }]);
+    const filter = { metadata: { job: "nightly" }, parent: "root", profileId: "coder", limit: "2" };
+    expect(calls.map(({ params }) => params)).toEqual([filter, { ...filter, cursor: "next" }]);
     expect(await json("session", "list")).toHaveLength(4);
   });
 
@@ -90,29 +113,40 @@ describe("many sessions", () => {
 
 describe("one session", () => {
   it("is shown as a record or as JSON", async () => {
-    const { calls, run, json } = await commandRuntime(sessionCommand, { "session/read": () => ({ session: view({ config: { limits: { maxTurns: 11 } } }), hasOlderRuns: false }) });
+    const { calls, run, json } = await commandRuntime(sessionCommand, { "session/read": () => ({ session: view({ profile: { profileId: "coder" }, activeConfig: { subagents: { maxDepth: 11 } } }), hasOlderRuns: false }) });
     const record = await run("session", "read", "review");
     expect(record).toContain("Session id: s1\nDisplay name: —\nLifecycle status: open\nActivity: idle\n");
-    expect(record).toContain("Config:\n  Limits:\n    Max turns: 11\n");
+    expect(record).toContain("Active config:\n  Subagents:\n    Max depth: 11\n");
     expect(await json("session", "read", "review")).toMatchObject({ id: "s1", activeContext: { revision: 3 } });
-    expect(await json("session", "config", "read", "review")).toEqual({ limits: { maxTurns: 11 } });
+    expect(await json("session", "config", "read", "review")).toEqual({ configRevision: 7, profile: { profileId: "coder" } });
     expect(calls.every(({ params }) => params.sessionId === "review" && params.runLimit === "1")).toBe(true);
   });
 
-  it("gets a new configuration only for the revision it was meant for", async () => {
+  it("shows its profile, and a change that waits or did not fit", async () => {
+    const chosen = { configRevision: 4, profile: { profileId: "coder", follow: true }, configStatus: { applied: { configRevision: 4, profileId: "coder", profileRevision: 6 }, pending: true, refused: { origin: { configRevision: 4 }, message: "other provider" } } };
+    const external = { agentId: "codex", environmentId: "devbox", options: {} };
+    const { run, json } = await commandRuntime(sessionCommand, { "session/read": ({ sessionId }) => ({ session: view(sessionId === "agent" ? { external } : chosen) }) });
+    expect(await run("session", "read", "s1")).toContain("Profile: coder, revision 6, follows\nChange waits: for the next run\nChange refused: other provider\n");
+    expect(await json("session", "config", "read", "s1")).toEqual(chosen);
+    expect(await run("session", "config", "read", "agent")).toContain("has its own options");
+    expect(await run("session", "read", "agent")).toContain("External:\n  Agent id: codex");
+  });
+
+  it("gets new options for its agent only for the revision they were meant for", async () => {
     const { calls, run, json, write } = await commandRuntime(sessionCommand, {
-      "session/read": () => ({ session: view(), hasOlderRuns: false }), "session/config/put": () => ({ session: { id: "s1", configRevision: 43 } }),
+      "session/read": () => ({ session: view(), hasOlderRuns: false }), "session/external/put": () => ({ session: { id: "s1", configRevision: 43 } }),
+      "session/external/read": () => ({ revision: 7, options: {}, available: [{ type: "boolean", id: "preview", name: "Preview", currentValue: true }] }),
     });
-    const put = async (config: unknown, ...flags: string[]) => { await write("config.json", JSON.stringify(config)); return json("session", "config", "put", "s1", "--file", "config.json", ...flags); };
-    for (const config of [{ limits: { maxTurns: 11 } }, { type: "external", options: { "custom.model": "local", preview: false } }]) {
-      expect(await put(config, "--expected-revision", "42")).toEqual({ session: { id: "s1", configRevision: 43 } });
-      expect(calls.at(-1)!.params).toEqual({ sessionId: "s1", config, expectedConfigRevision: 42 });
-    }
-    await put({ limits: { maxTurns: 11 } });
-    expect(calls.at(-1)!.params.expectedConfigRevision).toBe(7);
+    expect(await run("session", "external", "read", "s1")).toContain("Id: preview");
+    const put = async (options: unknown, ...flags: string[]) => { await write("options.json", JSON.stringify(options)); return json("session", "external", "put", "s1", "--file", "options.json", ...flags); };
+    const options = { "custom.model": "local", preview: false };
+    expect(await put(options, "--expected-revision", "42")).toEqual({ session: { id: "s1", configRevision: 43 } });
+    expect(calls.at(-1)!.params).toEqual({ sessionId: "s1", options, expectedRevision: 42 });
+    await put(options);
+    expect(calls.at(-1)!.params.expectedRevision).toBe(7);
     const sent = calls.length;
-    await expect(put({ limitz: {} })).rejects.toThrow("config.json is not valid: limitz is not a known field.");
-    await expect(run("session", "config", "put", "s1", "--file", "missing.json")).rejects.toThrow("Cannot read");
+    await expect(put({ ...options, limits: {} })).rejects.toThrow("The document with the options is not valid: limits must be");
+    await expect(run("session", "external", "put", "s1", "--file", "missing.json")).rejects.toThrow("names no file");
     expect(calls).toHaveLength(sent);
   });
 
@@ -130,22 +164,43 @@ describe("one session", () => {
     await expect(run("session", "retention", "s1", "--off", "--delete-after", "1h")).rejects.toMatchObject(usage);
   });
 
-  it("takes a saved profile, or one from a file, standard input or the command line", async () => {
-    const { calls, run, runWith, write } = await commandRuntime(sessionCommand, { "session/profiles/apply": () => ({ session: { id: "s1", configRevision: 8 }, applied: { configChanged: true } }) });
-    const inline = { displayName: "Support", config: { limits: { maxTurns: 3 } } };
-    await write("profile.json", JSON.stringify(inline));
-    expect(await run("session", "profile", "apply", "s1", "--profile", "support", "--expected-config-revision", "7", "--expected-tools-revision", "2")).toBe("Session id: s1\nConfig revision: 8\nApplied:\n  Config changed: true\n");
-    await run("session", "profiles", "apply", "s1", "--profile-json", "profile.json");
-    await run("session", "profiles", "apply", "s1", "--profile-json", JSON.stringify(inline));
-    await runWith({ stdin: JSON.stringify(inline) }, "session", "profile", "apply", "s1", "--profile-json", "-");
+  it("gets a profile, or a configuration from a file, standard input or the command line", async () => {
+    const { calls, run, runWith, json, write } = await commandRuntime(sessionCommand, { "session/config/put": () => ({ session: { id: "s1", configRevision: 8 } }) });
+    const config = { tools: { timers: true }, mcpServers: ["github"] };
+    await write("config.json", JSON.stringify(config));
+    expect(await run("session", "config", "put", "s1", "--profile", "support", "--expected-revision", "7")).toBe("s1: saved as revision 8. The next run that starts uses it.\n");
+    await run("session", "config", "put", "s1", "--profile", "support", "--revision", "2");
+    expect(await json("session", "config", "put", "s1", "--profile", "support", "--follow")).toMatchObject({ session: { configRevision: 8 } });
+    await run("session", "config", "put", "s1", "--profile", "support", "--environment", "devbox", "--directory", "shop");
+    await run("session", "config", "put", "s1", "--file", "config.json");
+    await run("session", "config", "put", "s1", "--file", JSON.stringify(config));
+    await runWith({ stdin: JSON.stringify(config) }, "session", "config", "put", "s1", "--file", "-");
     expect(calls.map(({ params }) => params)).toEqual([
-      { sessionId: "s1", profile: { kind: "named", profileId: "support" }, expectedConfigRevision: 7, expectedToolsRevision: 2 },
-      ...Array.from({ length: 3 }, () => ({ sessionId: "s1", profile: { kind: "inline", profile: inline } })),
+      { sessionId: "s1", profile: { profileId: "support" }, expectedConfigRevision: 7 }, { sessionId: "s1", profile: { profileId: "support", revision: 2 } }, { sessionId: "s1", profile: { profileId: "support", follow: true } },
+      { sessionId: "s1", profile: { profileId: "support" }, environment: { environmentId: "devbox", directory: "shop" } },
+      ...Array.from({ length: 3 }, () => ({ sessionId: "s1", config })),
     ]);
-    await expect(run("session", "profile", "apply", "s1")).rejects.toThrow(UsageError);
-    await expect(run("session", "profile", "apply", "s1", "--profile", "a", "--profile-json", "{}")).rejects.toMatchObject(usage);
-    await expect(run("session", "profile", "apply", "s1", "--profile-json", "missing.json")).rejects.toThrow("names no file and is not valid JSON");
-    await expect(run("session", "profile", "apply", "s1", "--profile-json", '{"config":{"x":1}}')).rejects.toThrow("The profile is not valid: config.x is not a known field.");
+    await expect(run("session", "config", "put", "s1")).rejects.toThrow(UsageError);
+    await expect(run("session", "config", "put", "s1", "--file", "{}", "--follow")).rejects.toThrow("need --profile");
+    await expect(run("session", "config", "put", "s1", "--profile", "a", "--file", "{}")).rejects.toMatchObject(usage);
+    await expect(run("session", "config", "put", "s1", "--file", "missing.json")).rejects.toThrow("names no file and is not valid JSON");
+    // A profile holds more than a configuration does.
+    await expect(run("session", "config", "put", "s1", "--file", '{"profileId":"a"}')).rejects.toThrow("The configuration is not valid: profileId is not a known field.");
+    expect(calls).toHaveLength(7);
+  });
+
+  it("works where it is told to, and where its profile says again", async () => {
+    const { calls, run } = await commandRuntime(sessionCommand, { "session/environment/put": () => ({ session: { id: "s1", configRevision: 3 } }) });
+    expect(await run("session", "environment", "set", "s1", "devbox", "--directory", "shop")).toContain("The next run that starts uses it.");
+    await run("session", "environment", "set", "s1", "devbox");
+    await run("session", "environment", "set", "s1", "--directory", "worktrees/a", "--expected-revision", "2");
+    await run("session", "environment", "clear", "s1");
+    expect(calls.map(({ params }) => params)).toEqual([
+      { sessionId: "s1", environment: { environmentId: "devbox", directory: "shop" } }, { sessionId: "s1", environment: { environmentId: "devbox" } },
+      { sessionId: "s1", environment: { directory: "worktrees/a" }, expectedConfigRevision: 2 }, { sessionId: "s1", environment: null },
+    ]);
+    await expect(run("session", "environment", "set", "s1")).rejects.toThrow(UsageError);
+    await expect(run("session", "environment", "set", "s1", "")).rejects.toMatchObject({ code: "commander.invalidArgument" });
     expect(calls).toHaveLength(4);
   });
 });

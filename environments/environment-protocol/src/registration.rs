@@ -112,6 +112,9 @@ hex_value!(
 pub struct ChallengeParams {
     /// The gateway's `ENVD_PROTOCOL_VERSION`.
     pub protocol_version: u32,
+    /// The gateway's `ENVD_PROTOCOL_REVISION`; never compared.
+    #[serde(default)]
+    pub protocol_revision: u32,
     pub nonce: ChallengeNonce,
 }
 
@@ -151,10 +154,13 @@ pub fn challenge_protocol_version(frame: &str) -> Result<u32, BootstrapError> {
 /// `invalidParams`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RegisterParams {
     /// The daemon's `ENVD_PROTOCOL_VERSION`.
     pub protocol_version: u32,
+    /// The daemon's `ENVD_PROTOCOL_REVISION`; never compared.
+    #[serde(default)]
+    pub protocol_revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_key: Option<SecretString>,
     pub daemon_public_key: DaemonPublicKey,
@@ -203,7 +209,7 @@ impl RegisterParams {
 /// `registration/register` response: the daemon is admitted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RegisterResponse {
     pub receipt: RegistrationReceipt,
     /// How often the gateway pings; see the liveness rule.
@@ -214,7 +220,7 @@ pub struct RegisterResponse {
 /// receipt file as is; contains no secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RegistrationReceipt {
     pub environment_id: EnvironmentId,
     pub daemon_id: DaemonId,
@@ -276,7 +282,7 @@ pub enum StreamSpec {
 /// fails the waiting route at once.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct OpenStreamResponse {}
 
 /// `registration/goodbye` params: the daemon is stopping deliberately.
@@ -447,11 +453,9 @@ mod tests {
     fn other_register_decode_failures_are_invalid_params() {
         let mut key = register_params();
         key["daemonPublicKey"] = json!("AB".repeat(32));
-        let mut extra = register_params();
-        extra["dataUrl"] = json!("wss://elsewhere");
         let mut shape = register_params();
         shape["implementation"] = json!({"name": 7});
-        for params in [key, extra, shape] {
+        for params in [key, shape] {
             assert_eq!(
                 RegisterParams::decode(&params).unwrap_err().kind(),
                 crate::error::ProtocolErrorKind::InvalidParams,

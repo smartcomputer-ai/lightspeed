@@ -403,12 +403,14 @@ pub(super) async fn project_entry(
             environment_id,
             agent_id,
             driver,
-            cwd,
+            directory: cwd,
         },
         ExternalEvent::ConfigChanged { revision, .. } => {
             SessionEventKindView::SessionConfigChanged {
                 model: None,
                 revision,
+                environment_id: None,
+                origin: None,
             }
         }
         ExternalEvent::Closed {} => SessionEventKindView::SessionClosed,

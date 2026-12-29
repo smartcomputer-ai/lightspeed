@@ -6,7 +6,7 @@ pub use config::{
     openai_completions_live_model, openai_responses_live_client, openai_responses_live_model,
 };
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 #[allow(dead_code)]
 pub mod caching;
@@ -16,7 +16,7 @@ pub mod media;
 pub mod tool_media;
 
 use async_trait::async_trait;
-use harness::{ProviderApiKind, ProviderParams};
+use harness::{ModelSelection, ProviderApiKind, ProviderParams, storage::BlobStore};
 use llm_clients::{
     ApiResponse, LlmApiError,
     anthropic::messages::{self as am},
@@ -28,8 +28,10 @@ use llm_clients::{
     },
 };
 use llm_runtime::{
-    AnthropicMessagesApi, AnthropicMessagesParams, OpenAiCompletionsApi, OpenAiCompletionsParams,
-    OpenAiResponsesApi, OpenAiResponsesParams,
+    AnthropicMessagesApi, AnthropicMessagesParams, OpenAiCompletionsApi,
+    OpenAiCompletionsLlmAdapter, OpenAiCompletionsParams, OpenAiResponsesApi,
+    OpenAiResponsesParams, ResolvedEndpoint, ResolvedModelProvider, ResolvedProviderAuth,
+    StaticModelProviders,
 };
 
 const MAX_LIVE_ATTEMPTS: usize = 3;
@@ -48,6 +50,45 @@ pub fn anthropic_params(params: &AnthropicMessagesParams) -> ProviderParams {
         ProviderApiKind::AnthropicMessages,
         serde_json::to_value(params).expect("serialize params"),
     )
+}
+
+/// The model of the Chat Completions suites. DeepSeek is what this API is mostly used
+/// for; OpenAI serves its current models with tools only over Responses.
+#[allow(dead_code)]
+pub fn deepseek_live_model() -> ModelSelection {
+    ModelSelection {
+        api_kind: ProviderApiKind::OpenAiCompletions,
+        provider_id: "deepseek".to_owned(),
+        model: deepseek_completions_live_model(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn deepseek_live_adapter(blobs: Arc<dyn BlobStore>) -> OpenAiCompletionsLlmAdapter {
+    let api_key = env_or_dotenv_var("DEEPSEEK_API_KEY")
+        .expect("DEEPSEEK_API_KEY must be set in env or root .env");
+    let base_url = env_or_dotenv_var("DEEPSEEK_BASE_URL")
+        .unwrap_or_else(|_| "https://api.deepseek.com".to_owned());
+    let endpoint = ResolvedEndpoint::new(
+        &base_url,
+        &BTreeMap::new(),
+        ["openai:completions".to_owned()],
+    )
+    .expect("DeepSeek endpoint");
+    let providers = StaticModelProviders::new().with_provider(
+        "deepseek",
+        ResolvedModelProvider {
+            auth: Some(ResolvedProviderAuth::api_key(api_key)),
+            endpoint: Some(endpoint),
+        },
+    );
+    // The provider record supplies the address and the key.
+    let client =
+        CompletionsClient::new(llm_clients::openai::completions::Config::without_api_key())
+            .expect("base completion client");
+    OpenAiCompletionsLlmAdapter::new(retrying_openai_completions_client(client), blobs)
+        .with_provider_key_resolver(Arc::new(providers))
+        .with_debug_dumps(true)
 }
 
 #[allow(dead_code)]

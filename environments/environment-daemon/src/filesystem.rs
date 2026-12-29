@@ -1,4 +1,4 @@
-//! envd's filesystem: the `fs/*` and `transfer/*` handlers.
+//! envd's filesystem: the `fs/*` handlers.
 //!
 //! Every path goes through one [`Confinement`]: resolved beneath the root's
 //! directory descriptor, following a symlink only while its target stays
@@ -19,7 +19,7 @@ mod os;
 mod protected;
 mod scan;
 mod search;
-mod transfer;
+mod uploads;
 mod walk;
 #[cfg(all(test, windows))]
 #[path = "filesystem/windows_tests.rs"]
@@ -28,15 +28,15 @@ mod windows_tests;
 use std::{
     ffi::OsString,
     fmt::Display,
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read as _, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 pub use confinement::Confinement;
-use confinement::Lookup;
 #[cfg(windows)]
 pub(crate) use confinement::PinnedDirectory;
+pub(crate) use confinement::{Lookup, Resolved};
 use environment_protocol::{
     data::{
         fs::{
@@ -49,32 +49,36 @@ use environment_protocol::{
         },
         handshake::FilesystemLimits,
         scan::{ScanParams, ScanResponse},
-        transfer::{
-            AppendTransferInventoryParams, BeginTransferParams, ListTransferMissingParams,
-            ListTransferMissingResponse, ReadTransferContentParams, ReadTransferContentResponse,
-            ReadTransferInventoryParams, ReadTransferInventoryResponse, TransferOperationParams,
-            TransferStatus, WriteTransferContentParams, WriteTransferContentResponse,
-        },
     },
     error::{Capability, PermissionReason, PreconditionReason, ProtocolError},
     ids::DirectoryCursor,
-    paths::{EntryName, EnvironmentPath},
+    paths::{ContentDigest, EntryName, EnvironmentPath},
 };
-use os::{Directory, EntryStat, RenameMode};
+pub(crate) use os::{
+    DEFAULT_DIRECTORY_MODE, DEFAULT_FILE_MODE, Directory, EntryStat, PRIVATE_FILE_MODE, RenameMode,
+    flush_file, is_not_directory, read_up_to, set_mode, utf8_name, with_execute_bits,
+};
 pub use protected::Protected;
+pub(crate) use protected::ProtectedFiles;
 #[cfg(unix)]
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+use uploads::{Progress, Uploads};
 
 use crate::dispatch::RequestContext;
 
 /// Prefix of `fs/writeFile` staging files next to their target.
 const WRITE_STAGE_PREFIX: &str = ".lightspeed-write-";
+/// What is read at a time to hash a file.
+const HASH_BUFFER_BYTES: usize = 256 * 1024;
+/// How often a file is hashed that changes meanwhile.
+const HASH_ATTEMPTS: usize = 2;
 
 /// What the filesystem handlers need from the daemon.
 pub struct FilesystemConfig {
-    /// The root and state directory; transfers journal in the state
-    /// directory's record database and spool under `<state_dir>/transfers`.
+    /// The root and state directory. Files that arrive in parts wait under
+    /// `<state_dir>/uploads`.
     pub confinement: Arc<Confinement>,
     /// Canonical working directory, inside the root.
     pub cwd: PathBuf,
@@ -82,7 +86,7 @@ pub struct FilesystemConfig {
     pub limits: FilesystemLimits,
 }
 
-/// The `fs/*` and `transfer/*` handlers. Cheap to clone.
+/// The `fs/*` handlers. Cheap to clone.
 #[derive(Clone)]
 pub struct LocalFileSystem {
     inner: Arc<Inner>,
@@ -93,23 +97,19 @@ struct Inner {
     cwd: PathBuf,
     writable: bool,
     limits: FilesystemLimits,
-    transfers: transfer::Transfers,
+    uploads: Uploads,
 }
 
 impl LocalFileSystem {
     pub fn new(config: FilesystemConfig) -> Result<Self, ProtocolError> {
-        let transfers = transfer::Transfers::new(
-            config.confinement.clone(),
-            config.limits.transfer,
-            config.writable,
-        )?;
+        let uploads = Uploads::open(&config.confinement)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 confinement: config.confinement,
                 cwd: config.cwd,
                 writable: config.writable,
                 limits: config.limits,
-                transfers,
+                uploads,
             }),
         })
     }
@@ -142,10 +142,17 @@ impl LocalFileSystem {
 
     pub async fn write_file(
         &self,
-        _: &RequestContext,
+        context: &RequestContext,
         params: WriteFileParams,
     ) -> Result<WriteFileResponse, ProtocolError> {
-        self.blocking(move |inner| inner.write_file(params)).await
+        let cancel = context.cancel.clone();
+        let response = self
+            .blocking(move |inner| inner.write_file(params, &cancel))
+            .await?;
+        if response.received_bytes.is_some() && self.inner.uploads.needs_sweeper() {
+            tokio::spawn(sweep_uploads(Arc::downgrade(&self.inner)));
+        }
+        Ok(response)
     }
 
     pub async fn create_directory(
@@ -159,10 +166,12 @@ impl LocalFileSystem {
 
     pub async fn get_metadata(
         &self,
-        _: &RequestContext,
+        context: &RequestContext,
         params: GetMetadataParams,
     ) -> Result<GetMetadataResponse, ProtocolError> {
-        self.blocking(move |inner| inner.get_metadata(params)).await
+        let cancel = context.cancel.clone();
+        self.blocking(move |inner| inner.get_metadata(params, &cancel))
+            .await
     }
 
     pub async fn read_directory(
@@ -224,96 +233,180 @@ impl LocalFileSystem {
         self.blocking(move |inner| scan::scan(&inner.confinement, params, &cancel))
             .await
     }
+}
 
-    pub async fn transfer_begin(
-        &self,
-        _: &RequestContext,
-        params: BeginTransferParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.begin(params))
-            .await
+/// Drops incomplete files that nobody continues, as long as there are any.
+async fn sweep_uploads(inner: Weak<Inner>) {
+    loop {
+        tokio::time::sleep(uploads::SWEEP_INTERVAL).await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        // Deleting large files can take a while.
+        let sweep = tokio::task::spawn_blocking(move || inner.uploads.sweep());
+        if !sweep.await.unwrap_or(false) {
+            return;
+        }
+    }
+}
+
+/// Reads all of an open file. `None` if it changed meanwhile, or is no regular file.
+pub(crate) fn hash_file(
+    file: &mut std::fs::File,
+    buffer: &mut [u8],
+    is_cancelled: impl Fn() -> bool,
+) -> io::Result<Option<(EntryStat, ContentDigest)>> {
+    let before = EntryStat::of_file(file)?;
+    if !before.is_file() {
+        return Ok(None);
+    }
+    let mut hash = Sha256::new();
+    let mut length = 0;
+    loop {
+        if is_cancelled() {
+            return Err(io::Error::other("cancelled"));
+        }
+        match file.read(buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                hash.update(&buffer[..count]);
+                length += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let after = EntryStat::of_file(file)?;
+    if length != before.size || !after.unchanged(&before) {
+        return Ok(None);
+    }
+    let digest = ContentDigest::from_sha256(hash.finalize().into());
+    Ok(Some((before, digest)))
+}
+
+/// A file that waits next to its target to be renamed. It is removed if that does not
+/// happen.
+struct Stage<'a> {
+    parent: &'a Directory,
+    name: OsString,
+    path: &'a EnvironmentPath,
+    file: std::fs::File,
+    /// What a new file in this directory gets.
+    #[cfg(windows)]
+    inherited: crate::windows_security::FilePermissions,
+    is_published: bool,
+}
+
+impl<'a> Stage<'a> {
+    fn new_name() -> OsString {
+        format!("{WRITE_STAGE_PREFIX}{:032x}", rand::random::<u128>()).into()
     }
 
-    pub async fn transfer_advance(
-        &self,
-        _: &RequestContext,
-        params: TransferOperationParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.advance(params))
-            .await
+    fn create(parent: &'a Directory, path: &'a EnvironmentPath) -> Result<Self, ProtocolError> {
+        Self::create_as(parent, Self::new_name(), path)
     }
 
-    pub async fn transfer_get_status(
-        &self,
-        _: &RequestContext,
-        params: TransferOperationParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.get_status(params))
-            .await
+    fn create_as(
+        parent: &'a Directory,
+        name: OsString,
+        path: &'a EnvironmentPath,
+    ) -> Result<Self, ProtocolError> {
+        let io = |error| io_error(error, path);
+        let file = parent
+            .create_file(&name, os::PRIVATE_FILE_MODE)
+            .map_err(io)?;
+        // An inherited ACL is read while the file is still empty, and replaced by a
+        // private one before anything is written.
+        #[cfg(windows)]
+        let inherited =
+            match crate::windows_security::FilePermissions::capture(&file).and_then(|inherited| {
+                crate::windows_security::restrict_private_file(&file).map(|()| inherited)
+            }) {
+                Ok(inherited) => inherited,
+                Err(error) => {
+                    let _ = parent.unlink(&name);
+                    return Err(io(error));
+                }
+            };
+        Ok(Self {
+            parent,
+            name,
+            path,
+            file,
+            #[cfg(windows)]
+            inherited,
+            is_published: false,
+        })
     }
 
-    pub async fn transfer_read_inventory(
-        &self,
-        _: &RequestContext,
-        params: ReadTransferInventoryParams,
-    ) -> Result<ReadTransferInventoryResponse, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.read_inventory(params))
-            .await
+    /// Takes the place of `target`, in the same directory.
+    fn publish(
+        mut self,
+        params: &WriteFileParams,
+        target: &Resolved,
+    ) -> Result<FileVersion, ProtocolError> {
+        let base = target.stat.map_or(os::DEFAULT_FILE_MODE, |stat| stat.mode);
+        let mode = if params.executable {
+            os::with_execute_bits(base)
+        } else {
+            base
+        };
+        let rename = if params.create == WriteCondition::IfAbsent {
+            RenameMode::NoReplace
+        } else {
+            RenameMode::Replace
+        };
+        let published = (|| {
+            os::set_mode(&self.file, mode)?;
+            // An existing target keeps its DACL.
+            #[cfg(windows)]
+            if target.stat.is_some() {
+                target.parent.permissions(&target.name)?.apply(&self.file)?;
+            } else {
+                self.inherited.apply(&self.file)?;
+            }
+            self.file.sync_all()?;
+            let parent = &target.parent;
+            parent.rename(&self.name, parent, &target.name, rename)
+        })();
+        if let Err(error) = published {
+            let exists = error.kind() == io::ErrorKind::AlreadyExists;
+            return Err(if rename == RenameMode::NoReplace && exists {
+                create_condition(self.path, true)
+            } else {
+                io_error(error, self.path)
+            });
+        }
+        self.is_published = true;
+        let io = |error| io_error(error, self.path);
+        target.parent.sync().map_err(io)?;
+        Ok(EntryStat::of_file(&self.file).map_err(io)?.version())
     }
+}
 
-    pub async fn transfer_append(
-        &self,
-        _: &RequestContext,
-        params: AppendTransferInventoryParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.append(params))
-            .await
+impl Drop for Stage<'_> {
+    fn drop(&mut self) {
+        if !self.is_published {
+            let _ = self.parent.unlink(&self.name);
+        }
     }
+}
 
-    pub async fn transfer_list_missing(
-        &self,
-        _: &RequestContext,
-        params: ListTransferMissingParams,
-    ) -> Result<ListTransferMissingResponse, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.list_missing(params))
-            .await
+fn written_file(version: FileVersion) -> WriteFileResponse {
+    WriteFileResponse {
+        version: Some(version),
+        received_bytes: None,
     }
+}
 
-    pub async fn transfer_read(
-        &self,
-        _: &RequestContext,
-        params: ReadTransferContentParams,
-    ) -> Result<ReadTransferContentResponse, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.read(params))
-            .await
-    }
+fn is_same_directory(one: &Directory, other: &Directory) -> io::Result<bool> {
+    Ok(EntryStat::of_directory(one)?.identity() == EntryStat::of_directory(other)?.identity())
+}
 
-    pub async fn transfer_write(
-        &self,
-        _: &RequestContext,
-        params: WriteTransferContentParams,
-    ) -> Result<WriteTransferContentResponse, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.write(params))
-            .await
-    }
-
-    pub async fn transfer_commit(
-        &self,
-        _: &RequestContext,
-        params: TransferOperationParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.commit(params))
-            .await
-    }
-
-    pub async fn transfer_abort(
-        &self,
-        _: &RequestContext,
-        params: TransferOperationParams,
-    ) -> Result<TransferStatus, ProtocolError> {
-        self.blocking(move |inner| inner.transfers.abort(params))
-            .await
-    }
+/// The name of a [`Stage`].
+pub(crate) fn is_write_stage(name: &str) -> bool {
+    let rest = name.strip_prefix(WRITE_STAGE_PREFIX);
+    rest.is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 impl Inner {
@@ -377,8 +470,12 @@ impl Inner {
     }
 
     /// Stage next to the final target, fsync, set the mode and rename over
-    /// it.
-    fn write_file(&self, params: WriteFileParams) -> Result<WriteFileResponse, ProtocolError> {
+    /// it. A part of a file waits for the others first.
+    fn write_file(
+        &self,
+        params: WriteFileParams,
+        cancel: &CancellationToken,
+    ) -> Result<WriteFileResponse, ProtocolError> {
         self.ensure_writable()?;
         #[cfg(windows)]
         if params.executable {
@@ -393,74 +490,80 @@ impl Inner {
             return Err(ProtocolError::above_ceiling("data", size, ceiling));
         }
         let path = &params.path;
-        let resolved = self
+        let io = |error| io_error(error, path);
+        let target = self.write_target(&params)?;
+        let Some(part) = &params.part else {
+            let parent = target.parent.try_clone().map_err(io)?;
+            let mut stage = Stage::create(&parent, path)?;
+            let written = stage.file.write_all(params.data.as_slice());
+            written.map_err(io)?;
+            return Ok(written_file(stage.publish(&params, &target)?));
+        };
+        let shared = match self.uploads.add(path, part, params.data.as_slice())? {
+            Progress::Complete(upload) => upload,
+            Progress::Received(bytes) => {
+                return Ok(WriteFileResponse {
+                    version: None,
+                    received_bytes: Some(bytes),
+                });
+            }
+        };
+        // Whoever sends the last part once more waits here, and gets the same answer.
+        let mut upload = uploads::lock(&shared);
+        if let Some(version) = &upload.published {
+            return Ok(written_file(version.clone()));
+        }
+        // The copy can take minutes. Others go on working in the directory meanwhile, so
+        // the target is looked up and checked once more before it is replaced.
+        let parent = target.parent.shared().map_err(io)?;
+        let mut segments = target.segments.clone();
+        drop(target);
+        let name = Stage::new_name();
+        segments.pop();
+        segments.push(name.clone());
+        let _note = match self.confinement.wire_path(&segments) {
+            Some(stage) => Some(self.uploads.note_stage(&stage).map_err(io)?),
+            None => None,
+        };
+        let mut stage = Stage::create_as(&parent, name, path)?;
+        let copied = upload.copy_to(&mut stage.file, || cancel.is_cancelled());
+        let cancelled = |error| {
+            if cancel.is_cancelled() {
+                ProtocolError::cancelled()
+            } else {
+                io_error(error, path)
+            }
+        };
+        copied
+            .and_then(|()| stage.file.sync_all())
+            .map_err(cancelled)?;
+        let target = self.write_target(&params)?;
+        if !is_same_directory(&parent, &target.parent).map_err(io)? {
+            return Err(ProtocolError::unavailable(format!(
+                "the directory of {path} was replaced meanwhile"
+            )));
+        }
+        if cancel.is_cancelled() {
+            return Err(ProtocolError::cancelled());
+        }
+        let version = stage.publish(&params, &target)?;
+        upload.published = Some(version.clone());
+        self.uploads.forget(path, &part.digest, &shared);
+        Ok(written_file(version))
+    }
+
+    /// The final target as it is now, if it may be written.
+    fn write_target(&self, params: &WriteFileParams) -> Result<Resolved, ProtocolError> {
+        let target = self
             .confinement
-            .lookup(path, Lookup::FOLLOW.allowing_missing())?;
+            .lookup(&params.path, Lookup::FOLLOW.allowing_missing())?;
         write_preconditions(
-            path,
-            resolved.stat.as_ref(),
+            &params.path,
+            target.stat.as_ref(),
             params.create,
             params.if_match.as_ref(),
         )?;
-        let base = resolved
-            .stat
-            .map_or(os::DEFAULT_FILE_MODE, |stat| stat.mode);
-        let mode = if params.executable {
-            os::with_execute_bits(base)
-        } else {
-            base
-        };
-        let rename = if params.create == WriteCondition::IfAbsent {
-            RenameMode::NoReplace
-        } else {
-            RenameMode::Replace
-        };
-        let stage = OsString::from(format!(
-            "{WRITE_STAGE_PREFIX}{:032x}",
-            rand::random::<u128>()
-        ));
-        let parent = &resolved.parent;
-        let io = |error| io_error(error, path);
-        let mut file = parent
-            .create_file(&stage, os::PRIVATE_FILE_MODE)
-            .map_err(io)?;
-        #[cfg(windows)]
-        let permissions = match (|| {
-            // An inherited staging ACL is observed while the file is still empty.
-            // Restrict it before writing bytes, then restore the intended native
-            // ACL before atomic publication. Existing targets keep their DACL.
-            let permissions = if resolved.stat.is_some() {
-                parent.permissions(&resolved.name)?
-            } else {
-                crate::windows_security::FilePermissions::capture(&file)?
-            };
-            crate::windows_security::restrict_private_file(&file)?;
-            Ok::<_, io::Error>(permissions)
-        })() {
-            Ok(permissions) => permissions,
-            Err(error) => {
-                let _ = parent.unlink(&stage);
-                return Err(io(error));
-            }
-        };
-        let staged = (|| {
-            file.write_all(params.data.as_slice())?;
-            os::set_mode(&file, mode)?;
-            #[cfg(windows)]
-            permissions.apply(&file)?;
-            file.sync_all()?;
-            parent.rename(&stage, parent, &resolved.name, rename)
-        })();
-        if let Err(error) = staged {
-            let _ = parent.unlink(&stage);
-            if rename == RenameMode::NoReplace && error.kind() == io::ErrorKind::AlreadyExists {
-                return Err(create_condition(path, true));
-            }
-            return Err(io(error));
-        }
-        parent.sync().map_err(io)?;
-        let version = EntryStat::of_file(&file).map_err(io)?.version();
-        Ok(WriteFileResponse { version })
+        Ok(target)
     }
 
     fn create_directory(
@@ -504,6 +607,7 @@ impl Inner {
     fn get_metadata(
         &self,
         params: GetMetadataParams,
+        cancel: &CancellationToken,
     ) -> Result<GetMetadataResponse, ProtocolError> {
         let path = &params.path;
         let lookup = if params.follow_symlinks {
@@ -512,12 +616,44 @@ impl Inner {
             Lookup::NO_FOLLOW
         };
         let resolved = self.confinement.lookup(path, lookup)?;
-        let stat = resolved
-            .parent
-            .stat_with_birth(&resolved.name)
-            .map_err(|error| io_error(error, path))?;
+        let io = |error| {
+            if cancel.is_cancelled() {
+                ProtocolError::cancelled()
+            } else {
+                io_error(error, path)
+            }
+        };
+        // Reading a large file takes a while, and others go on working in the directory.
+        let parent = if params.include_digest {
+            resolved.parent.shared().map_err(io)?
+        } else {
+            resolved.parent.try_clone().map_err(io)?
+        };
+        let name = resolved.name.clone();
+        drop(resolved);
+        let (parent, name) = (&parent, name.as_os_str());
+        let mut stat = parent.stat_with_birth(name).map_err(io)?;
+        let mut digest = None;
+        if params.include_digest {
+            let mut buffer = vec![0; HASH_BUFFER_BYTES];
+            for _ in 0..HASH_ATTEMPTS {
+                if stat.kind != FileKind::File {
+                    break;
+                }
+                let mut file = parent.open_read(name).map_err(io)?;
+                let hashed = hash_file(&mut file, &mut buffer, || cancel.is_cancelled());
+                if let Some((read, found)) = hashed.map_err(io)?
+                    && read.unchanged(&stat)
+                {
+                    digest = Some(found);
+                    break;
+                }
+                stat = parent.stat_with_birth(name).map_err(io)?;
+            }
+        }
         Ok(GetMetadataResponse {
-            metadata: metadata(&resolved.parent, &resolved.name, &stat),
+            metadata: metadata(parent, name, &stat),
+            digest,
         })
     }
 
@@ -722,9 +858,8 @@ fn require_regular(path: &EnvironmentPath, stat: &EntryStat) -> Result<(), Proto
     }
 }
 
-/// The checks of `fs/writeFile` and the transfer `writeFile` selection on
-/// the final target as it is now.
-pub(crate) fn write_preconditions(
+/// The checks of `fs/writeFile` on the final target as it is now.
+fn write_preconditions(
     path: &EnvironmentPath,
     current: Option<&EntryStat>,
     create: WriteCondition,
@@ -933,7 +1068,8 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     use environment_protocol::{
-        data::handshake::{GlobCeilings, ScanCeilings, SearchCeilings, TransferCeilings},
+        data::fs::FilePart,
+        data::handshake::{GlobCeilings, ScanCeilings, SearchCeilings},
         error::{ErrorData, ProtocolErrorKind},
     };
 
@@ -963,18 +1099,6 @@ mod tests {
                 max_file_bytes: 256 * 1024,
                 max_total_bytes: 4 * 1024 * 1024,
                 max_duration_ms: 30_000,
-            },
-            transfer: TransferCeilings {
-                max_active_operations: 8,
-                max_content_chunk_bytes: 4 * 1024 * 1024,
-                max_inventory_page_entries: 1000,
-                receipt_retention_ms: 86_400_000,
-                max_entries: 100_000,
-                max_depth: 64,
-                max_file_bytes: 1 << 40,
-                max_total_bytes: 1 << 40,
-                max_manifest_bytes: 32 * 1024 * 1024,
-                max_duration_ms: 86_400_000,
             },
         }
     }
@@ -1019,6 +1143,7 @@ mod tests {
         WriteFileParams {
             path,
             data: data.into(),
+            part: None,
             create: WriteCondition::Always,
             if_match: None,
             executable: false,
@@ -1174,6 +1299,7 @@ mod tests {
                     GetMetadataParams {
                         path: subject.clone(),
                         follow_symlinks: false,
+                        include_digest: false,
                     },
                 )
                 .await
@@ -1240,6 +1366,7 @@ mod tests {
                     GetMetadataParams {
                         path: subject.clone(),
                         follow_symlinks: true,
+                        include_digest: false,
                     },
                 )
                 .await
@@ -1489,7 +1616,7 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
-        assert_ne!(written.version, current);
+        assert_ne!(written.version, Some(current.clone()));
 
         let stale = fs
             .write_file(
@@ -1560,6 +1687,160 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_in_parts_appears_once_it_is_complete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fs = filesystem(&root, true);
+        std::fs::write(root.join("file"), b"old").unwrap();
+        std::fs::set_permissions(root.join("file"), std::fs::Permissions::from_mode(0o750))
+            .unwrap();
+        let content = b"some new content";
+        let part = |offset: usize, end: usize| WriteFileParams {
+            part: Some(FilePart {
+                digest: ContentDigest::from_sha256(Sha256::digest(content).into()),
+                size_bytes: content.len() as u64,
+                offset: offset as u64,
+            }),
+            ..write(path(&root, "file"), &content[offset..end])
+        };
+        let first = fs.write_file(&context(), part(0, 5)).await.unwrap();
+        assert_eq!((first.version, first.received_bytes), (None, Some(5)));
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), b"old");
+
+        // The conditions hold for each part.
+        let refused = WriteFileParams {
+            create: WriteCondition::IfAbsent,
+            ..part(5, content.len())
+        };
+        let error = fs.write_file(&context(), refused).await.unwrap_err();
+        assert_eq!(reason(&error), Some(PreconditionReason::CreateCondition));
+
+        let last = fs
+            .write_file(&context(), part(5, content.len()))
+            .await
+            .unwrap();
+        assert_eq!(last.received_bytes, None);
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), content);
+        let mode = std::fs::metadata(root.join("file")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o750);
+        let read = fs
+            .read_file(&context(), read(path(&root, "file"), 100))
+            .await
+            .unwrap();
+        assert_eq!(last.version, Some(read.version));
+
+        let read_only = filesystem(&temp.path().canonicalize().unwrap(), false);
+        let error = read_only.write_file(&context(), part(0, 5)).await;
+        assert_eq!(
+            error.unwrap_err().kind(),
+            ProtocolErrorKind::CapabilityUnavailable
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_complete_file_waits_until_it_could_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fs = filesystem(&root, true);
+        let content = b"some new content";
+        let part = |offset: usize, end: usize| WriteFileParams {
+            part: Some(FilePart {
+                digest: ContentDigest::from_sha256(Sha256::digest(content).into()),
+                size_bytes: content.len() as u64,
+                offset: offset as u64,
+            }),
+            ..write(path(&root, "file"), &content[offset..end])
+        };
+        let waiting = || {
+            std::fs::read_dir(root.join(".state/uploads"))
+                .unwrap()
+                .count()
+        };
+        fs.write_file(&context(), part(0, 5)).await.unwrap();
+
+        // Nobody waits for the answer any more, so nothing is replaced later.
+        let gone = context();
+        gone.cancel.cancel();
+        let error = fs.write_file(&gone, part(5, 16)).await.unwrap_err();
+        assert_eq!(error.kind(), ProtocolErrorKind::Aborted);
+        assert!(!root.join("file").exists());
+        assert_eq!(waiting(), 1, "only the content, and no note of a stage");
+
+        // Any part is enough to try again.
+        let written = fs.write_file(&context(), part(0, 5)).await.unwrap();
+        assert!(written.version.is_some());
+        assert_eq!(std::fs::read(root.join("file")).unwrap(), content);
+        assert_eq!(waiting(), 0);
+        let names: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "the file and the state directory: {names:?}"
+        );
+    }
+
+    #[test]
+    fn a_start_removes_the_stage_that_an_earlier_daemon_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        drop(filesystem(&root, true));
+        let stage = format!("{WRITE_STAGE_PREFIX}{:032x}", 7);
+        for (note, name) in [("1.stage", stage.as_str()), ("2.stage", "mine")] {
+            std::fs::write(root.join(name), b"left").unwrap();
+            let noted = path(&root, name);
+            std::fs::write(root.join(".state/uploads").join(note), noted.as_str()).unwrap();
+        }
+        drop(filesystem(&root, true));
+        assert!(!root.join(stage).exists());
+        assert!(
+            root.join("mine").exists(),
+            "only what has the name of a stage"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_digest_is_answered_on_request_and_only_for_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fs = filesystem(&root, false);
+        std::fs::write(root.join("file"), b"content").unwrap();
+        std::fs::create_dir(root.join("folder")).unwrap();
+        symlink("file", root.join("link")).unwrap();
+        let ask = |name: &str, follow_symlinks: bool, include_digest: bool| {
+            let params = GetMetadataParams {
+                path: path(&root, name),
+                follow_symlinks,
+                include_digest,
+            };
+            let fs = fs.clone();
+            async move { fs.get_metadata(&context(), params).await.unwrap() }
+        };
+        let expected = ContentDigest::from_sha256(Sha256::digest(b"content").into());
+        let answer = ask("file", false, true).await;
+        assert_eq!(answer.digest, Some(expected));
+        assert_eq!(ask("link", true, true).await.digest, Some(expected));
+        assert_eq!(ask("file", false, false).await.digest, None);
+        assert_eq!(ask("link", false, true).await.digest, None);
+        assert_eq!(ask("folder", false, true).await.digest, None);
+        // Both name the same state of the file.
+        let read = fs
+            .read_file(&context(), read(path(&root, "file"), 100))
+            .await
+            .unwrap();
+        assert_eq!(answer.metadata.version, read.version);
+
+        let cancelled = context();
+        cancelled.cancel.cancel();
+        let params = GetMetadataParams {
+            path: path(&root, "file"),
+            follow_symlinks: false,
+            include_digest: true,
+        };
+        let error = fs.get_metadata(&cancelled, params).await.unwrap_err();
+        assert_eq!(error.kind(), ProtocolErrorKind::Aborted);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1718,6 +1999,7 @@ mod tests {
                 GetMetadataParams {
                     path: path(&root, "link"),
                     follow_symlinks: false,
+                    include_digest: false,
                 },
             )
             .await
@@ -1731,6 +2013,7 @@ mod tests {
                 GetMetadataParams {
                     path: path(&root, "link"),
                     follow_symlinks: true,
+                    include_digest: false,
                 },
             )
             .await

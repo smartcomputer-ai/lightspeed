@@ -15,6 +15,7 @@ pub mod builtin;
 pub mod callable;
 pub mod catalog;
 pub mod code;
+pub mod commands;
 pub mod concurrency;
 pub mod content;
 pub mod definitions;
@@ -30,7 +31,7 @@ pub mod skills;
 mod subagent_catalog_text;
 pub mod subagents;
 pub mod toolset;
-pub mod transfer;
+pub mod untrusted;
 pub mod web;
 pub mod workflow_tool;
 

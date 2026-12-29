@@ -117,14 +117,9 @@ mod tests {
     fn activity_requests_cannot_select_another_workflow_universe() {
         let origin = Uuid::from_u128(1);
         let other = Uuid::from_u128(2);
-        // Session, workflow-tool, environment-job and conversation workflows
+        // Session, workflow-tool and conversation workflows
         // all use the same universe-qualified addressing boundary.
-        for suffix in [
-            "session-1",
-            "tool-execution-1",
-            "envjob-dev-build",
-            "botfire-ops-check",
-        ] {
+        for suffix in ["session-1", "tool-execution-1", "botfire-ops-check"] {
             let workflow_id = format!("{origin}/{suffix}");
             require_workflow_universe(Some(&workflow_id), origin).expect("same universe");
             let ActivityError::Application(error) =
@@ -135,18 +130,6 @@ mod tests {
             assert!(error.is_non_retryable());
             assert_eq!(error.type_name(), Some("ActivityUniverseMismatch"));
         }
-    }
-
-    #[test]
-    fn environment_job_identity_is_not_limited_to_session_id_length() {
-        let universe = Uuid::from_u128(1);
-        let workflow_id = temporal_workflow::compose_environment_job_workflow_id(
-            universe,
-            &"e".repeat(128),
-            "job-012345678901234567890123",
-        );
-        require_workflow_universe(Some(&workflow_id), universe).expect("long job identity");
-        assert!(require_workflow_universe(Some(&workflow_id), Uuid::from_u128(2)).is_err());
     }
 
     #[test]

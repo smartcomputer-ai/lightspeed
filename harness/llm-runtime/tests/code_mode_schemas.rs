@@ -125,17 +125,13 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             builtin("concurrency.sleep"),
             builtin("concurrency.await"),
             builtin("subagent.delegate"),
-            builtin("env.job_run"),
+            builtin("env.run_process"),
+            builtin("blob.info"),
             builtin("code.execute"),
             authored.clone(),
             unknown.clone(),
             never.clone(),
         ];
-        let allowed_tools = tools
-            .iter()
-            .filter(|tool| tool.id.as_str() != "unknown")
-            .map(|tool| tool.id.clone())
-            .collect();
         let mut request = LlmRequest {
             model: ModelSelection {
                 api_kind: api_kind.clone(),
@@ -166,8 +162,16 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             input_types: None,
         };
         let ordinary = render(&blobs, &request).await;
+        let single_promise = WorkflowToolResultContract {
+            starts_workflow: true,
+            completion: WorkflowToolCompletion::Promises {
+                reply_schema_ref: Some(declared_ref.clone()),
+                deadline_after_ms: None,
+                max_promises: 1,
+                key_source: WorkflowToolCompletionKeySource::Reply,
+            },
+        };
         request.code_mode = Some(CodeModePresentation {
-            allowed_tools,
             workflow_results: [
                 (
                     ToolId::new("authored"),
@@ -180,7 +184,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                     },
                 ),
                 (
-                    ToolId::new("env.job_run"),
+                    ToolId::new("blob.info"),
                     WorkflowToolResultContract {
                         starts_workflow: true,
                         completion: WorkflowToolCompletion::Joined {
@@ -189,18 +193,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                         },
                     },
                 ),
-                (
-                    ToolId::new("subagent.delegate"),
-                    WorkflowToolResultContract {
-                        starts_workflow: true,
-                        completion: WorkflowToolCompletion::Promises {
-                            reply_schema_ref: Some(declared_ref.clone()),
-                            deadline_after_ms: None,
-                            max_promises: 1,
-                            key_source: WorkflowToolCompletionKeySource::Reply,
-                        },
-                    },
-                ),
+                (ToolId::new("subagent.delegate"), single_promise),
             ]
             .into_iter()
             .collect(),
@@ -216,9 +209,9 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             assert_eq!(&restored, before, "only descriptions change");
         }
         let read_name = if request.model.api_kind == ProviderApiKind::AnthropicMessages {
-            "VfsRead"
+            "Read"
         } else {
-            "vfs_read_file"
+            "read_file"
         };
         let read = function(&presented, read_name);
         assert!(
@@ -238,29 +231,30 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
         let unknown_description = function(&presented, "unknown")["description"]
             .as_str()
             .unwrap();
-        assert!(unknown_description.contains("not available inside"));
+        assert!(unknown_description.contains("await tools[\"unknown\"](args)"));
         assert!(unknown_description.contains("No output schema is declared"));
         assert!(
-            function(&presented, "job_run")["description"]
+            function(&presented, "blob_info")["description"]
                 .as_str()
                 .unwrap()
                 .contains("No output schema is declared"),
-            "an arbitrary workflow must not inherit the job substrate schema"
+            "an arbitrary workflow must not inherit the schema of the built-in tool"
         );
         let acknowledgement = return_schema(function(&presented, "agent_delegate"));
         assert_eq!(acknowledgement["properties"]["accepted"]["const"], true);
-        assert!(
-            acknowledgement["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("promise"))
-        );
-        assert!(
-            acknowledgement["required"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("executionId"))
-        );
+        assert!(acknowledgement["properties"].get("promises").is_none());
+        let required = acknowledgement["required"].as_array().unwrap();
+        assert!(required.contains(&json!("promise")));
+        assert!(required.contains(&json!("executionId")));
+        // A script awaits `result.promise` of a command that is still running.
+        let command_name = if request.model.api_kind == ProviderApiKind::AnthropicMessages {
+            "Bash"
+        } else {
+            "exec_command"
+        };
+        let command = return_schema(function(&presented, command_name));
+        assert!(command["properties"].get("promise").is_some());
+        assert!(command["properties"].get("handle").is_none());
         let wait = return_schema(function(&presented, "await"));
         assert!(wait["properties"].get("results").is_some());
         assert!(

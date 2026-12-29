@@ -29,6 +29,17 @@ it("prints only the final reply to standard output", async () => {
   expect(await send()).toEqual({ code: 0, stdout: "The answer is 42.\n", stderr: "session once\ntool Read a.txt\n" });
 });
 
+it("prints the recorded answer, not what the agent says about running commands after it", async () => {
+  runtime.onRun = ({ sessionId, runId, text }) => {
+    runtime.begin(sessionId, runId, text);
+    const answer = runtime.say(sessionId, runId, "The server is running.");
+    runtime.note(sessionId, "[You have given your answer. This command is still running: promise_1 `npm run dev`.]");
+    runtime.say(sessionId, runId, "Done.");
+    runtime.end(sessionId, runId, { type: "runCompleted", output: { blobRef: answer } });
+  };
+  expect((await send()).stdout).toBe("The server is running.\n");
+});
+
 it("prints one JSON document with the run's entries", async () => {
   runtime.onRun = ({ sessionId, runId, text }) => { runtime.begin(sessionId, runId, text); runtime.say(sessionId, runId, "hi"); runtime.end(sessionId, runId); };
   const { code, stdout, stderr } = await send({ json: true });

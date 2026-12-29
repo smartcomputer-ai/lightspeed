@@ -4,7 +4,14 @@ credentialSecret:
   key: credential
 workloadNamespace: ""
 workloadImagePullSecrets: []
+# What machines may reach at most, as the egress rules of a NetworkPolicy.
+# Without a rule, they reach nothing.
 workloadEgress: []
+networkPolicies:
+  # Set this only after you have seen that the cluster enforces network
+  # policies: some network plugins ignore them without an error. The operator
+  # then accepts restricted machines.
+  enforced: false
 clientNamespace: ""
 port: 8080
 resources:

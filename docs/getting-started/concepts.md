@@ -39,7 +39,7 @@ flowchart TB
   Report["You send an incident report"] --> First
   subgraph Session["One continuing session"]
     First["Run 1: investigate the report<br/>Model requests and tool calls"]
-    First --> Between["Run finishes<br/>Conversation and setup remain"]
+    First --> Between["Run finishes<br/>Conversation and configuration remain"]
     Between --> Second["Run 2: follow up<br/>Use the earlier conversation"]
   end
   Observation["You send another observation"] --> Second
@@ -55,23 +55,23 @@ but different. A long session can compact older context to fit subsequent
 model requests while retaining its recorded history. Persistence does not
 mean sending the entire conversation to the model on every turn.
 
-## A profile gives sessions a reusable setup
+## A profile gives sessions a reusable configuration
 
 A profile describes how to start an agent: its model, instructions,
-capabilities, limits, and the workspaces and environments it attaches. The
+capabilities, limits, and the workspaces or the machine it works with. The
 incident response team could create an `incident-reviewer` profile that asks
 the agent to distinguish evidence from speculation and gives it access to a
 workspace for notes.
 
-Starting two sessions from that profile gives them the same setup and separate
-conversations. Editing the profile leaves those sessions' setup in place until
-you apply it again. A bot's managed Main session is an exception: it picks up
-profile changes when idle. See [Profiles and instructions](../using-lightspeed/profiles-and-instructions.md).
+Starting two sessions from that profile gives them the same configuration and
+separate conversations. Every change of the profile makes a new revision. A session stays on
+its revision, or follows the latest one, as you choose. It can also leave the profile
+and get a configuration of its own. See [Profiles and instructions](../using-lightspeed/profiles-and-instructions.md).
 
 Capabilities determine which tools a session can use. Giving an agent
 instructions to search the web or run a command does not grant the corresponding
-capability. Those abilities must be enabled in its configuration. A bare session
-can converse with a model without any optional tool capabilities.
+capability. Those abilities must be granted in its profile or configuration. A bare
+session can converse with a model without any optional tool capabilities.
 
 ## Workspaces hold files; environments run processes
 
@@ -93,26 +93,27 @@ to execute processes. Lightspeed can use an existing machine through its
 
 The VFS and the environment filesystem are separate. A report saved in the VFS
 does not automatically appear on the machine, even if both files have the same
-path. Transfer the file explicitly if the script needs it. See
-[Environments](../environments/overview.md) for how selection, sharing, and
-machine lifecycle work.
+path. So a session works in one of the two: on its machine, or in its attached
+workspaces. Connect the workspace to the machine if the script needs the files. See
+[Environments](../environments/overview.md) for how to choose and share machines, and
+how long they live.
 
 ```mermaid
 flowchart TB
-  Session["Incident reviewer session"] -->|Workspace attachment and VFS tools| Notes
-  Session -->|Active environment and environment tools| Copy
+  Writer["Session without a machine"] -->|File tools| Notes
+  Reviewer["Incident reviewer session"] -->|File tools and commands| Folder
   subgraph VFS["VFS workspace"]
     Notes["Incident report and notes"]
   end
   subgraph Machine["Execution environment"]
-    Copy["Machine's own files"] --> Script["Diagnostic script"]
+    Folder["Folder of the workspace"] --> Script["Diagnostic script"]
   end
-  Notes -.->|Explicit file transfer when needed| Copy
+  Notes <-.->|Connected| Folder
 ```
 
 A workspace is enough to read and write notes; running a script also needs a
-machine. The dotted arrow shows the transfer needed to make the notes
-available to that script.
+machine. The dotted arrow shows the connection: both sides stay the same, and the
+script finds the notes in an ordinary folder.
 
 ## Bots react to events
 
@@ -161,7 +162,7 @@ flowchart LR
     Bot[Bot] -->|starts and manages| Session
     Session -->|executes| Run[Runs]
     Session -->|links to| Workspace[VFS workspace]
-    Session -->|selects| Environment[Execution environment]
+    Session -->|works on| Environment[Execution environment]
   end
 ```
 

@@ -42,7 +42,7 @@ use axum::{
 };
 use ed25519_dalek::{Signature, VerifyingKey};
 use environment_protocol::{
-    ENVD_PROTOCOL_VERSION,
+    ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     bytes::SecretString,
     error::{BusyReason, NotFoundReason, PermissionReason, PreconditionReason, ProtocolError},
     ids::{ControlConnectionId, DaemonId, EnvironmentId},
@@ -664,6 +664,15 @@ pub fn verify_register_request(
     ))
 }
 
+/// The build a daemon states when it registers.
+fn registered_build(params: &RegisterParams) -> DaemonBuild {
+    DaemonBuild::from_implementation(
+        &params.implementation,
+        params.protocol_version,
+        params.protocol_revision,
+    )
+}
+
 /// Decide how a verified register request is admitted inside its universe:
 /// a known daemon identity reconnects its open environment, a new one is
 /// admitted through its registration key. Reads only; every refusal is
@@ -683,8 +692,7 @@ where
     S: EnvironmentStore + EnvironmentRegistrationKeyStore + ?Sized,
 {
     let daemon_public_key = params.daemon_public_key.to_hex();
-    let daemon_build =
-        DaemonBuild::from_implementation(&params.implementation, params.protocol_version);
+    let daemon_build = registered_build(params);
     let known = store
         .read_environment_by_daemon_public_key(&daemon_public_key)
         .await
@@ -1453,6 +1461,7 @@ async fn handshake(state: &Arc<GatewayState>, socket: &mut WebSocket) -> Result<
         RegistrationChallenge::NAME,
         &ChallengeParams {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION,
             nonce,
         },
     )
@@ -1622,10 +1631,7 @@ async fn admit(
                 &admitted.environment.environment_id,
                 state.replica().instance_id(),
                 connection_id.as_str(),
-                &DaemonBuild::from_implementation(
-                    &register.implementation,
-                    register.protocol_version,
-                ),
+                &registered_build(&register),
                 &register.daemon_public_key.to_hex(),
             )
             .await;
@@ -1712,10 +1718,7 @@ async fn admitted_session(
         universe_id,
         environment: &environment,
         connection_id: &connection_id,
-        daemon_build: DaemonBuild::from_implementation(
-            &register.implementation,
-            register.protocol_version,
-        ),
+        daemon_build: registered_build(&register),
     };
     let end = tokio::select! {
         end = session.serve(
@@ -2224,15 +2227,14 @@ impl Drop for AbortOnDrop {
 /// own routes independently, including while leadership changes.
 pub async fn run_registered_sweep(runtime: Arc<UniverseRuntime>) {
     let local = async {
+        use store_pg::changes::{ChangeKind, gather, next_change_of};
         let mut interval = tokio::time::interval(REGISTERED_SWEEP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut changes = runtime.stores().changes().subscribe_all();
         loop {
             tokio::select! {
                 _ = interval.tick() => {},
-                change = changes.recv() => {
-                    if matches!(change, Ok(Some(ref change)) if change.kind != store_pg::changes::ChangeKind::Environment) { continue; }
-                }
+                () = next_change_of(ChangeKind::Environment, &mut changes) => gather(&mut changes).await,
             }
             if let Err(error) = revoke_ended_routes(&runtime).await {
                 tracing::warn!(%error, "local route revocation failed");
@@ -2399,6 +2401,7 @@ mod tests {
     ) -> RegisterParams {
         RegisterParams {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION + 3,
             registration_key: secret.map(SecretString::new),
             daemon_public_key: DaemonPublicKey::from_bytes(key.verifying_key().to_bytes()),
             signature: Ed25519Signature::from_bytes(
@@ -2536,11 +2539,13 @@ mod tests {
                 ProtocolErrorKind::InvalidParams
             );
         }
-        let mut data_url = register_value();
-        data_url["dataUrl"] = json!("wss://elsewhere.example/data");
+        // A daemon of a later revision may introduce itself with facts this
+        // gateway does not know. They are dropped.
+        let mut later = register_value();
+        later["dataUrl"] = json!("wss://elsewhere.example/data");
         assert_eq!(
-            decode_register(&data_url).unwrap_err().kind(),
-            ProtocolErrorKind::InvalidParams
+            decode_register(&later).unwrap(),
+            decode_register(&register_value()).unwrap()
         );
     }
 
@@ -2628,7 +2633,9 @@ mod tests {
         assert_eq!(source.last_seen_at_ms, 2_000);
         let build = created.environment.daemon_build.as_ref().expect("build");
         assert_eq!(build.version.as_deref(), Some("0.1.0"));
+        // The revision is stated and never compared.
         assert_eq!(build.protocol_version, ENVD_PROTOCOL_VERSION);
+        assert_eq!(build.protocol_revision, ENVD_PROTOCOL_REVISION + 3);
         assert!(
             created.environment.metadata.is_empty(),
             "build facts are columns, not metadata"

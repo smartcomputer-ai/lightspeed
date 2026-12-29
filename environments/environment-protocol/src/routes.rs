@@ -354,25 +354,28 @@ pub fn provider_data_route(
 
 /// Body of the HTTP refusal a data route answers instead of upgrading, with
 /// `Content-Type: application/json`. A provider data route uses `waking`,
-/// `booting`, `gone` and `failed`; the gateway's worker route adds
+/// `booting`, `capacity`, `gone` and `failed`; the gateway's worker route adds
 /// `provisioning`, `disconnected` and `away` and forwards a provider's
 /// refusal unchanged. Every 503 carries `Retry-After` in whole seconds,
 /// 1 to [`RETRY_AFTER_MAX_SECS`](crate::limits::RETRY_AFTER_MAX_SECS).
 /// The body is an HTTP refusal, not a JSON-RPC message, and is tagged by
-/// `state`.
+/// `state`. A state this side does not know yet is read by its HTTP status
+/// ([`from_refused_upgrade`](Self::from_refused_upgrade)).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "byStatus")))]
 #[serde(
     tag = "state",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum DataRouteRefusal {
     /// 503: resuming from a powered-down state.
     Waking {},
     /// 503: running, envd not answering yet.
     Booting {},
+    /// 503: the host has no room to start the target right now.
+    Capacity {},
     /// 503 (gateway): the environment is still provisioning.
     Provisioning {},
     /// 503 (gateway): the registered daemon is not connected.
@@ -390,9 +393,11 @@ impl DataRouteRefusal {
     /// The HTTP status the refusal is answered with.
     pub fn status(&self) -> u16 {
         match self {
-            Self::Waking {} | Self::Booting {} | Self::Provisioning {} | Self::Disconnected {} => {
-                503
-            }
+            Self::Waking {}
+            | Self::Booting {}
+            | Self::Capacity {}
+            | Self::Provisioning {}
+            | Self::Disconnected {} => 503,
             Self::Away {} | Self::Gone {} => 410,
             Self::Failed { .. } => 409,
         }
@@ -436,6 +441,7 @@ impl DataRouteRefusal {
         match self {
             Self::Waking {} => "waking",
             Self::Booting {} => "booting",
+            Self::Capacity {} => "capacity",
             Self::Provisioning {} => "provisioning",
             Self::Disconnected {} => "disconnected",
             Self::Away {} => "away",
@@ -647,6 +653,7 @@ mod tests {
         let cases = [
             (json!({"state": "waking"}), 503),
             (json!({"state": "booting"}), 503),
+            (json!({"state": "capacity"}), 503),
             (json!({"state": "provisioning"}), 503),
             (json!({"state": "disconnected"}), 503),
             (json!({"state": "away"}), 410),
@@ -661,7 +668,6 @@ mod tests {
             assert_eq!(serde_json::to_value(&refusal).unwrap(), body);
         }
         for bad in [
-            json!({"state": "waking", "retryAfterMs": 1}),
             json!({"state": "failed"}),
             json!({"state": "sleeping"}),
             json!({}),
@@ -686,6 +692,15 @@ mod tests {
         assert_eq!(
             refused(503, Some(br#"{"state":"waking"}"#), Some(2_000)),
             Some(DataRouteRefusal::Waking {})
+        );
+        assert_eq!(
+            refused(503, Some(br#"{"state":"waking","position":4}"#), None),
+            Some(DataRouteRefusal::Waking {})
+        );
+        assert_eq!(
+            refused(503, Some(br#"{"state":"migrating"}"#), Some(2_000)),
+            Some(DataRouteRefusal::Booting {}),
+            "a state of a later revision is read by its status"
         );
         assert_eq!(refused(410, None, None), Some(DataRouteRefusal::Gone {}));
         assert_eq!(

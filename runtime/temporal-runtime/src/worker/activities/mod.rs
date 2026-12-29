@@ -19,33 +19,29 @@ use crate::worker::universes::require_activity_universe;
 use crate::worker::{
     ACTIVITY_APPEND_EVENTS, ACTIVITY_AWAIT_ENVIRONMENT_READY,
     ACTIVITY_CANCEL_WORKFLOW_TOOL_EXECUTION, ACTIVITY_CHECK_WORKFLOW_TOOL_EXECUTION,
-    ACTIVITY_CONTEXT_COMPACT, ACTIVITY_CREATE_OR_LOAD_SESSION, ACTIVITY_ENVIRONMENT_JOB_CANCEL,
-    ACTIVITY_ENVIRONMENT_JOB_POLL, ACTIVITY_ENVIRONMENT_JOB_PREPARE_WORKFLOW_TOOL,
-    ACTIVITY_ENVIRONMENT_JOB_START, ACTIVITY_LLM_GENERATE, ACTIVITY_MATERIALIZE_AWAIT_RESULT,
-    ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB, ACTIVITY_READ_BLOB,
-    ACTIVITY_RUNTIME_PROJECTION_REFRESH, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION,
+    ACTIVITY_CONTEXT_COMPACT, ACTIVITY_CREATE_OR_LOAD_SESSION, ACTIVITY_LLM_GENERATE,
+    ACTIVITY_MATERIALIZE_AWAIT_RESULT, ACTIVITY_PREPARE_JOINED_CONTEXT, ACTIVITY_PUT_BLOB,
+    ACTIVITY_READ_BLOB, ACTIVITY_START_WORKFLOW_TOOL_EXECUTION, ACTIVITY_STOP_COMMAND,
     ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT, ACTIVITY_SUBAGENT_LIVENESS, ACTIVITY_SUBAGENT_PREPARE,
     ACTIVITY_SUBAGENT_RESOLVE, ACTIVITY_TOOL_INVOKE_BATCH, ACTIVITY_TOOL_INVOKE_CALL,
     ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS, ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY,
-    AppendEventsRequest, AwaitEnvironmentReadyActivityRequest, AwaitEnvironmentReadyActivityResult,
-    ContextCompactActivityRequest, CreateOrLoadSessionRequest, CreateOrLoadSessionResult,
-    EnvironmentJobCancelActivityRequest, EnvironmentJobPollActivityRequest,
-    EnvironmentJobPollActivityResult, EnvironmentJobStartActivityRequest,
-    EnvironmentJobStartActivityResult, LlmGenerateActivityRequest, PutBlobRequest, ReadBlobRequest,
-    ReadBlobResult, RuntimeProjectionRefreshActivityRequest,
-    RuntimeProjectionRefreshActivityResult, ToolInvokeBatchActivityRequest,
-    ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,
-    ToolPreparePromiseControlsActivityRequest,
+    ACTIVITY_WATCH_COMMANDS, AppendEventsRequest, AwaitEnvironmentReadyActivityRequest,
+    AwaitEnvironmentReadyActivityResult, ContextCompactActivityRequest, CreateOrLoadSessionRequest,
+    CreateOrLoadSessionResult, LlmGenerateActivityRequest, PutBlobRequest, ReadBlobRequest,
+    ReadBlobResult, ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest,
+    ToolInvokeCallActivityResult, ToolPreparePromiseControlsActivityRequest,
 };
 
 mod audio;
 mod common;
 mod compaction;
 mod context_refresh;
-mod environment_jobs;
+mod environment_access;
 mod external_session;
 mod llm;
 mod model_facts;
+pub(crate) use model_facts::run_model_facts;
+mod run_preparation;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
 pub(crate) use external_session::import::seal_open_items;
@@ -68,6 +64,7 @@ pub use state::{
 
 /// Worker-side universe routing. Temporal's composed workflow identity is
 /// authoritative; explicit universe fields in activity inputs must match it.
+#[derive(Clone)]
 enum WorkerUniverses {
     /// One pre-built state for one universe. Used by tests and single-universe
     /// tools; activities for any other universe fail.
@@ -81,6 +78,7 @@ enum WorkerUniverses {
     Runtime(Arc<UniverseRuntime>),
 }
 
+#[derive(Clone)]
 pub struct WorkerActivities {
     universes: WorkerUniverses,
 }
@@ -209,14 +207,6 @@ mod tests {
     #[test]
     fn activity_names_match_workflow_definitions() {
         assert_eq!(
-            WorkerActivities::prepare_session_toolset.name(),
-            temporal_workflow::WorkflowActivities::prepare_session_toolset.name()
-        );
-        assert_eq!(
-            WorkerActivities::prepare_session_profile.name(),
-            temporal_workflow::WorkflowActivities::prepare_session_profile.name()
-        );
-        assert_eq!(
             WorkerActivities::create_or_load_session.name(),
             temporal_workflow::WorkflowActivities::create_or_load_session.name()
         );
@@ -273,32 +263,24 @@ mod tests {
             temporal_workflow::WorkflowActivities::await_environment_ready.name()
         );
         assert_eq!(
+            WorkerActivities::sync_workspaces.name(),
+            temporal_workflow::WorkflowActivities::sync_workspaces.name()
+        );
+        assert_eq!(
             WorkerActivities::tool_prepare_promise_controls.name(),
             temporal_workflow::WorkflowActivities::tool_prepare_promise_controls.name()
         );
         assert_eq!(
-            WorkerActivities::refresh_session_identity.name(),
-            temporal_workflow::WorkflowActivities::refresh_session_identity.name()
+            WorkerActivities::prepare_run.name(),
+            temporal_workflow::WorkflowActivities::prepare_run.name()
         );
         assert_eq!(
-            WorkerActivities::runtime_projection_refresh.name(),
-            temporal_workflow::WorkflowActivities::runtime_projection_refresh.name()
+            WorkerActivities::watch_commands.name(),
+            temporal_workflow::WorkflowActivities::watch_commands.name()
         );
         assert_eq!(
-            WorkerActivities::environment_job_start.name(),
-            temporal_workflow::WorkflowActivities::environment_job_start.name()
-        );
-        assert_eq!(
-            WorkerActivities::environment_job_prepare_workflow_tool.name(),
-            temporal_workflow::WorkflowActivities::environment_job_prepare_workflow_tool.name()
-        );
-        assert_eq!(
-            WorkerActivities::environment_job_poll.name(),
-            temporal_workflow::WorkflowActivities::environment_job_poll.name()
-        );
-        assert_eq!(
-            WorkerActivities::environment_job_cancel.name(),
-            temporal_workflow::WorkflowActivities::environment_job_cancel.name()
+            WorkerActivities::stop_command.name(),
+            temporal_workflow::WorkflowActivities::stop_command.name()
         );
         assert_eq!(
             WorkerActivities::validate_workflow_tool_reply.name(),
@@ -371,14 +353,13 @@ mod tests {
             state.tools(),
             ToolInvokeBatchActivityRequest {
                 request: ToolInvocationBatchRequest {
-                    vfs_working_directory: None,
                     session_id: SessionId::new("session-test"),
                     run_id: RunId::new(1),
                     turn_id: TurnId::new(1),
                     batch_id: ToolBatchId::new(1),
                     promise_id_base: 1,
-                    active_environment_id: None,
-                    environment_policy: None,
+                    environment: None,
+                    environment_use: None,
                     subagents_policy: None,
                     code_mode_policy: None,
                     workspace_attachments: Vec::new(),
@@ -391,6 +372,7 @@ mod tests {
                         workflow_tool: None,
                         promise_control: None,
                         remote_mcp: None,
+                        commands: Vec::new(),
                     }],
                 },
             },
@@ -546,7 +528,7 @@ impl WorkerActivities {
         self: Arc<Self>,
         ctx: ActivityContext,
         request: temporal_workflow::ExternalTransportRequest,
-    ) -> Result<(), ActivityError> {
+    ) -> Result<Option<temporal_workflow::ExternalStartReport>, ActivityError> {
         let state = self.state_for(&ctx).await?;
         external_session::transport(&state, request).await
     }
@@ -741,6 +723,19 @@ impl WorkerActivities {
         tools::await_environment_ready(state.tools(), &ctx, request).await
     }
 
+    #[activity(name = temporal_workflow::ACTIVITY_SYNC_WORKSPACES)]
+    pub async fn sync_workspaces(
+        self: Arc<Self>,
+        ctx: ActivityContext,
+        request: temporal_workflow::SyncWorkspacesActivityRequest,
+    ) -> Result<(), ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        if let Some(hosted) = &state.tools().hosted {
+            hosted.sync_workspaces(request).await;
+        }
+        Ok(())
+    }
+
     #[activity(name = ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS)]
     pub async fn tool_prepare_promise_controls(
         self: Arc<Self>,
@@ -751,126 +746,41 @@ impl WorkerActivities {
         tools::prepare_promise_controls(state.tools().blobs.as_ref(), request.request).await
     }
 
-    #[activity(name = "WorkflowActivities::prepare_session_toolset")]
-    pub async fn prepare_session_toolset(
+    #[activity(name = temporal_workflow::ACTIVITY_PREPARE_RUN)]
+    pub async fn prepare_run(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: temporal_workflow::SessionToolsetRequest,
-    ) -> Result<
-        Result<temporal_workflow::SessionToolsetPreparation, api::AgentApiError>,
-        ActivityError,
-    > {
+        request: temporal_workflow::RunPreparationRequest,
+    ) -> Result<Result<temporal_workflow::RunPreparation, api::AgentApiError>, ActivityError> {
         let (universe_id, session_id) = Self::activity_session_identity(&ctx)?;
-        let state = self.state_for_universe(universe_id).await?;
-        let service = preparation_service(&state, &ctx)?;
-        if request.validate_configuration
-            && let Err(error) = service.validate_configuration(&request.source.config).await
-        {
-            return preparation_activity_result(Err(error));
-        }
-        let config = request.source.config.clone();
-        let mut prepared = service.prepare_toolset(&session_id, request.source).await;
-        if let (Ok(prepared), Some(model), Some(discovery)) = (
-            prepared.as_mut(),
-            request.run_model.as_ref(),
-            state.model_discovery.as_ref(),
-        ) {
-            // The authoritative check of the run's model: fresh provider
-            // facts join the static ones. A refusal fails the run's
-            // admission, so no run is created.
-            match discovery
-                .model_facts(model, crate::gateway::service::FactsLookup::Fetch)
-                .await
-            {
-                Ok(resolved) => {
-                    prepared.model_facts = model_facts::run_model_facts(&resolved, model, &config);
-                }
-                Err(error) => return preparation_activity_result(Err(error)),
-            }
-        }
-        preparation_activity_result(prepared)
-    }
-
-    #[activity(name = "WorkflowActivities::prepare_session_profile")]
-    pub async fn prepare_session_profile(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        request: temporal_workflow::SessionProfilePreparationRequest,
-    ) -> Result<
-        Result<temporal_workflow::SessionProfilePreparation, api::AgentApiError>,
-        ActivityError,
-    > {
-        let state = self.state_for(&ctx).await?;
-        let service = preparation_service(&state, &ctx)?;
-        preparation_activity_result(service.prepare_profile(request).await)
-    }
-
-    #[activity(name = temporal_workflow::ACTIVITY_REFRESH_SESSION_IDENTITY)]
-    pub async fn refresh_session_identity(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        request: temporal_workflow::RefreshSessionIdentityRequest,
-    ) -> Result<Option<harness::CoreAgentCommand>, ActivityError> {
-        let (universe, session) = Self::activity_session_identity(&ctx)?;
-        if session != request.session_id {
+        if session_id != request.context.session_id {
             return Err(common::non_retryable_activity_error(
-                "identity request does not match calling session",
+                "run preparation does not match its calling session",
             ));
         }
-        let state = self.state_for_universe(universe).await?;
-        context_refresh::session_identity(&state, request).await
+        let state = self.state_for_universe(universe_id).await?;
+        let service = preparation_service(&state, &ctx)?;
+        run_preparation::prepare(&state, &service, &session_id, request).await
     }
 
-    #[activity(name = ACTIVITY_RUNTIME_PROJECTION_REFRESH)]
-    pub async fn runtime_projection_refresh(
+    #[activity(name = ACTIVITY_WATCH_COMMANDS)]
+    pub async fn watch_commands(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: RuntimeProjectionRefreshActivityRequest,
-    ) -> Result<RuntimeProjectionRefreshActivityResult, ActivityError> {
+        request: temporal_workflow::WatchCommandsActivityRequest,
+    ) -> Result<temporal_workflow::WatchCommandsActivityResult, ActivityError> {
         let state = self.state_for(&ctx).await?;
-        context_refresh::refresh_context(state.runtime_projection(), request).await
+        common::cancellable(&ctx, tools::watch_commands(state.tools(), request)).await
     }
 
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_START)]
-    pub async fn environment_job_start(
+    #[activity(name = ACTIVITY_STOP_COMMAND)]
+    pub async fn stop_command(
         self: Arc<Self>,
         ctx: ActivityContext,
-        request: EnvironmentJobStartActivityRequest,
-    ) -> Result<EnvironmentJobStartActivityResult, ActivityError> {
-        let state = self.state_for_request(&ctx, request.universe_id).await?;
-        environment_jobs::start(state.environment_jobs(), request).await
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_PREPARE_WORKFLOW_TOOL)]
-    pub async fn environment_job_prepare_workflow_tool(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        request: temporal_workflow::EnvironmentJobPrepareWorkflowToolRequest,
-    ) -> Result<temporal_workflow::EnvironmentJobWorkflowArgs, ActivityError> {
-        let state = self
-            .state_for_request(&ctx, request.start.universe_id)
-            .await?;
-        environment_jobs::prepare_workflow_tool(state.environment_jobs(), request).await
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_POLL)]
-    pub async fn environment_job_poll(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        request: EnvironmentJobPollActivityRequest,
-    ) -> Result<EnvironmentJobPollActivityResult, ActivityError> {
-        let state = self.state_for_request(&ctx, request.universe_id).await?;
-        environment_jobs::poll(state.environment_jobs(), request).await
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_CANCEL)]
-    pub async fn environment_job_cancel(
-        self: Arc<Self>,
-        ctx: ActivityContext,
-        request: EnvironmentJobCancelActivityRequest,
-    ) -> Result<temporal_workflow::EnvironmentJobCancelActivityResult, ActivityError> {
-        let state = self.state_for_request(&ctx, request.universe_id).await?;
-        environment_jobs::cancel(state.environment_jobs(), request).await
+        request: temporal_workflow::StopCommandActivityRequest,
+    ) -> Result<(), ActivityError> {
+        let state = self.state_for(&ctx).await?;
+        common::cancellable(&ctx, tools::stop_command(state.tools(), request)).await
     }
 
     #[activity(name = ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY)]
@@ -984,6 +894,7 @@ fn preparation_service(
             store,
             task_queue: ctx.info().task_queue.clone(),
             code_task_queue: state.code_task_queue.clone(),
+            model_discovery: state.model_discovery.clone(),
         },
     )
 }

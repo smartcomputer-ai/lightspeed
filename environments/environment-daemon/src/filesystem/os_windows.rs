@@ -34,15 +34,17 @@ pub(crate) const DEFAULT_FILE_MODE: u32 = 0;
 pub(crate) const DEFAULT_DIRECTORY_MODE: u32 = 0;
 pub(crate) const PRIVATE_FILE_MODE: u32 = 0;
 // An internal creation policy, not a Unix permission mapping.
-pub(crate) const PRIVATE_DIRECTORY_MODE: u32 = u32::MAX;
 const MAX_REMOVE_DEPTH: usize = 1024;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00a8;
+const FLUSH_FLAGS_FILE_DATA_ONLY: u32 = 1;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Directory {
     file: Arc<File>,
     // Ancestors stay pinned even after the resolver's temporary stack is gone.
     _parent: Option<Arc<Directory>>,
+    /// What others may do with it and its children meanwhile.
+    share: u32,
     enumeration: Arc<Mutex<()>>,
 }
 
@@ -135,8 +137,27 @@ impl Directory {
         Ok(Self {
             file: Arc::new(file),
             _parent: parent,
+            share: fs::FILE_SHARE_READ,
             enumeration: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// The same directory without pinning it. While one is pinned, nobody can
+    /// rename or remove it, nor rename anything in it, so a walk that takes a
+    /// while must not do that to the programs that work there. Operations
+    /// stay relative to the open directory, wherever it is moved.
+    pub fn shared(&self) -> io::Result<Self> {
+        const SHARE_ALL: u32 = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+        let file = self.open_name(
+            Vec::new(),
+            fs::FILE_LIST_DIRECTORY | fs::FILE_READ_ATTRIBUTES,
+            nt::FILE_OPEN,
+            nt::FILE_DIRECTORY_FILE,
+            SHARE_ALL,
+        )?;
+        let mut directory = Self::from_file(file, None)?;
+        directory.share = SHARE_ALL;
+        Ok(directory)
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
@@ -151,7 +172,18 @@ impl Directory {
         options: u32,
         share: u32,
     ) -> io::Result<File> {
-        let mut name = check_name(name)?;
+        self.open_name(check_name(name)?, access, disposition, options, share)
+    }
+
+    /// An empty name is the directory itself.
+    fn open_name(
+        &self,
+        mut name: Vec<u16>,
+        access: u32,
+        disposition: u32,
+        options: u32,
+        share: u32,
+    ) -> io::Result<File> {
         let mut unicode = UNICODE_STRING {
             Length: (name.len() * 2) as u16,
             MaximumLength: (name.len() * 2) as u16,
@@ -196,9 +228,12 @@ impl Directory {
             fs::FILE_LIST_DIRECTORY | fs::FILE_READ_ATTRIBUTES,
             nt::FILE_OPEN,
             nt::FILE_DIRECTORY_FILE,
-            fs::FILE_SHARE_READ,
+            self.share,
         )?;
-        Self::from_file(file, Some(Arc::new(self.clone())))
+        let is_pinned = self.share == fs::FILE_SHARE_READ;
+        let mut child = Self::from_file(file, is_pinned.then(|| Arc::new(self.clone())))?;
+        child.share = self.share;
+        Ok(child)
     }
 
     fn open_attributes(&self, name: &OsStr) -> io::Result<File> {
@@ -258,6 +293,17 @@ impl Directory {
         Ok(file)
     }
 
+    /// Open `name` for [`flush_file`], which needs the right to write.
+    pub fn open_flush(&self, name: &OsStr) -> io::Result<File> {
+        self.open_relative(
+            name,
+            fs::FILE_WRITE_DATA | fs::FILE_READ_ATTRIBUTES,
+            nt::FILE_OPEN,
+            nt::FILE_NON_DIRECTORY_FILE,
+            fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE,
+        )
+    }
+
     pub fn create_file(&self, name: &OsStr, _mode: u32) -> io::Result<File> {
         self.open_relative(
             name,
@@ -292,11 +338,7 @@ impl Directory {
         crate::windows_security::FilePermissions::capture(&file)
     }
 
-    pub fn mkdir(&self, name: &OsStr, mode: u32) -> io::Result<()> {
-        if mode == PRIVATE_DIRECTORY_MODE {
-            return crate::windows_security::create_private_directory_at(&self.file, name)
-                .map(drop);
-        }
+    pub fn mkdir(&self, name: &OsStr, _mode: u32) -> io::Result<()> {
         self.open_relative(
             name,
             fs::FILE_LIST_DIRECTORY | fs::FILE_READ_ATTRIBUTES,
@@ -305,24 +347,6 @@ impl Directory {
             fs::FILE_SHARE_READ,
         )
         .map(drop)
-    }
-
-    pub fn open_publish_file(&self, name: &OsStr) -> io::Result<File> {
-        let file = self.open_relative(
-            name,
-            fs::FILE_READ_DATA
-                | fs::FILE_WRITE_DATA
-                | fs::FILE_READ_ATTRIBUTES
-                | fs::READ_CONTROL
-                | fs::WRITE_DAC,
-            nt::FILE_OPEN,
-            nt::FILE_NON_DIRECTORY_FILE,
-            fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE,
-        )?;
-        if !EntryStat::of_file(&file)?.is_file() {
-            return Err(reparse_error());
-        }
-        Ok(file)
     }
 
     fn delete(&self, name: &OsStr, directory: bool) -> io::Result<()> {
@@ -359,12 +383,6 @@ impl Directory {
         to: &OsStr,
         mode: RenameMode,
     ) -> io::Result<()> {
-        if mode == RenameMode::Exchange {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "atomic exchange is unavailable on Windows",
-            ));
-        }
         if EntryStat::of_directory(self)?.identity()
             != EntryStat::of_directory(destination)?.identity()
         {
@@ -384,29 +402,49 @@ impl Directory {
         // The native API requires at least the complete fixed-size structure,
         // including its alignment padding, even for one-character names.
         let bytes = size_of::<nt::FILE_RENAME_INFORMATION>() + name.len() * 2;
-        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-        let info = storage.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
-        // SAFETY: usize storage gives the ABI alignment; variable-length name
-        // occupies the allocated tail. Destination is a held directory handle.
-        unsafe {
-            (*info).Anonymous.ReplaceIfExists = mode == RenameMode::Replace;
-            // A same-directory rename takes a single name and null root. A
-            // nonnull root makes Windows reopen the directory for write access,
-            // conflicting with the pin that prevents junction replacement.
-            (*info).RootDirectory = null_mut();
-            (*info).FileNameLength = (name.len() * 2) as u32;
-            std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
+        let set = |class, flags: u32| {
+            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+            let info = storage.as_mut_ptr().cast::<nt::FILE_RENAME_INFORMATION>();
+            // SAFETY: usize storage gives the ABI alignment; variable-length name
+            // occupies the allocated tail. Destination is a held directory handle.
+            unsafe {
+                // In the older class, the lowest byte is `ReplaceIfExists`.
+                (*info).Anonymous.Flags = flags;
+                // A same-directory rename takes a single name and null root. A
+                // nonnull root makes Windows reopen the directory for write access,
+                // conflicting with the pin that prevents junction replacement.
+                (*info).RootDirectory = null_mut();
+                (*info).FileNameLength = (name.len() * 2) as u32;
+                std::ptr::copy_nonoverlapping(
+                    name.as_ptr(),
+                    (*info).FileName.as_mut_ptr(),
+                    name.len(),
+                );
+            }
+            let mut status = IO_STATUS_BLOCK::default();
+            // SAFETY: the storage is live, and both classes take this structure.
+            nt_result(unsafe {
+                nt::NtSetInformationFile(
+                    handle(&source),
+                    &mut status,
+                    info.cast(),
+                    bytes as u32,
+                    class,
+                )
+            })
+        };
+        if mode == RenameMode::NoReplace {
+            return set(nt::FileRenameInformation, 0);
         }
-        let mut status = IO_STATUS_BLOCK::default();
-        nt_result(unsafe {
-            nt::NtSetInformationFile(
-                handle(&source),
-                &mut status,
-                info.cast(),
-                bytes as u32,
-                nt::FileRenameInformation,
-            )
-        })
+        // Also over a file that others have open, if they allow it to be deleted:
+        // they keep the old one, as on other systems.
+        let flags = nt::FILE_RENAME_REPLACE_IF_EXISTS | nt::FILE_RENAME_POSIX_SEMANTICS;
+        match set(nt::FileRenameInformationEx, flags) {
+            Err(error) if is_unsupported(&error) => {
+                set(nt::FileRenameInformation, nt::FILE_RENAME_REPLACE_IF_EXISTS)
+            }
+            result => result,
+        }
     }
 
     pub fn names(&self) -> io::Result<Vec<OsString>> {
@@ -479,10 +517,24 @@ impl Directory {
     }
 
     /// Windows has no unprivileged directory fsync API. Core writes flush their
-    /// staged file before an atomic NT rename. Transfer journals recover daemon
-    /// restarts; publication does not promise directory durability on power loss.
+    /// staged file before an atomic NT rename, which does not promise that the
+    /// directory survives a loss of power.
     pub fn sync(&self) -> io::Result<()> {
         Ok(())
+    }
+
+    pub const FLUSHES_FILESYSTEM: bool = false;
+
+    /// Ends what [`flush_file`] began for all files. A new file with the name
+    /// `mark` is flushed completely and removed: that writes the journal of the
+    /// filesystem up to it, where the earlier files are too, and has the disk
+    /// empty its own memory.
+    pub fn flush_filesystem(&self, mark: &OsStr) -> io::Result<()> {
+        let file = self.create_file(mark, PRIVATE_FILE_MODE)?;
+        let flushed = file.sync_all();
+        drop(file);
+        self.unlink(mark)?;
+        flushed
     }
 
     pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
@@ -514,7 +566,38 @@ impl Directory {
     }
 }
 
+/// The filesystem does not know a class of information, such as FAT.
+fn is_unsupported(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(
+            foundation::ERROR_INVALID_PARAMETER
+                | foundation::ERROR_INVALID_FUNCTION
+                | foundation::ERROR_NOT_SUPPORTED
+        )
+    )
+}
+
 fn delete_file(file: &File) -> io::Result<()> {
+    // The name is free at once, also if others have the file open and allow
+    // that it is deleted.
+    let info = nt::FILE_DISPOSITION_INFORMATION_EX {
+        Flags: nt::FILE_DISPOSITION_DELETE | nt::FILE_DISPOSITION_POSIX_SEMANTICS,
+    };
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: fixed-size initialized information for a synchronous call.
+    let deleted = nt_result(unsafe {
+        nt::NtSetInformationFile(
+            handle(file),
+            &mut status,
+            (&info as *const nt::FILE_DISPOSITION_INFORMATION_EX).cast(),
+            size_of::<nt::FILE_DISPOSITION_INFORMATION_EX>() as u32,
+            nt::FileDispositionInformationEx,
+        )
+    });
+    if !deleted.as_ref().is_err_and(is_unsupported) {
+        return deleted;
+    }
     let info = nt::FILE_DISPOSITION_INFORMATION { DeleteFile: true };
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: fixed-size initialized information for a synchronous call.
@@ -582,11 +665,18 @@ fn decode_link(buffer: &[u8]) -> io::Result<OsString> {
     Ok(OsString::from(text))
 }
 
+/// The directory to open is a file or a reparse point.
+pub(crate) fn is_not_directory(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(foundation::ERROR_DIRECTORY | foundation::ERROR_CANT_ACCESS_FILE)
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenameMode {
     Replace,
     NoReplace,
-    Exchange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,6 +790,23 @@ pub(crate) fn utf8_name(name: &OsStr) -> Option<&str> {
     let name = name.to_str()?;
     environment_protocol::paths::EnvironmentPath::new(format!("C:/{name}")).ok()?;
     Some(name)
+}
+/// Write the content of a file. What the filesystem notes about it follows with
+/// [`Directory::flush_filesystem`], once for many files.
+pub(crate) fn flush_file(file: &File) -> io::Result<()> {
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: a live handle, and no parameters for this flag.
+    let flushed = nt_result(unsafe {
+        nt::NtFlushBuffersFileEx(
+            handle(file),
+            FLUSH_FLAGS_FILE_DATA_ONLY,
+            null(),
+            0,
+            &mut status,
+        )
+    });
+    // Filesystems other than NTFS may not know it.
+    flushed.or_else(|_| file.sync_all())
 }
 pub(crate) fn set_mode(_file: &File, mode: u32) -> io::Result<()> {
     if mode != 0 {

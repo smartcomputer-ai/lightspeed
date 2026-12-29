@@ -8,6 +8,7 @@ impl Cache {
         claims: Vec<Claim>,
         services: Vec<Service>,
         sets: Vec<StatefulSet>,
+        policies: Vec<NetworkPolicy>,
     ) {
         fn indexed<K: ResourceExt>(items: Vec<K>) -> HashMap<String, K> {
             items
@@ -24,6 +25,7 @@ impl Cache {
         state.install(indexed(claims), now);
         state.install(indexed(services), now);
         state.install(indexed(sets), now);
+        state.install(indexed(policies), now);
         self.0.work.notify_one();
     }
 
@@ -52,7 +54,7 @@ use crate::{
 };
 
 fn environment(version: &str) -> Environment {
-    let mut cr = Environment::approved(&request().owner, config().templates.remove(0));
+    let mut cr = Environment::approved(&request().owner, config().templates.remove(0), None);
     cr.metadata.uid = Some("target-uid".into());
     cr.metadata.resource_version = Some(version.into());
     cr
@@ -71,7 +73,7 @@ async fn child_changes_coalesce_by_target_uid_and_stale_deletes_cannot_remove_re
     let cache = Cache::default();
     let cr = environment("1");
     let name = cr.name_any();
-    cache.seed(vec![cr.clone()], vec![], vec![], vec![], vec![]);
+    cache.seed(vec![cr.clone()], vec![], vec![], vec![], vec![], vec![]);
     assert_eq!(cache.next().await, name);
     let mut state = cache.0.state.write().unwrap();
     let mut pod = member("one", "2");
@@ -106,7 +108,14 @@ async fn child_changes_coalesce_by_target_uid_and_stale_deletes_cannot_remove_re
 fn local_writes_fence_older_watch_events_and_close_survives_delayed_delivery() {
     let cache = Cache::default();
     let name = environment("9").name_any();
-    cache.seed(vec![environment("9")], vec![], vec![], vec![], vec![]);
+    cache.seed(
+        vec![environment("9")],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
     cache.observe_local(&environment("11"));
     {
         let mut state = cache.0.state.write().unwrap();
@@ -138,14 +147,21 @@ fn local_writes_fence_older_watch_events_and_close_survives_delayed_delivery() {
     assert!(snapshot.environment(&name).is_none());
     assert!(snapshot.raw_environment(&name).is_some());
     drop(snapshot);
-    cache.seed(vec![], vec![], vec![], vec![], vec![]);
+    cache.seed(vec![], vec![], vec![], vec![], vec![], vec![]);
     assert!(cache.snapshot().unwrap().raw_environment(&name).is_none());
 }
 
 #[tokio::test(start_paused = true)]
 async fn stale_kind_blocks_reads_and_work_even_if_other_streams_are_busy() {
     let cache = Cache::default();
-    cache.seed(vec![environment("1")], vec![], vec![], vec![], vec![]);
+    cache.seed(
+        vec![environment("1")],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
     advance(MAX_AGE).await;
     {
         let mut state = cache.0.state.write().unwrap();
@@ -258,7 +274,7 @@ async fn start(mut api_state: FakeApi) -> (Server, Cache, tokio::task::JoinHandl
     let task = tokio::spawn(async move { backend.cache.run(&backend).await });
     settle().await;
     assert!(cache.ready(), "{}", cache.metrics());
-    assert_eq!(server.lock().unwrap().watches.len(), 5);
+    assert_eq!(server.lock().unwrap().watches.len(), 6);
     (server, cache, task)
 }
 
@@ -285,7 +301,7 @@ async fn watches_deliver_events_and_relist_after_eof_and_expired_version_with_ba
     assert!(!cache.ready());
     advance(Duration::from_millis(200)).await;
     settle().await;
-    assert_eq!(server.lock().unwrap().lists, 5);
+    assert_eq!(server.lock().unwrap().lists, 6);
     advance(Duration::from_millis(60)).await;
     settle().await;
     assert!(cache.ready());
@@ -299,7 +315,7 @@ async fn watches_deliver_events_and_relist_after_eof_and_expired_version_with_ba
     assert!(!cache.ready());
     advance(Duration::from_millis(300)).await;
     settle().await;
-    assert_eq!(server.lock().unwrap().lists, 6);
+    assert_eq!(server.lock().unwrap().lists, 7);
     advance(Duration::from_millis(210)).await;
     settle().await;
     assert!(cache.ready());
@@ -317,7 +333,7 @@ async fn silent_watch_is_renewed_without_requeuing_unchanged_objects_and_stalls_
     cache.next().await;
     advance(Duration::from_secs(21)).await;
     settle().await;
-    assert_eq!(server.lock().unwrap().lists, 10);
+    assert_eq!(server.lock().unwrap().lists, 12);
     assert!(cache.ready());
     assert!(cache.next().now_or_never().is_none());
     server.lock().unwrap().stall = true;
@@ -361,7 +377,14 @@ async fn refresh_cannot_undo_a_concurrent_watch_event() {
 fn a_delayed_local_response_cannot_resurrect_a_deleted_target() {
     let cache = Cache::default();
     let name = environment("1").name_any();
-    cache.seed(vec![environment("1")], vec![], vec![], vec![], vec![]);
+    cache.seed(
+        vec![environment("1")],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+    );
     cache
         .0
         .state
@@ -404,10 +427,10 @@ async fn bookmarks_renew_from_checkpoint_start_and_resume_from_applied_revision(
         settle().await;
     }
     let api = server.lock().unwrap();
-    assert_eq!(api.lists, 5);
-    assert_eq!(api.checkpoints, 25);
-    assert_eq!(api.resumes.len(), 25);
-    for (index, group) in api.resumes.as_chunks::<5>().0.iter().enumerate() {
+    assert_eq!(api.lists, 6);
+    assert_eq!(api.checkpoints, 30);
+    assert_eq!(api.resumes.len(), 30);
+    for (index, group) in api.resumes.as_chunks::<6>().0.iter().enumerate() {
         assert!(group.iter().all(|rv| rv == &(index + 1).to_string()));
     }
     assert!(
@@ -431,7 +454,7 @@ async fn lagging_bookmarks_trigger_inventory_instead_of_skipping_events() {
     settle().await;
     advance(Duration::from_secs(11)).await;
     settle().await;
-    assert_eq!(server.lock().unwrap().lists, 10);
+    assert_eq!(server.lock().unwrap().lists, 12);
     assert_eq!(cache.0.state.read().unwrap().health[1].refreshes, 1);
     task.abort();
 }
@@ -443,7 +466,7 @@ async fn inventory_follows_continuation_and_strips_managed_fields() {
         ..Default::default()
     })
     .await;
-    assert_eq!(server.lock().unwrap().lists, 6);
+    assert_eq!(server.lock().unwrap().lists, 7);
     let mut pod = member("two", "2");
     pod.metadata.name = Some("next-pod".into());
     pod.metadata.managed_fields = Some(vec![Default::default()]);

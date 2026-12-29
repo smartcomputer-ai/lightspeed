@@ -113,22 +113,19 @@ pub struct ToolInvocationBatchRequest {
     pub batch_id: ToolBatchId,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_attachments: Vec<WorkspaceAttachment>,
+    /// The machine of the session, and how the agent may use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vfs_working_directory: Option<String>,
+    pub environment: Option<crate::SessionEnvironment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_environment_id: Option<EnvironmentId>,
-    /// The admitted environments grant for this tool batch: the allowed
-    /// attachments and their access. Executors look up the active
-    /// attachment for execution-time denial and working directory.
-    pub environment_policy: Option<crate::EnvironmentsFeature>,
+    pub environment_use: Option<crate::EnvironmentUse>,
     /// Admitted sub-agent grant for this tool batch. Runtime executors pin
     /// it into sub-agent invocations instead of reconstructing the owning
     /// session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents_policy: Option<crate::SubagentsFeature>,
+    pub subagents_policy: Option<crate::SubagentsConfig>,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_mode_policy: Option<crate::CodeModeFeature>,
+    pub code_mode_policy: Option<crate::CodeModeConfig>,
     /// First promise id the executors of this dispatch may mint: never below
     /// the batch's own base and always above everything the session has already
     /// minted. A batch-unit dispatch counts up from here across all its calls; a
@@ -156,6 +153,28 @@ pub struct ToolInvocationRequest {
     /// batch; absent for every other tool.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_mcp: Option<RemoteMcpCallRuntime>,
+    /// The commands of this session, for a call that names one of them by its
+    /// promise; empty for every other tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<SessionCommand>,
+}
+
+/// A command that was still running when the call that started it returned. The
+/// promise names it for the model, and the rest finds it on its machine, also after
+/// the session switched to another one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionCommand {
+    pub promise_id: PromiseId,
+    pub environment_id: EnvironmentId,
+    pub process_id: String,
+    pub command: String,
+    pub status: PromiseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,7 +190,7 @@ pub struct RemoteMcpCallTarget {
     pub server_label: String,
     pub allowed_tools: Option<Vec<String>>,
     pub approval: crate::RemoteMcpApprovalPolicy,
-    /// Present when the target is the active environment's MCP servers.
+    /// Present when the target is the MCP servers of the session's machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<crate::RemoteMcpEnvironment>,
 }
@@ -288,7 +307,58 @@ pub enum PromiseControlStateRuntime {
     },
 }
 
+/// The command that a call starts. Its name follows from the call, so every attempt
+/// means the same command, and so does whoever has to stop it without a result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartedCommand {
+    pub environment_id: EnvironmentId,
+    pub process_id: String,
+}
+
+/// Names one tool call, however often it is repeated. Provider call ids can come up
+/// again in later turns, which is what `scope` is for.
+pub fn tool_operation_id(scope: &str, call: &ToolInvocationRequest) -> String {
+    let identity = format!("{scope}:{}:{}", call.call_id, call.arguments_ref);
+    format!(
+        "tool-{}",
+        BlobRef::from_bytes(identity.as_bytes())
+            .as_str()
+            .trim_start_matches("sha256:")
+    )
+}
+
+/// The machine's name for the command that the call `operation_id` starts.
+pub fn command_process_id(operation_id: &str) -> String {
+    let digest = operation_id.trim_start_matches("tool-");
+    format!("cmd-{}", &digest[..digest.len().min(32)])
+}
+
 impl ToolInvocationBatchRequest {
+    /// The machine and how the agent may use it, if the session has one.
+    pub fn machine(&self) -> Option<(&crate::SessionEnvironment, &crate::EnvironmentUse)> {
+        self.environment.as_ref().zip(self.environment_use.as_ref())
+    }
+
+    /// The scope for [`tool_operation_id`].
+    pub fn call_scope(&self) -> String {
+        format!(
+            "{}:{}:{}:{}",
+            self.session_id, self.run_id, self.turn_id, self.batch_id,
+        )
+    }
+
+    /// The command that the call at `index` starts. `None` for every other tool.
+    pub fn started_command(&self, index: usize) -> Option<StartedCommand> {
+        let call = self.calls.get(index)?;
+        call.tool_id
+            .as_ref()
+            .filter(|id| id.as_str() == crate::RUN_PROCESS_TOOL_ID)?;
+        Some(StartedCommand {
+            environment_id: self.environment.as_ref()?.id(),
+            process_id: command_process_id(&tool_operation_id(&self.call_scope(), call)),
+        })
+    }
+
     pub fn promise_control_argument_request(&self) -> Option<PromiseControlArgumentRequest> {
         let calls = self
             .calls
@@ -316,8 +386,7 @@ impl ToolInvocationBatchRequest {
 ///
 /// The record carries the stable session/run/turn/batch/call identity plus the
 /// batch-scoped runtime facts the call needs. Sibling summaries let the
-/// execution boundary enforce cross-call batch rules (environment-selection
-/// exclusivity) without a batch-level activity.
+/// execution boundary enforce cross-call batch rules without a batch-level activity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolInvocationCallRequest {
     pub session_id: SessionId,
@@ -327,15 +396,14 @@ pub struct ToolInvocationCallRequest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workspace_attachments: Vec<WorkspaceAttachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vfs_working_directory: Option<String>,
+    pub environment: Option<crate::SessionEnvironment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_environment_id: Option<EnvironmentId>,
-    pub environment_policy: Option<crate::EnvironmentsFeature>,
+    pub environment_use: Option<crate::EnvironmentUse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents_policy: Option<crate::SubagentsFeature>,
+    pub subagents_policy: Option<crate::SubagentsConfig>,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code_mode_policy: Option<crate::CodeModeFeature>,
+    pub code_mode_policy: Option<crate::CodeModeConfig>,
     /// The one promise id this call may mint: the dispatch base plus the
     /// call's index. Slots are unique within a dispatch, and every dispatch
     /// numbers above what earlier ones minted, so no two calls collide.
@@ -351,6 +419,11 @@ pub struct ToolInvocationCallRequest {
 }
 
 impl ToolInvocationCallRequest {
+    /// The machine and how the agent may use it, if the session has one.
+    pub fn machine(&self) -> Option<(&crate::SessionEnvironment, &crate::EnvironmentUse)> {
+        self.environment.as_ref().zip(self.environment_use.as_ref())
+    }
+
     /// Rebuild an equivalent single-call batch request for runtimes and
     /// helpers that operate on the batch shape.
     pub fn into_batch_request(self) -> ToolInvocationBatchRequest {
@@ -360,9 +433,8 @@ impl ToolInvocationCallRequest {
             turn_id: self.turn_id,
             batch_id: self.batch_id,
             workspace_attachments: self.workspace_attachments,
-            vfs_working_directory: self.vfs_working_directory,
-            active_environment_id: self.active_environment_id,
-            environment_policy: self.environment_policy,
+            environment: self.environment,
+            environment_use: self.environment_use,
             subagents_policy: self.subagents_policy,
             code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base,
@@ -397,11 +469,10 @@ impl ToolInvocationBatchRequest {
             turn_id: self.turn_id,
             batch_id: self.batch_id,
             workspace_attachments: self.workspace_attachments.clone(),
-            vfs_working_directory: self.vfs_working_directory.clone(),
-            active_environment_id: self.active_environment_id.clone(),
-            environment_policy: self.environment_policy.clone(),
+            environment: self.environment.clone(),
+            environment_use: self.environment_use.clone(),
             subagents_policy: self.subagents_policy.clone(),
-            code_mode_policy: self.code_mode_policy.clone(),
+            code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base + index as u64,
             call,
             sibling_tool_ids,
@@ -634,15 +705,17 @@ mod tests {
 
     fn batch_request_with_calls(call_ids: &[&str]) -> ToolInvocationBatchRequest {
         ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-a"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(2),
             batch_id: ToolBatchId::new(3),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: Some(EnvironmentId::new("environment-a")),
-            environment_policy: Some(crate::EnvironmentsFeature::default()),
+            environment: Some(crate::SessionEnvironment {
+                environment_id: "environment-a".to_owned(),
+                directory: None,
+            }),
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             calls: call_ids
@@ -656,6 +729,7 @@ mod tests {
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 })
                 .collect(),
         }
@@ -671,7 +745,7 @@ mod tests {
 
         assert_eq!(request.call.call_id, ToolCallId::new("call_b"));
         assert_eq!(request.batch_id, batch.batch_id);
-        assert_eq!(request.active_environment_id, batch.active_environment_id);
+        assert_eq!(request.environment, batch.environment);
         assert_eq!(request.sibling_tool_ids, vec![ToolId::new("tool")]);
         assert!(
             batch
@@ -782,20 +856,20 @@ mod promise_base_tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
     #[test]
     fn per_call_requests_get_their_own_promise_slot_and_rebuild_the_batch_base() {
         let batch = ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-1"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             workspace_attachments: Vec::new(),
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             promise_id_base: 7,

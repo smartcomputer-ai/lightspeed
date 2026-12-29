@@ -51,8 +51,9 @@ change.
 - Managed sessions and workflow-backed tools use the generic workflow-tool
   protocol. Do not introduce feature-specific transports into the stable
   session worker.
-- VFS workspaces and execution environments are distinct filesystem domains.
-  Do not overlay or implicitly synchronize them.
+- A workspace can be connected to an environment and is then a synchronized
+  folder there. Only the environment gateway synchronizes; never overlay the
+  two.
 - Preserve the existing crate-local `thiserror` style.
 
 ## Build and Test

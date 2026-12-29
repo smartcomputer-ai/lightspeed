@@ -9,9 +9,8 @@ pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallR
         turn_id: harness::TurnId::new(1),
         batch_id: harness::ToolBatchId::new(1),
         workspace_attachments: vec![],
-        vfs_working_directory: None,
-        active_environment_id: None,
-        environment_policy: None,
+        environment: None,
+        environment_use: None,
         subagents_policy: None,
         code_mode_policy: None,
         promise_id_base: 0,
@@ -26,6 +25,7 @@ pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallR
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         },
         sibling_tool_ids: vec![],
         execution: Default::default(),
@@ -187,22 +187,23 @@ async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Resul
                 api::AgentApiErrorKind::Rejected
             );
         }
-        let mut config = before
-            .config
-            .and_then(api::SessionConfigDocument::into_core)
-            .unwrap();
-        config.features.as_mut().unwrap().subagents = None;
         api.put_session_config(api::SessionConfigPutParams {
             session_id: parent.to_string(),
-            expected_config_revision: Some(before.config_revision),
-            config: config.into(),
+            profile: None,
+            config: Some(AgentConfig {
+                model: Some(model_to_api(&model).into()),
+                ..Default::default()
+            }),
+            environment: None,
+            expected_config_revision: None,
         })
         .await?;
+        // A change counts from the next run.
+        let run = support::live::start_text_run(&api, &parent, "CHILD_TASK 9").await?;
+        wait_for_terminal_run(&api, &parent, &run.id).await?;
         let mut stale_grant = call(&parent, "old-grant");
-        stale_grant.subagents_policy = Some(harness::SubagentsFeature {
-            agents: vec![harness::SubagentAgentConfig {
-                profile_id: profile.to_string(),
-            }],
+        stale_grant.subagents_policy = Some(harness::SubagentsConfig {
+            agents: vec![profile.to_string()],
             ..Default::default()
         });
         for (call, to) in [

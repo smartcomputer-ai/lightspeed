@@ -1,74 +1,17 @@
-use std::sync::Arc;
-
-use harness::{
-    CoreAgentIoError, CoreAgentLlm, LlmGenerationRequest, LlmGenerationResult, event_kind,
-};
-use temporal_runtime::worker::{ActivityState, FakeLlm, FakeTools, WorkerActivities};
-use tokio::sync::{mpsc, oneshot};
+use harness::event_kind;
 
 use super::*;
+use gated::Generations;
 
-// Hold each generation after the worker has received its input. The test can
-// now choose which side of a queue promotion a request reaches the gateway on.
-type Generation = (String, oneshot::Sender<()>);
-
-struct GatedModel {
-    model: FakeLlm,
-    started: mpsc::UnboundedSender<Generation>,
-}
-
-#[async_trait::async_trait]
-impl CoreAgentLlm for GatedModel {
-    async fn generate(
-        &self,
-        request: LlmGenerationRequest,
-    ) -> Result<LlmGenerationResult, CoreAgentIoError> {
-        let (release, wait) = oneshot::channel();
-        if self
-            .started
-            .send((api_projection::api_run_id(request.run_id), release))
-            .is_ok()
-        {
-            let _ = wait.await;
-        }
-        self.model.generate(request).await
-    }
-}
-
-struct Generations(mpsc::UnboundedReceiver<Generation>);
-
-impl Generations {
-    async fn next(&mut self, expected: &str) -> anyhow::Result<oneshot::Sender<()>> {
-        let (run_id, release) = tokio::time::timeout(Duration::from_secs(30), self.0.recv())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("worker stopped before generation for {expected}"))?;
-        assert_eq!(run_id, expected);
-        Ok(release)
-    }
-}
-
-async fn with_gated_model(
+pub(super) async fn with_gated_model(
     test: impl AsyncFnOnce(&GatewayAgentApi, &SessionId, &mut Generations) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
-    let store = pg_store_from_env().await?;
-    let (started, generations) = mpsc::unbounded_channel();
-    let model = Arc::new(GatedModel {
-        model: FakeLlm::new(store.clone()).with_tool_rounds(0),
-        started,
-    });
-    let tools = Arc::new(FakeTools::new(store.clone()));
-    let activities = WorkerActivities::for_universe(
-        support::live::live_universe_id()?,
-        ActivityState::from_pg_store(store, model, tools),
-    );
-    run_with_live_worker(activities, move |client, queue, session_id| async move {
-        let api = run_control_api(&client, queue, &session_id, false).await?;
-        let result = test(&api, &session_id, &mut Generations(generations)).await;
-        terminate_live_session(&client, &session_id, "queued steering test complete").await;
-        result
+    gated::with_gated_model(async |client, queue, session_id, generations| {
+        let api = run_control_api(&client, queue, session_id, false).await?;
+        test(&api, session_id, generations).await
     })
     .await
 }

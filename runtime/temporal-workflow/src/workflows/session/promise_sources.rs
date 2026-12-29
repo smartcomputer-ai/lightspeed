@@ -27,7 +27,9 @@ pub(super) fn reconcile_polls_for_state(state: &mut AgentSessionWorkflow, now_ms
                 promise.promise_id.as_str().to_owned(),
                 promise.source.clone(),
             )),
-            harness::PromiseSource::Workflow { .. } => None,
+            harness::PromiseSource::Workflow { .. } | harness::PromiseSource::Process { .. } => {
+                None
+            }
         })
         .collect::<BTreeMap<_, _>>();
     state
@@ -91,7 +93,10 @@ pub(super) async fn process_due(
                     queue_resolution(
                         ctx,
                         poll.promise_id,
-                        harness::PromiseResolution::Resolved { payload_ref: None },
+                        harness::PromiseResolution::Resolved {
+                            payload_ref: None,
+                            summary: None,
+                        },
                     );
                 } else {
                     reinstall(ctx, poll);
@@ -103,6 +108,7 @@ pub(super) async fn process_due(
                 completion_key,
                 ..
             } => (producer_workflow_id.clone(), completion_key.clone()),
+            harness::PromiseSource::Process { .. } => continue,
         };
         if pending_executions.contains(&producer_workflow_id) {
             reinstall(ctx, poll);
@@ -138,10 +144,16 @@ pub(super) async fn process_due(
                 continue;
             }
             Ok(harness::PromiseSourceCheckResult::Resolved { payload_ref }) => {
-                harness::PromiseResolution::Resolved { payload_ref }
+                harness::PromiseResolution::Resolved {
+                    payload_ref,
+                    summary: None,
+                }
             }
             Ok(harness::PromiseSourceCheckResult::Failed { error_ref }) => {
-                harness::PromiseResolution::Failed { error_ref }
+                harness::PromiseResolution::Failed {
+                    error_ref,
+                    summary: None,
+                }
             }
         };
         let Some((universe_id, _)) = split_workflow_id(ctx.workflow_id()) else {
@@ -215,6 +227,7 @@ pub(super) fn process_due_promise_deadlines(ctx: &mut WorkflowContext<AgentSessi
             promise_id,
             harness::PromiseResolution::Failed {
                 error_ref: Some(harness::promise_deadline_exceeded_ref()),
+                summary: None,
             },
         );
     }
@@ -226,7 +239,8 @@ pub(super) async fn flush_pending_promise_cancellations(
     let pending = ctx.state_mut(|state| std::mem::take(&mut state.pending_promise_cancellations));
     for pending in pending {
         match pending.source {
-            harness::PromiseSource::Timer { .. } => {}
+            // Commands are stopped beside the session loop.
+            harness::PromiseSource::Timer { .. } | harness::PromiseSource::Process { .. } => {}
             harness::PromiseSource::Workflow {
                 producer_workflow_id,
                 producer_workflow_kind,
@@ -369,10 +383,10 @@ pub(super) fn resolution_needs_ingest_check(
     resolution: &harness::PromiseResolution,
 ) -> bool {
     match resolution {
-        harness::PromiseResolution::Resolved { payload_ref } => {
+        harness::PromiseResolution::Resolved { payload_ref, .. } => {
             payload_ref.is_some() || reply_schema_ref.is_some()
         }
-        harness::PromiseResolution::Failed { error_ref } => error_ref.is_some(),
+        harness::PromiseResolution::Failed { error_ref, .. } => error_ref.is_some(),
         harness::PromiseResolution::Cancelled => false,
     }
 }
@@ -423,6 +437,7 @@ pub(super) async fn process_pending_source_resolutions(
                 crate::WorkflowToolReplyValidationResult::Invalid { error_ref } => {
                     harness::PromiseResolution::Failed {
                         error_ref: Some(error_ref),
+                        summary: None,
                     }
                 }
             }
@@ -466,7 +481,9 @@ const WORKFLOW_EXECUTION_RECOVERY_POLL_MAX_MS: u64 = 60_000;
 fn initial_check_at_ms(source: &harness::PromiseSource, now_ms: u64) -> u64 {
     match source {
         harness::PromiseSource::Timer { fire_at_ms } => *fire_at_ms,
-        harness::PromiseSource::Workflow { .. } => now_ms + WORKFLOW_EXECUTION_RECOVERY_POLL_MS,
+        harness::PromiseSource::Workflow { .. } | harness::PromiseSource::Process { .. } => {
+            now_ms + WORKFLOW_EXECUTION_RECOVERY_POLL_MS
+        }
     }
 }
 
@@ -474,7 +491,7 @@ pub(super) fn advance(poll: &mut PromiseSourcePoll, now_ms: u64) {
     poll.poll_attempt = poll.poll_attempt.saturating_add(1);
     poll.next_check_at_ms = match &poll.source {
         harness::PromiseSource::Timer { fire_at_ms } => *fire_at_ms,
-        harness::PromiseSource::Workflow { .. } => {
+        harness::PromiseSource::Workflow { .. } | harness::PromiseSource::Process { .. } => {
             let doublings = 1u64.checked_shl(poll.poll_attempt).unwrap_or(u64::MAX);
             let backoff = WORKFLOW_EXECUTION_RECOVERY_POLL_MS
                 .saturating_mul(doublings)

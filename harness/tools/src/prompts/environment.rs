@@ -1,5 +1,9 @@
 //! Bounded environment prompt assembly from a filesystem observation.
-use environment_protocol::data::scan::{ScanResponse, ScanRootResult};
+use crate::environment::sources::incomplete_note;
+use environment_protocol::{
+    data::scan::{ScanResponse, ScanRootResult},
+    paths::EnvironmentPath,
+};
 use harness::{
     ContentRef, ContextEntryInput, ContextEntryKey, ContextEntryKind,
     storage::{BlobStore, BlobStoreError},
@@ -16,7 +20,7 @@ pub struct EnvironmentPromptReport {
     pub warnings: Vec<String>,
 }
 
-/// Prompts found by one scan, in root then name order.
+/// Prompts found by one scan, in the order of its roots, and by name within one.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptObservation {
     pub text: String,
@@ -24,6 +28,20 @@ pub struct PromptObservation {
     /// Roots that could not be scanned, by path; the other roots' prompts
     /// are still assembled.
     pub warnings: Vec<String>,
+}
+
+impl PromptObservation {
+    /// `folders` were not searched, because they are not complete yet.
+    pub fn add_incomplete(&mut self, folders: &[EnvironmentPath]) {
+        for folder in folders {
+            let note = incomplete_note(folder.as_str(), "instructions");
+            if !self.text.is_empty() {
+                self.text.push_str("\n\n");
+            }
+            self.text.push_str(&note);
+            self.warnings.push(note);
+        }
+    }
 }
 
 pub fn assemble(scan: &ScanResponse) -> Result<PromptObservation, String> {
@@ -39,9 +57,9 @@ pub fn assemble(scan: &ScanResponse) -> Result<PromptObservation, String> {
                 ..
             } => {
                 let base = canonical_path.as_ref().unwrap_or(path);
-                for entry in root_entries {
-                    entries.push((path.as_str(), entry, base));
-                }
+                let mut sorted: Vec<_> = root_entries.iter().collect();
+                sorted.sort_by(|left, right| left.path.as_str().cmp(right.path.as_str()));
+                entries.extend(sorted.into_iter().map(|entry| (entry, base)));
             }
             ScanRootResult::Failed { path, error } => {
                 warnings.push(format!("{path}: prompt root could not be scanned: {error}"));
@@ -54,10 +72,9 @@ pub fn assemble(scan: &ScanResponse) -> Result<PromptObservation, String> {
             ScanRootResult::Missing { .. } => {}
         }
     }
-    entries.sort_by(|a, b| (a.0, a.1.path.as_str()).cmp(&(b.0, b.1.path.as_str())));
     let mut text = String::new();
     let mut paths = Vec::new();
-    for (_, entry, base) in entries {
+    for (entry, base) in entries {
         let name = entry.path.as_str();
         let valid =
             entry.path.segments().count() == 1 && (name.ends_with(".md") || name.ends_with(".txt"));
@@ -155,7 +172,7 @@ mod tests {
             scan::{ScanEntry, ScanFingerprint},
         },
         error::ProtocolError,
-        paths::{EnvironmentPath, TreePath},
+        paths::TreePath,
     };
 
     use super::*;
@@ -188,17 +205,44 @@ mod tests {
                     skipped: vec![],
                     skipped_entry_count: 0,
                 },
+                ScanRootResult::Complete {
+                    path: EnvironmentPath::new("/a-workspace/.agents/prompts").unwrap(),
+                    canonical_path: None,
+                    fingerprint: ScanFingerprint::new("scan:v1:y").unwrap(),
+                    entries: vec![prompt("a.md", "third")],
+                    skipped: vec![],
+                    skipped_entry_count: 0,
+                },
             ],
         };
         let observation = assemble(&scan).unwrap();
-        assert_eq!(observation.text, "first\n\nsecond");
+        assert_eq!(observation.text, "first\n\nsecond\n\nthird");
         assert_eq!(
             observation.paths,
             vec![
                 "/project/.agents/prompts/a.md",
-                "/project/.agents/prompts/b.md"
+                "/project/.agents/prompts/b.md",
+                "/a-workspace/.agents/prompts/a.md"
             ]
         );
         assert!(observation.warnings[0].starts_with("/home/.agents/prompts:"));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_complete_yet_is_told_beside_the_other_prompts() {
+        let folder = [EnvironmentPath::new("/work/library").unwrap()];
+        let mut alone = PromptObservation::default();
+        alone.add_incomplete(&folder);
+        assert!(
+            alone.text.contains("\"/work/library\"") && alone.text.contains("not complete yet"),
+            "{}",
+            alone.text
+        );
+        let mut beside = PromptObservation {
+            text: "Base".to_owned(),
+            ..Default::default()
+        };
+        beside.add_incomplete(&folder);
+        assert_eq!(beside.text, format!("Base\n\n{}", alone.text));
     }
 }

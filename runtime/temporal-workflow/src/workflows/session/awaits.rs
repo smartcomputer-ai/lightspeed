@@ -80,6 +80,7 @@ pub(super) async fn process_satisfied_await(
         return Ok(());
     };
     let claim = request.outcome;
+    let delivered = delivered_by(&request.results);
 
     // The runtime prepares what the resolved payloads supply beside the
     // results (a sub-agent's linked images, for example); the harness only
@@ -99,6 +100,8 @@ pub(super) async fn process_satisfied_await(
                 .await
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
             harness::ToolBatchUnparkOutput::AwaitTool {
+                delivered,
+                visible_ref: materialized.visible_ref,
                 result_ref: materialized.result_ref,
                 additional_context: materialized.additional_context,
                 attachments: materialized.attachments,
@@ -139,6 +142,15 @@ pub(super) async fn process_satisfied_await(
     Ok(())
 }
 
+/// The promises whose end these results show.
+pub(super) fn delivered_by(results: &[AwaitPromiseResult]) -> Vec<harness::PromiseId> {
+    results
+        .iter()
+        .filter(|result| matches!(result.status.as_str(), "resolved" | "failed" | "cancelled"))
+        .filter_map(|result| harness::PromiseId::try_new(result.promise_id.clone()).ok())
+        .collect()
+}
+
 pub(super) fn promise_snapshot(
     spec: &harness::AwaitSpec,
     core_state: &CoreAgentState,
@@ -159,13 +171,22 @@ pub(super) fn promise_result(
             status: promise_status_name(promise.status).to_owned(),
             payload_ref: promise.payload_ref.clone(),
             error_ref: promise.error_ref.clone(),
+            command: command_of(promise),
         },
         None => AwaitPromiseResult {
             promise_id: promise_id.as_str().to_owned(),
             status: "unknown".to_owned(),
             payload_ref: None,
             error_ref: None,
+            command: None,
         },
+    }
+}
+
+pub(super) fn command_of(promise: &harness::Promise) -> Option<String> {
+    match &promise.source {
+        harness::PromiseSource::Process { command, .. } => Some(command.clone()),
+        harness::PromiseSource::Timer { .. } | harness::PromiseSource::Workflow { .. } => None,
     }
 }
 

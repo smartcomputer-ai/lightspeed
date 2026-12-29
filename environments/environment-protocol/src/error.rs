@@ -11,12 +11,16 @@
 //! `data.kind` is authoritative: receivers branch on it, never on the code
 //! or the message. Retryability is a property of the kind
 //! ([`ProtocolErrorKind::is_retryable`]) and is never sent. The same error
-//! object is embedded in results that report per-entry failures (`job/read`
-//! entries, `fs/scan` roots, a failed transfer's status).
+//! object is embedded in results that report per-entry failures (`process/wait`
+//! entries, `fs/scan` roots).
+//!
+//! Errors are answers, so they are read tolerantly. An unknown reason or
+//! capability reads as `unknown`, and an unknown kind as the kind its code
+//! stands for, or else as `internal`.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -173,6 +177,7 @@ impl fmt::Display for ProtocolErrorKind {
 /// Why a handle, path or identity was not found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum NotFoundReason {
     /// No launch definition on this environment has the requested `driver`
@@ -185,11 +190,33 @@ pub enum NotFoundReason {
     /// A daemon identity the gateway has never admitted presented no
     /// registration key.
     UnknownDaemon,
+    /// A reason this side does not know yet.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why a command could not be started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
+#[serde(rename_all = "camelCase")]
+pub enum StartFailure {
+    /// There is no such program.
+    CommandNotFound,
+    /// The program is there, but the system refuses to run it: a missing
+    /// permission, or a format it does not know.
+    NotExecutable,
+    /// `cwd` does not exist or is not a directory.
+    WorkingDirectory,
+    /// A reason this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The state that forbids a `failedPrecondition` request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum PreconditionReason {
     /// The process has no open input: started without `pipe` or `pty`,
@@ -211,8 +238,7 @@ pub enum PreconditionReason {
     NotRegularFile,
     /// A symlink chain loops.
     SymlinkLoop,
-    /// A capture met a symlink that leaves the selection, or one the
-    /// selection's symlink policy rejects.
+    /// The system does not follow this link.
     SymlinkRejected,
     /// The filesystem root itself cannot be replaced or removed.
     FilesystemRoot,
@@ -220,19 +246,19 @@ pub enum PreconditionReason {
     CrossDevice,
     /// No space left on the device.
     NoSpace,
-    /// A job id is in use by a job with another `requestId` or spec; choose
-    /// a new job id.
-    JobIdInUse,
     /// An `server/start` with different input already reserved this `instanceId`.
     ServerInstanceIdInUse,
-    /// A transfer or server send already reserved this `operationId` for different input.
+    /// A server send already reserved this `operationId` for different input.
     OperationIdInUse,
-    /// The transfer action is not valid in the operation's current phase.
-    TransferPhase,
-    /// A transfer write's `offset` is not the digest's next expected offset.
-    TransferOffset,
     /// Uploaded bytes do not hash to their digest.
     DigestMismatch,
+    /// A folder is connected under a higher number, or a later sync of it has
+    /// started.
+    FolderSuperseded,
+    /// A folder that a command relies on is not connected, or not in the state the
+    /// command needs. Nothing was started; sync it and start again. Or a folder
+    /// was replaced while it was synced: begin with another scan.
+    FolderNotReady,
     /// The environment is closed; its identity or target is spent.
     EnvironmentClosed,
     /// The daemon identity is bound to another universe.
@@ -246,11 +272,15 @@ pub enum PreconditionReason {
     /// A power change on a target whose `phase` is not `active`
     /// (provisioning, closing, closed or failed).
     TargetNotActive,
+    /// A state this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a `permissionDenied` request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionReason {
     /// The path, or a symlink it passes through, resolves outside the
@@ -268,37 +298,45 @@ pub enum PermissionReason {
     InvalidRegistrationKey,
     /// The registration key was revoked.
     RegistrationKeyRevoked,
+    /// A reason this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What limit a `busy` request hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum BusyReason {
     /// The connection's concurrent request limit.
     RequestLimit,
-    /// The daemon's limit on active transfer operations.
-    TransferCapacity,
     /// A rate limit on the caller's identity.
     RateLimited,
     /// A registration key's limit on active environments.
     CapacityExhausted,
+    /// A limit this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why an operation was `aborted`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum AbortReason {
     /// `$/cancelRequest` named the request.
     Cancelled,
-    /// A file or directory changed while it was being read.
-    SourceChanged,
+    /// A reason this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A capability a request needed and the endpoint lacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum Capability {
     /// The `filesystem` family.
@@ -309,29 +347,37 @@ pub enum Capability {
     Process,
     /// `capabilities.process.pty`.
     ProcessPty,
-    /// The `job` family.
-    Job,
     /// The `server` family of supervised, journaled processes.
     Server,
     /// The controller's `power` capability.
     Power,
     /// The controller's `ingress` capability.
     Ingress,
+    /// The controller's `network` capability, or a template without
+    /// `network`.
+    Network,
+    /// The `folder` family.
+    Folder,
+    /// `capabilities.folder.edit`.
+    FolderEdit,
+    /// `capabilities.secrets.file`.
+    SecretFile,
+    /// `capabilities.secrets.hidden`.
+    SecretHidden,
+    /// A capability this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The `data` member of an error object: the kind and its typed fields.
-///
-/// Kinds without fields are empty struct variants rather than unit
-/// variants: serde does not apply `deny_unknown_fields` to the unit
-/// variants of an internally tagged enum, and every kind must refuse
-/// unknown members.
+/// [`ProtocolError`] says how a kind this side does not know yet is read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "internal")))]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum ErrorData {
     ParseError {},
@@ -388,7 +434,11 @@ pub enum ErrorData {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit_entries: Option<u32>,
     },
-    ProcessFailed {},
+    ProcessFailed {
+        /// Set when a start failed for a reason that the system names.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<StartFailure>,
+    },
     Unavailable {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         retry_after_ms: Option<u64>,
@@ -415,7 +465,7 @@ impl ErrorData {
             Self::Expired {} => ProtocolErrorKind::Expired,
             Self::Aborted { .. } => ProtocolErrorKind::Aborted,
             Self::PayloadTooLarge { .. } => ProtocolErrorKind::PayloadTooLarge,
-            Self::ProcessFailed {} => ProtocolErrorKind::ProcessFailed,
+            Self::ProcessFailed { .. } => ProtocolErrorKind::ProcessFailed,
             Self::Unavailable { .. } => ProtocolErrorKind::Unavailable,
             Self::Internal {} => ProtocolErrorKind::Internal,
         }
@@ -444,7 +494,7 @@ impl ErrorData {
             ProtocolErrorKind::DeadlineExceeded => Self::DeadlineExceeded {},
             ProtocolErrorKind::Expired => Self::Expired {},
             ProtocolErrorKind::Aborted => Self::Aborted { reason: None },
-            ProtocolErrorKind::ProcessFailed => Self::ProcessFailed {},
+            ProtocolErrorKind::ProcessFailed => Self::ProcessFailed { reason: None },
             ProtocolErrorKind::Unavailable => Self::Unavailable {
                 retry_after_ms: None,
             },
@@ -463,7 +513,7 @@ impl ErrorData {
 /// A JSON-RPC error object as it appears on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ErrorObject {
     /// Fixed by `data.kind`; see [`ProtocolErrorKind::code`].
     pub code: i32,
@@ -474,15 +524,37 @@ pub struct ErrorObject {
 
 /// A protocol error: one kind, its typed data and a message.
 ///
-/// Serializes as an [`ErrorObject`]. Displays as `{kind}: {message}`.
-#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+/// Serializes as an [`ErrorObject`]. Displays as `{kind}: {message}`. An
+/// error object of a kind this side does not know yet decodes as the kind its
+/// `code` stands for, or else as `internal`.
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(with = "ErrorObject"))]
-#[serde(from = "ErrorObject", into = "ErrorObject")]
+#[serde(into = "ErrorObject")]
 #[error("{}: {message}", self.kind())]
 pub struct ProtocolError {
     pub data: ErrorData,
     pub message: String,
+}
+
+impl<'de> Deserialize<'de> for ProtocolError {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let later_kind = value
+            .pointer("/data/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| {
+                ProtocolErrorKind::ALL
+                    .iter()
+                    .all(|known| known.as_str() != kind)
+            });
+        if later_kind {
+            return Ok(Self::from_error_value(&value));
+        }
+        ErrorObject::deserialize(value)
+            .map(Self::from)
+            .map_err(D::Error::custom)
+    }
 }
 
 impl From<ErrorObject> for ProtocolError {
@@ -701,7 +773,12 @@ impl ProtocolError {
     }
 
     pub fn process_failed(message: impl Into<String>) -> Self {
-        Self::new(ErrorData::ProcessFailed {}, message)
+        Self::new(ErrorData::ProcessFailed { reason: None }, message)
+    }
+
+    /// `processFailed` for a command that could not be started.
+    pub fn start_failed(reason: Option<StartFailure>, message: impl Into<String>) -> Self {
+        Self::new(ErrorData::ProcessFailed { reason }, message)
     }
 
     pub fn unavailable(message: impl Into<String>) -> Self {
@@ -774,10 +851,43 @@ mod tests {
     }
 
     #[test]
-    fn unknown_data_members_are_rejected() {
-        let value =
-            json!({"code": -32004, "message": "m", "data": {"kind": "notFound", "extra": 1}});
-        assert!(serde_json::from_value::<ProtocolError>(value).is_err());
+    fn errors_of_a_later_revision_read_as_what_is_known() {
+        let decode = |value| serde_json::from_value::<ProtocolError>(value).unwrap();
+        let reason = decode(
+            json!({"code": -32007, "message": "m", "data": {"kind": "failedPrecondition", "reason": "quarantined"}}),
+        );
+        assert_eq!(
+            reason.data,
+            ErrorData::FailedPrecondition {
+                reason: PreconditionReason::Unknown
+            }
+        );
+        let capability = decode(
+            json!({"code": -32006, "message": "m", "data": {"kind": "capabilityUnavailable", "capability": "teleport"}}),
+        );
+        assert_eq!(
+            capability.data,
+            ErrorData::CapabilityUnavailable {
+                capability: Capability::Unknown
+            }
+        );
+        for (code, kind) in [
+            (-32004, ProtocolErrorKind::NotFound),
+            (-32099, ProtocolErrorKind::Internal),
+        ] {
+            let error = decode(
+                json!({"code": code, "message": "m", "data": {"kind": "misplaced", "shelf": 3}}),
+            );
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.message, "m");
+        }
+        // A known kind still has to carry what it needs.
+        assert!(
+            serde_json::from_value::<ProtocolError>(
+                json!({"code": -32005, "message": "m", "data": {"kind": "versionMismatch"}})
+            )
+            .is_err()
+        );
     }
 
     /// One error of every kind, with every optional field set where the kind
@@ -798,7 +908,7 @@ mod tests {
             ProtocolError::busy(Some(BusyReason::RateLimited), Some(500), "m"),
             ProtocolError::deadline_exceeded("m"),
             ProtocolError::expired("m"),
-            ProtocolError::aborted(Some(AbortReason::SourceChanged), "m"),
+            ProtocolError::aborted(Some(AbortReason::Cancelled), "m"),
             ProtocolError::new(
                 ErrorData::PayloadTooLarge {
                     limit_bytes: Some(1),
@@ -834,14 +944,13 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_rejects_unknown_data_members() {
+    fn every_kind_skips_unknown_data_members() {
         for error in one_of_each_kind() {
             let mut value = serde_json::to_value(&error).unwrap();
             value["data"]["unexpectedMember"] = json!(1);
-            assert!(
-                serde_json::from_value::<ProtocolError>(value).is_err(),
-                "{} accepts an unknown member",
-                error.kind()
+            assert_eq!(
+                serde_json::from_value::<ProtocolError>(value).unwrap(),
+                error
             );
         }
     }

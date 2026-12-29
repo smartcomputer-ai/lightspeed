@@ -20,7 +20,30 @@
       "ingress": {
         "ingressOrigin": "original",
         "endpoint": "https://env-1.apps.example.com"
-      }
+      },
+      "network": {
+        "revision": 3,
+        "access": "restricted",
+        "destinations": [
+          {
+            "name": "ledger",
+            "state": "active"
+          },
+          {
+            "name": "github",
+            "state": "blocked",
+            "message": "this template enforces addresses only"
+          }
+        ]
+      },
+      "mounts": [
+        {
+          "guestPath": "/mnt/share",
+          "access": "readOnly",
+          "share": "team-share",
+          "hostPath": "/srv/share"
+        }
+      ]
     }
   },
   "error": {

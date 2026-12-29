@@ -1,6 +1,7 @@
 use environment_protocol::{
     control::{
         ingress::{EnsureIngressParams, RemoveIngressParams},
+        network::SetTargetNetworkParams,
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, TargetObservation, TargetRef,
         },
@@ -17,6 +18,21 @@ pub trait Backend: Send + Sync + 'static {
 
     fn ingress_enabled(&self) -> bool {
         false
+    }
+
+    /// Whether the network of a machine can be restricted.
+    fn network_enforced(&self) -> bool {
+        false
+    }
+
+    async fn set_network(
+        &self,
+        _params: SetTargetNetworkParams,
+    ) -> Result<TargetObservation, ProtocolError> {
+        Err(ProtocolError::capability_unavailable(
+            Capability::Network,
+            "nobody has confirmed that this cluster enforces network policies",
+        ))
     }
 
     fn application_router(&self) -> axum::Router {
@@ -68,12 +84,16 @@ mod backend;
 mod cache;
 pub mod config;
 pub mod metrics;
+mod names;
+mod network;
 mod persistent;
 mod pod;
+mod policy;
 mod relay;
 pub mod resource;
 pub mod server;
 pub use backend::Kubernetes;
+pub use names::Resolver;
 mod reconcile;
 
 #[cfg(test)]

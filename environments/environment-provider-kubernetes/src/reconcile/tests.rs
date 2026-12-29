@@ -46,7 +46,7 @@ async fn stable_keys_need_no_api_reads_and_missing_cached_children_cannot_cause_
         assert_eq!(cluster.lock().unwrap().api_reads, before);
 
         backend.sweep().await.unwrap();
-        assert_eq!(cluster.lock().unwrap().api_reads, before + 5);
+        assert_eq!(cluster.lock().unwrap().api_reads, before + 6);
         let before = cluster.lock().unwrap().api_reads;
 
         // Watch streams are independent. The CR's UID binding can arrive
@@ -54,6 +54,7 @@ async fn stable_keys_need_no_api_reads_and_missing_cached_children_cannot_cause_
         let cr = cluster.lock().unwrap().environment.clone().unwrap();
         backend.cache.seed(
             vec![serde_json::from_value(cr.clone()).unwrap()],
+            vec![],
             vec![],
             vec![],
             vec![],

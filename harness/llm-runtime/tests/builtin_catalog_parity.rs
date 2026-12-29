@@ -3,19 +3,15 @@ use harness::{
     storage::InMemoryBlobStore,
 };
 use serde_json::Value;
-use tools::{
-    builtin::{BuiltinTool, BuiltinToolOperation},
-    toolset::{BuiltinToolPresentation, EnvironmentToolsetConfig, ToolsetConfig},
-};
+use tools::toolset::{BuiltinToolPresentation, EnvironmentToolsetConfig, ToolsetConfig};
 
-fn config(case: &str, api: &ProviderApiKind) -> ToolsetConfig {
+fn config(case: &str, api: &ProviderApiKind, code_mode: bool) -> ToolsetConfig {
     let mut config = ToolsetConfig::empty();
     match case {
         "workspace" => config = ToolsetConfig::workspace(),
         "environment" | "one_shot" | "canonical" | "codex" => {
             config.builtin.environment = EnvironmentToolsetConfig::basic();
             config.environment_read = true;
-            config.environment_selection = true;
             if case == "one_shot" {
                 config.builtin.environment.continue_process = false;
             }
@@ -24,7 +20,6 @@ fn config(case: &str, api: &ProviderApiKind) -> ToolsetConfig {
             }
             if case == "codex" {
                 config.builtin.presentation = BuiltinToolPresentation::CodexLike;
-                config.builtin.vfs = tools::toolset::FilesystemToolsetConfig::workspace_edit();
             }
         }
         "web" => {
@@ -45,12 +40,13 @@ fn config(case: &str, api: &ProviderApiKind) -> ToolsetConfig {
         }
         _ => unreachable!(),
     }
+    config.code_mode = code_mode;
     config
 }
 
-fn registered(case: &str, api: &ProviderApiKind) -> Vec<ToolSpec> {
+fn registered(case: &str, api: &ProviderApiKind, code_mode: bool) -> Vec<ToolSpec> {
     let mut registered =
-        tools::toolset::register_toolset(&config(case, api)).expect("registrations");
+        tools::toolset::register_toolset(&config(case, api, code_mode)).expect("registrations");
     if case == "workflow" {
         for id in ["subagent.run", "subagent.delegate"] {
             let tool = tools::definitions::register(
@@ -58,23 +54,6 @@ fn registered(case: &str, api: &ProviderApiKind) -> Vec<ToolSpec> {
                 Default::default(),
                 harness::ToolParallelism::ParallelSafe,
                 Default::default(),
-            );
-            registered.tools.insert(tool.id.clone(), tool);
-        }
-        for operation in [
-            BuiltinToolOperation::JobSubmit,
-            BuiltinToolOperation::JobRun,
-        ] {
-            let builtin = BuiltinTool::environment_canonical(operation);
-            let tool = tools::definitions::register(
-                builtin.logical_id(),
-                tools::definitions::BuiltinSettings {
-                    presentation: BuiltinToolPresentation::Canonical,
-                    unscoped_paths: true,
-                    ..Default::default()
-                },
-                builtin.parallelism(),
-                builtin.execution_spec(),
             );
             registered.tools.insert(tool.id.clone(), tool);
         }
@@ -99,19 +78,15 @@ async fn fixture(api: ProviderApiKind, case: &str, code_mode: bool) -> Value {
         .into(),
         api_kind: api.clone(),
     };
-    let mut tools = registered(case, &api);
+    let mut tools = registered(case, &api, code_mode);
     let code_mode = code_mode.then(|| {
-        let presentation = harness::CodeModePresentation {
-            allowed_tools: tools.iter().map(|tool| tool.id.clone()).collect(),
-            ..Default::default()
-        };
         tools.push(tools::definitions::register(
             "code.execute",
             Default::default(),
             harness::ToolParallelism::ParallelSafe,
             Default::default(),
         ));
-        presentation
+        harness::CodeModePresentation::default()
     });
     let request = LlmRequest {
         code_mode,
@@ -181,7 +156,8 @@ async fn anthropic_builtin_inputs_avoid_top_level_combinators_with_and_without_c
         for code_mode in [false, true] {
             let wire = fixture(ProviderApiKind::AnthropicMessages, case, code_mode).await;
             let tools = wire["tools"].as_array().expect("advertised tools");
-            assert!(tools.iter().any(|tool| tool["name"] == "blob_put"));
+            let has_put = tools.iter().any(|tool| tool["name"] == "blob_put");
+            assert_eq!(has_put, code_mode, "{case}");
             for tool in tools {
                 let Some(schema) = tool.get("input_schema") else {
                     continue; // Provider-native tools have no custom input schema.
@@ -196,7 +172,7 @@ async fn anthropic_builtin_inputs_avoid_top_level_combinators_with_and_without_c
                 }
                 if matches!(
                     tool["name"].as_str(),
-                    Some("blob_put" | "Write" | "VfsWrite" | "write_file" | "vfs_write_file")
+                    Some("blob_put" | "Write" | "write_file")
                 ) {
                     assert!(
                         tool["description"]
@@ -215,10 +191,10 @@ async fn completions_codex_patches_remain_json_functions_including_code_mode() {
     for code_mode in [false, true] {
         let wire = fixture(ProviderApiKind::OpenAiCompletions, "codex", code_mode).await;
         let tools = wire["tools"].as_array().unwrap();
-        for name in ["apply_patch", "vfs_apply_patch"] {
+        {
             let tool = tools
                 .iter()
-                .find(|tool| tool["function"]["name"] == name)
+                .find(|tool| tool["function"]["name"] == "apply_patch")
                 .unwrap();
             assert_eq!(tool["type"], "function");
             let function = &tool["function"];
@@ -235,13 +211,8 @@ async fn completions_codex_patches_remain_json_functions_including_code_mode() {
             assert!(description.contains("JSON `patch` argument"));
             assert!(!description.contains("FREEFORM"));
         }
-        assert!(!tools.iter().any(|tool| matches!(
-            tool["function"]["name"].as_str(),
-            Some("edit_file" | "vfs_edit_file")
-        )));
-        for name in ["write_file", "vfs_write_file"] {
-            assert!(tools.iter().any(|tool| tool["function"]["name"] == name));
-        }
+        let has = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
+        assert!(has("write_file") && !has("edit_file"));
     }
 }
 

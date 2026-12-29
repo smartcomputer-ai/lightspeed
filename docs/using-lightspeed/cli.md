@@ -114,8 +114,16 @@ lightspeed chat --workspace WORKSPACE_ID --workspace-path /repo --workspace-acce
 ```
 
 `--upload` creates a workspace from a one-time snapshot of the local files.
-Later changes are made in Lightspeed. Both options default to `/workspace` with
+Later changes are made in Lightspeed. To keep a folder on a machine the same as a
+workspace, [connect it to the
+machine](../environments/connected-workspaces.md). Both options default to `/workspace` with
 edit access.
+
+A session with a profile takes its workspaces from there, so these two options are for chats
+without one.
+
+To change the access of a connected workspace from `edit` to `read` while the machine is
+away, add `--force` to `environment workspace connect`.
 
 ## Set default models
 
@@ -140,24 +148,33 @@ its flags. Many commands support `--json` for scripts.
 
 | Command group | Purpose |
 | --- | --- |
-| `session`, `chat`, `profile` | Inspect and run sessions, configure their setup, and manage reusable profiles. |
-| `workspace` | Work with persistent VFS files and snapshots. |
+| `session`, `chat`, `profile` | Inspect, configure, and run sessions, and manage reusable profiles. |
+| `workspace` | Work with persistent VFS files, snapshots, and earlier revisions. |
 | `model`, `credential`, `mcp`, `vault` | Connect model providers and MCP servers, and manage the credentials for them. |
-| `environment` | Provision or register machines and manage their lifecycle. |
+| `environment` | Provision or register machines, manage their lifecycle, and set their [variables](../environments/variables.md), [connected workspaces](../environments/connected-workspaces.md) and [network](../environments/network-access.md). |
 | `universe` | Select, create, protect, and delete [universes](../deployment/universes.md). |
 | `connect`, `token` | Save connections to runtimes, and generate runtime tokens. |
 | `api` | Call a generated operation with `api OPERATION --params params.json`. Use dedicated commands for streams and files. |
 
-For example, to update an idle session's configuration, read the current
-document, edit it, and put the complete configuration back.
+For example, to configure a session, give it a profile or a configuration of its own. The
+next run that starts uses it:
 
 ```bash
-lightspeed session config read SESSION_ID --json > session-config.json
-lightspeed session config put SESSION_ID --file session-config.json
+lightspeed session config read SESSION_ID
+lightspeed session config put SESSION_ID --profile PROFILE_ID --follow
+lightspeed session config put SESSION_ID --file config.json
 ```
 
-To apply an existing setup instead, use `session profile apply SESSION_ID
---profile PROFILE_ID`. See [Profiles and instructions](profiles-and-instructions.md).
+To choose the machine or the directory that it works in:
+
+```bash
+lightspeed session environment set SESSION_ID ENVIRONMENT_ID --directory acorn
+lightspeed session environment clear SESSION_ID
+```
+
+`lightspeed session read` shows the active configuration, which is what the runs really use.
+See [Choose a profile or a configuration of its
+own](profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own).
 
 ## Repair rejected context
 

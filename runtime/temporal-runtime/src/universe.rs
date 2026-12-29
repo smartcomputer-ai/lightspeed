@@ -257,6 +257,12 @@ impl UniverseRuntime {
         &self.environment_gateway
     }
 
+    /// Reach machines through this gateway instead of the configured one.
+    pub fn with_environment_gateway(mut self, gateway: EnvironmentGatewayClientConfig) -> Self {
+        self.environment_gateway = gateway;
+        self
+    }
+
     pub fn with_external_environments(mut self, allowed: bool) -> Self {
         self.environment_gateway.allow_external_environments = allowed;
         self
@@ -410,6 +416,7 @@ impl UniverseRuntime {
     /// provider's or universe's rows.
     async fn run_environment_work_loop(self: Arc<Self>) {
         use crate::environments::lifecycle::{ProviderWork, WORK_TICK, clock_ms};
+        use store_pg::changes::{ChangeKind, gather, next_change_of};
         let mut interval = tokio::time::interval(WORK_TICK);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let work = ProviderWork::default();
@@ -420,9 +427,7 @@ impl UniverseRuntime {
             tokio::select! {
                 _ = interval.tick() => {}
                 _ = self.environment_signals.work_nudged() => {}
-                change = changes.recv() => {
-                    if matches!(change, Ok(Some(ref change)) if change.kind != store_pg::changes::ChangeKind::Environment) { continue; }
-                }
+                () = next_change_of(ChangeKind::Environment, &mut changes) => gather(&mut changes).await,
             }
             let now = clock_ms();
             let universe_ids = match store_pg::list_universes_with_environment_work(

@@ -144,6 +144,7 @@ async fn create_until_active(
         template_id: template_id.clone(),
         display_name: None,
         idle,
+        network: None,
     };
     let mut observation = controller.create_target(&params).await?.target;
     loop {

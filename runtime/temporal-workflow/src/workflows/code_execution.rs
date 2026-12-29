@@ -599,6 +599,7 @@ mod tests {
         assert!(recovery_result(&snapshot).resolutions.is_empty());
         let resolution = PromiseResolution::Resolved {
             payload_ref: Some(BlobRef::from_bytes(b"compact output")),
+            summary: None,
         };
         snapshot.resolution = Some(resolution.clone());
         assert_eq!(

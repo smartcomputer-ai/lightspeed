@@ -2,7 +2,8 @@
   "version": "0.5.0",
   "gitSha": "86f6adf3",
   "channel": "stable",
-  "protocolVersion": 7,
+  "protocolVersion": 8,
+  "protocolRevision": 0,
   "builtAtMs": 1761400000000,
   "artifacts": {
     "x86_64-unknown-linux-musl": {

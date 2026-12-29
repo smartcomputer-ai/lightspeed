@@ -27,9 +27,8 @@ pub const DEFAULT_BOTS_TASK_QUEUE: &str = "lightspeed-bots";
 /// Ordinary bot activities: core calls, store writes, receipts.
 pub const BOT_ACTIVITY_START_TO_CLOSE: Duration = Duration::from_secs(60);
 pub const BOT_ACTIVITY_MAX_ATTEMPTS: i32 = 5;
-/// The poll activity absorbs environment wake latency (`environmentNotReady`
-/// retries) without badly overlapping the next fire; overlap policy `Skip`
-/// drops collisions.
+/// A poll waits for an address outside, and then stores what is new there.
+/// Overlap policy `Skip` drops a fire that comes meanwhile.
 pub const BOT_POLL_START_TO_CLOSE: Duration = Duration::from_secs(240);
 pub const BOT_POLL_MAX_ATTEMPTS: i32 = 6;
 /// While a lane waits on a started run, how often the controller checks that the

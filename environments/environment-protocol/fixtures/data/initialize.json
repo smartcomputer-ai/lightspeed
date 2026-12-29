@@ -1,13 +1,15 @@
 {
   "params": {
-    "protocolVersion": 7,
+    "protocolVersion": 8,
+    "protocolRevision": 0,
     "clientInfo": {
       "name": "lightspeed-runtime",
       "version": "0.5.0"
     }
   },
   "response": {
-    "protocolVersion": 7,
+    "protocolVersion": 8,
+    "protocolRevision": 0,
     "plane": "data",
     "daemonInstanceId": "envd_01jb8x7k2m",
     "serverInfo": {
@@ -26,17 +28,12 @@
     },
     "capabilities": {
       "filesystem": {
-        "write": true,
-        "transfer": true
+        "write": true
       },
       "process": {
         "pty": true,
         "tree": "posixProcessGroup",
         "interrupt": {"pipe": true, "pty": true},
-        "termination": "gracefulThenKill"
-      },
-      "job": {
-        "tree": "posixProcessGroup",
         "termination": "gracefulThenKill"
       },
       "server": {
@@ -46,6 +43,12 @@
         ],
         "tree": "posixProcessGroup",
         "termination": "gracefulThenKill"
+      },
+      "folder": {
+        "edit": true
+      },
+      "secrets": {
+        "file": true
       }
     },
     "limits": {
@@ -59,13 +62,6 @@
         "maxExitedRetainedBytes": 67108864,
         "terminateGraceMs": 5000,
         "maxInputQueueBytes": 1048576
-      },
-      "job": {
-        "maxReadBytes": 4194304,
-        "maxRequestJobs": 64,
-        "maxRetainedOutputBytes": 2097152,
-        "recordRetentionMs": 604800000,
-        "cancelGraceMs": 5000
       },
       "server": {
         "maxMessageBytes": 1048576,
@@ -103,19 +99,16 @@
           "maxFileBytes": 262144,
           "maxTotalBytes": 4194304,
           "maxDurationMs": 30000
-        },
-        "transfer": {
-          "maxActiveOperations": 8,
-          "maxContentChunkBytes": 4194304,
-          "maxInventoryPageEntries": 1000,
-          "receiptRetentionMs": 86400000,
-          "maxEntries": 100000,
-          "maxDepth": 64,
-          "maxFileBytes": 1099511627776,
-          "maxTotalBytes": 1099511627776,
-          "maxManifestBytes": 33554432,
-          "maxDurationMs": 86400000
         }
+      },
+      "folder": {
+        "maxFolders": 64,
+        "maxEntries": 200000,
+        "maxFileBytes": 1099511627776,
+        "maxPageEntries": 10000,
+        "maxContentBytes": 8388608,
+        "maxLeftBehind": 1000,
+        "maxCountedFiles": 100000
       }
     },
     "defaultCwd": "/workspace",
@@ -123,11 +116,11 @@
   },
   "error": {
     "code": -32005,
-    "message": "protocol version 6 is not supported; this peer speaks 7",
+    "message": "protocol version 7 is not supported; this peer speaks 8",
     "data": {
       "kind": "versionMismatch",
-      "expected": 7,
-      "received": 6
+      "expected": 8,
+      "received": 7
     }
   }
 }

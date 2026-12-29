@@ -26,6 +26,9 @@ export interface TranscriptMedia {
 
 export type TranscriptEntry =
   | { kind: "agent-note"; key: string; senderSessionId: string; text: string }
+  /// What the runtime told the model about its running commands. The model
+  /// reads it as a user message, but nobody wrote it.
+  | { kind: "runtime-note"; key: string; text: string }
   | {
       kind: "message";
       key: string;
@@ -74,6 +77,9 @@ export type TranscriptEntry =
   | TranscriptRunSummary
   | TranscriptQuestion
   | { kind: "marker"; key: string; text: string; tone: "muted" | "error"; pending?: boolean };
+
+/// The source label of the entries that hold these notes.
+const RUNNING_COMMANDS_NOTE = "running_commands";
 
 /// A request for input a run raised, at the point it was raised: the
 /// question as its arguments, the response as its result. Approvals keep
@@ -890,6 +896,14 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
       lastToolResultCallId = kind.callId;
     } else if (kind.type !== "message") {
       lastToolResultCallId = null;
+    }
+    if (kind.type === "message" && source?.type === "runtime" && source.label === RUNNING_COMMANDS_NOTE) {
+      // Brackets tell the model that nobody typed this; the row says it itself.
+      const text = (item.text ?? item.preview ?? "").replace(/^\[([^]*)\]$/, "$1");
+      if (text) state.entries.push({ kind: "runtime-note", key: item.id, text });
+      openInputEntry = null;
+      openInputKey = null;
+      continue;
     }
     if (kind.type === "message" && kind.role === "user" && item.text && source?.type !== "tool") {
       if (source?.type === "contextEdit" && item.key?.startsWith("runtime.agent_message.") && item.origin?.startsWith("agent:")) {

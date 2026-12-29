@@ -225,12 +225,12 @@ pub(super) async fn check_execution(
                 }
             };
             match result.resolutions.get(&request.completion_key) {
-                Some(harness::PromiseResolution::Resolved { payload_ref }) => {
+                Some(harness::PromiseResolution::Resolved { payload_ref, .. }) => {
                     Ok(PromiseSourceCheckResult::Resolved {
                         payload_ref: payload_ref.clone(),
                     })
                 }
-                Some(harness::PromiseResolution::Failed { error_ref }) => {
+                Some(harness::PromiseResolution::Failed { error_ref, .. }) => {
                     Ok(PromiseSourceCheckResult::Failed {
                         error_ref: error_ref.clone(),
                     })

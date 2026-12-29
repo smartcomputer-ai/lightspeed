@@ -5,11 +5,10 @@ mod support;
 
 use api::{
     AgentApiErrorKind, AgentApiService, ContextAppendEntry, ContextAppendParams,
-    ContextAppendStatus, ContextEntryKindView, ContextMessageRoleView, FeaturesConfig,
-    InlineAgentProfile, InputItem, ProfileDocument, ProfileInstructions, ProfileSource,
-    RunListParams, RunStartParams, RunStartSource, SessionConfig, SessionConfigPutParams,
-    SessionDeleteParams, SessionEventsReadParams, SessionLifecycleStatus, SessionListParams,
-    SessionReadParams, SessionStartParams, SkillListParams, TimersFeature,
+    ContextAppendStatus, ContextEntryKindView, ContextMessageRoleView, InputItem, RunListParams,
+    RunStartParams, RunStartSource, SessionDeleteParams, SessionEventsReadParams,
+    SessionLifecycleStatus, SessionListParams, SessionReadParams, SessionStartParams,
+    SkillListParams,
 };
 use api_projection::model_to_api;
 use base64::Engine as _;
@@ -18,8 +17,8 @@ use harness::{
     storage::{BlobStore, SessionStore},
 };
 use support::live::{
-    LIVE_TEST_LOCK, fake_worker_activities, final_assistant_text, live_workflow_handle,
-    openai_completions_live_model, openai_live_model, read_session_view, require_openai_live_env,
+    LIVE_TEST_LOCK, chat_completions_live_model, fake_worker_activities, final_assistant_text,
+    live_workflow_handle, openai_live_model, read_session_view, require_openai_live_env,
     require_storage_live_env, run_with_live_worker, start_text_run, wait_for_admission_failure,
     wait_for_session_lifecycle, wait_for_terminal_run,
 };
@@ -51,7 +50,6 @@ async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Resu
         with_request_context(context, async {
             let id = session_id.as_str().to_owned();
             api.start_session(SessionStartParams {
-                engine: None,
                 access: Some(api::AccessInput {
                     visibility: Some(api::Visibility::Restricted),
                 }),
@@ -61,8 +59,9 @@ async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Resu
                     "internal".into(),
                     "not-for-model".into(),
                 )]),
-                config: None,
                 profile: None,
+                config: None,
+                environment: None,
                 delete_after_close_ms: None,
                 integration: None,
             })
@@ -135,34 +134,40 @@ async fn temporal_live_a_failed_start_leaves_nothing_live() -> anyhow::Result<()
             .with_task_queue(task_queue)
             .build();
 
-        // Only preparing the toolset shows that this choice names no tool, and that
-        // happens during setup, after the workflow has opened the session.
-        let job = std::collections::BTreeMap::from([(
-            "failed-start".to_owned(),
-            uuid::Uuid::new_v4().simple().to_string(),
-        )]);
+        // Only preparing the tools shows that the API of this model can't call an MCP server
+        // itself, and that happens after the workflow has opened the session.
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let server_id = format!("failed_start_{unique}");
+        api.put_mcp_server(api::McpServerPutParams {
+            server: api::McpServerInput {
+                server_id: server_id.clone(),
+                display_name: None,
+                server_url: format!("https://{unique}.example.com/mcp"),
+                default_server_label: "failed_start".to_owned(),
+                description: None,
+                allowed_tools: None,
+                execution: api::RemoteMcpExecution::Provider,
+                exposure: api::RemoteMcpExposure::Inject,
+                approval: api::RemoteMcpApprovalPolicy::Never,
+                defer_loading: None,
+                allow_private_network: false,
+                auth_policy: api::McpServerAuthPolicy::None,
+                credential: None,
+                headers: Default::default(),
+                status: api::McpServerStatus::Active,
+            },
+            expected_revision: None,
+        })
+        .await?;
+        let job = std::collections::BTreeMap::from([("failed-start".to_owned(), unique)]);
         let params = |id: Option<String>| SessionStartParams {
-            engine: None,
-            access: None,
             metadata: job.clone(),
             session_id: id,
-            display_name: None,
-            config: Some(
-                SessionConfig {
-                    model: Some(model_to_api(&model)),
-                    generation: Some(api::GenerationConfig {
-                        tool_choice: Some(api::ToolChoice::Specific {
-                            tool_id: "typo".to_owned(),
-                        }),
-                        ..Default::default()
-                    }),
-                    ..SessionConfig::default()
-                }
-                .into(),
-            ),
-            profile: None,
-            delete_after_close_ms: None,
-            integration: None,
+            config: Some(api::AgentConfig {
+                mcp_servers: vec![server_id.clone()],
+                ..support::live::config_with_model(&chat_completions_live_model())
+            }),
+            ..Default::default()
         };
         let listed = async || -> anyhow::Result<Vec<api::SessionSummaryView>> {
             Ok(api
@@ -182,7 +187,7 @@ async fn temporal_live_a_failed_start_leaves_nothing_live() -> anyhow::Result<()
             .expect_err("setup fails");
         assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest, "{error:?}");
         assert!(
-            error.message.contains("missing active tool typo"),
+            error.message.contains("provider-executed MCP tool"),
             "{error:?}"
         );
         let rows = listed().await?;
@@ -213,6 +218,8 @@ async fn temporal_live_a_failed_start_leaves_nothing_live() -> anyhow::Result<()
             force: true,
         })
         .await?;
+        api.delete_mcp_server(api::McpServerDeleteParams { server_id })
+            .await?;
         Ok(())
     })
     .await
@@ -246,7 +253,7 @@ async fn temporal_live_anthropic_standalone_compaction_and_continuation() -> any
     let model = harness::ModelSelection {
         provider_id: "anthropic".into(),
         api_kind: harness::ProviderApiKind::AnthropicMessages,
-        model: "claude-opus-5-5".into(),
+        model: "claude-opus-5-6".into(),
     };
     let activities = WorkerActivities::from_env().await?;
     run_with_live_worker(activities, |client, queue, session| {
@@ -272,29 +279,17 @@ async fn run_compaction_live_client(
     let api = GatewayAgentApi::builder(client, store)
         .with_task_queue(queue)
         .build();
-    let mut config = SessionConfig {
-        model: Some(model_to_api(&model)),
-        generation: Some(api::GenerationConfig {
-            max_output_tokens: Some(2048),
-            ..Default::default()
-        }),
-        context: Some(api::ContextConfig {
-            compaction: Some(api::CompactionPolicy::Disabled),
-            input_limit_tokens: None,
-        }),
-        ..Default::default()
+    let compacting = |policy: api::CompactionPolicy| {
+        let mut config = support::live::config_with_model(&model);
+        let options = &mut config.model.as_mut().unwrap().options;
+        options.max_output_tokens = Some(2048);
+        options.compaction = Some(policy);
+        config
     };
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.to_string()),
-        display_name: None,
-        config: Some(config.clone().into()),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
+    api.start_session(support::live::session_with(
+        &session_id,
+        compacting(api::CompactionPolicy::Disabled),
+    ))
     .await?;
     api.append_context(ContextAppendParams {
         session_id: session_id.to_string(),
@@ -323,13 +318,11 @@ async fn run_compaction_live_client(
     );
     let view = read_session_view(&api, &session_id).await?;
     assert_eq!(
-        view.config
-            .as_ref()
-            .and_then(api::SessionConfigDocument::as_core)
-            .unwrap()
-            .context
+        view.active_config
             .as_ref()
             .unwrap()
+            .model
+            .options
             .compaction,
         Some(api::CompactionPolicy::Disabled)
     );
@@ -371,15 +364,15 @@ async fn run_compaction_live_client(
 
     // Proactive compaction uses the same hosted activity after token usage is observed,
     // when the next run starts.
-    config.context.as_mut().unwrap().compaction = Some(api::CompactionPolicy::ProviderStandalone {
-        compact_threshold_tokens: Some(500),
-        target_tokens: None,
-    });
-    let view = read_session_view(&api, &session_id).await?;
-    api.put_session_config(SessionConfigPutParams {
+    api.put_session_config(api::SessionConfigPutParams {
         session_id: session_id.to_string(),
-        config: config.into(),
-        expected_config_revision: Some(view.config_revision),
+        profile: None,
+        config: Some(compacting(api::CompactionPolicy::ProviderStandalone {
+            compact_threshold_tokens: Some(500),
+            target_tokens: None,
+        })),
+        environment: None,
+        expected_config_revision: Some(1),
     })
     .await?;
     api.append_context(ContextAppendParams { session_id: session_id.to_string(), entries: vec![ContextAppendEntry {
@@ -643,13 +636,13 @@ async fn temporal_live_session_read_needs_no_worker_and_reports_a_dead_execution
             .with_task_queue(task_queue)
             .build();
         api.start_session(SessionStartParams {
-            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
             display_name: None,
-            config: None,
             profile: None,
+            config: None,
+            environment: None,
             delete_after_close_ms: None,
             integration: None,
         })
@@ -790,16 +783,15 @@ async fn temporal_live_provider_rejection_withdraws_the_input_and_the_session_co
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires ./dev.sh infra, Postgres, Temporal, and OPENAI_API_KEY (costs real money)"]
-async fn temporal_live_openai_completions_tool_call_round_trip() -> anyhow::Result<()> {
+#[ignore = "requires ./dev.sh infra, Postgres, Temporal, and DEEPSEEK_API_KEY (costs real money)"]
+async fn temporal_live_chat_completions_tool_call_round_trip() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
-    require_openai_live_env()?;
 
     let activities = WorkerActivities::from_env().await?;
     run_with_live_worker(activities, |client, queue, session_id| {
-        run_builtin_tool_live_client(client, queue, session_id, openai_completions_live_model())
+        run_builtin_tool_live_client(client, queue, session_id, chat_completions_live_model())
     })
     .await
 }
@@ -833,7 +825,7 @@ async fn temporal_live_anthropic_messages_tool_call_round_trip() -> anyhow::Resu
         provider_id: "anthropic".to_owned(),
         model: std::env::var("ANTHROPIC_MESSAGES_MODEL")
             .or_else(|_| std::env::var("ANTHROPIC_LIVE_MODEL"))
-            .unwrap_or_else(|_| "claude-opus-5".to_owned()),
+            .unwrap_or_else(|_| "claude-opus-5-6".to_owned()),
     };
     let activities = WorkerActivities::from_env().await?;
     run_with_live_worker(activities, |client, queue, session_id| {
@@ -858,7 +850,7 @@ async fn temporal_live_openai_run_uses_a_provider_from_an_attached_shared_vault(
             GatewayDeploymentApi,
             request_context::{RequestContext, with_request_context},
         },
-        worker::{sessions_worker, worker_runtime},
+        worker::worker_runtime,
     };
     use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
 
@@ -878,9 +870,10 @@ async fn temporal_live_openai_run_uses_a_provider_from_an_attached_shared_vault(
     )?);
     let deployment = GatewayDeploymentApi::new(universes.clone());
     let activities = WorkerActivities::with_runtime(universes.clone());
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue, activities)?;
+    let mut worker =
+        support::live::SessionsWorkers::new(&runtime, client.clone(), task_queue, activities)?;
     let shutdown_worker = worker.shutdown_handle();
-    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    let worker_future = worker.run();
     tokio::pin!(worker_future);
 
     let universe_id = uuid::Uuid::new_v4();
@@ -970,18 +963,12 @@ async fn temporal_live_openai_run_uses_a_provider_from_an_attached_shared_vault(
             );
 
             api.start_session(SessionStartParams {
-                engine: None,
                 access: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
-                config: Some(
-                    SessionConfig {
-                        model: Some(model_to_api(&model)),
-                        ..SessionConfig::default()
-                    }
-                    .into(),
-                ),
+                config: Some(support::live::config_with_model(&model)),
+                environment: None,
                 profile: None,
                 delete_after_close_ms: None,
                 integration: None,
@@ -1051,18 +1038,12 @@ async fn run_checkpoint_and_bounded_reads_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: Some("Checkpoint and bounded reads live test".to_owned()),
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -1249,155 +1230,43 @@ async fn run_fake_live_client(
 
     let started = api
         .start_session(SessionStartParams {
-            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
             display_name: None,
-            config: Some(
-                SessionConfig {
-                    model: Some(model_to_api(&model)),
-                    ..SessionConfig::default()
-                }
-                .into(),
-            ),
+            config: Some(support::live::config_with_model(&model)),
+            environment: None,
             profile: None,
             delete_after_close_ms: None,
             integration: None,
         })
         .await?;
     assert_eq!(started.session.id, session_id.as_str());
-    let started_view = read_session_view(&api, &session_id).await?;
-    assert!(
-        !started_view
-            .active_context
-            .entries
-            .iter()
-            .any(
-                |entry| entry.key.as_deref() == Some(tools::catalog::VFS_CATALOG_CONTEXT_KEY)
-                    && matches!(entry.kind, ContextEntryKindView::Catalog { .. })
-            )
-    );
-
-    let mut enabled_config = started_view
-        .config
-        .clone()
-        .and_then(api::SessionConfigDocument::into_core)
-        .expect("started session config");
-    let mut enabled_features = enabled_config.features.unwrap_or_default();
-    enabled_features.vfs = Some(api::VfsFeature {
-        working_directory: None,
-        version: api::CURRENT_FEATURE_VERSION,
-        workspaces: Vec::new(),
-        prompts: None,
-        skills: None,
-    });
-    enabled_features.environments = Some(api::EnvironmentsFeature {
-        version: api::CURRENT_FEATURE_VERSION,
-        selection: false,
-        prompts: None,
-        skills: None,
-        environments: Vec::new(),
-    });
-    enabled_config.features = Some(enabled_features);
-    let enabled = api
-        .put_session_config(SessionConfigPutParams {
-            session_id: session_id.as_str().to_owned(),
-            expected_config_revision: Some(started.session.config_revision),
-            config: enabled_config.into(),
-        })
-        .await?;
-    let enabled_view = read_session_view(&api, &session_id).await?;
-    assert!(
-        enabled_view
-            .active_context
-            .entries
-            .iter()
-            .any(
-                |entry| entry.key.as_deref() == Some(tools::catalog::VFS_CATALOG_CONTEXT_KEY)
-                    && matches!(entry.kind, ContextEntryKindView::Catalog { .. })
-            )
-    );
-    let selection_tool_ids = [
-        "environment.list",
-        "environment.activate",
-        "environment.deactivate",
-    ];
-    assert!(
-        enabled_view
-            .active_tools
-            .tools
-            .iter()
-            .any(|tool| { tool.tool_id == "environment.read" })
-    );
-    assert!(selection_tool_ids.iter().all(|name| {
-        enabled_view
-            .active_tools
-            .tools
-            .iter()
-            .all(|tool| tool.tool_id != *name)
-    }));
-
-    let mut selection_config = enabled_view
-        .config
-        .clone()
-        .and_then(api::SessionConfigDocument::into_core)
-        .expect("enabled session config");
-    selection_config
-        .features
-        .as_mut()
-        .and_then(|features| features.environments.as_mut())
-        .expect("environment feature")
-        .selection = true;
-    let selection_enabled = api
-        .put_session_config(SessionConfigPutParams {
-            session_id: session_id.as_str().to_owned(),
-            expected_config_revision: Some(enabled.session.config_revision),
-            config: selection_config.into(),
-        })
-        .await?;
-    let selection_enabled_view = read_session_view(&api, &session_id).await?;
-    assert!(selection_tool_ids.iter().all(|name| {
-        selection_enabled_view
-            .active_tools
-            .tools
-            .iter()
-            .any(|tool| tool.tool_id == *name)
-    }));
-    assert!(
-        selection_enabled_view
-            .active_tools
-            .tools
-            .iter()
-            .any(|tool| { tool.tool_id == "environment.read" })
-    );
-
-    let mut disabled_config = selection_enabled_view
-        .config
-        .clone()
-        .and_then(api::SessionConfigDocument::into_core)
-        .expect("enabled session config");
-    if let Some(features) = disabled_config.features.as_mut() {
-        features.vfs = None;
-        features.environments = None;
-    }
-    api.put_session_config(SessionConfigPutParams {
+    assert_eq!(started.session.config_revision, 1);
+    let lists_workspaces = async || -> anyhow::Result<bool> {
+        let view = read_session_view(&api, &session_id).await?;
+        Ok(view.active_context.entries.iter().any(|entry| {
+            entry.key.as_deref() == Some(tools::catalog::VFS_CATALOG_CONTEXT_KEY)
+                && matches!(entry.kind, ContextEntryKindView::Catalog { .. })
+        }))
+    };
+    let put = |config: api::AgentConfig, expected: u64| api::SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
-        expected_config_revision: Some(selection_enabled.session.config_revision),
-        config: disabled_config.into(),
-    })
-    .await?;
-    let disabled_view = read_session_view(&api, &session_id).await?;
-    assert!(
-        !disabled_view
-            .active_context
-            .entries
-            .iter()
-            .any(
-                |entry| entry.key.as_deref() == Some(tools::catalog::VFS_CATALOG_CONTEXT_KEY)
-                    && matches!(entry.kind, ContextEntryKindView::Catalog { .. })
-            )
-    );
+        profile: None,
+        config: Some(config),
+        environment: None,
+        expected_config_revision: Some(expected),
+    };
+    assert!(!lists_workspaces().await?);
+    let with_workspaces = api::AgentConfig {
+        workspaces: Some(api::Workspaces {
+            attached: Vec::new(),
+            instructions: false,
+            skills: false,
+        }),
+        ..support::live::config_with_model(&model)
+    };
+    api.put_session_config(put(with_workspaces, 1)).await?;
 
     let first = api
         .start_run(RunStartParams {
@@ -1417,6 +1286,9 @@ async fn run_fake_live_client(
     let first_run = wait_for_terminal_run(&api, &session_id, &first.run.id).await?;
     let first_output = final_assistant_text(&first_run).expect("first assistant output");
     assert!(first_output.contains("Fake agent completed run"));
+    assert!(lists_workspaces().await?);
+    api.put_session_config(put(support::live::config_with_model(&model), 2))
+        .await?;
 
     let second = api
         .start_run(RunStartParams {
@@ -1436,6 +1308,7 @@ async fn run_fake_live_client(
     let second_run = wait_for_terminal_run(&api, &session_id, &second.run.id).await?;
     let second_output = final_assistant_text(&second_run).expect("second assistant output");
     assert!(second_output.contains("Fake agent completed run"));
+    assert!(!lists_workspaces().await?);
 
     // Retried session/runs/start with the same submission id and input returns the
     // original run instead of starting a second one.
@@ -1478,13 +1351,13 @@ async fn run_fake_live_client(
     // Retried session/start with the same session id returns the session.
     let restarted = api
         .start_session(SessionStartParams {
-            engine: None,
             access: None,
             metadata: Default::default(),
             session_id: Some(session_id.as_str().to_owned()),
             display_name: None,
-            config: None,
             profile: None,
+            config: None,
+            environment: None,
             delete_after_close_ms: None,
             integration: None,
         })
@@ -1575,13 +1448,13 @@ async fn run_lifecycle_delete_mode(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: Some("Lifecycle delete live test".to_owned()),
-        config: None,
         profile: None,
+        config: None,
+        environment: None,
         delete_after_close_ms: None,
         integration: None,
     })
@@ -1681,18 +1554,12 @@ async fn run_continue_as_new_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -1844,18 +1711,12 @@ async fn run_context_append_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2072,18 +1933,12 @@ async fn run_admission_failure_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2204,25 +2059,16 @@ async fn run_openai_live_client(
         .build();
 
     let start = SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: None,
-        profile: Some(ProfileSource::Inline {
-            profile: Box::new(InlineAgentProfile {
-                display_name: Some("OpenAI live test".to_owned()),
-                description: None,
-                document: ProfileDocument {
-                    config: Some(SessionConfig::default()),
-                    instructions: Some(ProfileInstructions::Text {
-                        text: instructions.to_owned(),
-                    }),
-                    ..ProfileDocument::default()
-                },
-            }),
+        profile: None,
+        config: Some(api::AgentConfig {
+            instructions: Some(instructions.to_owned()),
+            ..Default::default()
         }),
+        environment: None,
         delete_after_close_ms: None,
         integration: None,
     };
@@ -2230,11 +2076,10 @@ async fn run_openai_live_client(
     let session = read_session_view(&api, &session_id).await?;
     assert_eq!(
         session
-            .config
+            .active_config
             .as_ref()
-            .and_then(api::SessionConfigDocument::as_core)
-            .and_then(|config| config.model.as_ref()),
-        Some(&model_to_api(&model)),
+            .map(|config| config.model.route()),
+        Some(model_to_api(&model)),
         "creation must persist the universe default"
     );
 
@@ -2261,29 +2106,17 @@ async fn run_openai_live_client(
         Some(api::ModelDefaultSlot::AgentRun)
     );
 
-    // Reopening and sparse updates use the stored model after policy is cleared.
+    // Retrying the start and a configuration without a model use the model that the session started
+    // with, also after the default is cleared.
     api.start_session(start.clone()).await?;
-    let replaced = api
-        .put_session_config(SessionConfigPutParams {
-            session_id: session_id.as_str().to_owned(),
-            config: SessionConfig::default().into(),
-            expected_config_revision: Some(session.config_revision),
-        })
-        .await?
-        .session;
-    assert_eq!(
-        read_session_view(&api, &session_id).await?.config,
-        session.config
-    );
-    api.apply_profile(api::ProfileApplyParams {
+    api.put_session_config(api::SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
-        profile: start.profile.expect("inline test profile"),
-        expected_config_revision: Some(replaced.config_revision),
-        expected_tools_revision: None,
+        profile: None,
+        config: start.config,
+        environment: None,
+        expected_config_revision: Some(1),
     })
     .await?;
-    let reapplied = read_session_view(&api, &session_id).await?;
-    assert_eq!(reapplied.config, session.config);
 
     let run = api
         .start_run(RunStartParams {
@@ -2301,6 +2134,10 @@ async fn run_openai_live_client(
         })
         .await?;
     let run = wait_for_terminal_run(&api, &session_id, &run.run.id).await?;
+    assert_eq!(
+        read_session_view(&api, &session_id).await?.config,
+        session.config
+    );
     let output = final_assistant_text(&run).expect("OpenAI assistant output");
     let normalized = output.to_lowercase();
     assert!(
@@ -2329,14 +2166,18 @@ async fn run_builtin_tool_live_client(
     session_id: SessionId,
     model: harness::ModelSelection,
 ) -> anyhow::Result<()> {
-    // gpt-6-sol requires reasoning to be disabled when combining function
-    // tools with Chat Completions. This fixture tests tool execution.
-    let generation = (model.api_kind == harness::ProviderApiKind::OpenAiCompletions).then(|| {
-        api::GenerationConfig {
-            reasoning_effort: Some("none".to_owned()),
-            ..Default::default()
-        }
-    });
+    let mut config = support::live::config_with_model(&model);
+    config.tools.timers = true;
+    config.instructions = Some(
+        "You are in a live tool integration test. You must use the requested tools before \
+         replying, then follow the exact-output instruction."
+            .to_owned(),
+    );
+    if model.api_kind == harness::ProviderApiKind::OpenAiCompletions {
+        // This fixture tests tool execution, for which Chat Completions models need no
+        // reasoning.
+        config.model.as_mut().unwrap().options.reasoning_effort = Some("none".to_owned());
+    }
     let store = pg_store_from_env().await?;
     support::live::seed_agent_default(&store, &model).await?;
     support::live::provide_model_through_live_tests_vault(
@@ -2349,39 +2190,8 @@ async fn run_builtin_tool_live_client(
         .with_task_queue(task_queue)
         .build();
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(SessionConfig {
-            model: Some(model_to_api(&model)),
-            generation,
-            features: Some(FeaturesConfig {
-                timers: Some(TimersFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                }),
-                ..FeaturesConfig::default()
-            }),
-            ..SessionConfig::default()
-        }.into()),
-        profile: Some(ProfileSource::Inline {
-            profile: Box::new(InlineAgentProfile {
-                display_name: Some("Built-in tool live test".to_owned()),
-                description: None,
-                document: ProfileDocument {
-                    instructions: Some(ProfileInstructions::Text {
-                        text: "You are in a live tool integration test. You must use the requested tools before replying, then follow the exact-output instruction.".to_owned(),
-                    }),
-                    ..ProfileDocument::default()
-                },
-            }),
-        }),
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(support::live::session_with(&session_id, config))
+        .await?;
 
     let run = api
         .start_run(RunStartParams {
@@ -2518,13 +2328,13 @@ async fn run_session_metadata_live_client(
 
     let started = api
         .start_session(SessionStartParams {
-            engine: None,
             access: None,
             session_id: Some(session_id.as_str().to_owned()),
             display_name: Some("Metadata live test".to_owned()),
             metadata: job.clone(),
-            config: None,
             profile: None,
+            config: None,
+            environment: None,
             delete_after_close_ms: None,
             integration: None,
         })
@@ -2588,13 +2398,13 @@ async fn run_session_metadata_live_client(
     // The registration bounds apply at start and at put.
     let reserved = api
         .start_session(SessionStartParams {
-            engine: None,
             access: None,
             session_id: Some(format!("{}-reserved", session_id.as_str())),
             display_name: None,
             metadata: BTreeMap::from([pair("lightspeed.owner", "x")]),
-            config: None,
             profile: None,
+            config: None,
+            environment: None,
             delete_after_close_ms: None,
             integration: None,
         })
@@ -2641,18 +2451,12 @@ async fn run_provider_rejection_live_client(
         .with_task_queue(task_queue)
         .build();
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: Some("Provider rejection live test".to_owned()),
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2866,24 +2670,14 @@ mod model_catalog_live {
         }
     }
 
-    fn start(session_id: &SessionId, model: Option<api::ModelConfig>) -> SessionStartParams {
-        SessionStartParams {
-            engine: None,
-            access: None,
-            metadata: Default::default(),
-            session_id: Some(session_id.as_str().to_owned()),
-            display_name: None,
-            config: Some(
-                SessionConfig {
-                    model,
-                    ..SessionConfig::default()
-                }
-                .into(),
-            ),
-            profile: None,
-            delete_after_close_ms: None,
-            integration: None,
-        }
+    fn start(session_id: &SessionId, model: api::ModelConfig) -> SessionStartParams {
+        support::live::session_with(
+            session_id,
+            api::AgentConfig {
+                model: Some(model.into()),
+                ..Default::default()
+            },
+        )
     }
 
     fn text_run(session_id: &SessionId, model: Option<api::ModelConfig>) -> RunStartParams {
@@ -2925,13 +2719,13 @@ mod model_catalog_live {
         let _ = dotenvy::dotenv();
         require_storage_live_env()?;
         let catalog = catalog_with(
-            "version: 1\nproviders:\n  openai:\n    models:\n      gpt-6-sol: { visibility: denied, reason: \"Retired here.\" }\n",
+            "version: 1\nproviders:\n  openai:\n    models:\n      gpt-6.2-sol: { visibility: denied, reason: \"Retired here.\" }\n",
         );
 
         run_with_catalog_runtimes(catalog.clone(), catalog, |api, _client, _| async move {
             let session_id = new_session_id();
             let error = api
-                .start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+                .start_session(start(&session_id, openai("gpt-6.2-sol")))
                 .await
                 .expect_err("a denied model opens no session");
             assert_refused(error.clone(), api::ModelRefusalCause::Denied);
@@ -2961,11 +2755,11 @@ mod model_catalog_live {
         let _lock = LIVE_TEST_LOCK.lock().await;
         let _ = dotenvy::dotenv();
         require_storage_live_env()?;
-        let catalog = catalog_with("version: 1\nproviders:\n  openai:\n    allow: [gpt-6-sol]\n");
+        let catalog = catalog_with("version: 1\nproviders:\n  openai:\n    allow: [gpt-6.2-sol]\n");
 
         run_with_catalog_runtimes(catalog.clone(), catalog, |api, _client, _| async move {
             let session_id = new_session_id();
-            api.start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+            api.start_session(start(&session_id, openai("gpt-6.2-sol")))
                 .await?;
             let error = api
                 .start_run(text_run(&session_id, Some(openai("gpt-6.1-terra"))))
@@ -2991,13 +2785,14 @@ mod model_catalog_live {
 
         run_with_catalog_runtimes(before, after, |api, _client, _| async move {
             let session_id = new_session_id();
-            api.start_session(start(&session_id, Some(openai("gpt-6-sol"))))
+            api.start_session(start(&session_id, openai("gpt-6.2-sol")))
                 .await?;
-            let error = api
-                .start_run(text_run(&session_id, None))
-                .await
-                .expect_err("run preparation refuses the model");
-            assert_refused(error, api::ModelRefusalCause::InDenyList);
+            let run = api.start_run(text_run(&session_id, None)).await?.run;
+            let failed = wait_for_terminal_run(&api, &session_id, &run.id).await?;
+            assert_eq!(failed.status, api::RunStatus::Failed);
+            let failure = failed.failure.expect("the refusal");
+            assert_eq!(failure.kind, api::RunFailureKindView::RequestRejected);
+            assert!(failure.message.contains("gpt-6.2-sol"), "{failure:?}");
             // The session stays open and readable.
             let session = read_session_view(&api, &session_id).await?;
             assert_eq!(session.lifecycle_status, SessionLifecycleStatus::Open);

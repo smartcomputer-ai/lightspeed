@@ -17,10 +17,9 @@ use std::{sync::Arc, time::Duration};
 
 use api::{
     AgentApiError, AgentApiErrorKind, AgentApiService, InteractionAction, InteractionResponseInput,
-    InteractionsRespondParams, SessionConfig, SessionEventsReadParams, SessionExecutionFailureView,
+    InteractionsRespondParams, SessionEventsReadParams, SessionExecutionFailureView,
     SessionLifecycleStatus, SessionReadParams, SessionRestartParams, SessionStartParams,
 };
-use api_projection::model_to_api;
 use async_trait::async_trait;
 use harness::{
     ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError, CoreAgentLlm,
@@ -30,9 +29,9 @@ use harness::{
 };
 use support::live::{
     LIVE_TEST_LOCK, fake_worker_activities, fake_worker_activities_for_run_control,
-    final_assistant_text, live_universe_id, live_workflow_handle, require_storage_live_env,
-    run_with_live_worker, start_text_run, terminate_live_session, wait_for_terminal_run,
-    wait_until,
+    final_assistant_text, forget_live_session, live_universe_id, live_workflow_handle,
+    require_storage_live_env, run_with_live_worker, start_text_run, terminate_live_session,
+    wait_for_terminal_run, wait_until,
 };
 use temporal_runtime::{
     gateway::GatewayAgentApi,
@@ -62,19 +61,13 @@ fn session_start_params(
     model: Option<&harness::ModelSelection>,
 ) -> SessionStartParams {
     SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: model.map(|model| {
-            SessionConfig {
-                model: Some(model_to_api(model)),
-                ..SessionConfig::default()
-            }
-            .into()
-        }),
         profile: None,
+        config: model.map(support::live::config_with_model),
+        environment: None,
         delete_after_close_ms: None,
         integration: None,
     }
@@ -97,27 +90,19 @@ async fn started_session_with_a_tool(
         .create_vfs_workspace(api::VfsWorkspaceCreateParams::default())
         .await?
         .workspace;
-    let config = SessionConfig {
-        model: Some(model_to_api(&model)),
-        features: Some(api::FeaturesConfig {
-            vfs: Some(api::VfsFeature {
-                working_directory: None,
-                version: api::CURRENT_FEATURE_VERSION,
-                workspaces: vec![api::WorkspaceAttachment {
-                    path: "/workspace".to_owned(),
-                    workspace_id: Some(workspace.workspace_id),
-                    snapshot_ref: None,
-                    access: api::WorkspaceAccess::Read,
-                }],
-                prompts: None,
-                skills: None,
-            }),
-            ..api::FeaturesConfig::default()
+    let config = api::AgentConfig {
+        workspaces: Some(api::Workspaces {
+            attached: vec![api::WorkspaceAttachment {
+                path: "/workspace".to_owned(),
+                workspace_id: workspace.workspace_id,
+                access: api::WorkspaceAccess::Read,
+            }],
+            ..Default::default()
         }),
-        ..SessionConfig::default()
+        ..support::live::config_with_model(&model)
     };
     api.start_session(SessionStartParams {
-        config: Some(config.into()),
+        config: Some(config),
         ..session_start_params(session_id, None)
     })
     .await?;
@@ -581,23 +566,13 @@ async fn temporal_live_a_retried_start_restarts_and_the_declared_path_never_does
         // though an operator can still bring the session back.
         let declared = SessionId::new(format!("{session_id}-declared"));
         let declaration = || harness::DeclaredSessionWorkflowTools::v1(None, Vec::new());
-        api.start_integrated_session_for_workflow_with_profile(
-            &declared,
-            false,
-            None,
-            declaration(),
-        )
-        .await?;
+        api.start_integrated_session_for_workflow(&declared, false, None, declaration())
+            .await?;
         let run = start_text_run(&api, &declared, "finish once").await?;
         wait_for_terminal_run(&api, &declared, &run.id).await?;
         terminate(&client, &declared).await?;
         let stopped = api
-            .start_integrated_session_for_workflow_with_profile(
-                &declared,
-                false,
-                None,
-                declaration(),
-            )
+            .start_integrated_session_for_workflow(&declared, false, None, declaration())
             .await
             .expect_err("the declared path must not restart");
         assert_eq!(stopped.kind, AgentApiErrorKind::SessionExecutionStopped);
@@ -606,6 +581,80 @@ async fn temporal_live_a_retried_start_restarts_and_the_declared_path_never_does
         let run = wait_for_terminal_run(&api, &declared, &run.id).await?;
         assert_eq!(run.status, api::RunStatus::Completed);
         terminate_live_session(&client, &declared, "restart live test cleanup").await;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+async fn temporal_live_a_message_restarts_a_session_that_temporal_does_not_know()
+-> anyhow::Result<()> {
+    let _lock = LIVE_TEST_LOCK.lock().await;
+    let _ = dotenvy::dotenv();
+    require_storage_live_env()?;
+
+    let activities = fake_worker_activities().await?;
+    run_with_live_worker(activities, |client, task_queue, session_id| async move {
+        let api = started_session(&client, task_queue, &session_id).await?;
+        let first = start_text_run(&api, &session_id, "before").await?;
+        wait_for_terminal_run(&api, &session_id, &first.id).await?;
+
+        // Terminated: somebody has to look at it first.
+        terminate(&client, &session_id).await?;
+        let stopped = start_text_run(&api, &session_id, "refused")
+            .await
+            .expect_err("a terminated session stays stopped")
+            .downcast::<AgentApiError>()?;
+        assert_eq!(stopped.kind, AgentApiErrorKind::SessionExecutionStopped);
+
+        // Missing: the message brings the session back, and arrives once.
+        forget_live_session(&client, &session_id).await?;
+        let next = start_text_run(&api, &session_id, "after").await?;
+        let next = wait_for_terminal_run(&api, &session_id, &next.id).await?;
+        assert_eq!(next.status, api::RunStatus::Completed);
+
+        // So does one that would steer a run which has finished meanwhile.
+        forget_live_session(&client, &session_id).await?;
+        let steered = api
+            .steer_run(api::RunSteerParams {
+                session_id: session_id.as_str().to_owned(),
+                run_id: next.id.clone(),
+                items: vec![api::InputItem::Text {
+                    provenance_ref: None,
+                    origin: None,
+                    text: "one more".to_owned(),
+                }],
+                queued_run_id: None,
+                enqueue_if_finished: true,
+                submission_id: None,
+            })
+            .await?;
+        wait_for_terminal_run(&api, &session_id, &steered.run.id).await?;
+        let read = api
+            .read_session(SessionReadParams {
+                session_id: session_id.as_str().to_owned(),
+                run_limit: None,
+            })
+            .await?
+            .session;
+        assert_eq!(read.runs.len(), 3, "{:?}", read.runs);
+        assert_eq!(read.execution_failure, None);
+        terminate_live_session(&client, &session_id, "restart live test cleanup").await;
+
+        // The controller of a session decides itself.
+        let declared = SessionId::new(format!("{session_id}-declared"));
+        let declaration = harness::DeclaredSessionWorkflowTools::v1(None, Vec::new());
+        api.start_integrated_session_for_workflow(&declared, false, None, declaration)
+            .await?;
+        let run = start_text_run(&api, &declared, "before").await?;
+        wait_for_terminal_run(&api, &declared, &run.id).await?;
+        forget_live_session(&client, &declared).await?;
+        let stopped = start_text_run(&api, &declared, "refused")
+            .await
+            .expect_err("an integrated session stays stopped")
+            .downcast::<AgentApiError>()?;
+        assert_eq!(stopped.kind, AgentApiErrorKind::SessionExecutionStopped);
         Ok(())
     })
     .await

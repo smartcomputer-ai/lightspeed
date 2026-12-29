@@ -1,0 +1,394 @@
+//! How an agent is configured. A profile and a session's own configuration share this
+//! structure, and the active configuration of a session is what it comes to.
+use super::*;
+
+/// The settings of an agent: the reusable part of a profile, or all of a session that has
+/// no profile. Everything may be left out. What is stored is what somebody wrote; defaults
+/// are filled in for the session's configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentConfig {
+    /// The agent's role and the rules that always apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Omitted, the session keeps the universe's default model from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AgentModel>,
+    /// How the agent may use its machine. Without it, a session can't have one.
+    /// Excludes `workspaces`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_use: Option<EnvironmentUse>,
+    /// Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<Workspaces>,
+    /// IDs of servers from the universe's MCP catalog. A server's record says which tools it
+    /// offers and whether calls need approval. One that is disabled or gone later is left out
+    /// of the runs, and the model is told.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+    /// Profiles that the agent can delegate work to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Subagents>,
+    /// What Lightspeed itself brings.
+    #[serde(default, skip_serializing_if = "Tools::is_default")]
+    pub tools: Tools,
+}
+
+/// A model and the options chosen for it. The provider and the API kind are fixed for the
+/// lifetime of a session; the model may change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentModel {
+    pub provider_id: String,
+    pub api_kind: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "ModelOptions::is_default")]
+    pub options: ModelOptions,
+}
+
+impl AgentModel {
+    pub fn route(&self) -> ModelConfig {
+        ModelConfig {
+            provider_id: self.provider_id.clone(),
+            api_kind: self.api_kind.clone(),
+            model: self.model.clone(),
+        }
+    }
+}
+
+impl From<ModelConfig> for AgentModel {
+    fn from(route: ModelConfig) -> Self {
+        Self {
+            provider_id: route.provider_id,
+            api_kind: route.api_kind,
+            model: route.model,
+            options: ModelOptions::default(),
+        }
+    }
+}
+
+/// Options that apply to every request of the session. A run can set some of them for itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelOptions {
+    /// Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh",
+    /// "max"); validated against the model's `reasoningEfforts` when known, else the API
+    /// kind's vocabulary. Omitted, the model's default applies, else the provider's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Omitted, the model's default applies, else the adapter's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    /// Provider processing class. Supported only by the built-in OpenAI provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_tier: Option<ModelProcessingTier>,
+    /// Whether the model may call several tools in one turn; absent leaves the provider
+    /// default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_use: Option<bool>,
+    /// Input capacity of the model. Omitted, the limit known for the model applies (built-in
+    /// data, the provider, or the deployment); unknown limits recover from context-length
+    /// errors. Where a limit is known, a run start or steering holding one text entry over it
+    /// is refused with `invalidRequest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limit_tokens: Option<u32>,
+    /// Omitted, the model's default applies, else compaction managed by the harness.
+    /// Disabled permits explicit API compaction but never automatic compaction or
+    /// context-limit recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionPolicy>,
+}
+
+impl ModelOptions {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Where a session works: a machine, a directory, or both.
+///
+/// The machine is the session's, else the profile's. The directory is the session's; else the
+/// profile's, but only on the profile's own machine; else the machine's root directory. So a
+/// session that sets only a directory stays on the machine of its profile.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionEnvironment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_id: Option<EnvironmentId>,
+    /// Where commands start and relative paths point. A relative one is below the root
+    /// directory of the machine. It has to exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
+}
+
+/// How an agent may use whichever machine it works on. Nothing here is about one certain
+/// machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentUse {
+    pub access: EnvironmentAccess,
+    /// Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's
+    /// directory, the home folder on the machine, and every connected workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions: bool,
+    /// Find skills in `.agents/skills` and `.lightspeed/skills` in the same places.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
+    /// Offer the MCP servers that are installed on the machine. The model searches for their
+    /// tools, which are named `<server>__<tool>`. Needs `exec`.
+    ///
+    /// A server's process is shared by the session's calls and keeps its state, such as an
+    /// open browser page, until it has been unused for a while.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_servers: bool,
+    /// Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agents: bool,
+}
+
+/// What an agent may do on its machine, an ordered ladder: `edit` adds file editing to
+/// `read`, `exec` adds commands. Processes can write files regardless of the file tools, so
+/// read-only files with commands are deliberately not expressible.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentAccess {
+    Read,
+    Edit,
+    Exec,
+}
+
+/// Workspaces attached to a session without a machine. The file tools work in them: any
+/// attachment installs the read tools, and one with `edit` adds the write tools.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Workspaces {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached: Vec<WorkspaceAttachment>,
+    /// Load instructions from `.agents/prompts` and `.lightspeed/prompts` in each workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub instructions: bool,
+    /// Find skills in `.agents/skills` and `.lightspeed/skills` in each workspace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceAttachment {
+    /// Absolute path that the agent sees. Paths must not overlap.
+    pub path: String,
+    pub workspace_id: String,
+    pub access: WorkspaceAccess,
+}
+
+/// Access to an attached workspace; `edit` implies `read`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkspaceAccess {
+    Read,
+    Edit,
+}
+
+/// Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
+/// delegated work, also that of agents on the machine. Every outstanding assignment counts
+/// against the root session's limit. Nested grants can only narrow the limits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Subagents {
+    /// IDs of profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<ProfileId>,
+    /// A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    /// Outstanding assignments across the delegation tree. 8 unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
+    /// Deadline for each run of a child in milliseconds. No limit unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_timeout_ms: Option<u64>,
+}
+
+/// What Lightspeed itself brings. Each is off unless named.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Tools {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_fetch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<WebSearch>,
+    /// Lets the agent wait for a time with `sleep`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timers: bool,
+    /// Lets the agent write JavaScript that calls the session's tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode: Option<CodeMode>,
+}
+
+impl Tools {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Searches with the model provider. Anthropic accepts only one of the two lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WebSearch {
+    /// Empty means all domains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_domains: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CodeMode {
+    /// Total time of a script, including the tools it waits for; at most 600,000. 60,000
+    /// unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Calls per script, at most 1,024. 128 unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
+}
+
+/// The configuration that the runs of a session use: what its profile or its own
+/// comes to, with defaults filled in. It is only read. Change it with `session/config/put` and
+/// `session/environment/put`. The instructions are in the session's context.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ActiveConfig {
+    pub model: AgentModel,
+    /// The machine that the session works on. Absent if it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SessionEnvironment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_use: Option<EnvironmentUse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspaces: Option<Workspaces>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Subagents>,
+    #[serde(default, skip_serializing_if = "Tools::is_default")]
+    pub tools: Tools,
+}
+
+/// The profile that a session uses. With neither `revision` nor `follow`, it stays on the
+/// revision that is current at that moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionProfile {
+    pub profile_id: ProfileId,
+    /// Stay on this revision. Excludes `follow`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// Always use the latest revision, from the next run after it was saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow: bool,
+}
+
+/// How the active configuration of a session relates to what somebody chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfigStatus {
+    /// What the active configuration was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<ConfigOriginView>,
+    /// Something newer is there, and the next run looks at it.
+    #[serde(default)]
+    pub pending: bool,
+    /// What did not fit. The session continues with its last working configuration and tries
+    /// again with every run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<ConfigRefusalView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigOriginView {
+    pub config_revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<ProfileId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigRefusalView {
+    pub origin: ConfigOriginView,
+    pub message: String,
+}
+
+/// Exactly one of `profile` and `config`. A session can go from one to the other at any time,
+/// also to another profile. It takes effect in the next run that starts, also if a run is
+/// active or queued. What doesn't fit is refused, and nothing is saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionConfigPutParams {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<SessionProfile>,
+    /// Replaces everything that the session had from its profile, also the machine of the
+    /// profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AgentConfig>,
+    /// Also choose where the session works, checked and saved together with the rest. Absent
+    /// keeps the session's own choice, and null removes it.
+    #[serde(
+        default,
+        deserialize_with = "given_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(schema_with = "nullable_environment_schema")]
+    pub environment: Option<Option<SessionEnvironment>>,
+    /// Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfigPutResponse {
+    pub session: SessionMutationView,
+}
+
+/// Chooses where the session works. It takes effect in the next run that starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionEnvironmentPutParams {
+    pub session_id: SessionId,
+    /// Null removes the session's own choice, so that the one of its profile counts again.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required, schema_with = "nullable_environment_schema")]
+    pub environment: Option<SessionEnvironment>,
+    /// Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_config_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEnvironmentPutResponse {
+    pub session: SessionMutationView,
+}
+
+/// A required field loses its null otherwise.
+fn nullable_environment_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let environment = generator.subschema_for::<SessionEnvironment>();
+    schemars::json_schema!({ "anyOf": [environment, { "type": "null" }] })
+}
+
+/// Tells a field that is absent from one that is null.
+fn given_or_null<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<SessionEnvironment>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}

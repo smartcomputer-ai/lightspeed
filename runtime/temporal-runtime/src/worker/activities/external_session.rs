@@ -1,11 +1,14 @@
 //! The environment connection and all native frame bytes stay in the activity.
 pub(super) mod import;
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use super::{
     common::{activity_error, non_retryable_activity_error as invalid, session_store_failure},
-    environment_jobs::{client_activity_error, usable_instance},
+    environment_access::{client_activity_error, client_activity_error_with, usable_instance},
     state::ActivityState,
 };
 use acp::{NoteFit, PromptBudget, input_block_bytes};
@@ -26,12 +29,16 @@ use harness::{
     storage::{CreateSession, SessionEngine, SessionStoreError},
 };
 use temporal_workflow::{
-    AppendEventsRequest, ExternalOpenRequest, ExternalOpenResult, ExternalTransportOperation,
-    ExternalTransportRequest,
+    AppendEventsRequest, ExternalOpenRequest, ExternalOpenResult, ExternalStartReport,
+    ExternalTransportOperation, ExternalTransportRequest,
 };
 use temporalio_sdk::activities::ActivityError;
 
-use crate::external_log::{ExternalLogError, fold};
+use crate::{
+    environment_variables::{VariableTarget, missing_suffix},
+    environments::workspaces::gate::{FolderGate, FolderReadiness},
+    external_log::{ExternalLogError, fold},
+};
 
 fn log_failure(error: ExternalLogError) -> ActivityError {
     match error {
@@ -50,16 +57,16 @@ fn same_binding(
             && binding.agent_id == args.agent_id
             && binding.driver == crate::environments::ACP_DRIVER
             && binding.cwd.is_some()
-            && args
-                .working_directory
-                .as_ref()
-                .is_none_or(|want| Some(want) == binding.cwd.as_ref())
+            && crate::environments::may_be_directory(
+                args.working_directory.as_deref(),
+                binding.cwd.as_deref(),
+            )
     })
 }
 
 async fn client(state: &ActivityState, id: &EnvironmentId) -> Result<DataClient, ActivityError> {
     let deps = state
-        .environment_jobs()
+        .environments()
         .ok_or_else(|| invalid(anyhow::anyhow!("environment activities are unavailable")))?;
     let id = environments::EnvironmentId::try_new(id.as_str()).map_err(invalid)?;
     let record = usable_instance(deps, &id).await?;
@@ -145,10 +152,14 @@ pub(super) async fn open(
     }
     let client = client(state, &args.environment_id).await?;
     require_agent(&client, &args.agent_id)?;
-    let cwd = args
-        .working_directory
-        .unwrap_or_else(|| client.initialize_response().default_cwd.as_str().to_owned());
-    EnvironmentPath::new(&cwd).map_err(invalid)?;
+    let default = &client.initialize_response().default_cwd;
+    let cwd = match &args.working_directory {
+        Some(directory) => environment_client::paths::resolve(default, directory)
+            .map_err(invalid)?
+            .as_str()
+            .to_owned(),
+        None => default.as_str().to_owned(),
+    };
     if args.parent_session_id.is_none() {
         match store
             .create_session_with_engine(
@@ -255,6 +266,17 @@ pub(super) async fn prompt_notes(
     state: &ActivityState,
     request: temporal_workflow::ExternalPromptNotesRequest,
 ) -> Result<temporal_workflow::ExternalPromptNotes, ActivityError> {
+    if let Some(deps) = state.environments() {
+        let id = environments::EnvironmentId::try_new(request.environment_id.as_str())
+            .map_err(invalid)?;
+        if let Some(reason) = wait_before_turn(&deps.folders, &id).await? {
+            return Ok(temporal_workflow::ExternalPromptNotes {
+                dispatch: None,
+                entries: Vec::new(),
+                not_ready: Some(reason),
+            });
+        }
+    }
     let identity = super::context_refresh::changed_identity(
         state,
         &request.session_id,
@@ -266,6 +288,7 @@ pub(super) async fn prompt_notes(
         return Ok(temporal_workflow::ExternalPromptNotes {
             dispatch: None,
             entries: Vec::new(),
+            not_ready: None,
         });
     }
     let client = client(state, &request.environment_id).await?;
@@ -339,13 +362,14 @@ pub(super) async fn prompt_notes(
     Ok(temporal_workflow::ExternalPromptNotes {
         dispatch: Some(dispatch),
         entries,
+        not_ready: None,
     })
 }
 
 pub(super) async fn transport(
     state: &ActivityState,
     request: ExternalTransportRequest,
-) -> Result<(), ActivityError> {
+) -> Result<Option<ExternalStartReport>, ActivityError> {
     let client = client(state, &request.environment_id).await?;
     let instance_id = ServerInstanceId::new(request.instance_id).map_err(invalid)?;
     match request.operation {
@@ -357,22 +381,46 @@ pub(super) async fn transport(
                 instance_id,
                 Some(EnvironmentPath::new(cwd).map_err(invalid)?),
             );
-            let deps = state.environment_jobs().ok_or_else(|| {
+            let deps = state.environments().ok_or_else(|| {
                 invalid(anyhow::anyhow!("environment activities are unavailable"))
             })?;
             let id = environments::EnvironmentId::try_new(request.environment_id.as_str())
                 .map_err(invalid)?;
-            params.secret_env = deps
-                .credentials
-                .resolve_secret_env(&id, &BTreeMap::new())
-                .await
-                .map_err(activity_error)?;
+            let own = BTreeMap::new();
+            let (variables, folders) = tokio::join!(
+                deps.variables.resolve(
+                    &id,
+                    VariableTarget::from(client.initialize_response()),
+                    &own,
+                ),
+                wait_for_folders(&deps.folders, &id),
+            );
+            folders?;
+            let missing = variables
+                .map_err(activity_error)?
+                .add_to_server(&mut params);
+            let note = missing_suffix(&missing);
+            if !missing.is_empty() {
+                tracing::warn!(
+                    environment_id = %id,
+                    agent_id = %params.name,
+                    "an installed agent starts without all variables{note}"
+                );
+            }
             let result = client
                 .start_server(&params)
                 .await
-                .map_err(client_activity_error)?;
+                .map_err(|error| client_activity_error_with(error, &note))?;
             match result.state {
-                ServerInstanceState::Running {} => {}
+                ServerInstanceState::Running {} => {
+                    return Ok((!missing.is_empty()).then(|| {
+                        ExternalStartReport::new(
+                            missing
+                                .iter()
+                                .map(|variable| (variable.name.as_str(), variable.reason.as_str())),
+                        )
+                    }));
+                }
                 ServerInstanceState::Starting {} => {
                     return Err(activity_error(anyhow::anyhow!(
                         "external agent is starting"
@@ -380,7 +428,7 @@ pub(super) async fn transport(
                 }
                 state => {
                     return Err(invalid(anyhow::anyhow!(
-                        "external agent launch ended: {state:?}"
+                        "external agent launch ended: {state:?}{note}"
                     )));
                 }
             }
@@ -424,7 +472,59 @@ pub(super) async fn transport(
             }
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// An installed agent works in the folders of the machine, so they have to be in place
+/// before it starts. One that is not up to date does not stop it.
+async fn wait_for_folders(
+    gate: &FolderGate,
+    environment_id: &environments::EnvironmentId,
+) -> Result<(), ActivityError> {
+    match gate.usable(environment_id).await.map_err(activity_error)? {
+        FolderReadiness::Ready(folders) => {
+            for outdated in &folders.outdated {
+                tracing::warn!(%environment_id, "an installed agent starts although {outdated}");
+            }
+            Ok(())
+        }
+        // Tried again, as while the machine is not there.
+        FolderReadiness::NotYet(reason) => Err(activity_error(anyhow::anyhow!(
+            "the external agent cannot start yet: {reason}"
+        ))),
+        FolderReadiness::Never(reason) => Err(invalid(anyhow::anyhow!(
+            "the external agent cannot start: {reason}"
+        ))),
+    }
+}
+
+/// How long a turn is held back for a folder that was never complete. With one more look
+/// at the folders, it stays inside the deadline of the activity.
+const TURN_PATIENCE: Duration = Duration::from_secs(25);
+
+/// A turn of an agent that runs already starts with the latest files, like a command.
+/// Returns why it cannot start, instead of an error, which would cost the agent its
+/// process.
+async fn wait_before_turn(
+    gate: &FolderGate,
+    environment_id: &environments::EnvironmentId,
+) -> Result<Option<String>, ActivityError> {
+    let started = Instant::now();
+    loop {
+        match gate.usable(environment_id).await.map_err(activity_error)? {
+            FolderReadiness::Ready(folders) => {
+                for outdated in &folders.outdated {
+                    tracing::warn!(%environment_id, "a turn of an installed agent starts although {outdated}");
+                }
+                return Ok(None);
+            }
+            FolderReadiness::Never(reason) => return Ok(Some(reason)),
+            FolderReadiness::NotYet(reason) if started.elapsed() >= TURN_PATIENCE => {
+                return Ok(Some(reason));
+            }
+            FolderReadiness::NotYet(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
 }
 
 pub(super) async fn prepare_steering(
@@ -518,6 +618,60 @@ mod tests {
         DisplayNameSource, InMemoryBlobStore, InMemorySessionStore, SessionStore,
     };
     use std::sync::Arc;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_installed_agent_waits_for_the_connected_folders() {
+        use crate::environments::workspaces::testing::ConnectedFolder;
+
+        let folder = ConnectedFolder::new("machine").await;
+        let gate = folder.gate();
+        let id = environments::EnvironmentId::new("machine");
+        let is_final = |error: &ActivityError| match error {
+            ActivityError::Application(failure) => failure.is_non_retryable(),
+            _ => false,
+        };
+        // Tried again until it is there.
+        let early = wait_for_folders(&gate, &id).await.unwrap_err();
+        assert!(!is_final(&early), "{early:?}");
+        folder.stop("the folder is not empty").await;
+        let stopped = wait_for_folders(&gate, &id).await.unwrap_err();
+        assert!(is_final(&stopped), "{stopped:?}");
+        folder.complete().await;
+        wait_for_folders(&gate, &id).await.unwrap();
+        // Without connected workspaces, there is nothing to wait for.
+        wait_for_folders(&gate, &environments::EnvironmentId::new("another"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_turn_waits_for_the_connected_folders_and_not_for_a_sync_that_never_comes() {
+        use crate::environments::workspaces::testing::ConnectedFolder;
+
+        let folder = ConnectedFolder::new("machine").await;
+        let gate = folder.gate();
+        let id = environments::EnvironmentId::new("machine");
+        // It gets there while the turn waits.
+        let (held, ()) = tokio::join!(wait_before_turn(&gate, &id), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            folder.complete().await;
+        });
+        assert_eq!(held.unwrap(), None);
+        let asked = folder.requested().await;
+
+        assert_eq!(wait_before_turn(&gate, &id).await.unwrap(), None);
+        assert_eq!(folder.requested().await, asked, "nothing has changed");
+
+        // Out of date, and nobody syncs: it asks, and the turn starts anyway.
+        folder.change().await;
+        assert_eq!(wait_before_turn(&gate, &id).await.unwrap(), None);
+        assert!(folder.requested().await > asked);
+
+        let blocked = ConnectedFolder::new("machine").await;
+        blocked.stop("the folder is not empty").await;
+        let reason = wait_before_turn(&blocked.gate(), &id).await.unwrap();
+        assert!(reason.is_some_and(|reason| reason.contains("is not empty")));
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn external_identity_compares_the_rendered_snapshot() {

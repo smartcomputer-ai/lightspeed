@@ -1,4 +1,4 @@
-//! One namespace, five independent list/watch streams. Readers borrow one
+//! One namespace, six independent list/watch streams. Readers borrow one
 //! coherent view and never await while holding the read lock.
 
 use std::{
@@ -11,6 +11,7 @@ use std::{
 use k8s_openapi::api::{
     apps::v1::StatefulSet,
     core::v1::{PersistentVolumeClaim as Claim, Pod, Service},
+    networking::v1::NetworkPolicy,
 };
 use kube::{Resource, ResourceExt};
 use tokio::{sync::Notify, time::Instant};
@@ -59,8 +60,9 @@ struct State {
     claims: HashMap<String, Claim>,
     services: HashMap<String, Service>,
     sets: HashMap<String, StatefulSet>,
+    policies: HashMap<String, NetworkPolicy>,
     owners: HashMap<String, String>,
-    health: [Health; 5],
+    health: [Health; 6],
     queue: VecDeque<String>,
     queued: HashSet<String>,
     // Writes acknowledged before the environment watch catches up.
@@ -134,6 +136,9 @@ impl Snapshot<'_> {
     pub(crate) fn set(&self, name: &str) -> Option<&StatefulSet> {
         self.0.sets.get(name)
     }
+    pub(crate) fn policy(&self, name: &str) -> Option<&NetworkPolicy> {
+        self.0.policies.get(name)
+    }
 }
 
 impl Cache {
@@ -144,6 +149,14 @@ impl Cache {
     pub(crate) fn snapshot(&self) -> Option<Snapshot<'_>> {
         let state = self.0.state.read().unwrap();
         state.ready().then_some(Snapshot(state))
+    }
+
+    /// The names of environments, also while a watch is behind: each of
+    /// them is checked again before anything changes.
+    pub(crate) fn environments_with(&self, matches: impl Fn(&Environment) -> bool) -> Vec<String> {
+        let state = self.0.state.read().unwrap();
+        let found = state.environments.iter().filter(|(_, cr)| matches(cr));
+        found.map(|(name, _)| name.clone()).collect()
     }
 
     pub(crate) fn enqueue(&self, name: String) {
@@ -218,9 +231,16 @@ impl Cache {
         writeln!(out, "{prefix}_ready {}", u8::from(state.ready())).unwrap();
         writeln!(out, "{prefix}_queue_depth {}", state.queue.len()).unwrap();
         let now = Instant::now();
-        for (resource, health) in ["environments", "pods", "claims", "services", "statefulsets"]
-            .into_iter()
-            .zip(&state.health)
+        for (resource, health) in [
+            "environments",
+            "pods",
+            "claims",
+            "services",
+            "statefulsets",
+            "networkpolicies",
+        ]
+        .into_iter()
+        .zip(&state.health)
         {
             for (metric, value) in [
                 ("watch_ready", u64::from(health.fresh(now))),

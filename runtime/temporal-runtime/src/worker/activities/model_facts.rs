@@ -22,7 +22,7 @@ pub(crate) fn run_model_facts(
     config: &SessionConfig,
 ) -> RunModelFacts {
     let facts = &resolved.facts;
-    let declared_limit = config.context.input_limit_tokens.is_some() && *model == config.model;
+    let declared_limit = config.options.input_limit_tokens.is_some() && *model == config.model;
     RunModelFacts {
         input_limit_tokens: if declared_limit {
             None
@@ -146,16 +146,9 @@ mod tests {
     }
 
     fn config(model: ModelSelection, input_limit_tokens: Option<u32>) -> SessionConfig {
-        SessionConfig {
-            model,
-            generation: Default::default(),
-            limits: Default::default(),
-            context: harness::ContextConfig {
-                compaction: None,
-                input_limit_tokens,
-            },
-            features: Default::default(),
-        }
+        let mut config = SessionConfig::new(model);
+        config.options.input_limit_tokens = input_limit_tokens;
+        config
     }
 
     #[test]

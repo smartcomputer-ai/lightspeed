@@ -20,10 +20,10 @@ grep -F "pub const REQUIRED_SCHEMA_REVISION: i64 = $LIGHTSPEED_SCHEMA_REVISION;"
   runtime/store-pg/src/migrations.rs >/dev/null
 grep -F "pub const HTTP_CONTRACT_REVISION: &str = \"$LIGHTSPEED_HTTP_CONTRACT_REVISION\";" \
   api/src/http_contract.rs >/dev/null
-grep -F "pub const ENVD_PROTOCOL_VERSION: u32 = $LIGHTSPEED_ENVD_PROTOCOL_VERSION;" \
-  environments/environment-protocol/src/version.rs >/dev/null
-grep -F "pub const CONTROLLER_PROTOCOL_VERSION: u32 = $LIGHTSPEED_CONTROLLER_PROTOCOL_VERSION;" \
-  environments/environment-protocol/src/version.rs >/dev/null
+for number in ENVD_PROTOCOL_VERSION ENVD_PROTOCOL_REVISION CONTROLLER_PROTOCOL_VERSION CONTROLLER_PROTOCOL_REVISION; do
+  value="LIGHTSPEED_$number"
+  grep -F "pub const $number: u32 = ${!value};" environments/environment-protocol/src/version.rs >/dev/null
+done
 if [[ ! "$LIGHTSPEED_ENVD_TARGET" =~ -linux-musl$ ]]; then
   echo "LIGHTSPEED_ENVD_TARGET must be a static musl target" >&2
   exit 1

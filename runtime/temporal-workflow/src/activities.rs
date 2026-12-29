@@ -13,17 +13,13 @@ use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use crate::{
     AppendEventsRequest, AwaitEnvironmentReadyActivityRequest, AwaitEnvironmentReadyActivityResult,
     AwaitMaterializationRequest, AwaitMaterializationResult, ContextCompactActivityRequest,
-    CreateOrLoadSessionRequest, CreateOrLoadSessionResult, EnvironmentJobCancelActivityRequest,
-    EnvironmentJobCancelActivityResult, EnvironmentJobPollActivityRequest,
-    EnvironmentJobPollActivityResult, EnvironmentJobPrepareWorkflowToolRequest,
-    EnvironmentJobStartActivityRequest, EnvironmentJobStartActivityResult,
-    JoinedContextPreparationRequest, LlmGenerateActivityRequest, PutBlobRequest, ReadBlobRequest,
-    ReadBlobResult, RuntimeProjectionRefreshActivityRequest,
-    RuntimeProjectionRefreshActivityResult, SubagentFinishAssignmentRequest,
-    SubagentLivenessActivityRequest, SubagentLivenessActivityResult,
-    SubagentPrepareActivityRequest, SubagentPrepareActivityResult, SubagentResolveActivityRequest,
-    ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest, ToolInvokeCallActivityResult,
-    ToolPreparePromiseControlsActivityRequest, WorkflowToolExecutionCancelRequest,
+    CreateOrLoadSessionRequest, CreateOrLoadSessionResult, JoinedContextPreparationRequest,
+    LlmGenerateActivityRequest, PutBlobRequest, ReadBlobRequest, ReadBlobResult,
+    StopCommandActivityRequest, SubagentFinishAssignmentRequest, SubagentLivenessActivityRequest,
+    SubagentLivenessActivityResult, SubagentPrepareActivityRequest, SubagentPrepareActivityResult,
+    SubagentResolveActivityRequest, ToolInvokeBatchActivityRequest, ToolInvokeCallActivityRequest,
+    ToolInvokeCallActivityResult, ToolPreparePromiseControlsActivityRequest,
+    WatchCommandsActivityRequest, WatchCommandsActivityResult, WorkflowToolExecutionCancelRequest,
     WorkflowToolExecutionCheckRequest, WorkflowToolReplyValidationRequest,
     WorkflowToolReplyValidationResult, WorkflowToolStartActivityRequest,
     WorkflowToolStartActivityResult,
@@ -44,14 +40,9 @@ pub const ACTIVITY_CODE_TOOL_INVOKE: &str = "WorkflowActivities::code_tool_invok
 pub const ACTIVITY_CODE_TOOL_PREPARE_SCOPE: &str = "WorkflowActivities::code_tool_prepare_scope";
 pub const ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS: &str =
     "WorkflowActivities::tool_prepare_promise_controls";
-pub const ACTIVITY_REFRESH_SESSION_IDENTITY: &str = "WorkflowActivities::refresh_session_identity";
-pub const ACTIVITY_RUNTIME_PROJECTION_REFRESH: &str =
-    "WorkflowActivities::runtime_projection_refresh";
-pub const ACTIVITY_ENVIRONMENT_JOB_START: &str = "WorkflowActivities::environment_job_start";
-pub const ACTIVITY_ENVIRONMENT_JOB_PREPARE_WORKFLOW_TOOL: &str =
-    "WorkflowActivities::environment_job_prepare_workflow_tool";
-pub const ACTIVITY_ENVIRONMENT_JOB_POLL: &str = "WorkflowActivities::environment_job_poll";
-pub const ACTIVITY_ENVIRONMENT_JOB_CANCEL: &str = "WorkflowActivities::environment_job_cancel";
+pub const ACTIVITY_PREPARE_RUN: &str = "WorkflowActivities::prepare_run";
+pub const ACTIVITY_WATCH_COMMANDS: &str = "WorkflowActivities::watch_commands";
+pub const ACTIVITY_STOP_COMMAND: &str = "WorkflowActivities::stop_command";
 pub const ACTIVITY_VALIDATE_WORKFLOW_TOOL_REPLY: &str =
     "WorkflowActivities::validate_workflow_tool_reply";
 pub const ACTIVITY_START_WORKFLOW_TOOL_EXECUTION: &str =
@@ -61,6 +52,7 @@ pub const ACTIVITY_CHECK_WORKFLOW_TOOL_EXECUTION: &str =
 pub const ACTIVITY_CANCEL_WORKFLOW_TOOL_EXECUTION: &str =
     "WorkflowActivities::cancel_workflow_tool_execution";
 pub const ACTIVITY_AWAIT_ENVIRONMENT_READY: &str = "WorkflowActivities::await_environment_ready";
+pub const ACTIVITY_SYNC_WORKSPACES: &str = "WorkflowActivities::sync_workspaces";
 pub const ACTIVITY_SUBAGENT_PREPARE: &str = "WorkflowActivities::subagent_prepare";
 pub const ACTIVITY_SUBAGENT_RESOLVE: &str = "WorkflowActivities::subagent_resolve";
 pub const ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT: &str =
@@ -109,7 +101,7 @@ impl WorkflowActivities {
     pub async fn external_session_transport(
         _ctx: ActivityContext,
         _request: crate::ExternalTransportRequest,
-    ) -> Result<(), ActivityError> {
+    ) -> Result<Option<crate::ExternalStartReport>, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 
@@ -291,6 +283,16 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
+    /// Wait for a short time until the connected workspaces have what was changed on
+    /// these machines. Never wakes one, and never fails for a sync that does.
+    #[activity(name = ACTIVITY_SYNC_WORKSPACES)]
+    pub async fn sync_workspaces(
+        _ctx: ActivityContext,
+        _request: crate::SyncWorkspacesActivityRequest,
+    ) -> Result<(), ActivityError> {
+        unimplemented!("workflow activity definition only")
+    }
+
     #[activity(name = ACTIVITY_TOOL_PREPARE_PROMISE_CONTROLS)]
     pub async fn tool_prepare_promise_controls(
         _ctx: ActivityContext,
@@ -299,67 +301,32 @@ impl WorkflowActivities {
         unimplemented!("workflow activity definition only")
     }
 
-    #[activity(name = "WorkflowActivities::prepare_session_toolset")]
-    pub async fn prepare_session_toolset(
+    /// Look up what a run needs that has just started: its tools, the facts about its
+    /// model, and the instructions, skills and catalogs of its context.
+    #[activity(name = ACTIVITY_PREPARE_RUN)]
+    pub async fn prepare_run(
         _ctx: ActivityContext,
-        _request: crate::SessionToolsetRequest,
-    ) -> Result<Result<crate::SessionToolsetPreparation, api::AgentApiError>, ActivityError> {
+        _request: crate::RunPreparationRequest,
+    ) -> Result<Result<crate::RunPreparation, api::AgentApiError>, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 
-    #[activity(name = "WorkflowActivities::prepare_session_profile")]
-    pub async fn prepare_session_profile(
+    /// Wait until one of the running commands on a machine has ended, and keep the
+    /// results of those that did.
+    #[activity(name = ACTIVITY_WATCH_COMMANDS)]
+    pub async fn watch_commands(
         _ctx: ActivityContext,
-        _request: crate::SessionProfilePreparationRequest,
-    ) -> Result<Result<crate::SessionProfilePreparation, api::AgentApiError>, ActivityError> {
+        _request: WatchCommandsActivityRequest,
+    ) -> Result<WatchCommandsActivityResult, ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 
-    #[activity(name = ACTIVITY_REFRESH_SESSION_IDENTITY)]
-    pub async fn refresh_session_identity(
+    /// Stop a command. One that has ended or is unknown to its machine is stopped.
+    #[activity(name = ACTIVITY_STOP_COMMAND)]
+    pub async fn stop_command(
         _ctx: ActivityContext,
-        _request: crate::RefreshSessionIdentityRequest,
-    ) -> Result<Option<harness::CoreAgentCommand>, ActivityError> {
-        unimplemented!("workflow activity definition only")
-    }
-
-    #[activity(name = ACTIVITY_RUNTIME_PROJECTION_REFRESH)]
-    pub async fn runtime_projection_refresh(
-        _ctx: ActivityContext,
-        _request: RuntimeProjectionRefreshActivityRequest,
-    ) -> Result<RuntimeProjectionRefreshActivityResult, ActivityError> {
-        unimplemented!("workflow activity definition only")
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_START)]
-    pub async fn environment_job_start(
-        _ctx: ActivityContext,
-        _request: EnvironmentJobStartActivityRequest,
-    ) -> Result<EnvironmentJobStartActivityResult, ActivityError> {
-        unimplemented!("workflow activity definition only")
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_PREPARE_WORKFLOW_TOOL)]
-    pub async fn environment_job_prepare_workflow_tool(
-        _ctx: ActivityContext,
-        _request: EnvironmentJobPrepareWorkflowToolRequest,
-    ) -> Result<crate::EnvironmentJobWorkflowArgs, ActivityError> {
-        unimplemented!("workflow activity definition only")
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_POLL)]
-    pub async fn environment_job_poll(
-        _ctx: ActivityContext,
-        _request: EnvironmentJobPollActivityRequest,
-    ) -> Result<EnvironmentJobPollActivityResult, ActivityError> {
-        unimplemented!("workflow activity definition only")
-    }
-
-    #[activity(name = ACTIVITY_ENVIRONMENT_JOB_CANCEL)]
-    pub async fn environment_job_cancel(
-        _ctx: ActivityContext,
-        _request: EnvironmentJobCancelActivityRequest,
-    ) -> Result<EnvironmentJobCancelActivityResult, ActivityError> {
+        _request: StopCommandActivityRequest,
+    ) -> Result<(), ActivityError> {
         unimplemented!("workflow activity definition only")
     }
 

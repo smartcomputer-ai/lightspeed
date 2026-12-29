@@ -127,7 +127,8 @@ export function sectionsByRun(
         continue;
       }
     }
-    if ((entry.kind === "marker" || entry.kind === "agent-note") && !open) {
+    // What a run stopped by ending is noted right after its end.
+    if ((entry.kind === "marker" || entry.kind === "agent-note" || entry.kind === "runtime-note") && !open) {
       sections.push({ kind: "entry", key: entry.key, entry });
       continue;
     }

@@ -520,7 +520,9 @@ fn keyed_start(key: &str, start_id: &str) -> StartServerParams {
         },
         release: JournalRelease::Timed,
         cwd: None,
+        env: Default::default(),
         secret_env: Default::default(),
+        secret_files: None,
     }
 }
 

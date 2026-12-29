@@ -3,7 +3,6 @@
 //! off the pool that serves the journal and other daemon services.
 
 use std::{
-    collections::BTreeMap,
     fs::{File, OpenOptions},
     io::{self, Write as _},
     os::windows::fs::OpenOptionsExt as _,
@@ -12,7 +11,6 @@ use std::{
 };
 
 use environment_protocol::{
-    bytes::SecretString,
     data::{exec::ExecInput, server::SERVER_KEY_ENV},
     error::ProtocolError,
     ids::ServerKey,
@@ -33,7 +31,7 @@ use crate::{
     windows_security::with_private_security_attributes,
 };
 
-use super::{Child, Pipe};
+use super::{super::variables::ServerVariables, Child, Pipe};
 
 pub(in crate::servers) struct Process(oneshot::Receiver<io::Result<ExitStatus>>);
 
@@ -89,9 +87,9 @@ pub(in crate::servers) async fn spawn(
     cwd: &Path,
     scrubbed_env: &[String],
     key: Option<&ServerKey>,
-    secret_env: BTreeMap<String, SecretString>,
+    variables: ServerVariables,
 ) -> Result<(Child, Group), ProtocolError> {
-    spawn_inner(definition, cwd, scrubbed_env, key, secret_env)
+    spawn_inner(definition, cwd, scrubbed_env, key, variables)
         .await
         .map_err(|error| {
             ProtocolError::process_failed(format!("launch configured server: {error}"))
@@ -103,7 +101,7 @@ async fn spawn_inner(
     cwd: &Path,
     scrubbed_env: &[String],
     key: Option<&ServerKey>,
-    secret_env: BTreeMap<String, SecretString>,
+    variables: ServerVariables,
 ) -> io::Result<(Child, Group)> {
     let (child_stdin, stdin) = pipe()?;
     let stdin = Stdin::new(stdin)?;
@@ -112,12 +110,15 @@ async fn spawn_inner(
     let mut command = PreparedCommand {
         argv: definition.argv.clone(),
         cwd: cwd.to_owned(),
-        env: definition.env.clone(),
-        secret_env,
+        env: variables.plain,
+        secret_env: variables.secret,
+        // The supervisor masks the output of servers itself.
+        redactions: Vec::new(),
         scrubbed_env: scrubbed_env.to_vec(),
         input: ExecInput::Pipe {},
         pty: None,
     };
+    command.scrubbed_env.extend(variables.unset);
     command.scrubbed_env.push(SERVER_KEY_ENV.to_owned());
     if let Some(key) = key {
         command

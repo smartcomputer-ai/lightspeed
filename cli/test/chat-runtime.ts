@@ -4,7 +4,8 @@ import type { ContextEntryView, InteractionView, ModelListResponse, SessionDraft
 import { HTTP_CONTRACT_REVISION, HTTP_OPERATIONS } from "@lightspeed-ai/sdk/server";
 
 type Json = Record<string, unknown>;
-interface Stored { events: SessionEventView[]; streams: Set<ServerResponse>; config: Json; open: InteractionView[]; closed: boolean; displayName?: string; engine?: "external" }
+/** `chosen` is what somebody gave the session, as `session/read` returns it. */
+interface Stored { chosen: Json; events: SessionEventView[]; streams: Set<ServerResponse>; activeConfig?: Json; open: InteractionView[]; closed: boolean; displayName?: string }
 export interface Call { operation: string; params: Json }
 
 const ROUTES = Object.entries(HTTP_OPERATIONS).map(([operation, { method, path }]) => ({
@@ -40,8 +41,9 @@ export class ChatRuntime {
     return session;
   }
 
-  create(id: string, config: Json = {}): Stored {
-    const session: Stored = { events: [], streams: new Set(), config: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-test" }, ...config }, open: [], closed: false };
+  create(id: string, chosen: Json = {}): Stored {
+    const activeConfig = { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-test" } };
+    const session: Stored = { chosen: { configRevision: 1, ...chosen }, events: [], streams: new Set(), ...(chosen.external ? {} : { activeConfig }), open: [], closed: false };
     this.sessions.set(id, session);
     return session;
   }
@@ -77,11 +79,20 @@ export class ChatRuntime {
     this.emit(id, [], [{ type: "put", item: { kind: "assistant", generation: "g", itemId, runId, turnId: "turn_1", text } }]);
   }
 
-  /** The assistant's message, which also ends its draft. */
-  say(id: string, runId: string, text: string, draft?: string): void {
+  /** The assistant's message, which also ends its draft. Returns its content reference. */
+  say(id: string, runId: string, text: string, draft?: string): string {
+    const item = this.item({ kind: { type: "message", role: "assistant" }, text, source: { type: "assistantOutput", runId, turnId: "turn_1" } });
     this.emit(id, [
-      { type: "contextEntriesApplied", entries: [this.item({ kind: { type: "message", role: "assistant" }, text, source: { type: "assistantOutput", runId, turnId: "turn_1" } })] } as unknown as SessionEventKindView,
+      { type: "contextEntriesApplied", entries: [item] } as unknown as SessionEventKindView,
     ], draft ? [{ type: "remove", generation: "g", itemId: draft, runId, turnId: "turn_1" } as SessionDraftChange] : []);
+    return item.content.blobRef;
+  }
+
+  /** What the runtime tells the model about its commands. */
+  note(id: string, text: string): void {
+    this.emit(id, [{ type: "contextEntriesApplied", entries: [this.item({
+      kind: { type: "message", role: "user" }, text, origin: "runtime.running_commands", source: { type: "runtime", label: "running_commands" },
+    })] } as unknown as SessionEventKindView]);
   }
 
   end(id: string, runId: string, kind: Json = { type: "runCompleted" }): void {
@@ -110,19 +121,19 @@ export class ChatRuntime {
       case "initialize":
         return { runtime: "runtime", contractRevision: HTTP_CONTRACT_REVISION, serverInfo: { name: "test", version: "0" }, caller: { single: true }, defaultUniverse: "development" };
       case "deployment/universes/read": return { universe: { universeId: "11111111-1111-4111-8111-111111111111", handle: "development" } };
-      case "session/start":
+      case "session/start": case "session/external/start":
         if (this.sessions.has(id)) { reply(response, 409, problem(409, "conflict", "session exists")); return undefined; }
-        this.create(id, params.config as Json ?? {});
+        this.create(id, operation === "session/start" ? { profile: params.profile, config: params.config } : { external: { agentId: params.agentId, environmentId: params.environmentId, directory: params.directory, options: {} } });
         return { session: { id, lifecycleStatus: "new", activity: "idle", configRevision: 1, contextRevision: 1 } };
       case "session/list": return { sessions: [...this.sessions].map(([key, session], index) => summary(key, session, index)) };
       case "models/list": return this.models;
       case "session/skills/list": return { catalogs: [] };
-      case "session/config/put": this.session(id).config = params.config as Json; return { configRevision: 2 };
+      case "session/config/put": this.session(id).chosen = { configRevision: 2, configStatus: { pending: true }, config: params.config }; return { session: { id, configRevision: 2 } };
     }
     const session = this.sessions.get(id);
     if (!session) { reply(response, 404, problem(404, "notFound", `session ${id} not found`)); return undefined; }
     switch (operation) {
-      case "session/read": return { session: { ...summary(id, session, 0), config: session.config, configRevision: 1, activeContext: { revision: 1 }, pendingInteractions: session.open, runs: [] } };
+      case "session/read": return { session: { ...summary(id, session, 0), ...session.chosen, activeConfig: session.activeConfig, activeContext: { revision: 1 }, pendingInteractions: session.open, runs: [] } };
       case "session/events/read": {
         const end = params.before ? cursor(params.before) - 1 : session.events.length;
         const limit = Number(params.limit ?? 100);
@@ -163,7 +174,7 @@ export class ChatRuntime {
 }
 
 function summary(id: string, session: Stored, index: number): Partial<SessionSummaryView> {
-  return { id, lifecycleStatus: session.closed ? "closed" : "open", activity: "idle", createdAtMs: 0, updatedAtMs: Date.now() - index * 3_600_000, ...(session.displayName ? { displayName: session.displayName } : {}), ...(session.engine ? { engine: session.engine } : {}) };
+  return { id, lifecycleStatus: session.closed ? "closed" : "open", activity: "idle", createdAtMs: 0, updatedAtMs: Date.now() - index * 3_600_000, ...(session.displayName ? { displayName: session.displayName } : {}) };
 }
 
 /** Cursors travel as `7`, `{"seq":7}` or an object, depending on where the API puts them. */

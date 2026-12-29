@@ -82,8 +82,8 @@ the reverse mapping. A model inventing a plausible function name does not
 grant access to an operation that was not installed.
 
 Keep VFS and machine operations in their respective contexts. A VFS tool uses
-workspace storage; an environment tool uses the selected environment's
-filesystem and processes. Avoid making an adapter silently copy files
+workspace storage; an environment tool uses the files and processes of the
+session's machine. Avoid making an adapter silently copy files
 or execute on the runtime host because its intended context is missing.
 
 <a id="decide-retry-behavior-explicitly"></a>

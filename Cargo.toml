@@ -22,6 +22,7 @@ members = [
     "harness/api-projection",
     "runtime/temporal-workflow",
     "runtime/temporal-runtime",
+    "runtime/workspace-sync",
     "harness/test-support",
     "harness/llm-runtime",
     "harness/tools",

@@ -1,0 +1,70 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "epoch": 42,
+    "changes": [
+      {
+        "path": "notes",
+        "expected": {
+          "kind": "absent"
+        },
+        "target": {
+          "kind": "directory"
+        }
+      },
+      {
+        "path": "notes/today.md",
+        "expected": {
+          "kind": "entry",
+          "content": {
+            "kind": "file",
+            "sizeBytes": 9,
+            "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+          }
+        },
+        "target": {
+          "kind": "file",
+          "sizeBytes": 5,
+          "executable": true,
+          "digest": "sha256:abababababababababababababababababababababababababababababababab"
+        }
+      },
+      {
+        "path": "old.md",
+        "expected": {
+          "kind": "common"
+        }
+      }
+    ],
+    "finish": 19
+  },
+  "response": {
+    "status": {
+      "folderId": "ws-skills",
+      "connection": 7,
+      "epoch": 42,
+      "path": "/workspace/skills",
+      "access": "edit",
+      "condition": "known",
+      "state": 19,
+      "changeCount": 1766840000003,
+      "watched": true
+    },
+    "notApplied": [
+      {
+        "index": 1,
+        "reason": "changed",
+        "message": "notes/today.md changed"
+      }
+    ]
+  },
+  "error": {
+    "code": -32007,
+    "message": "/workspace/skills was replaced",
+    "data": {
+      "kind": "failedPrecondition",
+      "reason": "folderNotReady"
+    }
+  }
+}

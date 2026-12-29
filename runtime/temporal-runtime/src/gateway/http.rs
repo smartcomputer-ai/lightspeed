@@ -749,8 +749,8 @@ async fn environment_route_upgrade(
 }
 
 /// The refusal a worker route answers for a gate that does not admit use,
-/// or `None` to dial. Waking and booting never come from the gate itself:
-/// only a provider answers them.
+/// or `None` to dial. Waking, booting and capacity never come from the gate
+/// itself: only a provider answers them.
 fn gate_refusal(gate: &EnvironmentUse) -> Option<Response> {
     let refusal = match gate {
         EnvironmentUse::Use => return None,
@@ -764,6 +764,7 @@ fn gate_refusal(gate: &EnvironmentUse) -> Option<Response> {
                 EnvironmentWaitReason::Disconnected => DataRouteRefusal::Disconnected {},
                 EnvironmentWaitReason::Waking => DataRouteRefusal::Waking {},
                 EnvironmentWaitReason::Booting => DataRouteRefusal::Booting {},
+                EnvironmentWaitReason::Capacity => DataRouteRefusal::Capacity {},
             };
             return Some(refusal_response(&refusal, Some(*retry_after_ms)));
         }
@@ -1202,9 +1203,6 @@ fn response_budget_exempt(method: &str) -> bool {
             | api::METHOD_SESSION_READ
             | api::METHOD_SESSION_EVENTS_READ
             | api::METHOD_SESSION_RUNS_READ
-            | api::METHOD_SESSION_ENVIRONMENTS_ACTIVATE
-            | api::METHOD_SESSION_ENVIRONMENTS_DEACTIVATE
-            | api::METHOD_SESSION_PROFILES_APPLY
             | api::METHOD_VFS_SNAPSHOTS_READ
     )
 }
@@ -1429,6 +1427,11 @@ mod tests {
                 wait(EnvironmentWaitReason::Disconnected),
                 StatusCode::SERVICE_UNAVAILABLE,
                 DataRouteRefusal::Disconnected {},
+            ),
+            (
+                wait(EnvironmentWaitReason::Capacity),
+                StatusCode::SERVICE_UNAVAILABLE,
+                DataRouteRefusal::Capacity {},
             ),
             (
                 gone(EnvironmentGoneReason::Closing, None),

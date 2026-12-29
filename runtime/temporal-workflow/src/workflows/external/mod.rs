@@ -14,6 +14,7 @@ mod admissions;
 mod config;
 mod instance;
 mod steering;
+mod workspace_syncs;
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -158,9 +159,21 @@ pub(crate) struct Snapshot {
     operations: crate::SessionOperationReceipts,
     closing: bool,
     warning: Option<String>,
+    /// What the live process was started without, until it has answered a
+    /// prompt. A failure before that names it, since it may be the reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_note: Option<String>,
 }
 
 impl Snapshot {
+    /// `reason` of a failure, with the start note if there is one.
+    fn explained(&self, reason: String) -> String {
+        match &self.start_note {
+            Some(note) => format!("{reason} ({note})"),
+            None => reason,
+        }
+    }
+
     fn record_finished(&mut self, summary: AgentFinishedRunSummary) {
         self.finished.push_back(summary);
         if self.finished.len() > MAX_RETAINED_SUMMARIES {
@@ -201,6 +214,8 @@ pub struct ExternalSessionWorkflow {
     config_requests: VecDeque<crate::SessionOperationRequest>,
     opening_error: Option<String>,
     fatal: Option<String>,
+    /// This execution waits for connected workspaces at the end of a run.
+    workspace_syncs_enabled: bool,
 }
 
 #[workflow_methods]
@@ -450,13 +465,15 @@ async fn handle(
     match result {
         Ok(()) => Ok(()),
         Err(error) if error.is::<instance::ConversationLostError>() => {
-            instance::conversation_lost(ctx, args, s, error.to_string())
+            let reason = s.explained(error.to_string());
+            instance::conversation_lost(ctx, args, s, reason)
                 .await
                 .map_err(|e| fatal(ctx, e).into())
         }
         Err(error) if error.is::<instance::GenerationError>() => {
-            config::failed(ctx, s, &error.to_string());
-            instance::lost(ctx, args, s, error.to_string())
+            let reason = s.explained(error.to_string());
+            config::failed(ctx, s, &reason);
+            instance::lost(ctx, args, s, reason)
                 .await
                 .map_err(|e| fatal(ctx, e).into())
         }
@@ -525,6 +542,10 @@ async fn finish(
             None
         }
     };
+    // The answer of the agent is stored by now, so nobody waits for that.
+    if s.active_run() == Some(id) && s.progress.prompted {
+        workspace_syncs::before_run_end(ctx, args, id).await;
+    }
     let (mut event, status) = outcome.event(id);
     let output = if let ExternalEvent::RunCompleted { output_ref, .. } = &mut event {
         *output_ref = output.clone();

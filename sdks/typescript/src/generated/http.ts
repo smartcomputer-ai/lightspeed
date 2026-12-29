@@ -513,7 +513,7 @@ export const HTTP_OPERATIONS = {
       "action": "createSession",
       "kind": "universe"
     },
-    "description": "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.",
+    "description": "Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.",
     "events": null,
     "group": "session",
     "method": "POST",
@@ -900,6 +900,25 @@ export const HTTP_OPERATIONS = {
       {
         "explode": true,
         "in": "query",
+        "name": "profileId",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ProfileId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only sessions that use this profile, on whichever revision."
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
         "name": "trees",
         "required": false,
         "schema": {
@@ -944,6 +963,7 @@ export const HTTP_OPERATIONS = {
       "metadata",
       "parent",
       "subagent",
+      "profileId",
       "trees",
       "visibleTo"
     ],
@@ -1033,15 +1053,15 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "session/config/options": {
+  "session/config/put": {
     "access": {
       "action": "configureSession",
       "kind": "universe"
     },
-    "description": "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
+    "description": "Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.",
     "events": null,
     "group": "session",
-    "method": "POST",
+    "method": "PUT",
     "parameters": [
       {
         "in": "path",
@@ -1063,11 +1083,11 @@ export const HTTP_OPERATIONS = {
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/SessionConfigOptionsParams"
+        "$ref": "api.schema.json#/definitions/SessionConfigPutParams"
       },
-      "type": "SessionConfigOptionsParams"
+      "type": "SessionConfigPutParams"
     },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/config/options",
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/config",
     "pathFields": [
       {
         "field": "sessionId",
@@ -1077,17 +1097,17 @@ export const HTTP_OPERATIONS = {
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/SessionConfigOptionsResponse"
+        "$ref": "api.schema.json#/definitions/SessionConfigPutResponse"
       },
-      "type": "SessionConfigOptionsResponse"
+      "type": "SessionConfigPutResponse"
     },
     "role": "operator",
     "scope": "universe",
     "success": "ok",
-    "summary": "Discover external session settings",
+    "summary": "Configure a session",
     "target": "sessionId",
     "transfer": "json",
-    "operationId": "session/config/options",
+    "operationId": "session/config/put",
     "responses": {
       "200": {
         "contentTypes": [
@@ -1161,12 +1181,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "session/config/put": {
+  "session/environment/put": {
     "access": {
       "action": "configureSession",
       "kind": "universe"
     },
-    "description": "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
+    "description": "Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.",
     "events": null,
     "group": "session",
     "method": "PUT",
@@ -1191,11 +1211,11 @@ export const HTTP_OPERATIONS = {
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/SessionConfigPutParams"
+        "$ref": "api.schema.json#/definitions/SessionEnvironmentPutParams"
       },
-      "type": "SessionConfigPutParams"
+      "type": "SessionEnvironmentPutParams"
     },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/config",
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/environment",
     "pathFields": [
       {
         "field": "sessionId",
@@ -1205,17 +1225,388 @@ export const HTTP_OPERATIONS = {
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/SessionConfigPutResponse"
+        "$ref": "api.schema.json#/definitions/SessionEnvironmentPutResponse"
       },
-      "type": "SessionConfigPutResponse"
+      "type": "SessionEnvironmentPutResponse"
     },
     "role": "operator",
     "scope": "universe",
     "success": "ok",
-    "summary": "Replace session configuration",
+    "summary": "Choose where a session works",
     "target": "sessionId",
     "transfer": "json",
-    "operationId": "session/config/put",
+    "operationId": "session/environment/put",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "session/external/start": {
+    "access": {
+      "action": "createSession",
+      "kind": "universe"
+    },
+    "description": "Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.",
+    "events": null,
+    "group": "session",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ExternalSessionStartParams"
+      },
+      "type": "ExternalSessionStartParams"
+    },
+    "path": "/api/v1/universes/{universe}/external-sessions",
+    "pathFields": [],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/SessionStartResponse"
+      },
+      "type": "SessionStartResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Start an external session",
+    "target": "sessionId",
+    "transfer": "json",
+    "operationId": "session/external/start",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "session/external/read": {
+    "access": {
+      "action": "configureSession",
+      "kind": "universe"
+    },
+    "description": "Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.",
+    "events": null,
+    "group": "session",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "sessionId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ExternalSessionReadParams"
+      },
+      "type": "ExternalSessionReadParams"
+    },
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/external",
+    "pathFields": [
+      {
+        "field": "sessionId",
+        "parameter": "sessionId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ExternalSessionReadResponse"
+      },
+      "type": "ExternalSessionReadResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Read an external agent's options",
+    "target": "sessionId",
+    "transfer": "json",
+    "operationId": "session/external/read",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "session/external/put": {
+    "access": {
+      "action": "configureSession",
+      "kind": "universe"
+    },
+    "description": "Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.",
+    "events": null,
+    "group": "session",
+    "method": "PUT",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "sessionId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ExternalSessionPutParams"
+      },
+      "type": "ExternalSessionPutParams"
+    },
+    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/external",
+    "pathFields": [
+      {
+        "field": "sessionId",
+        "parameter": "sessionId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ExternalSessionPutResponse"
+      },
+      "type": "ExternalSessionPutResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Set an external agent's options",
+    "target": "sessionId",
+    "transfer": "json",
+    "operationId": "session/external/put",
     "responses": {
       "200": {
         "contentTypes": [
@@ -4209,396 +4600,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "session/profiles/apply": {
-    "access": {
-      "action": "configureSession",
-      "kind": "universe"
-    },
-    "description": "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.",
-    "events": null,
-    "group": "session",
-    "method": "POST",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      },
-      {
-        "in": "path",
-        "name": "sessionId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/ProfileApplyParams"
-      },
-      "type": "ProfileApplyParams"
-    },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/profiles/apply",
-    "pathFields": [
-      {
-        "field": "sessionId",
-        "parameter": "sessionId"
-      }
-    ],
-    "queryFields": [],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/ProfileApplyResponse"
-      },
-      "type": "ProfileApplyResponse"
-    },
-    "role": "operator",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Apply a profile to a session",
-    "target": "sessionId",
-    "transfer": "json",
-    "operationId": "session/profiles/apply",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "session/environments/activate": {
-    "access": {
-      "action": "configureSession",
-      "kind": "universe"
-    },
-    "description": "Selects an attached, live universe environment for environment-targeted tools while the session is idle.",
-    "events": null,
-    "group": "session",
-    "method": "PUT",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      },
-      {
-        "in": "path",
-        "name": "sessionId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/SessionEnvironmentActivateParams"
-      },
-      "type": "SessionEnvironmentActivateParams"
-    },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/active-environment",
-    "pathFields": [
-      {
-        "field": "sessionId",
-        "parameter": "sessionId"
-      }
-    ],
-    "queryFields": [],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/SessionEnvironmentActivateResponse"
-      },
-      "type": "SessionEnvironmentActivateResponse"
-    },
-    "role": "operator",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Activate a session environment",
-    "target": "sessionId",
-    "transfer": "json",
-    "operationId": "session/environments/activate",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "session/environments/deactivate": {
-    "access": {
-      "action": "configureSession",
-      "kind": "universe"
-    },
-    "description": "Clears active environment selection without changing or closing the universe environment.",
-    "events": null,
-    "group": "session",
-    "method": "DELETE",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      },
-      {
-        "in": "path",
-        "name": "sessionId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/SessionEnvironmentDeactivateParams"
-      },
-      "type": "SessionEnvironmentDeactivateParams"
-    },
-    "path": "/api/v1/universes/{universe}/sessions/{sessionId}/active-environment",
-    "pathFields": [
-      {
-        "field": "sessionId",
-        "parameter": "sessionId"
-      }
-    ],
-    "queryFields": [],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/SessionEnvironmentDeactivateResponse"
-      },
-      "type": "SessionEnvironmentDeactivateResponse"
-    },
-    "role": "operator",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Deactivate the session environment",
-    "target": "sessionId",
-    "transfer": "json",
-    "operationId": "session/environments/deactivate",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "environments/credentials/bind": {
+  "environments/variables/put": {
     "access": {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.",
+    "description": "Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.",
     "events": null,
     "group": "environments",
     "method": "PUT",
@@ -4619,47 +4626,35 @@ export const HTTP_OPERATIONS = {
         "schema": {
           "type": "string"
         }
-      },
-      {
-        "in": "path",
-        "name": "envName",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
       }
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialBindParams"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariablePutParams"
       },
-      "type": "EnvironmentCredentialBindParams"
+      "type": "EnvironmentVariablePutParams"
     },
-    "path": "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}",
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/variables",
     "pathFields": [
       {
         "field": "environmentId",
         "parameter": "environmentId"
-      },
-      {
-        "field": "envName",
-        "parameter": "envName"
       }
     ],
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialBindResponse"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariablePutResponse"
       },
-      "type": "EnvironmentCredentialBindResponse"
+      "type": "EnvironmentVariablePutResponse"
     },
     "role": "operator",
     "scope": "universe",
     "success": "ok",
-    "summary": "Bind a credential into an environment",
+    "summary": "Set environment variables",
     "target": null,
     "transfer": "json",
-    "operationId": "environments/credentials/bind",
+    "operationId": "environments/variables/put",
     "responses": {
       "200": {
         "contentTypes": [
@@ -4733,12 +4728,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "environments/credentials/list": {
+  "environments/variables/list": {
     "access": {
-      "action": "configureResource",
+      "action": "read",
       "kind": "universe"
     },
-    "description": "Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.",
+    "description": "Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.",
     "events": null,
     "group": "environments",
     "method": "GET",
@@ -4763,11 +4758,11 @@ export const HTTP_OPERATIONS = {
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialListParams"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariableListParams"
       },
-      "type": "EnvironmentCredentialListParams"
+      "type": "EnvironmentVariableListParams"
     },
-    "path": "/api/v1/universes/{universe}/environments/{environmentId}/credentials",
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/variables",
     "pathFields": [
       {
         "field": "environmentId",
@@ -4777,17 +4772,17 @@ export const HTTP_OPERATIONS = {
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialListResponse"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariableListResponse"
       },
-      "type": "EnvironmentCredentialListResponse"
+      "type": "EnvironmentVariableListResponse"
     },
-    "role": "operator",
+    "role": "viewer",
     "scope": "universe",
     "success": "ok",
-    "summary": "List environment credential bindings",
+    "summary": "List environment variables",
     "target": null,
     "transfer": "json",
-    "operationId": "environments/credentials/list",
+    "operationId": "environments/variables/list",
     "responses": {
       "200": {
         "contentTypes": [
@@ -4861,12 +4856,12 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
-  "environments/credentials/unbind": {
+  "environments/variables/delete": {
     "access": {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Removes one variable-to-credential mapping without deleting the credential or provider it names.",
+    "description": "Removes one variable without touching the credential or provider it names. Running programs keep what they have.",
     "events": null,
     "group": "environments",
     "method": "DELETE",
@@ -4890,7 +4885,7 @@ export const HTTP_OPERATIONS = {
       },
       {
         "in": "path",
-        "name": "envName",
+        "name": "name",
         "required": true,
         "schema": {
           "type": "string"
@@ -4899,35 +4894,701 @@ export const HTTP_OPERATIONS = {
     ],
     "params": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialUnbindParams"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariableDeleteParams"
       },
-      "type": "EnvironmentCredentialUnbindParams"
+      "type": "EnvironmentVariableDeleteParams"
     },
-    "path": "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}",
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/variables/{name}",
     "pathFields": [
       {
         "field": "environmentId",
         "parameter": "environmentId"
       },
       {
-        "field": "envName",
-        "parameter": "envName"
+        "field": "name",
+        "parameter": "name"
       }
     ],
     "queryFields": [],
     "result": {
       "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentCredentialUnbindResponse"
+        "$ref": "api.schema.json#/definitions/EnvironmentVariableDeleteResponse"
       },
-      "type": "EnvironmentCredentialUnbindResponse"
+      "type": "EnvironmentVariableDeleteResponse"
     },
     "role": "operator",
     "scope": "universe",
     "success": "ok",
-    "summary": "Unbind an environment credential",
+    "summary": "Delete an environment variable",
     "target": null,
     "transfer": "json",
-    "operationId": "environments/credentials/unbind",
+    "operationId": "environments/variables/delete",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/workspaces/put": {
+    "access": {
+      "action": "configureResource",
+      "kind": "universe"
+    },
+    "description": "Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.",
+    "events": null,
+    "group": "environments",
+    "method": "PUT",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspacePutParams"
+      },
+      "type": "EnvironmentWorkspacePutParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/workspaces",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspacePutResponse"
+      },
+      "type": "EnvironmentWorkspacePutResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Connect workspaces to an environment",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/workspaces/put",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/workspaces/list": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.",
+    "events": null,
+    "group": "environments",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspaceListParams"
+      },
+      "type": "EnvironmentWorkspaceListParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/workspaces",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspaceListResponse"
+      },
+      "type": "EnvironmentWorkspaceListResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List an environment's connected workspaces",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/workspaces/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/workspaces/delete": {
+    "access": {
+      "action": "configureResource",
+      "kind": "universe"
+    },
+    "description": "Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.",
+    "events": null,
+    "group": "environments",
+    "method": "DELETE",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "workspaceId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "force",
+        "required": false,
+        "schema": {
+          "description": "Disconnect at once, without a last sync. What was changed on the machine\nand has not been synced stays only there.",
+          "type": "boolean"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspaceDeleteParams"
+      },
+      "type": "EnvironmentWorkspaceDeleteParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/workspaces/{workspaceId}",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      },
+      {
+        "field": "workspaceId",
+        "parameter": "workspaceId"
+      }
+    ],
+    "queryFields": [
+      "force"
+    ],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentWorkspaceDeleteResponse"
+      },
+      "type": "EnvironmentWorkspaceDeleteResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Disconnect a workspace from an environment",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/workspaces/delete",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/network/read": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns where the environment's programs may connect to, and what its provider last reported as active.",
+    "events": null,
+    "group": "environments",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentNetworkReadParams"
+      },
+      "type": "EnvironmentNetworkReadParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/network",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentNetworkReadResponse"
+      },
+      "type": "EnvironmentNetworkReadResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Read an environment's network",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/network/read",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/network/update": {
+    "access": {
+      "action": "configureResource",
+      "kind": "universe"
+    },
+    "description": "Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.",
+    "events": null,
+    "group": "environments",
+    "method": "PATCH",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentNetworkUpdateParams"
+      },
+      "type": "EnvironmentNetworkUpdateParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/network",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentNetworkUpdateResponse"
+      },
+      "type": "EnvironmentNetworkUpdateResponse"
+    },
+    "role": "operator",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Change an environment's network",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/network/update",
     "responses": {
       "200": {
         "contentTypes": [
@@ -5006,7 +5667,7 @@ export const HTTP_OPERATIONS = {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.",
+    "description": "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.",
     "events": null,
     "group": "environments",
     "method": "POST",
@@ -6001,7 +6662,7 @@ export const HTTP_OPERATIONS = {
         "name": "environmentId",
         "required": true,
         "schema": {
-          "description": "The id profiles and bindings use for the environment.",
+          "description": "The id profiles use for the environment.",
           "type": "string"
         }
       }
@@ -6111,7 +6772,7 @@ export const HTTP_OPERATIONS = {
       "action": "configureResource",
       "kind": "universe"
     },
-    "description": "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.",
+    "description": "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.",
     "events": null,
     "group": "environments",
     "method": "POST",
@@ -6490,6 +7151,499 @@ export const HTTP_OPERATIONS = {
       }
     }
   },
+  "environments/commands/start": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.",
+    "events": null,
+    "group": "environments",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandStartParams"
+      },
+      "type": "EnvironmentCommandStartParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/commands",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandStartResponse"
+      },
+      "type": "EnvironmentCommandStartResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Start a command",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/commands/start",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/commands/read": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.",
+    "events": null,
+    "group": "environments",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "commandId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "after",
+        "required": false,
+        "schema": {
+          "description": "Byte offset to read the output from, such as `output.next` of the page\nbefore. Without it and `tailBytes`, the output is read from its beginning.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "maxBytes",
+        "required": false,
+        "schema": {
+          "description": "Most output bytes to return; 65536 by default.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "tailBytes",
+        "required": false,
+        "schema": {
+          "description": "Read the last bytes of the output instead; excludes `after`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "waitMs",
+        "required": false,
+        "schema": {
+          "default": 0,
+          "description": "Wait this long for the end of the command, at most 30 seconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "wake",
+        "required": false,
+        "schema": {
+          "default": true,
+          "description": "Whether to wake a machine that is asleep.",
+          "type": "boolean"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandReadParams"
+      },
+      "type": "EnvironmentCommandReadParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      },
+      {
+        "field": "commandId",
+        "parameter": "commandId"
+      }
+    ],
+    "queryFields": [
+      "after",
+      "maxBytes",
+      "tailBytes",
+      "waitMs",
+      "wake"
+    ],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandReadResponse"
+      },
+      "type": "EnvironmentCommandReadResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Read a command",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/commands/read",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "environments/commands/cancel": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.",
+    "events": null,
+    "group": "environments",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "environmentId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "commandId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandCancelParams"
+      },
+      "type": "EnvironmentCommandCancelParams"
+    },
+    "path": "/api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}/cancel",
+    "pathFields": [
+      {
+        "field": "environmentId",
+        "parameter": "environmentId"
+      },
+      {
+        "field": "commandId",
+        "parameter": "commandId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/EnvironmentCommandCancelResponse"
+      },
+      "type": "EnvironmentCommandCancelResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Cancel a command",
+    "target": null,
+    "transfer": "json",
+    "operationId": "environments/commands/cancel",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
   "environments/providers/list": {
     "access": {
       "action": "read",
@@ -6738,7 +7892,7 @@ export const HTTP_OPERATIONS = {
       "action": "read",
       "kind": "universe"
     },
-    "description": "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.",
+    "description": "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.",
     "events": null,
     "group": "environments",
     "method": "GET",
@@ -6932,434 +8086,6 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "environments/templates/read",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "environments/jobs/create": {
-    "access": {
-      "action": "useResource",
-      "kind": "universe"
-    },
-    "description": "Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.",
-    "events": null,
-    "group": "environments",
-    "method": "POST",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      },
-      {
-        "in": "path",
-        "name": "environmentId",
-        "required": true,
-        "schema": {
-          "type": "string"
-        }
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobCreateParams"
-      },
-      "type": "EnvironmentJobCreateParams"
-    },
-    "path": "/api/v1/universes/{universe}/environments/{environmentId}/jobs",
-    "pathFields": [
-      {
-        "field": "environmentId",
-        "parameter": "environmentId"
-      }
-    ],
-    "queryFields": [],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobCreateResponse"
-      },
-      "type": "EnvironmentJobCreateResponse"
-    },
-    "role": "contributor",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Create environment jobs",
-    "target": null,
-    "transfer": "json",
-    "operationId": "environments/jobs/create",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "environments/jobs/read": {
-    "access": {
-      "action": "read",
-      "kind": "universe"
-    },
-    "description": "Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.",
-    "events": null,
-    "group": "environments",
-    "method": "GET",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      },
-      {
-        "explode": true,
-        "in": "query",
-        "name": "after",
-        "required": false,
-        "schema": {
-          "description": "Byte offset to read each job's output from: a previous entry's\n`outputNext`. Omitted with `tailBytes` omitted reads from the start.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "style": "form",
-        "x-lightspeed-encoding": "scalar"
-      },
-      {
-        "explode": true,
-        "in": "query",
-        "name": "jobs",
-        "required": true,
-        "schema": {
-          "items": {
-            "$ref": "#/schemas/SessionJobHandleInput"
-          },
-          "type": "array"
-        },
-        "style": "form",
-        "x-lightspeed-encoding": "repeated"
-      },
-      {
-        "explode": true,
-        "in": "query",
-        "name": "maxBytes",
-        "required": false,
-        "schema": {
-          "description": "Most output bytes per job; omit for the server's default page.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "style": "form",
-        "x-lightspeed-encoding": "scalar"
-      },
-      {
-        "explode": true,
-        "in": "query",
-        "name": "tailBytes",
-        "required": false,
-        "schema": {
-          "description": "Read each job's last `tailBytes` of output instead; excludes `after`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "style": "form",
-        "x-lightspeed-encoding": "scalar"
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobReadParams"
-      },
-      "type": "EnvironmentJobReadParams"
-    },
-    "path": "/api/v1/universes/{universe}/environment-jobs",
-    "pathFields": [],
-    "queryFields": [
-      "after",
-      "jobs",
-      "maxBytes",
-      "tailBytes"
-    ],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobReadResponse"
-      },
-      "type": "EnvironmentJobReadResponse"
-    },
-    "role": "viewer",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Read environment jobs",
-    "target": null,
-    "transfer": "json",
-    "operationId": "environments/jobs/read",
-    "responses": {
-      "200": {
-        "contentTypes": [
-          "application/json"
-        ]
-      },
-      "400": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "401": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "403": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "404": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "405": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "409": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "410": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "413": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "415": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "422": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "500": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "503": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      },
-      "504": {
-        "contentTypes": [
-          "application/problem+json"
-        ]
-      }
-    }
-  },
-  "environments/jobs/cancel": {
-    "access": {
-      "action": "useResource",
-      "kind": "universe"
-    },
-    "description": "Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.",
-    "events": null,
-    "group": "environments",
-    "method": "POST",
-    "parameters": [
-      {
-        "in": "path",
-        "name": "universe",
-        "required": true,
-        "schema": {
-          "description": "Universe UUID or active handle.",
-          "type": "string"
-        }
-      }
-    ],
-    "params": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobCancelParams"
-      },
-      "type": "EnvironmentJobCancelParams"
-    },
-    "path": "/api/v1/universes/{universe}/environment-jobs/cancel",
-    "pathFields": [],
-    "queryFields": [],
-    "result": {
-      "schema": {
-        "$ref": "api.schema.json#/definitions/EnvironmentJobCancelResponse"
-      },
-      "type": "EnvironmentJobCancelResponse"
-    },
-    "role": "contributor",
-    "scope": "universe",
-    "success": "ok",
-    "summary": "Cancel environment jobs",
-    "target": null,
-    "transfer": "json",
-    "operationId": "environments/jobs/cancel",
     "responses": {
       "200": {
         "contentTypes": [
@@ -9166,7 +9892,7 @@ export const HTTP_OPERATIONS = {
       "action": "read",
       "kind": "universe"
     },
-    "description": "Returns the complete profile document and current revision.",
+    "description": "Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.",
     "events": null,
     "group": "profiles",
     "method": "GET",
@@ -9187,6 +9913,23 @@ export const HTTP_OPERATIONS = {
         "schema": {
           "$ref": "#/schemas/ProfileId"
         }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "revision",
+        "required": false,
+        "schema": {
+          "description": "Absent reads the current revision. With a revision, a deleted profile can be\nread too.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
       }
     ],
     "params": {
@@ -9202,7 +9945,9 @@ export const HTTP_OPERATIONS = {
         "parameter": "profileId"
       }
     ],
-    "queryFields": [],
+    "queryFields": [
+      "revision"
+    ],
     "result": {
       "schema": {
         "$ref": "api.schema.json#/definitions/ProfileReadResponse"
@@ -9409,7 +10154,7 @@ export const HTTP_OPERATIONS = {
       "action": "manageProfile",
       "kind": "universe"
     },
-    "description": "Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.",
+    "description": "Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.",
     "events": null,
     "group": "profiles",
     "method": "PUT",
@@ -9537,7 +10282,7 @@ export const HTTP_OPERATIONS = {
       "action": "manageProfile",
       "kind": "universe"
     },
-    "description": "Deletes the catalog document; sessions previously created or configured from it retain their materialized state.",
+    "description": "Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.",
     "events": null,
     "group": "profiles",
     "method": "DELETE",
@@ -9587,6 +10332,171 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "profiles/delete",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "profiles/revisions/list": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.",
+    "events": null,
+    "group": "profiles",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "profileId",
+        "required": true,
+        "schema": {
+          "$ref": "#/schemas/ProfileId"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "before",
+        "required": false,
+        "schema": {
+          "description": "Only revisions older than this one. Pass nextBefore of the previous page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "limit",
+        "required": false,
+        "schema": {
+          "description": "At most this many revisions, 50 unless given and never more than 200.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ProfileRevisionListParams"
+      },
+      "type": "ProfileRevisionListParams"
+    },
+    "path": "/api/v1/universes/{universe}/profiles/{profileId}/revisions",
+    "pathFields": [
+      {
+        "field": "profileId",
+        "parameter": "profileId"
+      }
+    ],
+    "queryFields": [
+      "before",
+      "limit"
+    ],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ProfileRevisionListResponse"
+      },
+      "type": "ProfileRevisionListResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List the revisions of an agent profile",
+    "target": null,
+    "transfer": "json",
+    "operationId": "profiles/revisions/list",
     "responses": {
       "200": {
         "contentTypes": [
@@ -10771,7 +11681,7 @@ export const HTTP_OPERATIONS = {
       "action": "useResource",
       "kind": "universe"
     },
-    "description": "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.",
+    "description": "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.",
     "events": null,
     "group": "vfs",
     "method": "PATCH",
@@ -10821,6 +11731,134 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "vfs/workspaces/update",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "vfs/workspaces/files/update": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.",
+    "events": null,
+    "group": "vfs",
+    "method": "PATCH",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "workspaceId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceFilesUpdateParams"
+      },
+      "type": "VfsWorkspaceFilesUpdateParams"
+    },
+    "path": "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/files",
+    "pathFields": [
+      {
+        "field": "workspaceId",
+        "parameter": "workspaceId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceFilesUpdateResponse"
+      },
+      "type": "VfsWorkspaceFilesUpdateResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Change files of a VFS workspace",
+    "target": null,
+    "transfer": "json",
+    "operationId": "vfs/workspaces/files/update",
     "responses": {
       "200": {
         "contentTypes": [
@@ -10949,6 +11987,442 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "vfs/workspaces/delete",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "vfs/workspaces/environments/list": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.",
+    "events": null,
+    "group": "vfs",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "workspaceId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceEnvironmentListParams"
+      },
+      "type": "VfsWorkspaceEnvironmentListParams"
+    },
+    "path": "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/environments",
+    "pathFields": [
+      {
+        "field": "workspaceId",
+        "parameter": "workspaceId"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceEnvironmentListResponse"
+      },
+      "type": "VfsWorkspaceEnvironmentListResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List the environments a VFS workspace is connected to",
+    "target": null,
+    "transfer": "json",
+    "operationId": "vfs/workspaces/environments/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "vfs/workspaces/revisions/list": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.",
+    "events": null,
+    "group": "vfs",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "workspaceId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "before",
+        "required": false,
+        "schema": {
+          "description": "Only revisions older than this one. Pass nextBefore of the previous page.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "limit",
+        "required": false,
+        "schema": {
+          "description": "At most this many revisions, 50 unless given and never more than 200.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceRevisionListParams"
+      },
+      "type": "VfsWorkspaceRevisionListParams"
+    },
+    "path": "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions",
+    "pathFields": [
+      {
+        "field": "workspaceId",
+        "parameter": "workspaceId"
+      }
+    ],
+    "queryFields": [
+      "before",
+      "limit"
+    ],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceRevisionListResponse"
+      },
+      "type": "VfsWorkspaceRevisionListResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "List earlier states of a VFS workspace",
+    "target": null,
+    "transfer": "json",
+    "operationId": "vfs/workspaces/revisions/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "vfs/workspaces/revisions/restore": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.",
+    "events": null,
+    "group": "vfs",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "workspaceId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      {
+        "in": "path",
+        "name": "revision",
+        "required": true,
+        "schema": {
+          "description": "The revision whose state becomes the newest one.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceRevisionRestoreParams"
+      },
+      "type": "VfsWorkspaceRevisionRestoreParams"
+    },
+    "path": "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions/{revision}/restore",
+    "pathFields": [
+      {
+        "field": "workspaceId",
+        "parameter": "workspaceId"
+      },
+      {
+        "field": "revision",
+        "parameter": "revision"
+      }
+    ],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/VfsWorkspaceRevisionRestoreResponse"
+      },
+      "type": "VfsWorkspaceRevisionRestoreResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Restore an earlier state of a VFS workspace",
+    "target": null,
+    "transfer": "json",
+    "operationId": "vfs/workspaces/revisions/restore",
     "responses": {
       "200": {
         "contentTypes": [

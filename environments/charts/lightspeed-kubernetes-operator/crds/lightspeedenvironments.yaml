@@ -35,6 +35,44 @@ spec:
             properties:
               environmentId:
                 type: string
+              network:
+                description: Where the machine may connect to. Absent means open.
+                nullable: true
+                properties:
+                  access:
+                    enum:
+                    - open
+                    - restricted
+                    type: string
+                  destinations:
+                    description: All that a restricted machine may reach.
+                    items:
+                      properties:
+                        host:
+                          type: string
+                        name:
+                          type: string
+                        ports:
+                          items:
+                            maximum: 65535.0
+                            minimum: 0.0
+                            type: integer
+                          type: array
+                      required:
+                      - host
+                      - name
+                      - ports
+                      type: object
+                    type: array
+                  revision:
+                    description: Counts the caller's changes.
+                    minimum: 0.0
+                    type: integer
+                required:
+                - access
+                - destinations
+                - revision
+                type: object
               template:
                 properties:
                   applicationPort:
@@ -81,7 +119,7 @@ spec:
             - universeId
             type: object
             x-kubernetes-validations:
-            - rule: self == oldSelf
+            - rule: self.universeId == oldSelf.universeId && self.environmentId == oldSelf.environmentId && self.template == oldSelf.template
           status:
             nullable: true
             properties:

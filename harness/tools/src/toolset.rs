@@ -27,7 +27,9 @@ pub struct ToolsetConfig {
     /// delegation grant.
     pub session_rename: bool,
     pub environment_read: bool,
-    pub environment_selection: bool,
+    /// Scripts store contents of their own and publish them. Elsewhere, the file tools
+    /// do that, and only `blob_read` is offered.
+    pub code_mode: bool,
 }
 
 impl ToolsetConfig {
@@ -41,7 +43,7 @@ impl ToolsetConfig {
             agent_close: false,
             session_rename: false,
             environment_read: false,
-            environment_selection: false,
+            code_mode: false,
         }
     }
 
@@ -111,16 +113,7 @@ impl BuiltinToolsetConfig {
                 BuiltinToolOperation::Grep => config.vfs.grep = true,
                 BuiltinToolOperation::Glob => config.vfs.glob = true,
                 BuiltinToolOperation::ListDir => config.vfs.list_dir = true,
-                BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture => {
-                    return Err(ToolError::InvalidRequest {
-                        message: "transfer tools require both VFS and environment grants".into(),
-                    });
-                }
-                BuiltinToolOperation::RunProcess
-                | BuiltinToolOperation::ContinueProcess
-                | BuiltinToolOperation::JobSubmit
-                | BuiltinToolOperation::JobRun
-                | BuiltinToolOperation::JobRead => {
+                BuiltinToolOperation::RunProcess | BuiltinToolOperation::ContinueProcess => {
                     return Err(ToolError::InvalidRequest {
                         message: "non-filesystem operation cannot be enabled in the VFS domain"
                             .to_owned(),
@@ -133,14 +126,6 @@ impl BuiltinToolsetConfig {
 
     pub fn enable_operation(&mut self, operation: BuiltinToolOperation) {
         match operation {
-            BuiltinToolOperation::Materialize => {
-                self.vfs.read_file = true;
-                self.environment.filesystem.write_file = true;
-            }
-            BuiltinToolOperation::Capture => {
-                self.vfs.write_file = true;
-                self.environment.filesystem.read_file = true;
-            }
             BuiltinToolOperation::Reference => self.vfs.read_file = true,
             BuiltinToolOperation::ReadFile => self.environment.filesystem.read_file = true,
             BuiltinToolOperation::WriteFile => self.environment.filesystem.write_file = true,
@@ -151,9 +136,6 @@ impl BuiltinToolsetConfig {
             BuiltinToolOperation::ListDir => self.environment.filesystem.list_dir = true,
             BuiltinToolOperation::RunProcess => self.environment.run_process = true,
             BuiltinToolOperation::ContinueProcess => self.environment.continue_process = true,
-            BuiltinToolOperation::JobSubmit => self.environment.job_submit = true,
-            BuiltinToolOperation::JobRun => self.environment.job_run = true,
-            BuiltinToolOperation::JobRead => self.environment.job_read = true,
         }
     }
 
@@ -161,18 +143,15 @@ impl BuiltinToolsetConfig {
         self.vfs.enabled() || self.environment.enabled()
     }
 
-    /// Compose the VFS family from its filesystem grants and the environment
-    /// grants needed for explicit transfers between the two domains.
+    /// None with a machine: the file tools have the same names there, and a path can
+    /// mean only one place. A configuration never has both.
     fn vfs_operations(&self) -> Vec<BuiltinToolOperation> {
+        if self.environment.filesystem.enabled() {
+            return Vec::new();
+        }
         let mut operations = self.vfs.operations();
         if self.vfs.read_file {
             operations.push(BuiltinToolOperation::Reference);
-        }
-        if self.vfs.read_file && self.environment.filesystem.write_file {
-            operations.push(BuiltinToolOperation::Materialize);
-        }
-        if self.vfs.write_file && self.environment.filesystem.read_file {
-            operations.push(BuiltinToolOperation::Capture);
         }
         operations
     }
@@ -299,9 +278,6 @@ pub struct EnvironmentToolsetConfig {
     /// The handle path. When off, every surface renders its one-shot
     /// process shape: the run tool waits to exit and no continue tool exists.
     pub continue_process: bool,
-    pub job_submit: bool,
-    pub job_run: bool,
-    pub job_read: bool,
 }
 
 impl EnvironmentToolsetConfig {
@@ -314,35 +290,16 @@ impl EnvironmentToolsetConfig {
             filesystem: FilesystemToolsetConfig::workspace_edit(),
             run_process: true,
             continue_process: true,
-            ..Self::disabled()
         }
-    }
-
-    pub fn jobs() -> Self {
-        Self {
-            job_submit: true,
-            job_read: true,
-            ..Self::disabled()
-        }
-    }
-
-    pub fn with_jobs(mut self) -> Self {
-        self.job_submit = true;
-        self.job_read = true;
-        self
     }
 
     pub fn enabled(&self) -> bool {
-        self.filesystem.enabled()
-            || self.run_process
-            || self.continue_process
-            || self.job_submit
-            || self.job_run
-            || self.job_read
+        self.filesystem.enabled() || self.run_process || self.continue_process
     }
 
-    pub fn jobs_enabled(&self) -> bool {
-        self.job_submit || self.job_run || self.job_read
+    /// Commands that may still be running when their call returns.
+    fn leaves_commands_running(&self) -> bool {
+        self.run_process && self.continue_process
     }
 
     fn operations(&self) -> Vec<BuiltinToolOperation> {
@@ -355,15 +312,6 @@ impl EnvironmentToolsetConfig {
         }
         if self.run_process && self.continue_process {
             operations.push(BuiltinToolOperation::ContinueProcess);
-        }
-        if self.job_submit {
-            operations.push(BuiltinToolOperation::JobSubmit);
-        }
-        if self.job_run {
-            operations.push(BuiltinToolOperation::JobRun);
-        }
-        if self.job_read {
-            operations.push(BuiltinToolOperation::JobRead);
         }
         operations
     }
@@ -432,7 +380,12 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
         }
         Ok(())
     };
-    for id in ["blob.info", "blob.read", "blob.put"] {
+    let blob_tools: &[&str] = if config.code_mode {
+        &["blob.info", "blob.read", "blob.put"]
+    } else {
+        &["blob.read"]
+    };
+    for id in blob_tools.iter().copied() {
         add(register(
             id,
             BuiltinSettings::default(),
@@ -527,7 +480,7 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
         ))?;
     }
-    if config.environment_read || config.environment_selection {
+    if config.environment_read {
         add(register(
             "environment.read",
             BuiltinSettings::default(),
@@ -535,21 +488,8 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
         ))?;
     }
-    if config.environment_selection {
-        for (id, parallelism, retry_safe) in [
-            ("environment.list", ToolParallelism::ParallelSafe, true),
-            ("environment.activate", ToolParallelism::Exclusive, false),
-            ("environment.deactivate", ToolParallelism::Exclusive, false),
-        ] {
-            add(register(
-                id,
-                BuiltinSettings::default(),
-                parallelism,
-                ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, retry_safe),
-            ))?;
-        }
-    }
-    if config.concurrency.enabled_or_timer() || config.builtin.environment.jobs_enabled() {
+    if config.concurrency.enabled_or_timer() || config.builtin.environment.leaves_commands_running()
+    {
         for id in [
             harness::AWAIT_TOOL_ID,
             harness::CANCEL_TOOL_ID,
@@ -580,7 +520,9 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::concurrency::{AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, SLEEP_TOOL_NAME};
+    use crate::concurrency::{
+        AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, DETACH_TOOL_NAME, SLEEP_TOOL_NAME,
+    };
     use crate::subagents::AGENT_DELEGATE_TOOL_NAME;
     use crate::web::fetch::WEB_FETCH_TOOL_NAME;
     use crate::web::search::WebSearchToolConfig;
@@ -668,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn blob_tools_are_core_capabilities_on_every_provider_without_optional_features() {
+    fn scripts_get_all_blob_tools_and_others_only_read() {
         for api_kind in [
             ProviderApiKind::OpenAiResponses,
             ProviderApiKind::OpenAiCompletions,
@@ -677,6 +619,12 @@ mod tests {
             for timers in [false, true] {
                 let mut config = ToolsetConfig::empty();
                 config.concurrency.timer = timers;
+                let names = present_toolset(&target(api_kind.clone()), &config).unwrap();
+                assert!(names.tools.contains_key(&ToolName::new("blob_read")));
+                for name in ["blob_info", "blob_put"] {
+                    assert!(!names.tools.contains_key(&ToolName::new(name)), "{name}");
+                }
+                config.code_mode = true;
                 let toolset = present_toolset(&target(api_kind.clone()), &config).unwrap();
                 for (name, id) in [
                     ("blob_info", "blob.info"),
@@ -705,14 +653,14 @@ mod tests {
     }
 
     #[test]
-    fn provider_defaults_use_shell_commands_and_keep_explicit_canonical_execution() {
+    fn every_presentation_starts_commands_from_command_text() {
         let mut config = process_config();
 
         let responses = target(ProviderApiKind::OpenAiResponses);
         let toolset = present_toolset(&responses, &config).expect("toolset");
         assert_eq!(
             optional_tool_names(&toolset),
-            vec!["exec_command", "write_stdin"]
+            vec!["await", "cancel", "detach", "exec_command", "write_stdin"]
         );
         let exec = input_schema(&toolset, "exec_command");
         assert_eq!(
@@ -731,7 +679,7 @@ mod tests {
         let write = input_schema(&toolset, "write_stdin");
         assert_eq!(
             property_names(&write),
-            ["chars", "max_output_tokens", "session_id", "yield_time_ms"]
+            ["chars", "max_output_tokens", "promise", "yield_time_ms"]
         );
         assert_eq!(
             toolset
@@ -746,13 +694,19 @@ mod tests {
         let toolset = present_toolset(&anthropic, &config).expect("toolset");
         assert_eq!(
             optional_tool_names(&toolset),
-            vec!["Bash", "BashOutput", "KillShell"]
+            vec![
+                "Bash",
+                "BashOutput",
+                "KillShell",
+                "await",
+                "cancel",
+                "detach"
+            ]
         );
         assert_eq!(
             property_names(&input_schema(&toolset, "Bash")),
             [
                 "command",
-                "dangerouslyDisableSandbox",
                 "description",
                 "run_in_background",
                 "shell",
@@ -761,7 +715,7 @@ mod tests {
         );
         assert_eq!(
             property_names(&input_schema(&toolset, "BashOutput")),
-            ["bash_id", "filter", "timeout"]
+            ["bash_id", "timeout"]
         );
         assert_eq!(
             property_names(&input_schema(&toolset, "KillShell")),
@@ -782,7 +736,7 @@ mod tests {
         let toolset = present_toolset(&completions, &config).expect("toolset");
         assert_eq!(
             optional_tool_names(&toolset),
-            vec!["exec_command", "write_stdin"]
+            vec!["await", "cancel", "detach", "exec_command", "write_stdin"]
         );
         assert_eq!(
             input_schema(&toolset, "exec_command"),
@@ -800,86 +754,48 @@ mod tests {
         );
 
         config.builtin.presentation = BuiltinToolPresentation::Canonical;
-        let toolset = present_toolset(&completions, &config).expect("explicit canonical tools");
-        assert_eq!(
-            optional_tool_names(&toolset),
-            vec!["continue_process", "run_process"]
-        );
-        let run = input_schema(&toolset, "run_process");
-        assert_eq!(
-            property_names(&run),
-            [
-                "argv",
-                "cwd",
-                "env",
-                "max_output_bytes",
-                "stdin",
-                "timeout_ms",
-                "tty",
-                "yield_ms"
-            ]
-        );
-        assert_eq!(
-            property_names(&input_schema(&toolset, "continue_process")),
-            [
-                "close_stdin",
-                "handle",
-                "input",
-                "max_output_bytes",
-                "signal",
-                "wait_ms"
-            ]
-        );
+        for api in [&responses, &anthropic, &completions] {
+            let canonical = present_toolset(api, &config).expect("explicit canonical tools");
+            assert_eq!(
+                optional_tool_names(&canonical),
+                optional_tool_names(&toolset)
+            );
+            for name in ["exec_command", "write_stdin"] {
+                assert_eq!(input_schema(&canonical, name), input_schema(&toolset, name));
+            }
+        }
     }
 
     #[test]
     fn completions_patch_tools_require_an_explicit_presentation() {
         let target = target(ProviderApiKind::OpenAiCompletions);
-        let mut config = ToolsetConfig::workspace();
-        config.builtin.environment = EnvironmentToolsetConfig::basic();
-        let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
-        for name in [
-            "read_file",
-            "write_file",
-            "edit_file",
-            "vfs_read_file",
-            "vfs_write_file",
-            "vfs_edit_file",
-        ] {
-            assert!(names.contains(&name.to_owned()), "missing {name}");
-        }
-        for name in [
-            "apply_patch",
-            "vfs_apply_patch",
-            "run_process",
-            "continue_process",
-        ] {
-            assert!(!names.contains(&name.to_owned()), "unexpected {name}");
-        }
-
-        for presentation in [
-            BuiltinToolPresentation::CodexLike,
-            BuiltinToolPresentation::Canonical,
-        ] {
-            config.builtin.presentation = presentation;
+        let mut machine = ToolsetConfig::empty();
+        machine.builtin.environment = EnvironmentToolsetConfig::basic();
+        for mut config in [ToolsetConfig::workspace(), machine] {
             let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
-            assert!(names.contains(&"apply_patch".to_owned()));
-            assert!(names.contains(&"vfs_apply_patch".to_owned()));
-            assert_eq!(
-                names.contains(&"edit_file".to_owned()),
-                presentation == BuiltinToolPresentation::Canonical
-            );
-            assert_eq!(
-                names.contains(&"vfs_edit_file".to_owned()),
-                presentation == BuiltinToolPresentation::Canonical
-            );
-        }
+            for name in ["read_file", "write_file", "edit_file"] {
+                assert!(names.contains(&name.to_owned()), "missing {name}");
+            }
+            assert!(!names.contains(&"apply_patch".to_owned()));
 
-        config.builtin.vfs.apply_patch = false;
-        config.builtin.environment.filesystem.apply_patch = false;
-        let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
-        assert!(!names.contains(&"apply_patch".to_owned()));
-        assert!(!names.contains(&"vfs_apply_patch".to_owned()));
+            for presentation in [
+                BuiltinToolPresentation::CodexLike,
+                BuiltinToolPresentation::Canonical,
+            ] {
+                config.builtin.presentation = presentation;
+                let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
+                assert!(names.contains(&"apply_patch".to_owned()));
+                assert_eq!(
+                    names.contains(&"edit_file".to_owned()),
+                    presentation == BuiltinToolPresentation::Canonical
+                );
+            }
+
+            config.builtin.vfs.apply_patch = false;
+            config.builtin.environment.filesystem.apply_patch = false;
+            let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
+            assert!(!names.contains(&"apply_patch".to_owned()));
+        }
     }
 
     #[test]
@@ -937,21 +853,16 @@ mod tests {
         assert_eq!(
             optional_tool_names(&toolset),
             vec![
-                "vfs_apply_patch",
-                "vfs_glob",
-                "vfs_grep",
-                "vfs_list_dir",
-                "vfs_read_file",
-                "vfs_reference",
-                "vfs_write_file"
+                "apply_patch",
+                "file_reference",
+                "glob",
+                "grep",
+                "list_dir",
+                "read_file",
+                "write_file"
             ]
         );
-        assert!(
-            toolset
-                .catalog
-                .get(&ToolName::new("vfs_read_file"))
-                .is_some()
-        );
+        assert!(toolset.catalog.get(&ToolName::new("read_file")).is_some());
     }
 
     #[test]
@@ -964,13 +875,7 @@ mod tests {
 
         assert_eq!(
             optional_tool_names(&toolset),
-            vec![
-                "vfs_glob",
-                "vfs_grep",
-                "vfs_list_dir",
-                "vfs_read_file",
-                "vfs_reference"
-            ]
+            vec!["file_reference", "glob", "grep", "list_dir", "read_file"]
         );
         assert!(
             toolset
@@ -982,61 +887,60 @@ mod tests {
     }
 
     #[test]
-    fn environment_and_vfs_toolsets_are_non_colliding() {
-        let target = target(ProviderApiKind::OpenAiResponses);
-        let mut config = ToolsetConfig::workspace();
-        config.builtin.environment = EnvironmentToolsetConfig::basic();
+    fn the_file_tools_have_the_same_names_everywhere_and_a_machine_comes_first() {
+        for api_kind in [
+            ProviderApiKind::OpenAiResponses,
+            ProviderApiKind::OpenAiCompletions,
+            ProviderApiKind::AnthropicMessages,
+        ] {
+            let target = target(api_kind);
+            let workspace = present_toolset(&target, &ToolsetConfig::workspace()).unwrap();
+            let mut config = ToolsetConfig::empty();
+            config.builtin.environment.filesystem = FilesystemToolsetConfig::workspace_edit();
+            let machine = present_toolset(&target, &config).unwrap();
+            assert_eq!(
+                optional_tool_names(&workspace),
+                optional_tool_names(&machine)
+            );
 
-        let toolset = present_toolset(&target, &config).expect("toolset");
-        let names = optional_tool_names(&toolset);
-
-        assert!(names.contains(&"vfs_read_file".to_owned()));
-        assert!(names.contains(&"read_file".to_owned()));
-        assert!(names.contains(&"exec_command".to_owned()));
-        assert!(names.contains(&"vfs_materialize".to_owned()));
-        assert!(names.contains(&"vfs_capture".to_owned()));
-        assert!(names.contains(&"env_reference".to_owned()));
-        assert_eq!(names.len(), 18);
-        assert!(
-            toolset
-                .catalog
-                .bindings()
-                .any(|binding| binding.logical_id == "vfs.read_file")
-        );
-        assert!(
-            toolset
-                .catalog
-                .bindings()
-                .any(|binding| binding.logical_id == "env.read_file")
-        );
+            // Configurations from before the rule can still have both.
+            config.builtin.vfs = FilesystemToolsetConfig::workspace_edit();
+            let both = present_toolset(&target, &config).unwrap();
+            assert_eq!(optional_tool_names(&both), optional_tool_names(&machine));
+            assert!(
+                both.catalog
+                    .bindings()
+                    .all(|binding| !binding.logical_id.starts_with("vfs."))
+            );
+        }
     }
 
     #[test]
-    fn job_toolset_adds_suspension_tools_without_subagent_tools() {
+    fn commands_that_can_stay_running_bring_the_tools_to_wait_stop_and_detach() {
         let target = target(ProviderApiKind::OpenAiResponses);
-        let mut config = ToolsetConfig::empty();
-        config.builtin.environment = EnvironmentToolsetConfig::jobs();
-
+        let mut config = process_config();
         let toolset = present_toolset(&target, &config).expect("toolset");
         let names = optional_tool_names(&toolset);
+        for name in [AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, DETACH_TOOL_NAME] {
+            assert!(names.contains(&name.to_owned()), "missing {name}");
+            assert!(toolset.catalog.get(&ToolName::new(name)).is_some());
+        }
+        for name in [SLEEP_TOOL_NAME, AGENT_DELEGATE_TOOL_NAME] {
+            assert!(!names.contains(&name.to_owned()), "unexpected {name}");
+        }
 
-        assert!(names.contains(&"job_submit".to_owned()));
-        assert!(names.contains(&"job_read".to_owned()));
-        assert!(names.contains(&AWAIT_TOOL_NAME.to_owned()));
-        assert!(names.contains(&CANCEL_TOOL_NAME.to_owned()));
-        assert!(!names.contains(&AGENT_DELEGATE_TOOL_NAME.to_owned()));
-        assert!(
-            toolset
-                .catalog
-                .get(&ToolName::new(AWAIT_TOOL_NAME))
-                .is_some()
-        );
-        assert!(
-            toolset
-                .catalog
-                .get(&ToolName::new(CANCEL_TOOL_NAME))
-                .is_some()
-        );
+        let mut files_only = ToolsetConfig::empty();
+        files_only.builtin.environment.filesystem = FilesystemToolsetConfig::workspace_edit();
+        config.builtin.environment.continue_process = false;
+        for (case, config) in [("one shot", config), ("files only", files_only)] {
+            let names = optional_tool_names(&present_toolset(&target, &config).unwrap());
+            for name in [AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, DETACH_TOOL_NAME] {
+                assert!(
+                    !names.contains(&name.to_owned()),
+                    "{case}: unexpected {name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1118,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn environment_read_is_independent_from_default_off_selection_tools() {
+    fn environment_read_is_registered_when_asked_for() {
         let target = target(ProviderApiKind::OpenAiResponses);
         let disabled = present_toolset(&target, &ToolsetConfig::empty()).expect("disabled toolset");
         assert!(
@@ -1131,19 +1035,6 @@ mod tests {
         config.environment_read = true;
         let read_only = present_toolset(&target, &config).expect("environment read toolset");
         assert_eq!(optional_tool_names(&read_only), vec!["environment_read"]);
-
-        config.environment_selection = true;
-        let enabled = present_toolset(&target, &config).expect("selection toolset");
-
-        assert_eq!(
-            optional_tool_names(&enabled),
-            vec![
-                "environment_activate",
-                "environment_deactivate",
-                "environment_list",
-                "environment_read",
-            ]
-        );
     }
 
     #[test]
@@ -1177,10 +1068,10 @@ mod tests {
 
         assert_eq!(
             optional_tool_names(&toolset),
-            vec!["VfsRead", "vfs_reference"]
+            vec!["Read", "file_reference"]
         );
         assert!(
-            input_schema(&toolset, "VfsRead")["properties"]
+            input_schema(&toolset, "Read")["properties"]
                 .get("file_path")
                 .is_some()
         );
@@ -1195,42 +1086,14 @@ mod tests {
         assert_eq!(
             optional_tool_names(&toolset),
             vec![
-                "VfsEdit",
-                "VfsGlob",
-                "VfsGrep",
-                "VfsListDir",
-                "VfsRead",
-                "VfsWrite",
-                "vfs_reference"
+                "Edit",
+                "Glob",
+                "Grep",
+                "ListDir",
+                "Read",
+                "Write",
+                "file_reference"
             ]
-        );
-    }
-
-    #[test]
-    fn anthropic_list_dir_names_preserve_vfs_and_environment_domains() {
-        let target = target(ProviderApiKind::AnthropicMessages);
-        let mut config = ToolsetConfig::empty();
-        config.builtin.vfs.list_dir = true;
-        config.builtin.environment.filesystem.list_dir = true;
-
-        let toolset = present_toolset(&target, &config).expect("toolset");
-
-        assert_eq!(optional_tool_names(&toolset), vec!["ListDir", "VfsListDir"]);
-        assert_eq!(
-            toolset
-                .catalog
-                .get(&ToolName::new("ListDir"))
-                .expect("environment list binding")
-                .logical_id,
-            "env.list_dir"
-        );
-        assert_eq!(
-            toolset
-                .catalog
-                .get(&ToolName::new("VfsListDir"))
-                .expect("VFS list binding")
-                .logical_id,
-            "vfs.list_dir"
         );
     }
 

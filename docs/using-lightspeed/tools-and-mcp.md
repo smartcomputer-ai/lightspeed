@@ -4,28 +4,27 @@ Tools let an agent do things: read files, fetch pages, run commands, and call
 other services. This page shows how to turn on the built-in tools, connect an
 MCP server, limit what an agent may call, and ask for approval first.
 
-An agent has only the tools that its session's configuration grants. Put the
-configuration into a [profile](profiles-and-instructions.md) to use it for
-several sessions. Start with the smallest set that does the job, and add tools
+An agent has only the tools that its [profile](profiles-and-instructions.md), or its
+session's own configuration, grants. Start with the smallest set that does the job, and add tools
 when the job grows.
 
 ## Choose built-in capabilities
 
-Each group of tools is an entry in `config.features` of the profile:
+Each group of tools has an entry in the profile:
 
-| Feature | Use it to |
+| Entry | Use it to |
 | --- | --- |
-| `vfs` | Read and edit files in [workspaces](workspaces-and-skills.md). |
-| `web` | Fetch pages and search the web. |
-| `mcp` | Call tools of external MCP servers. |
-| `environments` | Work on [machines](../environments/overview.md). Commands need an attachment with `exec` access or higher. |
+| `workspaces` | Read and edit files in [workspaces](workspaces-and-skills.md), in a session without a machine. |
+| `environmentUse` | Work on a [machine](../environments/overview.md). Commands need `exec` access. |
+| `mcpServers` | Call tools of external MCP servers. |
 | `subagents` | [Delegate tasks](subagents-and-federation.md) to other profiles. |
-| `codeMode` | Combine tools in [JavaScript](code-mode.md), with loops and parallel calls. |
-| `timers` | Wait for a time within a run. For repeated work, use a [bot's schedule](bots-and-triggers.md). |
+| `tools.webFetch`, `tools.webSearch` | Fetch pages and search the web. |
+| `tools.codeMode` | Combine tools in [JavaScript](code-mode.md), with loops and parallel calls. |
+| `tools.timers` | Wait for a time within a run. For repeated work, use a [bot's schedule](bots-and-triggers.md). |
 
-After you change a profile, start a new session or [apply the
-profile](profiles-and-instructions.md#apply-changes-deliberately) to an idle
-one.
+After you change a profile, sessions that [follow
+it](profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own) use the change in
+their next run. Move other sessions to the new revision, or start a new one.
 
 ## Built-in tool formats
 
@@ -42,24 +41,23 @@ Tools to read, list, and search files come with them. `apply_patch` changes
 parts of files with a patch, `edit_file` and `Edit` replace an exact text, and
 `write_file` and `Write` write a whole file.
 
-These names belong to files on a machine. The tools for workspaces do the same
-with a prefix, such as `vfs_read_file` or `VfsRead`. In [code
+The file tools have the same names on a machine and in attached workspaces. In [code
 mode](code-mode.md), patch tools always take an object with a `patch` string.
 
-A command that takes long returns the output so far and a handle. The agent uses
-the handle to read more output or to send input. See [Processes and
-jobs](../environments/processes-and-jobs.md).
+A command that takes long returns the output so far and a promise, such as
+`promise_7`. With it, the agent waits for the result, reads on, sends input, or stops
+the command. See [Commands](../environments/commands.md).
 
 ## Add web access
 
 ```json
-"web": {
-  "fetch": {},
-  "search": { "allowedDomains": ["docs.example.com"] }
+"tools": {
+  "webFetch": true,
+  "webSearch": { "allowedDomains": ["docs.example.com"] }
 }
 ```
 
-`fetch` opens a page whose address is known. `search` finds pages. Grant one or
+`webFetch` opens a page whose address is known. `webSearch` finds pages. Grant one or
 both.
 
 | API kind | Search | Fetch |
@@ -69,7 +67,7 @@ both.
 | `openai:completions` | Not available | Lightspeed fetches public addresses |
 
 `allowedDomains` and `blockedDomains` limit the search results. Anthropic
-accepts only one of the two lists. They do not limit `fetch` or MCP tools. If a
+accepts only one of the two lists. They do not limit `webFetch` or MCP tools. If a
 task depends on recent facts, check the pages that the search returned, because
 cached results can be old.
 
@@ -183,36 +181,32 @@ secret. The next request uses it.
 
 ## Select tools and grant the server
 
-Attach the server in the profile:
+Name the server in the profile, by its ID:
 
 ```json
-"mcp": {
-  "servers": [
-    { "serverId": "tracker", "tools": ["search_issues", "get_issue"] }
-  ]
-}
+"mcpServers": ["tracker"]
 ```
 
-`tools` limits this profile to the named tools. Without it, the profile can use
-every tool that the server allows.
-
-The server itself can have a limit for all profiles: repeat
-`--allowed-tool NAME` in `mcp put` for each allowed tool. A profile can narrow
-this list but not extend it. Without `--allowed-tool`, the server allows all its
+The agent then has every tool that the server's record allows. Which tools these are, and
+whether calls need approval, is set there and nowhere else: repeat `--allowed-tool NAME` in
+`mcp put` for each allowed tool. Without `--allowed-tool`, the server allows all its
 tools, also ones that it adds later. To be safe from such additions, name the
 tools.
 
+**To give agents different tools of one server, register it more than once**, for example
+as `tracker-read` and `tracker-write`. Both can have the same address and the same
+credential. The name in a profile then says what an agent can do.
+
 Names and descriptions of tools come from the server, and so do hints such as
-"read only". They are claims, not guarantees. Your lists and the approval
+"read only". They are claims, not guarantees. Your list and the approval
 setting are what Lightspeed enforces.
 
 Start a session and ask for a small lookup of something that you know. Check the
 arguments and the result in the transcript.
 
-If a server is disabled or deleted, sessions that attach it continue without its
+If a server is disabled or deleted, sessions that use it continue without its
 tools, and the model is told why. A server that does not answer keeps its last
-known tools, or none, and Lightspeed waits 60 seconds before it tries again. A
-new attachment of a server that does not exist is refused.
+known tools, or none, and Lightspeed waits 60 seconds before it tries again.
 
 ## Choose how MCP executes
 
@@ -256,14 +250,12 @@ on the session's [machine](../environments/overview.md). Add it to the
 these servers on in the profile:
 
 ```json
-"mcp": {
-  "environment": { "servers": ["browser"], "exposure": "search", "approval": "never" }
-}
+"environmentUse": { "access": "exec", "mcpServers": true }
 ```
 
-`"environment": {}` offers every server of the active machine. The attachment of
-the machine needs `exec` access. Lightspeed always calls these servers itself.
-The process of a server keeps its state between calls until it has not been used
+The agent gets every server of the machine that the session works on. It finds their tools
+by searching, and their calls need no approval. Lightspeed always calls these servers
+itself. The process of a server keeps its state between calls until it has not been used
 for a while.
 
 ## See images and documents from tools
@@ -318,11 +310,11 @@ with exit code 3 and prints how to open the session. Programs answer with
 
 | What you see | What to check |
 | --- | --- |
-| The agent has no tools of the server | The profile must name the server, and the session must have the current profile. Check with `lightspeed session config read SESSION_ID`. |
+| The agent has no tools of the server | The profile must name the server, and the session must use the revision that does. Check with `lightspeed session read SESSION_ID`. |
 | The model has only a search tool and a call tool | The server uses `--exposure search`. Give the agent a task, and it finds the tool that it needs. |
 | `needsAuthConfig` in `mcp list` | The server requires a token and has none. Set it with `mcp credential set`. |
 | `credential ID has no value yet` | Set the value with `lightspeed credential replace ID`. |
 | A private address cannot be reached | Both settings for [private networks](#reach-servers-in-a-private-network) must allow it, and `--execution` must be `runtime`. |
 | A run does not continue | A call may wait for approval. Open the session with `lightspeed chat --session SESSION_ID`. |
 | The provider refuses the web or MCP settings | Compare them with the tables for the session's API kind above. |
-| The server lists a tool, but the call is refused | Check `--allowed-tool`, the profile's `tools`, and the rights of the credential in the other system. |
+| The server lists a tool, but the call is refused | Check `--allowed-tool` and the rights of the credential in the other system. |

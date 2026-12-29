@@ -5,7 +5,6 @@ from lightspeed.workflow import (
     REPLY_COMPLETION_KEY,
     WORKFLOW_CONTRACT_VECTORS,
     WORKFLOW_TOOL_RECOVERY_QUERY,
-    environment_job_workflow_id,
     invocation_cancellation_emission_id,
     parse_emission_envelope,
     recipe_fingerprint,
@@ -46,9 +45,6 @@ def test_matches_every_rust_derivation_vector():
     assert recipe_fingerprint(INPUTS["recipeJson"]) == VECTORS["recipeFingerprint"]
     assert recipe_fingerprint(INPUTS["recipeJson"].encode()) == VECTORS["recipeFingerprint"]
     assert session_workflow_id(INPUTS["universeId"], INPUTS["sessionId"]) == VECTORS["workflowIds"]["session"]
-    assert environment_job_workflow_id(
-        INPUTS["universeId"], INPUTS["environmentId"], INPUTS["jobGroupId"],
-    ) == VECTORS["workflowIds"]["environmentJob"]
 
 
 def test_splits_only_session_workflow_ids():

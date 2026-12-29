@@ -25,19 +25,25 @@ use crate::{
 /// `initialize` params on the data plane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct InitializeParams {
     /// The client's `ENVD_PROTOCOL_VERSION`.
     pub protocol_version: u32,
+    /// The client's `ENVD_PROTOCOL_REVISION`; never compared.
+    #[serde(default)]
+    pub protocol_revision: u32,
     pub client_info: ImplementationInfo,
 }
 
 /// `initialize` response on the data plane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct InitializeResponse {
     pub protocol_version: u32,
+    /// The daemon's `ENVD_PROTOCOL_REVISION`; never compared.
+    #[serde(default)]
+    pub protocol_revision: u32,
     /// Always `data`.
     pub plane: Plane,
     /// Random per daemon start; a different value than on an earlier
@@ -80,13 +86,6 @@ impl InitializeResponse {
                 || (process.interrupt.pty && !process.pty)
                 || (process.termination == TerminationMode::ImmediateKill
                     && self.limits.process.terminate_grace_ms != 0))
-        {
-            return Err(PlatformError::Lifecycle);
-        }
-        if let Some(job) = &self.capabilities.job
-            && (job.tree != expected_tree
-                || (job.termination == TerminationMode::ImmediateKill
-                    && self.limits.job.cancel_grace_ms != 0))
         {
             return Err(PlatformError::Lifecycle);
         }
@@ -137,31 +136,55 @@ impl InitializeResponse {
 /// `capabilityUnavailable`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DataCapabilities {
-    /// `fs/*` (search, glob and scan included); `transfer/*` needs its own fact.
+    /// `fs/*` (search, glob and scan included).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem: Option<FilesystemCapabilities>,
     /// `process/*`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<ProcessCapabilities>,
-    /// `job/*`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job: Option<JobCapabilities>,
     /// `server/*` and the launch definitions available on this environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerCapabilities>,
+    /// `folder/*` with `access: read`, and `folders` of a command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderCapabilities>,
+    /// How secrets reach commands and servers besides as the value of a
+    /// variable, which every daemon does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<SecretCapabilities>,
 }
 
-/// The `filesystem` family: `fs/*`, with optional `transfer/*` support.
+/// The `folder` family: `folder/*`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FilesystemCapabilities {
-    /// `transfer/*` supports its journal, recovery and publish guarantees.
-    /// Core file operations do not imply transfer support.
+#[serde(rename_all = "camelCase")]
+pub struct FolderCapabilities {
+    /// `access: edit`.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub transfer: bool,
+    pub edit: bool,
+}
+
+/// Deliveries of a [`SecretVariable`](crate::data::secret::SecretVariable).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SecretCapabilities {
+    /// `as: file` and `as: plainFile`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub file: bool,
+    /// `as: hidden`. Only an endpoint outside the machine can keep this
+    /// promise: a daemon that runs as the same user as the programs cannot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+}
+
+/// The `filesystem` family: `fs/*`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FilesystemCapabilities {
     /// Methods that change the filesystem are served; false on a daemon
     /// started read-only.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -171,7 +194,7 @@ pub struct FilesystemCapabilities {
 /// The `process` family: `process/*`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessCapabilities {
     pub tree: ProcessTree,
     pub interrupt: InterruptCapabilities,
@@ -181,40 +204,51 @@ pub struct ProcessCapabilities {
     pub pty: bool,
 }
 
-/// The `job` family: `job/*`. Root completion always sweeps the owned tree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct JobCapabilities {
-    pub tree: ProcessTree,
-    pub termination: TerminationMode,
-}
-
 /// Operational ceilings this daemon enforces. A request above a ceiling is
 /// `invalidParams` naming the field and the ceiling; nothing is clamped.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DataLimits {
     /// Requests in flight per connection before `busy`; at least
     /// [`MIN_CONCURRENT_REQUESTS`](crate::limits::MIN_CONCURRENT_REQUESTS).
     pub max_concurrent_requests: u32,
-    /// Largest `waitMs` of `process/read`, `job/read`, and `server/read`.
+    /// Largest `waitMs` of `process/start`, `process/read`, `process/wait`
+    /// and `server/read`.
     pub max_wait_ms: u64,
     pub process: ProcessLimits,
-    pub job: JobLimits,
     /// Present exactly when the daemon advertises the `server` capability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<ServerLimits>,
     pub filesystem: FilesystemLimits,
+    /// Present exactly when the daemon advertises the `folder` capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<FolderCeilings>,
+}
+
+/// Ceilings of `folder/*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FolderCeilings {
+    pub max_folders: u32,
+    /// Entries one folder may have in common.
+    pub max_entries: u32,
+    pub max_file_bytes: u64,
+    /// Entries, changes or digests in one message.
+    pub max_page_entries: u32,
+    /// Content in one message, before its encoding.
+    pub max_content_bytes: u64,
+    pub max_left_behind: u32,
+    pub max_counted_files: u32,
 }
 
 /// Ceilings of `process/*`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ProcessLimits {
-    /// Largest `maxBytes` of one `process/read`.
+    /// Largest `maxBytes` of one `process/read` or `process/start`.
     pub max_read_bytes: u64,
     /// Output a process retains; beyond it the oldest delivered bytes are
     /// released (`expired` gaps), then the undelivered middle (`overflow`
@@ -224,10 +258,11 @@ pub struct ProcessLimits {
     /// returned its settled exit with nothing left unread.
     pub retention_after_exit_ms: u64,
     /// How long an exited process whose output was never fully read stays
-    /// readable.
+    /// readable. What a `process/start` answered counts as unread.
     pub unread_retention_ms: u64,
-    /// Output retained across all exited processes; beyond it the oldest
-    /// are evicted early.
+    /// Output retained across all exited processes; beyond it they are
+    /// evicted early, those whose output was answered completely first and
+    /// then the oldest.
     pub max_exited_retained_bytes: u64,
     /// Grace before forced termination for `terminate` and timeouts; zero
     /// when `capabilities.process.termination` is `immediateKill`.
@@ -237,47 +272,26 @@ pub struct ProcessLimits {
     pub max_input_queue_bytes: u64,
 }
 
-/// Ceilings of `job/*`.
+/// Ceilings of `fs/*`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct JobLimits {
-    /// Largest `maxBytes` of one `job/read`, across its entries.
-    pub max_read_bytes: u64,
-    /// Most jobs one `job/start`, `job/read` or `job/cancel` names, and most
-    /// entries a `job/cancel` response lists.
-    pub max_request_jobs: u32,
-    /// Output a job retains: the head and the tail, each half of this; the
-    /// middle is an `overflow` gap.
-    pub max_retained_output_bytes: u64,
-    /// How long a terminal job's record and output are kept.
-    pub record_retention_ms: u64,
-    /// Grace before forced termination for a non-forced cancel and timeouts;
-    /// zero when `capabilities.job.termination` is `immediateKill`.
-    pub cancel_grace_ms: u64,
-}
-
-/// Ceilings of `fs/*` and `transfer/*`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct FilesystemLimits {
     /// Largest `maxBytes` of `fs/readFile`.
     pub max_read_file_bytes: u64,
-    /// Largest `data` of `fs/writeFile`.
+    /// Largest `data` of one `fs/writeFile`; a larger file is sent in parts.
     pub max_write_file_bytes: u64,
     /// Largest `limit` of `fs/readDirectory`.
     pub max_directory_entries: u32,
     pub search: SearchCeilings,
     pub glob: GlobCeilings,
     pub scan: ScanCeilings,
-    pub transfer: TransferCeilings,
 }
 
 /// Ceilings of `fs/searchText` quotas, field for field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchCeilings {
     pub max_matches: u32,
     pub max_files: u32,
@@ -289,7 +303,7 @@ pub struct SearchCeilings {
 /// Ceilings of `fs/globFiles` quotas, field for field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct GlobCeilings {
     pub max_matches: u32,
     pub max_files: u32,
@@ -299,33 +313,12 @@ pub struct GlobCeilings {
 /// Ceilings of `fs/scan`: root and pattern counts, then its quotas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanCeilings {
     pub max_roots: u32,
     pub max_patterns: u32,
     pub max_entries: u32,
     pub max_file_bytes: u64,
     pub max_total_bytes: u64,
-    pub max_duration_ms: u64,
-}
-
-/// Ceilings of `transfer/*`: capacity, page and chunk sizes, receipt
-/// retention, then the per-operation quotas.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TransferCeilings {
-    /// Operations not yet complete, aborted or failed, across connections;
-    /// a begin beyond it is `busy` (`transferCapacity`).
-    pub max_active_operations: u32,
-    pub max_content_chunk_bytes: u64,
-    pub max_inventory_page_entries: u32,
-    /// How long a finished operation's receipt is answered.
-    pub receipt_retention_ms: u64,
-    pub max_entries: u32,
-    pub max_depth: u32,
-    pub max_file_bytes: u64,
-    pub max_total_bytes: u64,
-    pub max_manifest_bytes: u64,
     pub max_duration_ms: u64,
 }

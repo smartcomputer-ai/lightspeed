@@ -41,11 +41,12 @@ pub fn core_agent_clone_opening_events(
         .config
         .clone()
         .ok_or(CoreAgentCloneError::MissingConfig)?;
+    let origin = state.lifecycle.origin.clone().unwrap_or_default();
     let codec = CoreAgentCodec;
     let mut events = vec![codec.encode_uncommitted(&UncommittedCoreAgentEvent {
         observed_at_ms,
         joins: CoreAgentJoins::default(),
-        event: CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config }),
+        event: CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config, origin }),
     })?];
 
     let has_non_system_bindings = state
@@ -119,42 +120,21 @@ pub fn core_agent_clone_opening_events(
         })?);
     }
 
-    if let Some(environment_id) = &state.environment.active_environment_id {
-        events.push(codec.encode_uncommitted(&UncommittedCoreAgentEvent {
-            observed_at_ms,
-            joins: CoreAgentJoins::default(),
-            event: CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentSet {
-                environment_id: environment_id.clone(),
-            }),
-        })?);
-    }
-
     Ok(events)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ContextConfig, DeclaredSessionWorkflowTools, ModelSelection, ProviderApiKind, SessionConfig,
-    };
+    use crate::{DeclaredSessionWorkflowTools, ModelSelection, ProviderApiKind, SessionConfig};
     use uuid::Uuid;
 
     fn config() -> SessionConfig {
-        SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "gpt-test".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: Default::default(),
-        }
+        SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+        })
     }
 
     #[test]

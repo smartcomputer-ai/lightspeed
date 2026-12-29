@@ -1,6 +1,7 @@
 {
   "params": {
-    "protocolVersion": 7,
+    "protocolVersion": 8,
+    "protocolRevision": 0,
     "registrationKey": "lsrk_0123456789abcdef",
     "daemonPublicKey": "3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b",
     "signature": "9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c",

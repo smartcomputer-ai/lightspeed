@@ -43,6 +43,8 @@ impl ProcessExecutor for ProcessFixture {
             },
             omitted_bytes: 0,
             leftover_processes: Vec::new(),
+            missing_variables: Vec::new(),
+            workspace_notices: Vec::new(),
         })
     }
 
@@ -67,6 +69,8 @@ impl ProcessExecutor for ProcessFixture {
             },
             omitted_bytes: 16,
             leftover_processes: Vec::new(),
+            missing_variables: Vec::new(),
+            workspace_notices: Vec::new(),
         })
     }
 }
@@ -84,7 +88,7 @@ async fn javascript_parses_text_and_handles_binary_process_output_across_polls()
             if ("stdout_bytes" in started || "stderr" in started)
                 throw new Error("duplicate stream encoding");
             text({parsed, stderr_bytes: started.stderr_bytes});
-            const finished = await tools.write_stdin({session_id: started.handle});
+            const finished = await tools.write_stdin({promise: started.promise});
             if ("stdout" in finished || "stderr_bytes" in finished)
                 throw new Error("duplicate poll stream encoding");
             text(finished.stderr.trim());

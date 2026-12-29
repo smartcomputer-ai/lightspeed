@@ -12,7 +12,7 @@ use support::{env_or_dotenv_var, required_env_or_dotenv_var};
 fn live_model() -> String {
     env_or_dotenv_var("ANTHROPIC_MESSAGES_MODEL")
         .or_else(|_| env_or_dotenv_var("ANTHROPIC_LIVE_MODEL"))
-        .unwrap_or_else(|_| "claude-opus-5".to_string())
+        .unwrap_or_else(|_| "claude-opus-5-6".to_string())
 }
 
 fn live_client() -> Client {
@@ -133,8 +133,9 @@ async fn anthropic_messages_live_forced_tool_use() {
     );
     tool.description = Some("Get the current weather for a city".to_string());
 
+    // The current Opus and Sonnet refuse a forced tool.
     let mut request = CreateMessageRequest::user_text(
-        live_model(),
+        "claude-haiku-5-5",
         "Call get_weather for Zurich. Do not answer in natural language.",
         2048,
     );
@@ -183,7 +184,7 @@ async fn anthropic_messages_live_thinking() {
     let client = live_client();
     let mut request = CreateMessageRequest::user_text(
         live_model(),
-        "Compute 13 * 17 and 29 * 31, then their sum. Think it through carefully, \
+        "What is the remainder when 7^222 + 3^111 is divided by 1000? Think it through carefully, \
          then answer with just the final number.",
         4096,
     );
@@ -228,8 +229,8 @@ async fn anthropic_messages_live_thinking() {
         response.parsed.usage
     );
     assert!(
-        response.parsed.output_text().contains("1120"),
-        "expected final answer text to contain 1120, got {:?}",
+        response.parsed.output_text().contains("196"),
+        "expected final answer text to contain 196, got {:?}",
         response.parsed.content
     );
 }

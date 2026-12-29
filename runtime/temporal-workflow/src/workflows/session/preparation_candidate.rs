@@ -46,15 +46,6 @@ impl PreparationCandidate {
     }
 
     fn push_command(&mut self, command: CoreAgentCommand, now: u64) -> Result<(), AgentApiError> {
-        if drive::environment_prompt_publication_is_obsolete(self.state(), &command)
-            || drive::environment_catalog_publication_is_obsolete(self.state(), &command)
-            || drive::environment_attachment_catalog_publication_is_obsolete(self.state(), &command)
-            || drive::vfs_skill_catalog_publication_is_obsolete(self.state(), &command)
-        {
-            return Err(AgentApiError::conflict(
-                "context observation does not match the proposed session sources",
-            ));
-        }
         match self
             .drive
             .admit_command(command, now)
@@ -189,11 +180,12 @@ mod tests {
         candidate
             .push(
                 CoreAgentCommand::OpenSession {
-                    config: crate::default_session_config(harness::ModelSelection {
+                    config: harness::SessionConfig::new(harness::ModelSelection {
                         api_kind: harness::ProviderApiKind::OpenAiResponses,
                         provider_id: "openai".into(),
                         model: "test-model".into(),
                     }),
+                    origin: Default::default(),
                 },
                 1,
             )
@@ -214,48 +206,18 @@ mod tests {
         }
     }
 
-    fn attachment(id: &str) -> harness::EnvironmentAttachment {
-        harness::EnvironmentAttachment {
+    fn on_machine(config: &mut harness::SessionConfig, id: &str) {
+        config.environment = Some(harness::SessionEnvironment {
             environment_id: id.to_owned(),
-            default: false,
-            access: harness::EnvironmentAccess::Read,
-            working_directory: None,
-        }
-    }
-
-    #[test]
-    fn newly_configured_default_is_selected_before_context_discovery() {
-        let mut live = live();
-        let mut candidate = PreparationCandidate::new(&live);
-        let mut config = live.state().lifecycle.config.clone().unwrap();
-        let mut environment = attachment("new-default");
-        environment.default = true;
-        config.features.environments = Some(harness::EnvironmentsFeature {
-            environments: vec![environment],
-            ..Default::default()
+            directory: None,
         });
-        candidate
-            .push(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: Some(live.state().lifecycle.config_revision),
-                    config,
-                },
-                2,
-            )
-            .unwrap();
-        let projection =
-            admissions::runtime_projection_request(live.session_id(), candidate.state());
-        assert_eq!(
-            projection.active_environment_id,
-            Some(harness::EnvironmentId::new("new-default"))
-        );
-        assert!(live.state().environment.active_environment_id.is_none());
-        let batch = candidate.finish(&live).unwrap();
-        commit(&mut live, batch);
-        assert_eq!(
-            live.state().environment.active_environment_id,
-            projection.active_environment_id
-        );
+        config.environment_use = Some(harness::EnvironmentUse {
+            access: harness::EnvironmentAccess::Read,
+            instructions: true,
+            skills: true,
+            mcp_servers: false,
+            agents: false,
+        });
     }
 
     fn mcp_notice(text: &str) -> ContextEntryInput {
@@ -279,7 +241,6 @@ mod tests {
                     source: crate::SessionToolsetSource::from_state(live.state()).unwrap(),
                     declarations: Vec::new(),
                     tools: live.state().tooling.tools.clone(),
-                    model_facts: Default::default(),
                     mcp_catalog: notice,
                 },
                 uuid::Uuid::nil(),
@@ -341,7 +302,6 @@ mod tests {
                     source: crate::SessionToolsetSource::from_state(live.state()).unwrap(),
                     declarations: Vec::new(),
                     tools,
-                    model_facts: Default::default(),
                     mcp_catalog: None,
                 },
                 uuid::Uuid::nil(),
@@ -349,11 +309,8 @@ mod tests {
             )
             .unwrap();
         let mut config = live.state().lifecycle.config.clone().unwrap();
-        config.features.environments = Some(harness::EnvironmentsFeature {
-            environments: vec![attachment("selected")],
-            ..Default::default()
-        });
-        config.generation.tool_choice = Some(harness::ToolChoice::Specific {
+        on_machine(&mut config, "selected");
+        config.options.tool_choice = Some(harness::ToolChoice::Specific {
             tool_id: harness::ToolId::new("new_tool"),
         });
         candidate
@@ -361,14 +318,7 @@ mod tests {
                 CoreAgentCommand::ReplaceSessionConfig {
                     expected_revision: Some(live.state().lifecycle.config_revision),
                     config,
-                },
-                2,
-            )
-            .unwrap();
-        candidate
-            .push(
-                CoreAgentCommand::SetActiveEnvironment {
-                    environment_id: harness::EnvironmentId::new("selected"),
+                    origin: Default::default(),
                 },
                 2,
             )
@@ -390,20 +340,10 @@ mod tests {
     }
 
     #[test]
-    fn preparation_observes_proposed_sources_and_publishes_one_replayable_batch() {
+    fn everything_is_published_as_one_replayable_batch() {
         let mut live = live();
         let before = live.state().clone();
         let mut candidate = proposed(&live);
-        let request = admissions::runtime_projection_request(live.session_id(), candidate.state());
-        assert!(request.environments.is_some());
-        assert_eq!(
-            request.active_environment_id,
-            Some(harness::EnvironmentId::new("selected"))
-        );
-        assert_eq!(
-            request.active_instruction_inputs[&ContextEntryKey::new("instructions.050.profile")],
-            instructions("new profile")
-        );
         assert_eq!(live.state(), &before);
         candidate
             .push(
@@ -423,7 +363,7 @@ mod tests {
         let expected = candidate.state().clone();
         let batch = candidate.finish(&live).unwrap();
         assert_eq!(batch.expected_head.as_ref(), live.head());
-        assert!(batch.events.len() >= 5);
+        assert_eq!(batch.events.len(), 4);
         assert_eq!(live.state(), &before);
         commit(&mut live, batch);
         assert_eq!(live.state(), &expected);
@@ -470,6 +410,7 @@ mod tests {
                 CoreAgentCommand::ReplaceSessionConfig {
                     expected_revision: None,
                     config,
+                    origin: Default::default(),
                 }
             };
             concurrent.push(command, 3).unwrap();
@@ -482,124 +423,72 @@ mod tests {
             );
             assert_eq!(live.state(), &after_concurrent);
             assert!(live.state().tooling.tools.is_empty());
-            assert!(live.state().environment.active_environment_id.is_none());
+            assert!(live.state().environment().is_none());
         }
     }
 
+    /// What came from the former machine leaves in the same batch as the configuration
+    /// that moves the session.
     #[test]
-    fn source_invalidation_is_part_of_the_batch_and_obsolete_publication_is_rejected() {
+    fn a_move_takes_the_entries_of_the_former_machine_along() {
         let mut live = live();
         let mut initial = PreparationCandidate::new(&live);
         let mut config = live.state().lifecycle.config.clone().unwrap();
-        config.features.environments = Some(harness::EnvironmentsFeature {
-            prompts: Some(Default::default()),
-            environments: vec![attachment("old"), attachment("new")],
-            ..Default::default()
-        });
-        initial
-            .push(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config,
-                },
-                2,
-            )
-            .unwrap();
-        initial
-            .push(
-                CoreAgentCommand::SetActiveEnvironment {
-                    environment_id: harness::EnvironmentId::new("old"),
-                },
-                2,
-            )
-            .unwrap();
-        let old = ContextEntryInput {
-            origin: Some("runtime.environment:old".into()),
-            ..instructions("old machine prompt")
-        };
-        let catalog_key = ContextEntryKey::new("runtime.catalog.environments");
-        let old_catalog = CoreAgentCommand::UpsertContext {
+        on_machine(&mut config, "old");
+        let replace = |config: &harness::SessionConfig| CoreAgentCommand::ReplaceSessionConfig {
             expected_revision: None,
-            key: catalog_key.clone(),
-            entry: ContextEntryInput {
-                origin: Some("runtime.environments".into()),
-                kind: ContextEntryKind::Catalog {
-                    title: "Environments".into(),
-                },
-                ..instructions("attachment directory")
-            },
+            config: config.clone(),
+            origin: Default::default(),
         };
-        initial.push(old_catalog.clone(), 2).unwrap();
-        initial
-            .push(
-                CoreAgentCommand::ReplaceContextPrefix {
-                    expected_revision: None,
-                    key_prefix: ContextEntryKey::new("instructions"),
-                    entries: BTreeMap::from([(
-                        ContextEntryKey::new("instructions.110.environment"),
-                        old.clone(),
-                    )]),
-                },
-                2,
-            )
-            .unwrap();
-        let platform_key = ContextEntryKey::new(drive::RETIRED_ENVIRONMENT_PLATFORM_CATALOG_KEY);
-        initial
-            .push_command(
-                CoreAgentCommand::UpsertContext {
-                    expected_revision: None,
-                    key: platform_key.clone(),
-                    entry: ContextEntryInput {
-                        kind: ContextEntryKind::Catalog {
-                            title: "Active environment".into(),
-                        },
-                        ..instructions("old machine platform")
-                    },
-                },
-                2,
-            )
-            .unwrap();
+        let from = |origin: &str, entry: ContextEntryInput| ContextEntryInput {
+            origin: Some(origin.into()),
+            ..entry
+        };
+        let directory = ContextEntryKey::new("runtime.catalog.environments");
+        let skills = ContextEntryKey::new("runtime.catalog.skills.environment");
+        let prompt = ContextEntryKey::new("instructions.110.environment");
+        initial.push(replace(&config), 2).unwrap();
+        for (key, origin, entry) in [
+            (
+                &directory,
+                "runtime.environments",
+                mcp_notice("old machine"),
+            ),
+            (&skills, "runtime.environment:old", mcp_notice("old skills")),
+            (
+                &prompt,
+                "runtime.environment:old",
+                instructions("old rules"),
+            ),
+        ] {
+            let command = CoreAgentCommand::UpsertContext {
+                expected_revision: None,
+                key: key.clone(),
+                entry: from(origin, entry),
+            };
+            initial.push(command, 2).unwrap();
+        }
         let batch = initial.finish(&live).unwrap();
         commit(&mut live, batch);
-        assert!(harness::current_context_entry(live.state(), &platform_key).is_some());
-        let mut candidate = PreparationCandidate::new(&live);
-        candidate.push(old_catalog.clone(), 3).unwrap();
-        assert!(harness::current_context_entry(candidate.state(), &platform_key).is_none());
-        candidate
-            .push(
-                CoreAgentCommand::SetActiveEnvironment {
-                    environment_id: harness::EnvironmentId::new("new"),
-                },
-                3,
-            )
-            .unwrap();
-        assert!(
-            !admissions::runtime_projection_request(live.session_id(), candidate.state())
-                .active_instruction_inputs
-                .contains_key(&ContextEntryKey::new("instructions.110.environment"))
-        );
-        assert!(drive::invalid_environment_prompt_command(candidate.state()).is_none());
-        let batch = candidate.finish(&live).unwrap();
+        let has = |live: &CoreAgentDrive, key: &ContextEntryKey| {
+            harness::current_context_entry(live.state(), key).is_some()
+        };
+        assert!(has(&live, &directory) && has(&live, &skills) && has(&live, &prompt));
+
+        let mut moved = PreparationCandidate::new(&live);
+        on_machine(&mut config, "new");
+        moved.push(replace(&config), 3).unwrap();
+        let batch = moved.finish(&live).unwrap();
         assert_eq!(batch.events.len(), 3);
         commit(&mut live, batch);
-        assert!(harness::current_context_entry(live.state(), &platform_key).is_none());
-        assert!(drive::invalid_environment_prompt_command(live.state()).is_none());
-        assert!(harness::current_context_entry(live.state(), &catalog_key).is_some());
-        let mut candidate = PreparationCandidate::new(&live);
-        candidate.push(old_catalog, 4).unwrap();
-        let error = candidate
-            .push(
-                CoreAgentCommand::ReplaceContextPrefix {
-                    expected_revision: None,
-                    key_prefix: ContextEntryKey::new("instructions"),
-                    entries: BTreeMap::from([(
-                        ContextEntryKey::new("instructions.110.environment"),
-                        old,
-                    )]),
-                },
-                4,
-            )
-            .unwrap_err();
-        assert_eq!(error.kind, api::AgentApiErrorKind::Conflict);
+        // The text about the machine stays until the refresh says where the session went.
+        assert!(has(&live, &directory) && !has(&live, &skills) && !has(&live, &prompt));
+
+        let mut left = PreparationCandidate::new(&live);
+        config.environment = None;
+        left.push(replace(&config), 4).unwrap();
+        let batch = left.finish(&live).unwrap();
+        commit(&mut live, batch);
+        assert!(!has(&live, &directory));
     }
 }

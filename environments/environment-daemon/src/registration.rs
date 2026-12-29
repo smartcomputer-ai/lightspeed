@@ -22,7 +22,7 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use environment_protocol::{
-    ENVD_PROTOCOL_VERSION,
+    ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     bytes::SecretString,
     error::{ErrorData, PreconditionReason, ProtocolError},
     jsonrpc::{self, Id, Message as RpcMessage, Notification, Request, Response, ResponseError},
@@ -265,6 +265,7 @@ impl Outbound {
         // 2. Register, signing the nonce bound to the dialed origin.
         let params = RegisterParams {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION,
             registration_key: self.registration_key.clone(),
             daemon_public_key: self.identity.public_key(),
             signature: self

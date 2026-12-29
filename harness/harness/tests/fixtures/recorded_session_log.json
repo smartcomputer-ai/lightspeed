@@ -12,30 +12,57 @@
         "lifecycle": {
           "opened": {
             "config": {
-              "context": {
-                "compaction": {
-                  "mode": "provider_standalone"
-                },
-                "input_limit_tokens": 200000
-              },
-              "features": {
-                "environments": {
-                  "environments": [
-                    {
-                      "access": "exec",
-                      "default": true,
-                      "environment_id": "env"
-                    }
-                  ],
-                  "selection": true,
-                  "version": 1
-                }
-              },
               "model": {
                 "api_kind": "open_ai_responses",
                 "model": "gpt-test",
                 "provider_id": "openai"
+              },
+              "options": {
+                "input_limit_tokens": 200000,
+                "compaction": {
+                  "mode": "provider_standalone"
+                },
+                "reasoning_effort": "high"
+              },
+              "environment": {
+                "environment_id": "env",
+                "directory": "shop"
+              },
+              "environment_use": {
+                "access": "exec",
+                "instructions": true,
+                "skills": true,
+                "mcp_servers": true,
+                "agents": true
+              },
+              "mcp_servers": [
+                "github"
+              ],
+              "subagents": {
+                "agents": [
+                  "reviewer"
+                ],
+                "max_depth": 2,
+                "max_concurrent": 4
+              },
+              "tools": {
+                "web_fetch": true,
+                "web_search": {
+                  "allowed_domains": [
+                    "docs.example.com"
+                  ]
+                },
+                "timers": true,
+                "code_mode": {
+                  "timeout_ms": 60000,
+                  "max_tool_calls": 128
+                }
               }
+            },
+            "origin": {
+              "config_revision": 1,
+              "profile_id": "coder",
+              "profile_revision": 7
             }
           }
         }
@@ -1222,6 +1249,100 @@
     "observed_at_ms": 1780000000273,
     "joins": {},
     "event": {
+      "kind": "lightspeed.core.lifecycle.config_refused",
+      "version": 1,
+      "payload": {
+        "lifecycle": {
+          "config_refused": {
+            "origin": {
+              "config_revision": 1,
+              "profile_id": "coder",
+              "profile_revision": 8
+            },
+            "message": "the provider of a session cannot change"
+          }
+        }
+      }
+    }
+  },
+  {
+    "position": {
+      "seq": 40
+    },
+    "observed_at_ms": 1780000000280,
+    "joins": {},
+    "event": {
+      "kind": "lightspeed.core.lifecycle.config_changed",
+      "version": 1,
+      "payload": {
+        "lifecycle": {
+          "config_changed": {
+            "config": {
+              "model": {
+                "api_kind": "open_ai_responses",
+                "model": "gpt-test",
+                "provider_id": "openai"
+              },
+              "options": {
+                "input_limit_tokens": 200000,
+                "compaction": {
+                  "mode": "provider_standalone"
+                },
+                "reasoning_effort": "high"
+              },
+              "mcp_servers": [
+                "github"
+              ],
+              "subagents": {
+                "agents": [
+                  "reviewer"
+                ],
+                "max_depth": 2,
+                "max_concurrent": 4
+              },
+              "tools": {
+                "web_fetch": true,
+                "web_search": {
+                  "allowed_domains": [
+                    "docs.example.com"
+                  ]
+                },
+                "timers": true,
+                "code_mode": {
+                  "timeout_ms": 60000,
+                  "max_tool_calls": 128
+                }
+              },
+              "workspaces": {
+                "attached": [
+                  {
+                    "path": "/notes",
+                    "workspace_id": "notes",
+                    "access": "edit"
+                  }
+                ],
+                "instructions": true,
+                "skills": true
+              }
+            },
+            "revision": 1,
+            "origin": {
+              "config_revision": 2,
+              "profile_id": "coder",
+              "profile_revision": 9
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "position": {
+      "seq": 41
+    },
+    "observed_at_ms": 1780000000287,
+    "joins": {},
+    "event": {
       "kind": "lightspeed.core.environment.active_cleared",
       "version": 1,
       "payload": {
@@ -1231,9 +1352,9 @@
   },
   {
     "position": {
-      "seq": 40
+      "seq": 42
     },
-    "observed_at_ms": 1780000000280,
+    "observed_at_ms": 1780000000294,
     "joins": {},
     "event": {
       "kind": "lightspeed.core.lifecycle.closed",

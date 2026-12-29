@@ -79,8 +79,6 @@ pub struct RunSpec {
     #[serde(default)]
     pub max_tokens: Option<u32>,
     #[serde(default)]
-    pub max_turns: Option<u32>,
-    #[serde(default)]
     pub allowed_tools: Option<Vec<String>>,
 }
 

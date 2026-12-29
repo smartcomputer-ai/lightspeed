@@ -10,8 +10,8 @@ use sqlx::{Acquire as _, Executor as _, PgPool, Postgres, Transaction};
 
 use crate::{
     BOTS_SCHEMA_SQL, CORE_SCHEMA_SQL, CREDENTIAL_NAMES_SCHEMA_SQL, CREDENTIAL_VAULTS_SCHEMA_SQL,
-    CREDENTIALS_SCHEMA_SQL, ENVIRONMENT_SCHEMA_SQL, MCP_SCHEMA_SQL, PROFILE_SCHEMA_SQL,
-    PgStoreError, VFS_SCHEMA_SQL,
+    CREDENTIALS_SCHEMA_SQL, ENVIRONMENT_SCHEMA_SQL, ENVIRONMENT_VARIABLES_AND_NETWORK_SCHEMA_SQL,
+    MCP_SCHEMA_SQL, PROFILE_SCHEMA_SQL, PgStoreError, VFS_SCHEMA_SQL,
 };
 
 /// Serializes every Lightspeed schema inspection and migration in a database.
@@ -21,6 +21,7 @@ const MIGRATION_ADVISORY_LOCK_ID: i64 = 0x4c53_5047_4d49_4752;
 /// migration ledger is evidence of a pre-ledger Lightspeed database, not an
 /// empty schema that can safely receive the initial migration.
 const LIGHTSPEED_TABLES: &[&str] = &[
+    "agent_profile_revisions",
     "agent_profiles",
     "bot_events",
     "bot_sessions",
@@ -38,16 +39,22 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "credentials_secrets",
     "credentials_universe_vaults",
     "credentials_vaults",
-    "environment_credentials",
+    "environment_destinations",
     "environment_provider_bindings",
     "environment_providers",
     "environment_registration_key_secrets",
     "environment_registration_keys",
+    "environment_sync_leases",
+    "environment_variables",
+    "environment_workspace_listeners",
+    "environment_workspace_notices",
+    "environment_workspaces",
     "environments",
     "mcp_server_headers",
     "mcp_servers",
     "runtime_instances",
     "session_checkpoints",
+    "session_configs",
     "session_draft_attempts",
     "session_draft_blocks",
     "session_draft_items",
@@ -62,6 +69,7 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "universes",
     "universes_deleted",
     "vfs_snapshots",
+    "vfs_workspace_revisions",
     "vfs_workspaces",
 ];
 
@@ -163,9 +171,54 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "session_display_name_source",
         sql: include_str!("../migrations/018_session_display_name_source.sql"),
     },
+    EmbeddedMigration {
+        version: 19,
+        name: "environment_variables_and_network",
+        sql: ENVIRONMENT_VARIABLES_AND_NETWORK_SCHEMA_SQL,
+    },
+    EmbeddedMigration {
+        version: 20,
+        name: "commands_replace_jobs",
+        sql: include_str!("../migrations/020_commands_replace_jobs.sql"),
+    },
+    EmbeddedMigration {
+        version: 21,
+        name: "workspace_revisions",
+        sql: include_str!("../migrations/021_workspace_revisions.sql"),
+    },
+    EmbeddedMigration {
+        version: 22,
+        name: "environment_workspaces",
+        sql: include_str!("../migrations/022_environment_workspaces.sql"),
+    },
+    EmbeddedMigration {
+        version: 23,
+        name: "blob_indexes",
+        sql: include_str!("../migrations/023_blob_indexes.sql"),
+    },
+    EmbeddedMigration {
+        version: 24,
+        name: "drop_command_polls",
+        sql: include_str!("../migrations/024_drop_command_polls.sql"),
+    },
+    EmbeddedMigration {
+        version: 25,
+        name: "daemon_os",
+        sql: include_str!("../migrations/025_daemon_os.sql"),
+    },
+    EmbeddedMigration {
+        version: 26,
+        name: "agent_profile_revisions",
+        sql: include_str!("../migrations/026_agent_profile_revisions.sql"),
+    },
+    EmbeddedMigration {
+        version: 27,
+        name: "session_configs",
+        sql: include_str!("../migrations/027_session_configs.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 18;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 27;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {
@@ -475,6 +528,9 @@ mod tests {
         ));
         // Dropped and added again under the same name.
         assert!(migrated_constraint_exists(
+            "environment_variables_source_kind_known"
+        ));
+        assert!(!migrated_constraint_exists(
             "environment_credentials_source_kind_known"
         ));
         // Dropped for good.

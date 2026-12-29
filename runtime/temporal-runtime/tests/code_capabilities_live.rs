@@ -1,4 +1,4 @@
-//! Code-mode integration with runtime MCP, registered environment jobs, and
+//! Code-mode integration with runtime MCP, commands on a registered environment, and
 //! real sub-agent sessions. Only model generation and the remote MCP service
 //! are scripted; all Lightspeed workflows, activities, and JS are production.
 
@@ -6,9 +6,14 @@
 mod code_log;
 mod support;
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-use api::{AgentApiService, DeploymentApiService};
+use api::{AgentApiService, DeploymentApiService, VaultApiService as _};
 use async_trait::async_trait;
 use axum::{
     Json, Router,
@@ -17,6 +22,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use harness::{
     ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError, CoreAgentLlm,
     LlmFinish, LlmGenerationFacts, LlmGenerationRequest, LlmGenerationResult, LlmGenerationStatus,
@@ -172,12 +178,12 @@ struct Fixture {
 impl Fixture {
     async fn run(
         &self,
-        mut features: api::FeaturesConfig,
+        mut document: api::ProfileDocument,
         source: &str,
     ) -> anyhow::Result<(Value, CodeToolScopeReport)> {
-        features.code_mode = Some(api::CodeModeFeature {
-            timeout_ms: 60_000,
-            ..Default::default()
+        document.config.tools.code_mode = Some(api::CodeMode {
+            timeout_ms: Some(60_000),
+            max_tool_calls: None,
         });
         let profile = self
             .api
@@ -186,13 +192,7 @@ impl Fixture {
                     profile_id: api::ProfileId::new(format!("parent_{}", self.session)),
                     display_name: None,
                     description: None,
-                    document: api::ProfileDocument {
-                        config: Some(api::SessionConfig {
-                            features: Some(features),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                    document,
                 },
             })
             .await?
@@ -200,8 +200,10 @@ impl Fixture {
         self.api
             .start_session(api::SessionStartParams {
                 session_id: Some(self.session.to_string()),
-                profile: Some(api::ProfileSource::Named {
+                profile: Some(api::SessionProfile {
                     profile_id: profile.profile_id,
+                    revision: None,
+                    follow: false,
                 }),
                 ..Default::default()
             })
@@ -383,24 +385,7 @@ where
     drop(tasks);
     let store = runtime.state_for(universe).await?.store.clone();
     runtime.evict(universe).await;
-    // Only this freshly-created universe is removed. Delete its objects too.
-    let objects = store_pg::list_universe_object_keys(store.pool(), universe).await?;
-    let mut tx = store.pool().begin().await?;
-    for query in [
-        "DELETE FROM environments WHERE universe_id=$1",
-        "DELETE FROM session_checkpoints WHERE universe_id=$1",
-        "DELETE FROM cas_blob_edges WHERE universe_id=$1",
-        "DELETE FROM universes WHERE universe_id=$1",
-    ] {
-        sqlx::query(query).bind(universe).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    let cleanup = store.delete_blob_objects(&objects).await;
-    anyhow::ensure!(
-        cleanup.failures.is_empty(),
-        "object cleanup: {:?}",
-        cleanup.failures
-    );
+    support::live::remove_universe_rows(&store, universe).await?;
     result
 }
 
@@ -495,10 +480,8 @@ async fn runtime_mcp_case(fixture: Fixture) -> anyhow::Result<()> {
             })
             .await?;
     }
-    let features: api::FeaturesConfig = serde_json::from_value(
-        json!({"mcp":{"servers":[{"serverId":"injected"},{"serverId":"discovered"}]}}),
-    )?;
-    let (model, scope) = fixture.run(features, r#"
+    let document = serde_json::from_value(json!({"mcpServers": ["injected", "discovered"]}))?;
+    let (model, scope) = fixture.run(document, r#"
             const found = await tools.mcp_find_tools({server:"discovered",query:"echo"});
             if (found.tools.length !== 1) throw new Error("missing discovered tool");
             const named = found.tools[0].name;
@@ -563,12 +546,119 @@ async fn runtime_mcp_case(fixture: Fixture) -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires local Temporal/PostgreSQL/MinIO; starts a registered environment daemon; run serially"]
-async fn code_mode_runs_real_environment_jobs_and_subagents() -> anyhow::Result<()> {
-    scenario(true, jobs_and_subagents_case).await
+#[ignore = "requires local Temporal/PostgreSQL/MinIO and a registered environment daemon; run serially"]
+async fn a_program_runs_a_command_with_the_secrets_it_chooses() -> anyhow::Result<()> {
+    scenario(true, |fixture| async move {
+        let api = fixture.api;
+        let environment_id = fixture.environment.expect("registered daemon");
+        let vault = fixture.store.config().universe_id.to_string();
+        let machine = api
+            .read_environment(api::EnvironmentReadParams {
+                environment_id: environment_id.clone(),
+            })
+            .await?
+            .environment;
+        let os = match std::env::consts::OS {
+            "macos" => api::EnvironmentOsView::Macos,
+            _ => api::EnvironmentOsView::Linux,
+        };
+        assert_eq!(machine.os, Some(os));
+
+        let mut variables = BTreeMap::new();
+        for (name, secret) in [
+            ("LEDGER_PASSWORD", true),
+            ("OTHER_SECRET", true),
+            ("REGION", false),
+        ] {
+            let source = if secret {
+                let credential_id = name.to_lowercase().replace('_', "-");
+                api.create_credential(serde_json::from_value(json!({
+                    "vault": vault,
+                    "credentialId": credential_id,
+                    "secret": format!("value-of-{name}"),
+                    "exposure": "retrievable",
+                }))?)
+                .await?;
+                json!({"type": "credential", "credentialId": credential_id})
+            } else {
+                json!({"type": "value", "value": "eu"})
+            };
+            let input = serde_json::from_value(json!({"source": source}))?;
+            variables.insert(name.to_owned(), input);
+        }
+        api.put_environment_variables(api::EnvironmentVariablePutParams {
+            environment_id: environment_id.clone(),
+            variables,
+            create_only: true,
+        })
+        .await?;
+        let start = |command_id: &str, script: &str, more: Value| {
+            let mut params = json!({
+                "environmentId": environment_id,
+                "commandId": command_id,
+                "argv": ["/bin/sh", "-c", script],
+                "waitMs": 20_000,
+            });
+            let more = more.as_object().unwrap().clone();
+            params.as_object_mut().unwrap().extend(more);
+            api.start_environment_command(serde_json::from_value(params).unwrap())
+        };
+        let lines = |command: &api::EnvironmentCommandView| -> Vec<String> {
+            let chunks = &command.output.as_ref().expect("output").chunks;
+            let bytes: Vec<u8> = chunks
+                .iter()
+                .flat_map(|chunk| BASE64.decode(&chunk.data_base64).unwrap())
+                .collect();
+            let text = String::from_utf8(bytes).unwrap();
+            text.lines().map(str::to_owned).collect()
+        };
+        let names = "env | grep -E '^(LEDGER_PASSWORD|OTHER_SECRET|REGION)=' | cut -d= -f1 | sort";
+        for (command_id, more, expected) in [
+            (
+                "all",
+                json!({}),
+                vec!["LEDGER_PASSWORD", "OTHER_SECRET", "REGION"],
+            ),
+            ("none", json!({"secrets": "none"}), vec!["REGION"]),
+            (
+                "one",
+                json!({"secrets": ["LEDGER_PASSWORD"]}),
+                vec!["LEDGER_PASSWORD", "REGION"],
+            ),
+        ] {
+            let started = Instant::now();
+            let command = start(command_id, names, more).await?.command;
+            eprintln!("MEASURED one short command: {:?}", started.elapsed());
+            assert_eq!(command.status, api::EnvironmentCommandStatusView::Exited);
+            assert_eq!(lines(&command), expected);
+        }
+
+        // What the check has to say is that the password is gone.
+        api.revoke_credential(serde_json::from_value(
+            json!({"vault": vault, "credentialId": "ledger-password"}),
+        )?)
+        .await?;
+        let command = start("gone", "exit 1", json!({"secrets": ["LEDGER_PASSWORD"]}))
+            .await?
+            .command;
+        assert_eq!(command.missing_variables.len(), 1);
+        assert_eq!(command.missing_variables[0].name, "LEDGER_PASSWORD");
+        assert!(
+            command.missing_variables[0].reason.contains("revoked"),
+            "{command:?}"
+        );
+        Ok(())
+    })
+    .await
 }
 
-async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal/PostgreSQL/MinIO; starts a registered environment daemon; run serially"]
+async fn code_mode_runs_real_commands_and_subagents() -> anyhow::Result<()> {
+    scenario(true, commands_and_subagents_case).await
+}
+
+async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     let environment = fixture
         .environment
         .as_ref()
@@ -580,32 +670,30 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
                 profile_id: api::ProfileId::new("code_child"),
                 display_name: None,
                 description: None,
-                document: api::ProfileDocument {
-                    config: Some(api::SessionConfig::default()),
-                    ..Default::default()
-                },
+                document: Default::default(),
             },
         })
         .await?
         .profile;
-    let features = serde_json::from_value(json!({
-        "environments":{"environments":[{"environmentId":environment,"default":true,"access":"jobs","workingDirectory":fixture.root}]},
-        "subagents":{"agents":[{"profileId":child.profile_id}],"maxDepth":2,"maxConcurrent":2,"runTimeoutMs":60000}
+    let document = serde_json::from_value(json!({
+        "environment":{"environmentId":environment,"directory":fixture.root},
+        "environmentUse":{"access":"exec"},
+        "subagents":{"agents":[child.profile_id],"maxDepth":2,"maxConcurrent":2,"runTimeoutMs":60000}
     }))?;
-    let (model, scope) = fixture.run(features, r#"
-            const [job, agent] = await Promise.all([
-                tools.job_run({argv:["/bin/sh","-c","printf joined-value > joined.txt; printf joined-value"],timeout_ms:10000}),
+    let (model, scope) = fixture.run(document, r#"
+            const [command, agent] = await Promise.all([
+                tools.exec_command({cmd:"printf joined-value > joined.txt; printf joined-value"}),
                 tools.agent_run({agent:"code_child",input:"CHILD:joined",label:"joined child"})
             ]);
             const [submitted, delegated] = await Promise.all([
-                tools.job_submit({jobs:[{job_id:"submitted",argv:["/bin/sh","-c","cat joined.txt > submitted.txt; printf submitted-value"],timeout_ms:10000}]}),
+                tools.exec_command({cmd:"sleep 1; cat joined.txt > submitted.txt; printf submitted-value",yield_time_ms:0}),
                 tools.agent_delegate({agent:"code_child",input:"CHILD:delegated",label:"delegated child"})
             ]);
-            const promises = [submitted.promises.submitted, delegated.promise];
+            const promises = [submitted.promise, delegated.promise];
             const waited = await tools.await({promises,mode:"all",timeout_ms:30000});
             const followup = await tools.agent_run({child_session_id:delegated.session_id,input:"CHILD:follow-up"});
-            text({job,agent,waited});
-            return {job,agent,submitted,delegated,waited,followup};
+            text({command,agent,waited});
+            return {command,agent,submitted,delegated,waited,followup};
         "#).await?;
     let result = &model["return_value"];
     anyhow::ensure!(
@@ -619,16 +707,13 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
             && followup["session_id"] == result["delegated"]["session_id"],
         "follow-up did not complete on the delegated child: {followup}"
     );
-    let job: tools::environment::jobs::ModelJobResult =
-        serde_json::from_value(result["job"].clone())?;
     anyhow::ensure!(
-        job.error.is_none()
-            && job
-                .output
-                .iter()
-                .any(|part| part.text.as_deref() == Some("joined-value")),
-        "{job:?}"
+        result["command"]["status"] == "succeeded"
+            && result["command"]["stdout"] == "joined-value"
+            && result["command"]["promise"].is_null(),
+        "a command that finishes in time is its own result: {model}"
     );
+    anyhow::ensure!(result["submitted"]["status"] == "running", "{model}");
     let waited = result["waited"]["results"]
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("missing await results: {model}"))?;
@@ -636,35 +721,16 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         waited.len() == 2 && waited.iter().all(|value| value["status"] == "resolved"),
         "{model}"
     );
-    let job_reply = waited
+    let submitted = waited
         .iter()
-        .find(|reply| reply["promise_id"] == result["submitted"]["promises"]["submitted"])
-        .ok_or_else(|| anyhow::anyhow!("submitted job promise was not resolved: {model}"))?;
-    let submitted: tools::environment::jobs::ModelJobResult =
-        serde_json::from_value(job_reply["output"].clone())?;
+        .find(|reply| reply["promise_id"] == result["submitted"]["promise"])
+        .ok_or_else(|| anyhow::anyhow!("the command's promise was not resolved: {model}"))?;
     anyhow::ensure!(
-        submitted.error.is_none()
-            && submitted
-                .output
-                .iter()
-                .any(|part| part.text.as_deref() == Some("submitted-value")),
-        "{submitted:?}"
+        submitted["output"]["status"] == "succeeded"
+            && submitted["output"]["exit_code"] == 0
+            && submitted["output"]["stdout"] == "submitted-value",
+        "{submitted}"
     );
-    for actual in [&job, &submitted] {
-        anyhow::ensure!(
-            actual
-                .handle
-                .as_ref()
-                .is_some_and(|handle| handle.environment_id
-                    == tools::environment::handles::environment_handle(environment))
-                && actual
-                    .summary
-                    .as_ref()
-                    .is_some_and(|summary| summary.status
-                        == tools::environment::jobs::ModelJobStatus::Succeeded),
-            "job must finish on the admitted environment: {actual:?}"
-        );
-    }
     let child_reply = waited
         .iter()
         .find(|reply| reply["promise_id"] == result["delegated"]["promise"])
@@ -679,7 +745,7 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     anyhow::ensure!(
         std::fs::read(fixture.root.join("joined.txt"))? == b"joined-value"
             && std::fs::read(fixture.root.join("submitted.txt"))? == b"joined-value",
-        "daemon jobs must perform their dependent filesystem effects"
+        "the commands must perform their dependent filesystem effects"
     );
     anyhow::ensure!(
         scope.calls.len() == 6
@@ -698,8 +764,7 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     anyhow::ensure!(
         names
             == [
-                "env.job_run",
-                "env.job_submit",
+                "env.run_process",
                 "subagent.run",
                 "subagent.delegate",
                 "concurrency.await"
@@ -768,5 +833,64 @@ async fn jobs_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
             view.runs
         );
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal/PostgreSQL/MinIO; starts a registered environment daemon; run serially"]
+async fn code_mode_moves_files_between_the_machine_and_the_store() -> anyhow::Result<()> {
+    scenario(true, files_case).await
+}
+
+async fn files_case(fixture: Fixture) -> anyhow::Result<()> {
+    let environment = fixture
+        .environment
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing daemon"))?;
+    // More than one request carries, and far more than a script may hold.
+    let content: Vec<u8> = (0..9 * 1024 * 1024 + 7)
+        .map(|index: usize| (index % 251) as u8)
+        .collect();
+    std::fs::write(fixture.root.join("report.bin"), &content)?;
+    let document = serde_json::from_value(json!({
+        "environment":{"environmentId":environment,"directory":fixture.root},
+        "environmentUse":{"access":"edit"}
+    }))?;
+    let (model, scope) = fixture
+        .run(
+            document,
+            r#"
+            const report = await tools.file_reference({path:"report.bin"});
+            await tools.write_file({path:"archive/report.bin", content_ref:report});
+            const list = await tools.blob_put({json:{files:[report.name]}, name:"list.json"});
+            await tools.write_file({path:"archive/list.json", content_ref:list});
+            const link = await file(report);
+            return {report, link};
+        "#,
+        )
+        .await?;
+    let expected = harness::BlobRef::from_bytes(&content);
+    let result = &model["return_value"];
+    anyhow::ensure!(
+        result["report"]["content_ref"] == expected.as_str()
+            && result["report"]["byte_len"] == content.len()
+            && result["link"]["content_ref"] == expected.as_str(),
+        "{model}"
+    );
+    anyhow::ensure!(fixture.store.read_bytes(&expected).await? == content);
+    anyhow::ensure!(
+        std::fs::read(fixture.root.join("archive/report.bin"))? == content
+            && std::fs::read(fixture.root.join("archive/list.json"))?
+                == br#"{"files":["report.bin"]}"#,
+        "both files must be on the machine"
+    );
+    anyhow::ensure!(
+        scope.calls.len() == 5
+            && scope
+                .calls
+                .values()
+                .all(|call| call.status == CodeToolCallOutcomeStatus::Succeeded),
+        "{scope:?}"
+    );
     Ok(())
 }

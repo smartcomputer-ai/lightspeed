@@ -69,7 +69,7 @@ pub async fn copy_blob_graph(
 }
 
 /// A file is opaque even if its digest also serves as a graph root elsewhere.
-/// Derive direct edges from the committed manifest, never from arbitrary JSON.
+/// Derive the edges from the folder lists, never from arbitrary JSON.
 pub async fn copy_vfs_snapshot(
     source: &PgStore,
     target: &PgStore,
@@ -84,23 +84,19 @@ pub async fn copy_vfs_snapshot(
             },
             other => invalid(other.to_string()),
         })?;
-    let manifest = vfs::read_snapshot_manifest(source, root)
+    let contents = vfs::tree_blobs(source, root)
         .await
         .map_err(|e| invalid(e.to_string()))?;
-    let files = vfs::manifest_blob_sizes(&manifest).map_err(|e| invalid(e.to_string()))?;
-    let edges = files
-        .keys()
-        .map(|child| BlobEdge::contains(root.clone(), child.clone()))
-        .collect();
+    let refs: BTreeSet<&BlobRef> = contents.files.keys().chain(&contents.lists).collect();
     transfer(
         source,
         target,
-        files.keys().chain([root]),
-        edges,
-        Some((root, &files)),
+        refs.into_iter(),
+        contents.edges,
+        Some((root, &contents.files)),
     )
     .await?;
-    Ok(manifest.totals)
+    Ok(contents.totals)
 }
 
 async fn transfer<'a>(

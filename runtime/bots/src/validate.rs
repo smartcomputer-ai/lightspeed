@@ -23,9 +23,6 @@ pub const MIN_COALESCE_COUNT: u32 = 2;
 pub const MAX_COALESCE_COUNT: u32 = 100;
 pub const MIN_POLL_INTERVAL_MS: u64 = 60_000;
 pub const MAX_POLL_INTERVAL_MS: u64 = 604_800_000;
-pub const MAX_POLL_ARGV: usize = 64;
-pub const MIN_POLL_TIMEOUT_MS: u64 = 1_000;
-pub const MAX_POLL_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_POLL_BODY_LEN: usize = 100_000;
 pub const MAX_SESSION_CLOSE_AFTER_MS: u64 = 31_536_000_000;
 pub const MIN_BREAKER_WINDOW_MS: u64 = 1_000;
@@ -243,33 +240,6 @@ fn validate_poll_source(source: &PollSource) -> Result<(), BotError> {
             {
                 return Err(invalid(format!(
                     "source.body must be at most {MAX_POLL_BODY_LEN} bytes"
-                )));
-            }
-            Ok(())
-        }
-        PollSource::Exec {
-            environment_id,
-            argv,
-            cwd,
-            timeout_ms,
-        } => {
-            nonempty_optional("source.environmentId", environment_id.as_deref(), 300)?;
-            if argv.is_empty() || argv.len() > MAX_POLL_ARGV {
-                return Err(invalid(format!(
-                    "source.argv must have 1..={MAX_POLL_ARGV} entries"
-                )));
-            }
-            for arg in argv {
-                if arg.is_empty() || arg.len() > 10_000 {
-                    return Err(invalid("source.argv entries must be 1..=10000 bytes"));
-                }
-            }
-            nonempty_optional("source.cwd", cwd.as_deref(), 2_000)?;
-            if let Some(timeout) = timeout_ms
-                && (*timeout < MIN_POLL_TIMEOUT_MS || *timeout > MAX_POLL_TIMEOUT_MS)
-            {
-                return Err(invalid(format!(
-                    "source.timeoutMs must be {MIN_POLL_TIMEOUT_MS}..={MAX_POLL_TIMEOUT_MS}"
                 )));
             }
             Ok(())

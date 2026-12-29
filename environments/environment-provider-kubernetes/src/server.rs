@@ -7,6 +7,7 @@ use environment_protocol::{
     control::{
         handshake::ControllerCapabilities,
         ingress::{EnsureIngressParams, RemoveIngressParams},
+        network::SetTargetNetworkParams,
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, TargetRef, TargetResponse,
         },
@@ -37,7 +38,7 @@ impl<B: Backend> crate::relay::RouteLookup for B {
     }
 }
 
-struct KubernetesController(Arc<dyn Backend>);
+pub(crate) struct KubernetesController(pub(crate) Arc<dyn Backend>);
 
 #[async_trait::async_trait]
 impl Controller for KubernetesController {
@@ -45,6 +46,7 @@ impl Controller for KubernetesController {
         ControllerCapabilities {
             power: false,
             ingress: self.0.ingress_enabled(),
+            network: self.0.network_enforced(),
         }
     }
 
@@ -76,6 +78,15 @@ impl Controller for KubernetesController {
     ) -> Result<TargetResponse, ProtocolError> {
         Ok(TargetResponse {
             target: self.0.close(params).await?,
+        })
+    }
+
+    async fn set_target_network(
+        &self,
+        params: SetTargetNetworkParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        Ok(TargetResponse {
+            target: self.0.set_network(params).await?,
         })
     }
 
@@ -205,6 +216,8 @@ mod tests {
             power: active.then_some(PowerState::Running),
             ingress: None,
             message: None,
+            network: None,
+            mounts: vec![],
         }
     }
 
@@ -249,7 +262,9 @@ mod tests {
             &self,
             _: ListTemplatesParams,
         ) -> Result<ListTemplatesResponse, ProtocolError> {
-            Ok(ListTemplatesResponse { templates: vec![] })
+            Ok(ListTemplatesResponse {
+                templates: vec![crate::tests::config().templates[0].describe().unwrap()],
+            })
         }
 
         async fn create(

@@ -213,8 +213,8 @@ fn scan_root(
             Event::Skip { path, reason, .. } => {
                 let reason = match reason {
                     Skip::NonUtf8Name => ScanSkipReason::NonUtf8Name,
-                    Skip::Unreadable(_) | Skip::DanglingLink => ScanSkipReason::Unreadable,
-                    Skip::LinkOutsideRoot(_) => ScanSkipReason::SymlinkOutsideRoot,
+                    Skip::Unreadable | Skip::DanglingLink => ScanSkipReason::Unreadable,
+                    Skip::LinkOutsideRoot => ScanSkipReason::SymlinkOutsideRoot,
                 };
                 skip(path, reason, &mut result_bytes);
                 continue;

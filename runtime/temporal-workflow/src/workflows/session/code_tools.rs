@@ -19,9 +19,16 @@ pub(super) struct CodeToolExecutionState {
     waiters: usize,
     pending: Vec<(u64, Request)>,
     receipts: BTreeMap<u64, AdmissionResult>,
-    completions: Vec<(CodeToolOrigin, crate::CodeToolInvokeActivityResult)>,
+    completions: Vec<Completion>,
     // Kept until the result is appended, so a ready future cannot redispatch.
     inflight: BTreeMap<Key, bool>,
+}
+
+struct Completion {
+    origin: CodeToolOrigin,
+    outcome: crate::CodeToolInvokeActivityResult,
+    /// The command that the call may have started.
+    started: Option<harness::StartedCommand>,
 }
 
 enum Request {
@@ -165,7 +172,12 @@ pub(super) async fn process_pending(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
 ) -> anyhow::Result<()> {
     let completions = ctx.state_mut(|state| std::mem::take(&mut state.code_tools.completions));
-    for (origin, outcome) in completions {
+    for Completion {
+        origin,
+        outcome,
+        started,
+    } in completions
+    {
         if ctx.state(|state| {
             harness::code_tool_call(&state.core_state, &origin)
                 .is_none_or(|call| !matches!(call.status, CodeToolCallStatus::Pending))
@@ -173,13 +185,16 @@ pub(super) async fn process_pending(
             // Only a pending call takes a result. Forced run termination records
             // an unavailable outcome, its scope may have left state since, and a
             // late activity reply cannot resurrect the run or reapply its effects.
+            command_watch::give_up_start(ctx, started);
             ctx.state_mut(|state| {
                 state.code_tools.inflight.remove(&key(&origin));
             });
             continue;
         }
+        let mut succeeded = false;
         let command = match outcome {
             crate::CodeToolInvokeActivityResult::Completed { result } => {
+                succeeded = result.status == ToolCallStatus::Succeeded;
                 CoreAgentCommand::CompleteCodeToolCall {
                     origin: origin.clone(),
                     result,
@@ -195,7 +210,11 @@ pub(super) async fn process_pending(
                 unreachable!("dispatcher handles readiness")
             }
         };
-        if let Err(error) = apply(ctx, command).await? {
+        let applied = apply(ctx, command).await?;
+        if !succeeded || applied.is_err() {
+            command_watch::give_up_start(ctx, started);
+        }
+        if let Err(error) = applied {
             // Invalid wait targets or runtime result facts fail this call, not
             // the parent workflow. Admission did not append partial effects.
             let error_ref = tool_batches::put_boundary_error_blob(ctx, &error.message).await;
@@ -584,6 +603,7 @@ async fn reconcile_waits(ctx: &mut WorkflowContext<AgentSessionWorkflow>) -> any
     for (origin, suspension, wake) in ready {
         let results =
             ctx.state(|state| awaits::promise_snapshot(suspension.spec(), &state.core_state));
+        let delivered = awaits::delivered_by(&results);
         let result = match &suspension {
             harness::ToolBatchSuspension::AwaitTool { call_id, .. } => {
                 let materialized = ctx
@@ -639,6 +659,7 @@ async fn reconcile_waits(ctx: &mut WorkflowContext<AgentSessionWorkflow>) -> any
                 origin,
                 result,
                 claim_observed_at_ms: now,
+                delivered,
             },
         )
         .await?;
@@ -784,8 +805,15 @@ fn queue_completion(
     ctx: &WorkflowContext<AgentSessionWorkflow>,
     origin: CodeToolOrigin,
     outcome: crate::CodeToolInvokeActivityResult,
+    started: Option<harness::StartedCommand>,
 ) {
-    ctx.state_mut(|state| state.code_tools.completions.push((origin, outcome)));
+    ctx.state_mut(|state| {
+        state.code_tools.completions.push(Completion {
+            origin,
+            outcome,
+            started,
+        });
+    });
 }
 async fn failed_result(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
@@ -822,6 +850,7 @@ pub(super) async fn run_dispatch_loop(
                     crate::CodeToolInvokeActivityResult::Completed {
                         result: canceled_result(harness::code_tool_call_id(&origin)),
                     },
+                    None,
                 );
                 continue;
             }
@@ -843,7 +872,7 @@ pub(super) async fn run_dispatch_loop(
                         &error.to_string(),
                     )
                     .await;
-                    queue_completion(&ctx, origin, result);
+                    queue_completion(&ctx, origin, result, None);
                     continue;
                 }
             };
@@ -909,6 +938,14 @@ pub(super) async fn run_dispatch_loop(
             continue;
         };
         let mut task = inflight.remove(index);
+        let started = match &outcome {
+            TaskOutcome::Invoke(Ok(crate::CodeToolInvokeActivityResult::EnvironmentNotReady {
+                ..
+            }))
+            | TaskOutcome::Readiness(_)
+            | TaskOutcome::PrepareControls(_) => None,
+            TaskOutcome::Invoke(_) => task.request.clone().into_batch_request().started_command(0),
+        };
         let cancel = ctx.state(|state| scope_cancelled(state, &task.origin));
         let outcome = match outcome {
             TaskOutcome::Invoke(Ok(crate::CodeToolInvokeActivityResult::EnvironmentNotReady {
@@ -919,7 +956,6 @@ pub(super) async fn run_dispatch_loop(
                     crate::AwaitEnvironmentReadyActivityRequest {
                         session_id: task.request.session_id.clone(),
                         environment_id,
-                        environment_policy: task.request.environment_policy.clone(),
                     },
                     crate::environment_ready_activity_options(),
                 )));
@@ -1007,7 +1043,7 @@ pub(super) async fn run_dispatch_loop(
                 unreachable!("successful preparation handled above")
             }
         };
-        queue_completion(&ctx, task.origin, outcome);
+        queue_completion(&ctx, task.origin, outcome, started);
     }
 }
 

@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::core::components::context::{EntryGuard, entry_guard};
+use crate::core::components::running_command;
 use crate::{
     ActiveToolBatch, AwaitOutcome, BlobRef, CompletedToolBatch, ContextEntryId, ContextEntryInput,
     CoreAgentEvent, CoreAgentEventProposal, CoreAgentJoins, CoreAgentState, CoreAgentStatus,
@@ -20,8 +21,13 @@ pub enum Event {
     Started {
         run_id: RunId,
     },
+    /// What the run needs was looked up after it started. Changed tools, context and
+    /// configuration stand before this event in the same append.
     Prepared {
         run_id: RunId,
+        /// The input of a run that started from a detached result, which only had a
+        /// reference to it. Empty for a run that was accepted with its input.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         input: Vec<ContextEntryInput>,
         model_facts: RunModelFacts,
     },
@@ -39,6 +45,12 @@ pub enum Event {
         /// Who asked, as the API boundary attributed the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requested_by: Option<crate::Attribution>,
+    },
+    /// The run has its answer while these commands of it still run, and the model is
+    /// asked about them once. See [`crate::RunningCommandsQuestion`].
+    RunningCommandsRaised {
+        run_id: RunId,
+        promise_ids: Vec<PromiseId>,
     },
     Completed {
         run_id: RunId,
@@ -78,6 +90,9 @@ pub struct AcceptedRun {
     /// As on [`AcceptedRunEvent`].
     #[serde(flatten)]
     pub model_facts: RunModelFacts,
+    /// As on [`AcceptedRunEvent`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepare_at_start: bool,
     pub config_revision: u64,
     /// Durable event-log position and wall-clock time of acceptance. These
     /// metadata facts let current-state readers page runs without replaying
@@ -177,9 +192,15 @@ pub struct ActiveRun {
     #[serde(default = "delivered_before_it_was_recorded")]
     pub input_delivered: bool,
     pub run_config: RunConfig,
-    /// As on [`AcceptedRunEvent`].
+    /// What is known about the run's model, from [`Event::Prepared`]. A run that was
+    /// ready when it was accepted has it from [`AcceptedRunEvent`].
     #[serde(flatten)]
     pub model_facts: RunModelFacts,
+    /// The run has started and waits for [`Event::Prepared`]. No turn starts before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_preparation: bool,
+    /// The configuration the run was prepared with. Until then, the one it was
+    /// accepted with.
     pub config_revision: u64,
     pub first_seq: EventSeq,
     pub accepted_at_ms: u64,
@@ -211,6 +232,8 @@ pub struct ActiveRun {
     pub completed_tool_batches: BTreeMap<ToolBatchId, CompletedToolBatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notify_on_terminal: Vec<RunTerminalNotifyIntent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running_commands_question: Option<crate::RunningCommandsQuestion>,
 }
 
 /// Overflow retry bookkeeping belongs to one run and survives its turn boundaries.
@@ -222,8 +245,7 @@ pub struct ContextRecoveryState {
 
 impl ActiveRun {
     pub fn needs_preparation(&self) -> bool {
-        self.status == RunStatus::Running
-            && matches!(self.source, RunSource::DetachedPromise { .. })
+        self.status == RunStatus::Running && self.awaiting_preparation
     }
 
     pub fn open_interactions(&self) -> impl Iterator<Item = &InteractionRecord> {
@@ -342,7 +364,11 @@ pub struct UnparkToolBatchCommand {
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ToolBatchUnparkOutput {
     AwaitTool {
+        /// The structured results.
         result_ref: BlobRef,
+        /// How the model reads them; the structured results themselves if absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible_ref: Option<BlobRef>,
         /// Context the awaited results supply beyond the combined result
         /// itself, appended after it in this order. Prepared by the runtime,
         /// which reads the payloads; the reducer only validates and records.
@@ -351,6 +377,10 @@ pub enum ToolBatchUnparkOutput {
         /// Runtime-prepared result metadata, recorded without interpretation.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::Attachment>,
+        /// The promises whose end this result shows. One that ended after the
+        /// result was prepared is not among them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delivered: Vec<PromiseId>,
     },
     JoinedWorkflowCalls {
         /// Context per joined promise, appended after that promise's call
@@ -391,14 +421,19 @@ pub struct AcceptedRunEvent {
     pub submission_id: Option<SubmissionId>,
     pub source: RunSource,
     pub run_config: RunConfig,
-    /// What run preparation resolved about this run's model: its input limit, the
-    /// input types it reads, and its setting defaults. A fact about the run rather
-    /// than a request from its caller, so it sits beside `run_config` and out of
-    /// submission identity. Absent facts are unknown. A session that declares a limit
-    /// for this model gets no resolved limit here. Flattened, so runs recorded when
-    /// the limit was the only fact decode with just that.
+    /// What is known about this run's model: its input limit, the input types it
+    /// reads, and its setting defaults. Empty for a run that is prepared at its start,
+    /// because [`Event::Prepared`] brings them then. A fact about the run rather than a
+    /// request from its caller, so it sits beside `run_config` and out of submission
+    /// identity. Absent facts are unknown. A session that declares a limit for this
+    /// model gets no resolved limit here. Flattened, so runs recorded when the limit was
+    /// the only fact decode with just that.
     #[serde(flatten)]
     pub model_facts: RunModelFacts,
+    /// The run waits for [`Event::Prepared`] once it has started. Absent for runs that
+    /// were ready when they were accepted, as all of them were once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepare_at_start: bool,
     pub config_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notify_on_terminal: Vec<RunTerminalNotifyIntent>,
@@ -412,10 +447,14 @@ pub struct RunRequestCommand {
     pub submission_id: Option<SubmissionId>,
     pub source: RunRequestSource,
     pub run_config: RunConfig,
-    /// As on [`AcceptedRunEvent`]. Run preparation sets this, so a retried submission
-    /// that resolves different facts is still the same submission.
+    /// As on [`AcceptedRunEvent`], for a host that knows them already. Out of
+    /// submission identity.
     #[serde(flatten)]
     pub model_facts: RunModelFacts,
+    /// As on [`AcceptedRunEvent`]. The host sets it if it looks up what a run needs, and
+    /// then sends [`crate::CoreAgentCommand::PrepareRun`] once the run has started.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepare_at_start: bool,
     /// Cross-session notify-intents recorded at admission: on this run's
     /// terminal event, signal each holder workflow with its token (the
     /// holder-side promise id). The edge event is the subscription.
@@ -586,7 +625,7 @@ pub const MAX_RETAINED_STEERING_BATCHES: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunsState {
-    /// Preparation replaces the active source with materialized input. Its
+    /// Preparing a detached run replaces its source with the input it stands for. Its
     /// receipt still describes what was accepted, including after a checkpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_submission_digest: Option<u64>,
@@ -602,6 +641,15 @@ pub struct RunsState {
 }
 
 impl RunsState {
+    /// No run is under way: there is none, or the active one has started and waits for
+    /// its preparation. Only then may the configuration of a session change.
+    pub fn between_runs(&self) -> bool {
+        match &self.active {
+            Some(run) => run.needs_preparation(),
+            None => self.queued.is_empty(),
+        }
+    }
+
     /// The run reached a terminal state and only the log still holds it.
     pub fn is_pruned(&self, run_id: RunId) -> bool {
         self.pruned_through.is_some_and(|through| run_id <= through)
@@ -643,12 +691,24 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
                     run_id: Some(active_run.run_id),
                     ..CoreAgentJoins::default()
                 };
-                return Ok(vec![CoreAgentEventProposal::new(
-                    joins,
-                    CoreAgentEvent::Run(Event::Cancelled {
-                        run_id: active_run.run_id,
-                    }),
-                )]);
+                let input = crate::core::components::context::cancelled_input_proposal(
+                    state,
+                    active_run,
+                    state.context.revision,
+                )?;
+                return Ok(input
+                    .into_iter()
+                    .chain([CoreAgentEventProposal::new(
+                        joins,
+                        CoreAgentEvent::Run(Event::Cancelled {
+                            run_id: active_run.run_id,
+                        }),
+                    )])
+                    .collect());
+            }
+            let question = running_command::question_proposals(state, active_run)?;
+            if !question.is_empty() {
+                return Ok(question);
             }
             if active_run.status == RunStatus::Running
                 && let Some(proposal) = terminal_run_proposal(state, active_run)?
@@ -698,38 +758,28 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
     Ok(vec![CoreAgentEventProposal::new(joins, kind)])
 }
 
-/// The run has started every turn it may: its own limit if it set one, otherwise
-/// the session's. With neither set a run is unbounded.
-pub(crate) fn turn_limit_reached(state: &CoreAgentState, active_run: &ActiveRun) -> bool {
+/// The run has started every turn it may. Without a limit it is unbounded.
+pub(crate) fn turn_limit_reached(active_run: &ActiveRun) -> bool {
     active_run
         .run_config
         .max_turns
-        .or_else(|| {
-            state
-                .lifecycle
-                .config
-                .as_ref()
-                .and_then(|config| config.limits.max_turns)
-        })
         .is_some_and(|limit| active_run.turn_count >= limit)
 }
 
 /// The failure of a run that needs another turn and has none left. A completed
 /// tool-call turn whose batch has not started is left to the tooling planner, so
 /// every call has its result before the run ends.
-fn turn_limit_failure(state: &CoreAgentState, active_run: &ActiveRun) -> Option<CoreAgentEvent> {
-    (turn_limit_reached(state, active_run) && !has_unstarted_tool_call_turn(active_run)).then(
-        || {
-            CoreAgentEvent::Run(Event::Failed {
-                run_id: active_run.run_id,
-                failure: RunFailure {
-                    kind: RunFailureKind::LimitExceeded,
-                    message_ref: Some(turn_limit_failure_ref()),
-                    entry_ids: Vec::new(),
-                },
-            })
-        },
-    )
+fn turn_limit_failure(active_run: &ActiveRun) -> Option<CoreAgentEvent> {
+    (turn_limit_reached(active_run) && !has_unstarted_tool_call_turn(active_run)).then(|| {
+        CoreAgentEvent::Run(Event::Failed {
+            run_id: active_run.run_id,
+            failure: RunFailure {
+                kind: RunFailureKind::LimitExceeded,
+                message_ref: Some(turn_limit_failure_ref()),
+                entry_ids: Vec::new(),
+            },
+        })
+    })
 }
 
 /// Steering the model has not seen yet: a batch no turn has consumed. A
@@ -800,12 +850,25 @@ fn terminal_run_proposal(
         (TurnStatus::Completed, Some(TurnOutcome::FinalOutput { .. }))
             if has_unconsumed_steering(active_run) =>
         {
-            turn_limit_failure(state, active_run)
+            turn_limit_failure(active_run)
+        }
+        (TurnStatus::Completed, Some(TurnOutcome::FinalOutput { .. }))
+            if running_command::question_is_unanswered(active_run, *turn_id) =>
+        {
+            None
         }
         (TurnStatus::Completed, Some(TurnOutcome::FinalOutput { output })) => {
             Some(CoreAgentEvent::Run(Event::Completed {
                 run_id: active_run.run_id,
-                output: output.clone(),
+                output: running_command::run_output(active_run, output.clone()),
+            }))
+        }
+        (TurnStatus::Completed, Some(TurnOutcome::ToolCallsQueued))
+            if running_command::question_is_settled(active_run, *turn_id) =>
+        {
+            Some(CoreAgentEvent::Run(Event::Completed {
+                run_id: active_run.run_id,
+                output: running_command::run_output(active_run, None),
             }))
         }
         (TurnStatus::Failed, Some(TurnOutcome::Failed { failure_ref })) => {
@@ -870,7 +933,7 @@ fn terminal_run_proposal(
                 | TurnOutcome::ContextLimit { .. }
                 | TurnOutcome::ApprovalsRequested,
             ),
-        ) => turn_limit_failure(state, active_run),
+        ) => turn_limit_failure(active_run),
         (
             TurnStatus::Failed | TurnStatus::Cancelled,
             Some(
@@ -924,6 +987,19 @@ fn terminal_run_proposal(
     {
         return Ok(None);
     }
+    let kind = match kind {
+        Some(CoreAgentEvent::Run(Event::Failed { run_id, failure })) => {
+            let answered = running_command::standing_answer(active_run, &failure.kind);
+            Some(CoreAgentEvent::Run(match answered {
+                Some(question) => Event::Completed {
+                    run_id,
+                    output: question.answer.clone(),
+                },
+                None => Event::Failed { run_id, failure },
+            }))
+        }
+        kind => kind,
+    };
 
     Ok(kind.map(|kind| {
         CoreAgentEventProposal::new(
@@ -985,6 +1061,7 @@ pub(crate) fn apply_event(
                 source,
                 run_config,
                 model_facts,
+                prepare_at_start,
                 config_revision,
                 notify_on_terminal,
                 requested_by: _,
@@ -1017,6 +1094,7 @@ pub(crate) fn apply_event(
                 source: source.clone(),
                 run_config: run_config.clone(),
                 model_facts: model_facts.clone(),
+                prepare_at_start: *prepare_at_start,
                 config_revision: *config_revision,
                 first_seq: seq,
                 accepted_at_ms: observed_at_ms,
@@ -1049,6 +1127,10 @@ pub(crate) fn apply_event(
             }
 
             state.runs.queued.remove(0);
+            // A detached result always has to be read first, also in logs from before
+            // other runs were prepared at their start.
+            let awaiting_preparation = queued.prepare_at_start
+                || matches!(queued.source, RunSource::DetachedPromise { .. });
             state.runs.active = Some(ActiveRun {
                 context_recovery: Default::default(),
                 run_id: *run_id,
@@ -1061,6 +1143,7 @@ pub(crate) fn apply_event(
                 input_delivered: false,
                 run_config: queued.run_config,
                 model_facts: queued.model_facts,
+                awaiting_preparation,
                 config_revision: queued.config_revision,
                 first_seq: queued.first_seq,
                 accepted_at_ms: queued.accepted_at_ms,
@@ -1076,6 +1159,7 @@ pub(crate) fn apply_event(
                 parked_tool_batch: None,
                 tool_batches: BTreeMap::new(),
                 completed_tool_batches: BTreeMap::new(),
+                running_commands_question: None,
             });
             Ok(())
         }
@@ -1084,19 +1168,28 @@ pub(crate) fn apply_event(
             input,
             model_facts,
         } => {
+            let config_revision = state.lifecycle.config_revision;
             let run = active_run_mut(state, *run_id)?;
-            if !run.needs_preparation() || input.is_empty() {
+            let detached = matches!(run.source, RunSource::DetachedPromise { .. });
+            if !run.needs_preparation() || detached == input.is_empty() {
                 return Err(DomainError::InvariantViolation(format!(
                     "invalid preparation for run {run_id}"
                 )));
             }
-            let digest =
-                accepted_submission_digest(&run.source, &run.run_config, &run.notify_on_terminal);
-            run.source = RunSource::Input {
-                input: input.clone(),
-            };
+            run.awaiting_preparation = false;
             run.model_facts = model_facts.clone();
-            state.runs.prepared_submission_digest = Some(digest);
+            run.config_revision = config_revision;
+            if detached {
+                let digest = accepted_submission_digest(
+                    &run.source,
+                    &run.run_config,
+                    &run.notify_on_terminal,
+                );
+                run.source = RunSource::Input {
+                    input: input.clone(),
+                };
+                state.runs.prepared_submission_digest = Some(digest);
+            }
             Ok(())
         }
         Event::SteeringAccepted {
@@ -1133,6 +1226,10 @@ pub(crate) fn apply_event(
                 consumed_by_turn_id: None,
                 delivered: false,
             });
+            if let Some(question) = active_run.running_commands_question.as_mut() {
+                question.continued = true;
+                question.steered = true;
+            }
             state.id_cursors.last_steering_id = steering_id.as_u64();
             Ok(())
         }
@@ -1144,6 +1241,37 @@ pub(crate) fn apply_event(
                 ));
             }
             active_run.status = RunStatus::Cancelling;
+            Ok(())
+        }
+        Event::RunningCommandsRaised { run_id, .. } => {
+            let active_run = active_run_mut(state, *run_id)?;
+            let answer =
+                active_run
+                    .turns
+                    .iter()
+                    .next_back()
+                    .and_then(|(turn_id, turn)| match &turn.outcome {
+                        Some(TurnOutcome::FinalOutput { output }) => {
+                            Some((*turn_id, output.clone()))
+                        }
+                        _ => None,
+                    });
+            let Some((turn_id, answer)) = answer else {
+                return Err(DomainError::InvariantViolation(
+                    "running commands are raised after an answer".into(),
+                ));
+            };
+            if active_run.running_commands_question.is_some() {
+                return Err(DomainError::InvariantViolation(
+                    "running commands are raised once in a run".into(),
+                ));
+            }
+            active_run.running_commands_question = Some(crate::RunningCommandsQuestion {
+                turn_id,
+                answer,
+                continued: false,
+                steered: false,
+            });
             Ok(())
         }
         Event::Completed { run_id, output } => finish_active_run(
@@ -1320,14 +1448,16 @@ pub fn run_record_from_entries(entries: &[crate::CoreAgentEntry]) -> Option<RunR
                 continue;
             }
             Event::Prepared { input, .. } => {
-                prepared = Some(input);
+                prepared = Some(input).filter(|input| !input.is_empty());
                 continue;
             }
             Event::Started { .. } => {
                 started_at_ms = Some(entry.observed_at_ms);
                 continue;
             }
-            Event::SteeringAccepted { .. } | Event::CancellationRequested { .. } => continue,
+            Event::SteeringAccepted { .. }
+            | Event::CancellationRequested { .. }
+            | Event::RunningCommandsRaised { .. } => continue,
             Event::Completed { output, .. } => (RunStatus::Completed, output.clone(), None),
             Event::Failed { failure, .. } => (RunStatus::Failed, None, Some(failure.clone())),
             Event::Cancelled { .. }
@@ -1598,6 +1728,7 @@ mod tests {
             source: RunSource::Input { input: Vec::new() },
             run_config: RunConfig::default(),
             model_facts,
+            prepare_at_start: false,
             config_revision: 1,
             notify_on_terminal: Vec::new(),
             requested_by: None,

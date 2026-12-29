@@ -1,6 +1,7 @@
 {
   "params": {
-    "protocolVersion": 7,
+    "protocolVersion": 8,
+    "protocolRevision": 0,
     "nonce": "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
   }
 }

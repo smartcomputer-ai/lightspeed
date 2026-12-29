@@ -6,7 +6,6 @@ import {
   WORKFLOW_CONTRACT_VECTORS,
   WORKFLOW_TOOL_RECOVERY_QUERY,
   emissionId,
-  environmentJobWorkflowId,
   parseEmissionEnvelope,
   recipeFingerprint,
   replyPromiseId,
@@ -52,13 +51,6 @@ describe("generated workflow contract", () => {
     expect(sessionWorkflowId(inputs.universeId, inputs.sessionId)).toBe(
       WORKFLOW_CONTRACT_VECTORS.workflowIds.session,
     );
-    expect(
-      environmentJobWorkflowId(
-        inputs.universeId,
-        inputs.environmentId,
-        inputs.jobGroupId,
-      ),
-    ).toBe(WORKFLOW_CONTRACT_VECTORS.workflowIds.environmentJob);
     expect(
       splitWorkflowId(WORKFLOW_CONTRACT_VECTORS.workflowIds.session),
     ).toEqual(WORKFLOW_CONTRACT_VECTORS.workflowIds.split);

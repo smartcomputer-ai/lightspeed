@@ -63,7 +63,7 @@ Before you use the cluster in production, also test the loss of an endpoint:
 1. Create a machine that you can lose, and find its member in the column
    `LOCATION` of `incus list`.
 2. Stop the API endpoint that serves the provider.
-3. Use files, commands, a terminal, a job, and application ingress through the
+3. Use files, commands, a terminal, and application ingress through the
    other endpoints. Then close the machine.
 4. Repeat this with a template that has a `clusterGroup`, and with a member that
    accepts no new machines.

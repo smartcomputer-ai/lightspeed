@@ -93,7 +93,7 @@ const VAULT_HANDLE_KEY: &str = "credentials_vaults_handle_key";
 const REFERENCE_VAULT_FKS: [&str; 3] = [
     "mcp_servers_credential_vault_fk",
     "mcp_server_headers_credential_vault_fk",
-    "environment_credentials_vault_fk",
+    "environment_variables_vault_fk",
 ];
 
 /// Create a shared vault. Idempotent by handle: when a vault with `handle`
@@ -648,10 +648,10 @@ where
             FROM mcp_server_headers
             WHERE universe_id = $1 AND credential_vault_id = $2
             UNION ALL
-            SELECT 'environment ' || environment_id || ' variable ' || env_name, 3,
-                environment_id, env_name
-            FROM environment_credentials
-            WHERE universe_id = $1 AND source_vault_id = $2
+            SELECT 'environment ' || environment_id || ' variable ' || name, 3,
+                environment_id, name
+            FROM environment_variables
+            WHERE universe_id = $1 AND vault_id = $2
         ) AS references_
         ORDER BY kind, a, b
         "#,

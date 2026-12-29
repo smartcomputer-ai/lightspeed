@@ -1,27 +1,25 @@
-//! Live coverage for profile CRUD, application, and independent environments.
+//! Live coverage for profiles, sessions that use them, and the environments they name.
 
 mod support;
 
 use api::{
-    AgentApiService, AgentProfileInput, ContextEntryKindView, InlineAgentProfile, InputItem,
-    McpServerDeleteParams, McpServerInput, McpServerPutParams, McpServerStatus, ProfileApplyParams,
-    ProfileCreateParams, ProfileDeleteParams, ProfileDocument, ProfileId, ProfileInstructions,
-    ProfileListParams, ProfilePutParams, ProfileReadParams, ProfileSource, RemoteMcpApprovalPolicy,
-    RunStartParams, RunStartSource, SessionConfig, SessionStartParams,
+    AgentApiService, AgentConfig, AgentProfileInput, ContextEntryKindView, McpServerDeleteParams,
+    McpServerInput, McpServerPutParams, McpServerStatus, ProfileCreateParams, ProfileDeleteParams,
+    ProfileDocument, ProfileId, ProfileListParams, ProfilePutParams, ProfileReadParams,
+    ProfileRevisionListParams, RemoteMcpApprovalPolicy, SessionProfile, SessionStartParams,
 };
-use api_projection::model_to_api;
 use harness::SessionId;
 use support::live::{
-    LIVE_TEST_LOCK, fake_worker_activities, final_assistant_text, live_workflow_handle,
-    read_session_view, require_storage_live_env, run_with_live_worker, wait_for_environment_state,
-    wait_for_terminal_run,
+    LIVE_TEST_LOCK, config_with_model, fake_worker_activities, final_assistant_text,
+    live_workflow_handle, read_session_view, require_storage_live_env, run_with_live_worker,
+    session_with, start_text_run, wait_for_environment_state, wait_for_terminal_run,
 };
 use temporal_runtime::{gateway::GatewayAgentApi, pg_store_from_env};
 use temporalio_client::{Client, WorkflowTerminateOptions};
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_profiles_create_start_and_apply_idempotently() -> anyhow::Result<()> {
+async fn temporal_live_profiles_are_saved_read_and_used_by_a_session() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -44,19 +42,19 @@ async fn temporal_live_profile_selection_leaves_environment_lifecycle_independen
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_a_put_can_swap_the_default_and_refuses_one_it_cannot_select()
+async fn temporal_live_a_session_moves_to_a_machine_that_can_be_used_and_no_other()
 -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
     let activities = fake_worker_activities().await?;
-    run_with_live_worker(activities, run_default_environment_put_live_client).await
+    run_with_live_worker(activities, run_environment_put_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_a_profile_defaults_to_a_declared_environment_that_awaits_its_daemon()
+async fn temporal_live_a_profile_names_a_declared_environment_that_awaits_its_daemon()
 -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
@@ -66,9 +64,8 @@ async fn temporal_live_a_profile_defaults_to_a_declared_environment_that_awaits_
     run_with_live_worker(activities, run_declared_environment_default_live_client).await
 }
 
-/// A fixed machine is declared before its daemon registers. A profile makes
-/// it its default at once, and a session started from the profile selects
-/// it while it is still waiting.
+/// A fixed machine is declared before its daemon registers. A profile names it at once, and
+/// a session started from the profile is on it while it is still waiting.
 async fn run_declared_environment_default_live_client(
     client: Client,
     task_queue: String,
@@ -112,38 +109,21 @@ async fn run_declared_environment_default_live_client(
     );
 
     api.create_profile(ProfileCreateParams {
-        profile: profile_with_environments(
-            &profile_id,
-            &model,
-            vec![api::EnvironmentAttachment {
-                environment_id: Some(environment_id.clone()),
-                inherit: false,
-                default: true,
-                access: api::EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-        ),
+        profile: profile_on_a_machine(&profile_id, &model, &environment_id),
     })
     .await?;
     api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
         session_id: Some(session_id.to_string()),
-        display_name: None,
-        metadata: Default::default(),
-        config: None,
-        delete_after_close_ms: None,
-        profile: Some(ProfileSource::Named {
+        profile: Some(SessionProfile {
             profile_id: profile_id.clone(),
+            revision: None,
+            follow: true,
         }),
-        integration: None,
+        ..Default::default()
     })
     .await?;
     assert_eq!(
-        read_session_view(&api, &session_id)
-            .await?
-            .active_environment_id
-            .as_deref(),
+        machine_of(&api, &session_id).await?.as_deref(),
         Some(environment_id.as_str())
     );
     // Starting a session neither binds nor closes the waiting environment.
@@ -182,7 +162,7 @@ async fn run_declared_environment_default_live_client(
     Ok(())
 }
 
-async fn run_default_environment_put_live_client(
+async fn run_environment_put_live_client(
     client: Client,
     task_queue: String,
     session_id: SessionId,
@@ -209,6 +189,9 @@ async fn run_default_environment_put_live_client(
                 display_name: None,
                 metadata: Default::default(),
                 idle: None,
+                variables: Default::default(),
+                workspaces: Default::default(),
+                network: None,
             })
             .await?
             .environment
@@ -228,100 +211,70 @@ async fn run_default_environment_put_live_client(
     let closed = create("closed").await?;
     close(&closed).await?;
 
-    let attaching = |attachments: &[(&str, bool)]| SessionConfig {
-        model: Some(model_to_api(&model)),
-        features: Some(api::FeaturesConfig {
-            environments: Some(api::EnvironmentsFeature {
-                version: api::CURRENT_FEATURE_VERSION,
-                selection: false,
-                prompts: None,
-                skills: None,
-                environments: attachments
-                    .iter()
-                    .map(|(environment_id, default)| api::EnvironmentAttachment {
-                        environment_id: Some((*environment_id).into()),
-                        inherit: false,
-                        default: *default,
-                        access: api::EnvironmentAccess::Read,
-                        working_directory: None,
-                    })
-                    .collect(),
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
+    let start = |session_id: &SessionId, environment_id: &str| SessionStartParams {
+        environment: Some(machine(environment_id)),
+        ..session_with(session_id, on_a_machine(&model))
     };
-    let start = |session_id: Option<String>, config: api::SessionConfig| SessionStartParams {
-        engine: None,
-        access: None,
-        session_id,
-        display_name: None,
-        metadata: Default::default(),
-        config: Some(config.into()),
-        delete_after_close_ms: None,
-        profile: None,
-        integration: None,
-    };
-    let put = |config: api::SessionConfig| api::SessionConfigPutParams {
+    let put = |environment: Option<api::SessionEnvironment>| api::SessionEnvironmentPutParams {
         session_id: session_id.to_string(),
+        environment,
         expected_config_revision: None,
-        config: config.into(),
     };
-    let active = async || -> anyhow::Result<Option<String>> {
-        Ok(read_session_view(&api, &session_id)
-            .await?
-            .active_environment_id
-            .map(|id| id.to_string()))
+    let run = async |text: &str| -> anyhow::Result<()> {
+        let run = start_text_run(&api, &session_id, text).await?;
+        let run = wait_for_terminal_run(&api, &session_id, &run.id).await?;
+        assert_eq!(run.status, api::RunStatus::Completed);
+        Ok(())
     };
 
+    let elsewhere = SessionId::new(format!("closed-machine-{suffix}"));
     let refused = api
-        .start_session(start(None, attaching(&[(&closed, true)])))
+        .start_session(start(&elsewhere, &closed))
         .await
-        .expect_err("start names a closed default");
+        .expect_err("start names a closed machine");
     assert_eq!(refused.kind, api::AgentApiErrorKind::InvalidRequest);
 
-    api.start_session(start(
-        Some(session_id.to_string()),
-        attaching(&[(&first, true)]),
-    ))
-    .await?;
-    assert_eq!(active().await?.as_deref(), Some(first.as_str()));
+    api.start_session(start(&session_id, &first)).await?;
+    assert_eq!(machine_of(&api, &session_id).await?, Some(first.clone()));
 
-    // A swap lands on the new default in one call, on a machine that may well still
-    // be provisioning.
-    api.put_session_config(put(attaching(&[(&second, true)])))
+    // The next run is on the other machine, which may well still be provisioning.
+    api.put_session_environment(put(Some(machine(&second))))
         .await?;
-    assert_eq!(active().await?.as_deref(), Some(second.as_str()));
+    assert_eq!(machine_of(&api, &session_id).await?, Some(first.clone()));
+    run("on the second").await?;
+    assert_eq!(machine_of(&api, &session_id).await?, Some(second.clone()));
 
-    // A default that cannot be selected is the caller's mistake, missing or closed.
-    for default in [closed.as_str(), "env-that-does-not-exist"] {
+    // A machine that cannot be used is the caller's mistake, missing or closed.
+    for (environment_id, kind) in [
+        (closed.as_str(), api::AgentApiErrorKind::InvalidRequest),
+        ("env-that-does-not-exist", api::AgentApiErrorKind::NotFound),
+    ] {
         let refused = api
-            .put_session_config(put(attaching(&[(&second, false), (default, true)])))
+            .put_session_environment(put(Some(machine(environment_id))))
             .await
-            .expect_err("the put changes the default to an unselectable machine");
-        assert_eq!(
-            refused.kind,
-            api::AgentApiErrorKind::InvalidRequest,
-            "{refused:?}"
-        );
+            .expect_err("the put names a machine that cannot be used");
+        assert_eq!(refused.kind, kind, "{refused:?}");
     }
 
-    // An unchanged default never reactivates after a deliberate deactivation.
-    api.deactivate_session_environment(api::SessionEnvironmentDeactivateParams {
+    // A session can be without a machine, and changing something else beside a machine that
+    // has since closed still goes through.
+    api.put_session_environment(put(None)).await?;
+    run("without a machine").await?;
+    assert_eq!(machine_of(&api, &session_id).await?, None);
+    api.put_session_environment(put(Some(machine(&second))))
+        .await?;
+    run("on the second again").await?;
+    close(&second).await?;
+    let mut config = on_a_machine(&model);
+    support::live::limit_output(&mut config, 50);
+    api.put_session_config(api::SessionConfigPutParams {
         session_id: session_id.to_string(),
+        profile: None,
+        config: Some(config),
+        environment: None,
+        expected_config_revision: None,
     })
     .await?;
-    api.put_session_config(put(attaching(&[(&second, true), (&first, false)])))
-        .await?;
-    assert_eq!(active().await?, None);
-
-    // A save beside a default that has since closed still goes through.
-    close(&second).await?;
-    let mut edited = attaching(&[(&second, true), (&first, false)]);
-    edited.limits = Some(api::LimitsConfig {
-        max_turns: Some(50),
-    });
-    api.put_session_config(put(edited)).await?;
 
     api.close_session(api::SessionCloseParams {
         session_id: session_id.to_string(),
@@ -384,33 +337,52 @@ async fn delete_fake_provider(store: &store_pg::PgStore, provider_id: &str) -> a
     Ok(())
 }
 
-fn profile_with_environments(
+fn on_a_machine(model: &harness::ModelSelection) -> AgentConfig {
+    AgentConfig {
+        environment_use: Some(api::EnvironmentUse {
+            access: api::EnvironmentAccess::Read,
+            instructions: false,
+            skills: false,
+            mcp_servers: false,
+            agents: false,
+        }),
+        ..config_with_model(model)
+    }
+}
+
+fn machine(environment_id: &str) -> api::SessionEnvironment {
+    api::SessionEnvironment {
+        environment_id: Some(environment_id.to_owned()),
+        directory: None,
+    }
+}
+
+fn profile_on_a_machine(
     profile_id: &ProfileId,
     model: &harness::ModelSelection,
-    environments: Vec<api::EnvironmentAttachment>,
+    environment_id: &str,
 ) -> AgentProfileInput {
     AgentProfileInput {
         profile_id: profile_id.clone(),
         display_name: None,
         description: None,
         document: ProfileDocument {
-            config: Some(SessionConfig {
-                model: Some(model_to_api(model)),
-                features: Some(api::FeaturesConfig {
-                    environments: Some(api::EnvironmentsFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                        selection: false,
-                        prompts: None,
-                        skills: None,
-                        environments,
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
+            config: on_a_machine(model),
+            environment: Some(machine(environment_id)),
             ..Default::default()
         },
     }
+}
+
+/// The machine that the session was configured with last.
+async fn machine_of(
+    api: &GatewayAgentApi,
+    session_id: &SessionId,
+) -> anyhow::Result<Option<String>> {
+    let config = read_session_view(api, session_id).await?.active_config;
+    Ok(config
+        .and_then(|config| config.environment)
+        .and_then(|environment| environment.environment_id))
 }
 
 /// Closing and deleting a session never closes its selected environment.
@@ -448,6 +420,9 @@ async fn run_profile_environment_selection_live_client(
             display_name: None,
             metadata: BTreeMap::new(),
             idle: None,
+            variables: Default::default(),
+            workspaces: Default::default(),
+            network: None,
         })
     };
     let environment = create(format!("independent-{suffix}"), &chosen_id)
@@ -472,54 +447,26 @@ async fn run_profile_environment_selection_live_client(
         );
     }
     api.create_profile(ProfileCreateParams {
-        profile: profile_with_environments(
-            &profile_id,
-            &model,
-            vec![api::EnvironmentAttachment {
-                environment_id: Some(environment_id.clone()),
-                inherit: false,
-                default: true,
-                access: api::EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-        ),
+        profile: profile_on_a_machine(&profile_id, &model, &environment_id),
     })
     .await?;
     let start = || {
         api.start_session(SessionStartParams {
-            engine: None,
-            access: None,
             session_id: Some(session_id.to_string()),
-            display_name: None,
-            metadata: Default::default(),
-            config: None,
-            delete_after_close_ms: None,
-            profile: Some(ProfileSource::Named {
+            profile: Some(SessionProfile {
                 profile_id: profile_id.clone(),
+                revision: None,
+                follow: true,
             }),
-            integration: None,
+            ..Default::default()
         })
     };
     start().await?;
     start().await?;
     assert_eq!(
-        read_session_view(&api, &session_id)
-            .await?
-            .active_environment_id
-            .as_deref(),
+        machine_of(&api, &session_id).await?.as_deref(),
         Some(environment_id.as_str())
     );
-    let applied = api
-        .apply_profile(ProfileApplyParams {
-            session_id: session_id.to_string(),
-            profile: ProfileSource::Named {
-                profile_id: profile_id.clone(),
-            },
-            expected_config_revision: None,
-            expected_tools_revision: None,
-        })
-        .await?;
-    assert!(!applied.applied.active_environment_changed);
     wait_for_environment_state(&api, &environment_id, api::EnvironmentStateView::Open).await?;
     api.close_session(api::SessionCloseParams {
         session_id: session_id.to_string(),
@@ -608,28 +555,18 @@ async fn run_profiles_live_client(
                 display_name: Some("Live profile".to_owned()),
                 description: Some("Initial live profile".to_owned()),
                 document: ProfileDocument {
-                    metadata: Default::default(),
-                    config: Some(SessionConfig {
-                        features: Some(api::FeaturesConfig {
-                            mcp: Some(api::McpFeature {
-                                environment: None,
-                                version: api::CURRENT_FEATURE_VERSION,
-                                servers: vec![api::McpServerAttachment {
-                                    server_id: server_id.clone(),
-                                    tools: None,
-                                }],
-                            }),
-                            timers: Some(api::TimersFeature {
-                                version: api::CURRENT_FEATURE_VERSION,
-                            }),
-                            ..api::FeaturesConfig::default()
-                        }),
-                        ..SessionConfig::default()
-                    }),
-                    instructions: Some(ProfileInstructions::Text {
-                        text: "Use the profile instructions in this live test.".to_owned(),
-                    }),
-                    retention: None,
+                    config: AgentConfig {
+                        instructions: Some(
+                            "Use the profile instructions in this live test.".to_owned(),
+                        ),
+                        mcp_servers: vec![server_id.clone()],
+                        tools: api::Tools {
+                            timers: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
                 },
             },
         })
@@ -657,12 +594,68 @@ async fn run_profiles_live_client(
         Some("Updated live profile")
     );
 
+    // A model that is named is checked with its options, before any session takes them.
+    let mut impossible = config_with_model(&model);
+    impossible.model.as_mut().unwrap().options.compaction =
+        Some(api::CompactionPolicy::ProviderTriggered {
+            compact_threshold_tokens: Some(1),
+        });
+    let refused = api
+        .put_profile(ProfilePutParams {
+            profile: AgentProfileInput {
+                profile_id: profile_id.clone(),
+                display_name: None,
+                description: None,
+                document: ProfileDocument {
+                    config: impossible,
+                    ..Default::default()
+                },
+            },
+            expected_revision: None,
+        })
+        .await
+        .expect_err("no provider compacts at one token");
+    assert_eq!(refused.kind, api::AgentApiErrorKind::InvalidRequest);
+
     let read = api
         .read_profile(ProfileReadParams {
             profile_id: profile_id.clone(),
+            revision: None,
         })
         .await?;
     assert_eq!(read.profile.revision, 2);
+    let first = api
+        .read_profile(ProfileReadParams {
+            profile_id: profile_id.clone(),
+            revision: Some(1),
+        })
+        .await?;
+    assert_eq!(first.profile, created.profile);
+    let page = api
+        .list_profile_revisions(ProfileRevisionListParams {
+            profile_id: profile_id.clone(),
+            before: None,
+            limit: Some(1),
+        })
+        .await?;
+    assert_eq!(page.revisions.len(), 1);
+    assert_eq!(page.revisions[0].revision, 2);
+    assert_eq!(page.next_before, Some(2));
+    let page = api
+        .list_profile_revisions(ProfileRevisionListParams {
+            profile_id: profile_id.clone(),
+            before: page.next_before,
+            limit: Some(1),
+        })
+        .await?;
+    assert_eq!(page.revisions.len(), 1);
+    assert_eq!(page.revisions[0].revision, 1);
+    assert_eq!(page.next_before, None);
+    let using = |follow: bool| SessionProfile {
+        profile_id: profile_id.clone(),
+        revision: None,
+        follow,
+    };
     let listed = api.list_profiles(ProfileListParams {}).await?;
     assert!(
         listed
@@ -672,34 +665,22 @@ async fn run_profiles_live_client(
     );
 
     api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
-        delete_after_close_ms: None,
-        profile: Some(ProfileSource::Named {
-            profile_id: profile_id.clone(),
-        }),
-        integration: None,
+        session_id: Some(session_id.to_string()),
+        profile: Some(using(false)),
+        ..Default::default()
     })
     .await?;
     let session = read_session_view(&api, &session_id).await?;
     let config = session
-        .config
+        .active_config
         .as_ref()
-        .and_then(api::SessionConfigDocument::as_core)
-        .expect("native session config");
-    let features = config.features.as_ref().expect("session features");
-    assert!(features.timers.is_some());
-    assert!(features.web.is_none());
+        .expect("an active configuration");
+    assert!(config.tools.timers && !config.tools.web_fetch);
+    let status = session.config_status.as_ref().expect("its status");
+    assert!(!status.pending);
+    assert_eq!(status.applied.as_ref().unwrap().profile_revision, Some(2));
+    assert_eq!(session.profile.as_ref().unwrap().revision, Some(2));
+    assert_eq!(session.config, None);
     assert_eq!(
         session
             .active_context
@@ -715,7 +696,7 @@ async fn run_profiles_live_client(
             &entry.kind,
             ContextEntryKindView::Instructions
         ) && entry.preview.as_deref()
-            == Some("Profile instructions")),
+            == Some("Instructions")),
         "profile instructions should be projected"
     );
 
@@ -732,86 +713,43 @@ async fn run_profiles_live_client(
     };
     assert_eq!(server_label, "profile_crm");
 
-    let applied = api
-        .apply_profile(ProfileApplyParams {
-            session_id: session_id.as_str().to_owned(),
-            profile: ProfileSource::Named {
-                profile_id: profile_id.clone(),
-            },
-            expected_config_revision: Some(session.config_revision),
-            expected_tools_revision: Some(session.active_tools.revision),
-        })
-        .await?;
-    assert!(!applied.applied.config_changed);
-    assert!(!applied.applied.instructions_changed);
-    assert!(!applied.applied.active_environment_changed);
-
-    let cleared = api
-        .apply_profile(ProfileApplyParams {
-            session_id: session_id.as_str().to_owned(),
-            profile: ProfileSource::Inline {
-                profile: Box::new(InlineAgentProfile {
-                    display_name: Some("No profile instructions".to_owned()),
-                    description: None,
-                    document: ProfileDocument::default(),
-                }),
-            },
-            expected_config_revision: Some(applied.session.config_revision),
-            expected_tools_revision: Some(session.active_tools.revision),
-        })
-        .await?;
-    assert!(cleared.applied.instructions_changed);
-    let cleared_view = read_session_view(&api, &session_id).await?;
-    let cleared_instructions = cleared_view
-        .active_context
-        .entries
-        .iter()
-        .filter(|entry| matches!(&entry.kind, ContextEntryKindView::Instructions))
-        .collect::<Vec<_>>();
-    assert_eq!(cleared_instructions.len(), 1);
-    assert_ne!(
-        cleared_instructions[0].preview.as_deref(),
-        Some("Profile instructions")
-    );
-
-    let restored = api
-        .apply_profile(ProfileApplyParams {
-            session_id: session_id.as_str().to_owned(),
-            profile: ProfileSource::Named {
-                profile_id: profile_id.clone(),
-            },
-            expected_config_revision: Some(cleared.session.config_revision),
-            expected_tools_revision: Some(cleared_view.active_tools.revision),
-        })
-        .await?;
-    assert!(restored.applied.instructions_changed);
-    let restored_view = read_session_view(&api, &session_id).await?;
-    assert_eq!(
-        restored_view
+    let instructions = async || -> anyhow::Result<Vec<Option<String>>> {
+        let view = read_session_view(&api, &session_id).await?;
+        Ok(view
             .active_context
             .entries
-            .iter()
+            .into_iter()
             .filter(|entry| matches!(&entry.kind, ContextEntryKindView::Instructions))
-            .count(),
-        1
-    );
+            .map(|entry| entry.preview)
+            .collect())
+    };
+    let of_profile = [Some("Instructions".to_owned())];
 
-    let run = api
-        .start_run(RunStartParams {
-            notify_on_terminal: None,
-            submission_id: None,
-            session_id: session_id.as_str().to_owned(),
-            source: RunStartSource::Input {
-                items: vec![InputItem::Text {
-                    provenance_ref: None,
-                    origin: None,
-                    text: "run after profile start".to_owned(),
-                }],
-            },
-            config: None,
-        })
-        .await?;
-    let run = wait_for_terminal_run(&api, &session_id, &run.run.id).await?;
+    // Without instructions of its own, the session has those of the product again.
+    api.put_session_config(api::SessionConfigPutParams {
+        session_id: session_id.to_string(),
+        profile: None,
+        config: Some(AgentConfig::default()),
+        environment: None,
+        expected_config_revision: Some(1),
+    })
+    .await?;
+    let run = start_text_run(&api, &session_id, "without a profile").await?;
+    wait_for_terminal_run(&api, &session_id, &run.id).await?;
+    let without = instructions().await?;
+    assert!(without.len() == 1 && without != of_profile, "{without:?}");
+
+    api.put_session_config(api::SessionConfigPutParams {
+        session_id: session_id.to_string(),
+        profile: Some(using(true)),
+        config: None,
+        environment: None,
+        expected_config_revision: Some(2),
+    })
+    .await?;
+    let run = start_text_run(&api, &session_id, "with the profile").await?;
+    let run = wait_for_terminal_run(&api, &session_id, &run.id).await?;
+    assert_eq!(instructions().await?, of_profile);
     let output = final_assistant_text(&run).expect("assistant output");
     assert!(output.contains("Fake agent completed run"));
 

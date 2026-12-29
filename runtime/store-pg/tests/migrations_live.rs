@@ -1,5 +1,6 @@
 use std::str::FromStr as _;
 
+use serde_json::json;
 use sqlx::{
     Executor as _,
     postgres::{PgConnectOptions, PgPoolOptions},
@@ -43,6 +44,38 @@ async fn embedded_migrations_are_locked_idempotent_and_checksum_guarded() {
         .await
         .expect("drop isolated migration schema");
     result.unwrap_or_else(|message| panic!("migration acceptance failed: {message}"));
+}
+
+/// A database as the migrator left it at `revision`.
+async fn migrate_through(pool: &sqlx::PgPool, revision: i64) -> Result<(), String> {
+    use sha2::Digest as _;
+
+    pool.execute(
+        "CREATE TABLE schema_migrations (
+             version bigint PRIMARY KEY,
+             name text NOT NULL,
+             checksum text NOT NULL,
+             applied_at timestamptz NOT NULL DEFAULT now()
+         )",
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    for migration in store_pg::MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= revision)
+    {
+        pool.execute(migration.sql)
+            .await
+            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
+        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
+            .bind(migration.version)
+            .bind(migration.name)
+            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
+            .execute(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
@@ -144,9 +177,9 @@ async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
            AND constraint_row.conname IN (
                'credentials_provider_headers_credential_fk',
                'credentials_universe_vaults_vault_fk',
-               'environment_credentials_credential_fk',
-               'environment_credentials_provider_fk',
-               'environment_credentials_vault_fk',
+               'environment_variables_credential_fk',
+               'environment_variables_provider_fk',
+               'environment_variables_vault_fk',
                'environments_registration_key_fk',
                'mcp_server_headers_credential_fk',
                'mcp_server_headers_credential_vault_fk',
@@ -164,9 +197,9 @@ async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
     let expected_foreign_keys: Vec<(String, bool, bool, bool)> = [
         "credentials_provider_headers_credential_fk",
         "credentials_universe_vaults_vault_fk",
-        "environment_credentials_credential_fk",
-        "environment_credentials_provider_fk",
-        "environment_credentials_vault_fk",
+        "environment_variables_credential_fk",
+        "environment_variables_provider_fk",
+        "environment_variables_vault_fk",
         "environments_registration_key_fk",
         "mcp_server_headers_credential_fk",
         "mcp_server_headers_credential_vault_fk",
@@ -438,36 +471,10 @@ const REVISION_BEFORE_VAULTS: i64 = 10;
 async fn exercise_vault_backfill(pool: &sqlx::PgPool) -> Result<(), String> {
     use aes_gcm::aead::{Aead as _, KeyInit as _, Payload};
     use credentials::{SecretId, SecretStore as _};
-    use environments::{EnvironmentCredentialStore as _, ListEnvironmentCredentials};
+    use environments::EnvironmentVariableStore as _;
     use mcp::{McpRegistryStore as _, McpServerId};
-    use sha2::Digest as _;
-
     // A database at the revision before vaults, as the migrator left it.
-    pool.execute(
-        "CREATE TABLE schema_migrations (
-             version bigint PRIMARY KEY,
-             name text NOT NULL,
-             checksum text NOT NULL,
-             applied_at timestamptz NOT NULL DEFAULT now()
-         )",
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    for migration in store_pg::MIGRATIONS
-        .iter()
-        .filter(|migration| migration.version <= REVISION_BEFORE_VAULTS)
-    {
-        pool.execute(migration.sql)
-            .await
-            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
-        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
-            .bind(migration.version)
-            .bind(migration.name)
-            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
-            .execute(pool)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    migrate_through(pool, REVISION_BEFORE_VAULTS).await?;
 
     let universe_id = Uuid::new_v4();
     let deleting_id = Uuid::new_v4();
@@ -588,7 +595,7 @@ async fn exercise_vault_backfill(pool: &sqlx::PgPool) -> Result<(), String> {
         .await
         .map_err(|error| error.to_string())?,
         sqlx::query_scalar(
-            "SELECT source_vault_id FROM environment_credentials WHERE universe_id = $1 ORDER BY env_name",
+            "SELECT vault_id FROM environment_variables WHERE universe_id = $1 ORDER BY name",
         )
         .bind(universe_id)
         .fetch_all(pool)
@@ -636,18 +643,16 @@ async fn exercise_vault_backfill(pool: &sqlx::PgPool) -> Result<(), String> {
     {
         return Err(format!("unexpected MCP server vaults: {server:?}"));
     }
-    let bindings = store
-        .list_credentials(ListEnvironmentCredentials {
-            environment_id: environments::EnvironmentId::new("e1"),
-        })
+    let variables = store
+        .list_variables(&environments::EnvironmentId::new("e1"))
         .await
         .map_err(|error| error.to_string())?;
-    if bindings.len() != 2
-        || bindings
+    if variables.len() != 2
+        || variables
             .iter()
-            .any(|binding| binding.source.vault_id() != universe_id)
+            .any(|variable| variable.source.vault_id() != Some(universe_id))
     {
-        return Err(format!("unexpected bindings: {bindings:?}"));
+        return Err(format!("unexpected variables: {variables:?}"));
     }
     if store_pg::find_credential_vault(pool, universe_id, "authgrant_token")
         .await
@@ -708,39 +713,11 @@ async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
         CredentialExposure, CredentialId, CredentialProviderConfig, CredentialProviderId,
         CredentialProviderStore as _, CredentialStore as _, RequestHeaderValue,
     };
-    use environments::{
-        EnvironmentCredentialSource, EnvironmentCredentialStore, ListEnvironmentCredentials,
-    };
+    use environments::{EnvironmentVariableSource, EnvironmentVariableStore};
     use mcp::{McpRegistryStore as _, McpServerId};
-    use sha2::Digest as _;
-
     // A database at the last revision before the rename, as the migrator
     // left it.
-    pool.execute(
-        "CREATE TABLE schema_migrations (
-             version bigint PRIMARY KEY,
-             name text NOT NULL,
-             checksum text NOT NULL,
-             applied_at timestamptz NOT NULL DEFAULT now()
-         )",
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    for migration in store_pg::MIGRATIONS
-        .iter()
-        .filter(|migration| migration.version <= REVISION_BEFORE_CREDENTIAL_NAMES)
-    {
-        pool.execute(migration.sql)
-            .await
-            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
-        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
-            .bind(migration.version)
-            .bind(migration.name)
-            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
-            .execute(pool)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    migrate_through(pool, REVISION_BEFORE_CREDENTIAL_NAMES).await?;
 
     // A credential, and every kind of record that names one, written with
     // the names of that revision.
@@ -811,8 +788,8 @@ async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
 
     // The values moved with their columns.
     let bindings: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT env_name, source_kind, credential_id, provider_id
-         FROM environment_credentials ORDER BY env_name",
+        "SELECT name, source_kind, credential_id, provider_id
+         FROM environment_variables ORDER BY name",
     )
     .fetch_all(pool)
     .await
@@ -876,8 +853,8 @@ async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
     // The old source kinds no longer pass the check.
     let refused = pool
         .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, credential_id, source_vault_id, created_at_ms, updated_at_ms)
-             VALUES ('{universe_id}', 'e1', 'OLD', 'auth_grant', 'authgrant_token', '{universe_id}', 1, 1)"
+            "INSERT INTO environment_variables (universe_id, environment_id, name, source_kind, credential_id, vault_id, delivery, created_at_ms, updated_at_ms)
+             VALUES ('{universe_id}', 'e1', 'OLD', 'auth_grant', 'authgrant_token', '{universe_id}', 'value', 1, 1)"
         ))))
         .await
         .expect_err("the old source kind must be refused");
@@ -886,8 +863,7 @@ async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
             .as_database_error()
             .and_then(|error| error.constraint()),
         Some(
-            "environment_credentials_source_kind_known"
-                | "environment_credentials_source_exactly_one"
+            "environment_variables_source_kind_known" | "environment_variables_source_exactly_one"
         )
     ) {
         return Err(format!("unexpected refusal of the old kind: {refused}"));
@@ -929,24 +905,20 @@ async fn exercise_credential_names(pool: &sqlx::PgPool) -> Result<(), String> {
     {
         return Err(format!("unexpected MCP server: {server:?}"));
     }
-    let sources: Vec<EnvironmentCredentialSource> = EnvironmentCredentialStore::list_credentials(
-        &store,
-        ListEnvironmentCredentials {
-            environment_id: environments::EnvironmentId::new("e1"),
-        },
-    )
-    .await
-    .map_err(|error| format!("list the bindings: {error}"))?
-    .into_iter()
-    .map(|binding| binding.source)
-    .collect();
+    let sources: Vec<EnvironmentVariableSource> =
+        EnvironmentVariableStore::list_variables(&store, &environments::EnvironmentId::new("e1"))
+            .await
+            .map_err(|error| format!("list the bindings: {error}"))?
+            .into_iter()
+            .map(|binding| binding.source)
+            .collect();
     if sources
         != [
-            EnvironmentCredentialSource::ProviderKey {
+            EnvironmentVariableSource::ProviderKey {
                 provider_id: CredentialProviderId::new("model:openai"),
                 vault_id: universe_id,
             },
-            EnvironmentCredentialSource::Credential {
+            EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("authgrant_token"),
                 vault_id: universe_id,
             },
@@ -1029,33 +1001,7 @@ async fn exercise_flow_removal(pool: &sqlx::PgPool) -> Result<(), String> {
         CredentialId, CredentialProviderKind, CredentialStore as _, OAuthClientId,
         OAuthClientStore as _, SecretId,
     };
-    use sha2::Digest as _;
-
-    pool.execute(
-        "CREATE TABLE schema_migrations (
-             version bigint PRIMARY KEY,
-             name text NOT NULL,
-             checksum text NOT NULL,
-             applied_at timestamptz NOT NULL DEFAULT now()
-         )",
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    for migration in store_pg::MIGRATIONS
-        .iter()
-        .filter(|migration| migration.version <= REVISION_BEFORE_FLOW_REMOVAL)
-    {
-        pool.execute(migration.sql)
-            .await
-            .map_err(|error| format!("apply migration {}: {error}", migration.version))?;
-        sqlx::query("INSERT INTO schema_migrations (version, name, checksum) VALUES ($1, $2, $3)")
-            .bind(migration.version)
-            .bind(migration.name)
-            .bind(hex::encode(sha2::Sha256::digest(migration.sql.as_bytes())))
-            .execute(pool)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
+    migrate_through(pool, REVISION_BEFORE_FLOW_REMOVAL).await?;
 
     // An OAuth credential with its renewal settings, and an unfinished
     // sign-in whose verifier only the flow row refers to.
@@ -1130,6 +1076,250 @@ async fn exercise_flow_removal(pool: &sqlx::PgPool) -> Result<(), String> {
         || client.client_secret != Some(SecretId::new("authsec_client"))
     {
         return Err(format!("unexpected renewal settings: {client:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn what_named_jobs_is_changed_or_removed() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!("lightspeed_jobs_access_test_{}", Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_jobs_access(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("removing jobs failed: {message}"));
+}
+
+/// The last schema revision with an access level above `exec`.
+const REVISION_WITH_JOBS_ACCESS: i64 = 19;
+
+async fn exercise_jobs_access(pool: &sqlx::PgPool) -> Result<(), String> {
+    use profiles::ProfileStore as _;
+
+    migrate_through(pool, REVISION_WITH_JOBS_ACCESS).await?;
+    let universe_id = Uuid::new_v4();
+    let document = |accesses: [&str; 3]| {
+        json!({
+            "config": {
+                "features": {
+                    "environments": {
+                        "selection": true,
+                        "environments": [
+                            {"environmentId": "first", "access": accesses[0], "default": true},
+                            {"environmentId": "second", "access": accesses[1], "workingDirectory": "/srv"},
+                            {"environmentId": "third", "access": accesses[2]},
+                        ],
+                    },
+                    "timers": {},
+                },
+            },
+            "instructions": {"type": "text", "text": "Never mention jobs."},
+        })
+    };
+    let profiles = [
+        ("mixed", document(["read", "jobs", "jobs"])),
+        ("untouched", document(["read", "edit", "exec"])),
+        ("empty", json!({})),
+    ];
+    sqlx::query(
+        "INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ($1, 'jobs', 1)",
+    )
+    .bind(universe_id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("insert the universe: {error}"))?;
+    for (profile_id, document) in &profiles {
+        sqlx::query(
+            "INSERT INTO agent_profiles (universe_id, profile_id, revision, document_json, created_at_ms, updated_at_ms)
+             VALUES ($1, $2, 4, $3, 1, 1)",
+        )
+        .bind(universe_id)
+        .bind(profile_id)
+        .bind(document)
+        .execute(pool)
+        .await
+        .map_err(|error| format!("insert profile {profile_id}: {error}"))?;
+    }
+    sqlx::query(
+        "INSERT INTO bots (universe_id, bot_id, revision, document_json, created_at_ms, updated_at_ms)
+         VALUES ($1, 'bot', 1, '{}', 1, 1)",
+    )
+    .bind(universe_id)
+    .execute(pool)
+    .await
+    .map_err(|error| format!("insert the bot: {error}"))?;
+    for (trigger_id, source) in [
+        ("command", json!({"kind": "exec", "argv": ["./check.sh"]})),
+        ("url", json!({"kind": "http", "url": "https://example.com"})),
+    ] {
+        sqlx::query(
+            "INSERT INTO bot_triggers (universe_id, bot_id, trigger_id, kind, revision, document_json, created_at_ms, updated_at_ms)
+             VALUES ($1, 'bot', $2, 'poll', 1, $3, 1, 1)",
+        )
+        .bind(universe_id)
+        .bind(trigger_id)
+        .bind(json!({"kind": "poll", "source": source}))
+        .execute(pool)
+        .await
+        .map_err(|error| format!("insert trigger {trigger_id}: {error}"))?;
+    }
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate past the jobs access: {error}"))?;
+
+    let triggers: Vec<String> = sqlx::query_scalar("SELECT trigger_id FROM bot_triggers")
+        .fetch_all(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+    if triggers != ["url"] {
+        return Err(format!("unexpected triggers: {triggers:?}"));
+    }
+
+    for (profile_id, expected, revision) in [
+        ("mixed", document(["read", "exec", "exec"]), 5),
+        ("untouched", document(["read", "edit", "exec"]), 4),
+        ("empty", json!({}), 4),
+    ] {
+        let (stored, stored_revision): (serde_json::Value, i64) = sqlx::query_as(
+            "SELECT document_json, revision FROM agent_profile_revisions WHERE universe_id = $1 AND profile_id = $2",
+        )
+        .bind(universe_id)
+        .bind(profile_id)
+        .fetch_one(pool)
+        .await
+        .map_err(|error| error.to_string())?;
+        if stored != expected || stored_revision != revision {
+            return Err(format!(
+                "unexpected {profile_id} at revision {stored_revision}: {stored}"
+            ));
+        }
+    }
+
+    // The history of a profile starts with the state that it had.
+    let store = PgStore::new(pool.clone(), store_pg::PgStoreConfig::new(universe_id));
+    let id = api::ProfileId::new("untouched");
+    let revisions = store
+        .list_agent_profile_revisions(&id, None, 10)
+        .await
+        .map_err(|error| format!("list the revisions: {error}"))?;
+    if revisions.iter().map(|r| r.revision).ne([4]) {
+        return Err(format!("unexpected revisions: {revisions:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn existing_workspaces_get_a_revision_for_their_head() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!(
+        "lightspeed_workspace_revisions_test_{}",
+        Uuid::new_v4().simple()
+    );
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_workspace_revisions(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("adding workspace revisions failed: {message}"));
+}
+
+/// The last schema revision that remembers only the head of a workspace.
+const REVISION_BEFORE_WORKSPACE_REVISIONS: i64 = 20;
+
+async fn exercise_workspace_revisions(pool: &sqlx::PgPool) -> Result<(), String> {
+    use vfs::{RevisionAuthor, RevisionKind, VfsWorkspaceStore as _};
+
+    migrate_through(pool, REVISION_BEFORE_WORKSPACE_REVISIONS).await?;
+    let universe_id = Uuid::new_v4();
+    pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO universes (universe_id, handle, created_at_ms)
+         VALUES ('{universe_id}', 'revisions', 1);
+         INSERT INTO cas_blobs (universe_id, digest, byte_len, storage_kind, inline_bytes, created_at_ms, touched_at_ms)
+         VALUES ('{universe_id}', repeat('a', 64), 0, 'inline', '', 1, 1);
+         INSERT INTO vfs_workspaces (universe_id, workspace_id, head_snapshot_digest, head_files, head_bytes, revision, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'library', repeat('a', 64), 3, 42, 7, 10, 20);"
+    ))))
+    .await
+    .map_err(|error| format!("seed a workspace: {error}"))?;
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate to workspace revisions: {error}"))?;
+
+    let store = PgStore::new(pool.clone(), store_pg::PgStoreConfig::new(universe_id));
+    let id = vfs::VfsWorkspaceId::new("library");
+    let revisions = store
+        .list_revisions(&id, None, 10)
+        .await
+        .map_err(|error| format!("list the revisions: {error}"))?;
+    let expected = vfs::VfsWorkspaceRevision {
+        revision: 7,
+        snapshot_ref: harness::BlobRef::parse(format!("sha256:{}", "a".repeat(64)))
+            .map_err(|error| error.to_string())?,
+        totals: vfs::VfsTotals {
+            files: 3,
+            bytes: 42,
+        },
+        created_at_ms: 20,
+        kind: RevisionKind::Change,
+        author: RevisionAuthor::System,
+        source_revision: None,
+    };
+    if revisions != [expected] {
+        return Err(format!("unexpected revisions: {revisions:?}"));
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! Shared machine source scope, resolved from the session's effective directory.
+//! Where a machine is searched for instructions and skills.
 use environment_protocol::{
     data::{
         fs::TreeFilter,
@@ -6,43 +6,27 @@ use environment_protocol::{
     },
     paths::EnvironmentPath,
 };
-use std::collections::BTreeSet;
 
-pub fn scan_query(
-    overrides: Option<&[String]>,
-    cwd: &str,
-    home: Option<&str>,
-    source: &str,
-) -> Result<ScanParams, String> {
-    let cwd = EnvironmentPath::new(cwd).map_err(|error| error.to_string())?;
-    let mut roots = BTreeSet::new();
-    if let Some(overrides) = overrides {
-        if overrides.is_empty() {
-            return Err("source root overrides must not be empty".into());
-        }
-        for root in overrides {
-            roots.insert(
-                environment_client::paths::resolve(&cwd, root)
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-    } else {
-        let home = home.ok_or("endpoint does not advertise execution user home directory")?;
-        let home = environment_client::paths::absolute(home, cwd.convention())
-            .map_err(|error| error.to_string())?;
-        for base in [&cwd, &home] {
-            for prefix in [".agents", ".lightspeed"] {
-                roots.insert(
-                    environment_client::paths::resolve(base, &format!("{prefix}/{source}"))
-                        .map_err(|error| error.to_string())?,
-                );
+use crate::untrusted::{MAX_NAME_CHARS, quoted};
+
+/// Folders in which every place can have sources.
+const PREFIXES: [&str; 2] = [".agents", ".lightspeed"];
+
+/// A scan for `source`, "prompts" or "skills", below each of `folders`. The caller names them
+/// absolutely and in order: the session's directory, the home folder on the machine, and the
+/// folder of each connected workspace. The roots keep that order.
+///
+/// A scan can have more roots than the protocol allows in one request, so the caller splits it.
+pub fn scan_query(folders: &[EnvironmentPath], source: &str) -> Result<ScanParams, String> {
+    let mut roots = Vec::with_capacity(folders.len() * PREFIXES.len());
+    for folder in folders {
+        for prefix in PREFIXES {
+            let root = environment_client::paths::resolve(folder, &format!("{prefix}/{source}"))
+                .map_err(|error| error.to_string())?;
+            if !roots.contains(&root) {
+                roots.push(root);
             }
         }
-    }
-    // One root slot of the protocol's 32 stays free for the working
-    // directory probe.
-    if roots.len() > 31 {
-        return Err("discovery exceeds 31 roots".into());
     }
     // Discovery roots are often hidden (`.agents`) or ignored by a project's
     // ignore files, so both defaults are opted out of below each root.
@@ -78,6 +62,15 @@ pub fn scan_query(
     })
 }
 
+/// What the model is told about a workspace whose folder on the machine has never been
+/// complete, so that nobody takes the missing instructions or skills for all there are.
+pub fn incomplete_note(folder: &str, what: &str) -> String {
+    format!(
+        "The folder {} of a workspace is not complete yet. Its {what} are looked for again with the next run.",
+        quoted(folder, MAX_NAME_CHARS)
+    )
+}
+
 /// Add the working-directory probe to a discovery scan: a root examined at
 /// depth 0, so the same observation proves `cwd` is an existing directory
 /// (`complete` without entries) instead of a separate `fs/getMetadata`.
@@ -94,12 +87,38 @@ pub fn with_working_directory_probe(params: &mut ScanParams, cwd: &EnvironmentPa
 mod tests {
     use super::*;
 
+    fn folders(paths: &[&str]) -> Vec<EnvironmentPath> {
+        paths
+            .iter()
+            .map(|path| EnvironmentPath::new(*path).unwrap())
+            .collect()
+    }
+
+    fn roots(query: &ScanParams) -> Vec<&str> {
+        query.roots.iter().map(|root| root.path.as_str()).collect()
+    }
+
     #[test]
-    fn windows_source_roots_are_resolved_independently_of_controller_os() {
-        let query = scan_query(None, "C:/work/project", Some(r"D:\Users\dev"), "skills").unwrap();
-        let roots: Vec<_> = query.roots.iter().map(|root| root.path.as_str()).collect();
+    fn roots_keep_the_order_of_the_folders_and_appear_once() {
+        let folders = folders(&["/work/shop", "/home/dev", "/work/shop", "/home/dev/rules"]);
         assert_eq!(
-            roots,
+            roots(&scan_query(&folders, "skills").unwrap()),
+            [
+                "/work/shop/.agents/skills",
+                "/work/shop/.lightspeed/skills",
+                "/home/dev/.agents/skills",
+                "/home/dev/.lightspeed/skills",
+                "/home/dev/rules/.agents/skills",
+                "/home/dev/rules/.lightspeed/skills",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_folders_are_resolved_independently_of_the_os_of_the_caller() {
+        let query = scan_query(&folders(&["C:/work/project", "D:/Users/dev"]), "skills").unwrap();
+        assert_eq!(
+            roots(&query),
             [
                 "C:/work/project/.agents/skills",
                 "C:/work/project/.lightspeed/skills",
@@ -107,31 +126,21 @@ mod tests {
                 "D:/Users/dev/.lightspeed/skills"
             ]
         );
-        let query = scan_query(
-            Some(&[r"..\shared".into(), r"E:\skills".into()]),
-            "C:/work/project",
-            None,
-            "skills",
-        )
-        .unwrap();
-        assert_eq!(query.roots[0].path.as_str(), "C:/work/shared");
-        assert_eq!(query.roots[1].path.as_str(), "E:/skills");
-        assert!(scan_query(Some(&[r"\rooted".into()]), "C:/work", None, "skills").is_err());
     }
 
     #[test]
     fn discovery_scans_select_by_name_and_probe_the_working_directory() {
-        let mut params = scan_query(None, "/project", Some("/home/dev"), "skills").unwrap();
+        let folders = folders(&["/project", "/home/dev"]);
+        let mut params = scan_query(&folders, "skills").unwrap();
         assert_eq!(params.filter.include, vec!["SKILL.md"]);
         assert!(params.filter.include_hidden && params.filter.include_ignored);
-        let cwd = EnvironmentPath::new("/project").unwrap();
-        with_working_directory_probe(&mut params, &cwd);
+        with_working_directory_probe(&mut params, &folders[0]);
         let probe = params.roots.last().unwrap();
         assert_eq!(
             (probe.path.as_str(), probe.max_depth),
             ("/project", Some(0))
         );
-        let prompts = scan_query(None, "/project", Some("/home/dev"), "prompts").unwrap();
+        let prompts = scan_query(&folders, "prompts").unwrap();
         assert_eq!(prompts.filter.max_depth, Some(1));
     }
 }

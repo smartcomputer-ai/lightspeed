@@ -1,0 +1,59 @@
+{
+  "params": {
+    "processIds": [
+      "proc-7",
+      "proc-8",
+      "proc-9",
+      "proc-10"
+    ],
+    "waitMs": 600000
+  },
+  "response": {
+    "processes": [
+      {
+        "kind": "running",
+        "processId": "proc-7"
+      },
+      {
+        "kind": "exited",
+        "processId": "proc-8",
+        "exit": {
+          "kind": "signal",
+          "signal": "SIGTERM"
+        },
+        "stoppedBy": "terminate"
+      },
+      {
+        "kind": "exited",
+        "processId": "proc-9",
+        "error": {
+          "code": -32018,
+          "message": "wait for process 4243: no child process",
+          "data": {
+            "kind": "processFailed"
+          }
+        }
+      },
+      {
+        "kind": "error",
+        "processId": "proc-10",
+        "error": {
+          "code": -32004,
+          "message": "process proc-10 belongs to an earlier daemon instance",
+          "data": {
+            "kind": "notFound",
+            "reason": "daemonRestarted"
+          }
+        }
+      }
+    ]
+  },
+  "error": {
+    "code": -32006,
+    "message": "this daemon does not serve the process family",
+    "data": {
+      "kind": "capabilityUnavailable",
+      "capability": "process"
+    }
+  }
+}

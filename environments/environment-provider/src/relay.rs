@@ -10,6 +10,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message as TungsteniteMessage, protocol::WebSocketConfig},
 };
+use tokio_util::sync::CancellationToken;
 
 pub type GuestSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -26,10 +27,19 @@ pub async fn dial_guest(address: SocketAddr) -> anyhow::Result<GuestSocket> {
     Ok(socket)
 }
 
-pub async fn proxy(idle: Duration, mut lightspeed: WebSocket, mut guest: GuestSocket) {
+/// Forward frames both ways until either side closes, no frame came for
+/// `idle`, or `end` is cancelled: then the provider needs the guest to
+/// itself, and the client has to dial again.
+pub async fn proxy(
+    idle: Duration,
+    mut lightspeed: WebSocket,
+    mut guest: GuestSocket,
+    end: CancellationToken,
+) {
     // Every frame on either leg resets the idle timer, including keepalives.
     loop {
         tokio::select! {
+            () = end.cancelled() => break,
             message = lightspeed.recv() => {
                 let Some(Ok(message)) = message else { break };
                 let message = match message {
@@ -69,6 +79,13 @@ mod tests {
     use super::*;
 
     async fn relay_pair(idle: Duration) -> (GuestSocket, WebSocketStream<TcpStream>) {
+        relay_until(idle, CancellationToken::new()).await
+    }
+
+    async fn relay_until(
+        idle: Duration,
+        end: CancellationToken,
+    ) -> (GuestSocket, WebSocketStream<TcpStream>) {
         let guest = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = guest.local_addr().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -77,7 +94,7 @@ mod tests {
             "/",
             get(move |upgrade: WebSocketUpgrade| async move {
                 let socket = dial_guest(address).await.unwrap();
-                upgrade.on_upgrade(move |client| proxy(idle, client, socket))
+                upgrade.on_upgrade(move |client| proxy(idle, client, socket, end))
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -135,5 +152,22 @@ mod tests {
         })
         .await
         .expect("relay stopped while pings were flowing");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ended_relay_closes_both_sides() {
+        timeout(Duration::from_secs(5), async {
+            let end = CancellationToken::new();
+            let (mut client, mut envd) = relay_until(Duration::from_secs(60), end.clone()).await;
+            let text = TungsteniteMessage::Text("before".into());
+            client.send(text.clone()).await.unwrap();
+            assert_eq!(envd.next().await.unwrap().unwrap(), text);
+            end.cancel();
+            for socket in [&mut client.next().await, &mut envd.next().await] {
+                assert!(matches!(socket, Some(Ok(TungsteniteMessage::Close(_)))));
+            }
+        })
+        .await
+        .expect("the relay did not end");
     }
 }

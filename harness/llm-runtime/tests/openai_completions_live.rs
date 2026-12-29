@@ -18,7 +18,7 @@ mod qwen;
 mod support;
 
 use support::{
-    deepseek_completions_live_model, env_or_dotenv_var, openai_completions_live_client,
+    deepseek_live_adapter, deepseek_live_model, env_or_dotenv_var, openai_completions_live_client,
     openai_completions_live_model, openai_completions_params, retrying_openai_completions_client,
 };
 
@@ -102,26 +102,27 @@ fn live_adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
 
 fn deepseek_generation_request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
     let mut request = generation_request(entries);
-    request.request.model = ModelSelection {
-        api_kind: ProviderApiKind::OpenAiCompletions,
-        provider_id: "deepseek".to_owned(),
-        model: deepseek_completions_live_model(),
-    };
+    request.request.model = deepseek_live_model();
     request.request.output_limit = Some(512);
     request.request.reasoning_effort = Some("high".to_owned());
     request.request.params = None;
     request
 }
 
-fn deepseek_adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
-    let api_key = env_or_dotenv_var("DEEPSEEK_API_KEY")
-        .expect("DEEPSEEK_API_KEY must be set in env or root .env");
-    let base_url = env_or_dotenv_var("DEEPSEEK_BASE_URL")
-        .unwrap_or_else(|_| "https://api.deepseek.com".to_owned());
-    let providers = custom_model_provider("deepseek", &base_url, Some(api_key));
-    OpenAiCompletionsLlmAdapter::new(custom_provider_client(), blobs)
-        .with_provider_key_resolver(Arc::new(providers))
-        .with_debug_dumps(true)
+/// DeepSeek takes strict tool schemas only on its beta API.
+fn not_strict(mut tool: ToolSpec) -> ToolSpec {
+    if let ToolKind::Function(function) = &mut tool.kind {
+        function.strict = None;
+    }
+    tool
+}
+
+/// Without thinking, which would use up the short output limit, and with which DeepSeek
+/// takes no tool choice.
+fn deepseek_plain_request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
+    let mut request = deepseek_generation_request(entries);
+    request.request.reasoning_effort = Some("none".to_owned());
+    request
 }
 
 fn custom_model_provider(
@@ -289,8 +290,8 @@ async fn openai_completions_runtime_live_text_instructions_reasoning_and_usage()
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_image_input() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn deepseek_completions_runtime_live_image_input() {
     use base64::Engine as _;
 
     let blobs = Arc::new(InMemoryBlobStore::new());
@@ -320,7 +321,7 @@ async fn openai_completions_runtime_live_image_input() {
         image_ref,
     );
     image.content.media_type = Some("image/png".to_owned());
-    let request = generation_request(vec![
+    let request = deepseek_plain_request(vec![
         image,
         entry(
             2,
@@ -332,7 +333,7 @@ async fn openai_completions_runtime_live_image_input() {
         ),
     ]);
 
-    let execution = live_adapter(blobs.clone())
+    let execution = deepseek_live_adapter(blobs.clone())
         .generate(request)
         .await
         .expect("generate from image");
@@ -573,6 +574,7 @@ async fn openai_completions_runtime_live_tool_call_and_result_round_trip() {
         user_source.clone(),
         prompt_ref.clone(),
     )]);
+    first_request.request.reasoning_effort = Some("none".to_owned());
     first_request.request.tools = vec![weather_tool(&blobs).await];
     first_request.request.tool_choice = Some(ToolChoice::Specific {
         tool_id: ToolId::try_new("lookup_temperature").expect("tool name"),
@@ -632,6 +634,7 @@ async fn openai_completions_runtime_live_tool_call_and_result_round_trip() {
     ));
     let mut second_request = generation_request(entries);
     second_request.turn_id = TurnId::new(2);
+    second_request.request.reasoning_effort = Some("none".to_owned());
     second_request.request.tools = vec![weather_tool(&blobs).await];
     second_request.request.tool_choice = Some(ToolChoice::Auto);
 
@@ -647,15 +650,15 @@ async fn openai_completions_runtime_live_tool_call_and_result_round_trip() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_parallel_tool_calls() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn deepseek_completions_runtime_live_parallel_tool_calls() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let prompt_ref = text_blob(
         &blobs,
         "Call lookup_temperature once for Zurich and once for Tokyo. Make both calls now.",
     )
     .await;
-    let mut request = generation_request(vec![entry(
+    let mut request = deepseek_plain_request(vec![entry(
         1,
         ContextEntryKind::Message {
             role: ContextMessageRole::User,
@@ -666,11 +669,11 @@ async fn openai_completions_runtime_live_parallel_tool_calls() {
         },
         prompt_ref,
     )]);
-    request.request.tools = vec![weather_tool(&blobs).await];
+    request.request.tools = vec![not_strict(weather_tool(&blobs).await)];
     request.request.tool_choice = Some(ToolChoice::RequiredAny);
     request.request.parallel_tool_use = Some(true);
 
-    let execution = live_adapter(blobs.clone())
+    let execution = deepseek_live_adapter(blobs.clone())
         .generate(request)
         .await
         .expect("parallel tool generation");
@@ -743,7 +746,7 @@ async fn deepseek_completions_runtime_live_v4_dialect_reasoning_and_usage() {
         ),
     ]);
 
-    let execution = deepseek_adapter(blobs.clone())
+    let execution = deepseek_live_adapter(blobs.clone())
         .generate(request)
         .await
         .expect("DeepSeek generation");
@@ -825,7 +828,7 @@ async fn deepseek_completions_runtime_live_v4_reasoning_tool_round_trip() {
     )]);
     first_request.request.tools = vec![tool.clone()];
     first_request.request.tool_choice = Some(ToolChoice::Auto);
-    let adapter = deepseek_adapter(blobs.clone());
+    let adapter = deepseek_live_adapter(blobs.clone());
     let first = adapter
         .generate(first_request)
         .await
@@ -900,24 +903,24 @@ fn dumps(execution: &llm_runtime::LlmGenerationExecution) -> &llm_runtime::LlmDe
         .expect("live adapters are built with debug dumps enabled")
 }
 
-/// A tool result that hands the model two images and a PDF as media entries:
-/// the model must tell the images apart by position, read the document, and
-/// name the blue image by the handle the tool result announced.
+/// A tool result that hands the model two images as media entries: the model must
+/// tell them apart by position, and name the blue one by the handle the tool result
+/// announced.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_sees_tool_media() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn deepseek_completions_runtime_live_sees_tool_media() {
     use support::tool_media::{
-        TOOL_MEDIA_PROMPT, assert_tool_media_answer, retained, tool_media_entries,
+        ToolMediaSet, assert_tool_media_answer, retained, tool_media_entries_for,
         view_images_tool_spec,
     };
     let blobs = Arc::new(InMemoryBlobStore::new());
-    let prompt_ref = text_blob(&blobs, TOOL_MEDIA_PROMPT).await;
-    let tool = view_images_tool_spec(&blobs).await;
+    let prompt_ref = text_blob(&blobs, ToolMediaSet::ImagesOnly.prompt()).await;
+    let tool = not_strict(view_images_tool_spec(&blobs).await);
     let user_source = ContextEntrySource::RunInput {
         run_id: RunId::new(1),
         input_index: 0,
     };
-    let mut first_request = generation_request(vec![entry(
+    let mut first_request = deepseek_plain_request(vec![entry(
         1,
         ContextEntryKind::Message {
             role: ContextMessageRole::User,
@@ -930,7 +933,7 @@ async fn openai_completions_runtime_live_sees_tool_media() {
         tool_id: ToolId::try_new("view_images").expect("tool name"),
     });
     first_request.request.output_limit = Some(2048);
-    let adapter = live_adapter(blobs.clone());
+    let adapter = deepseek_live_adapter(blobs.clone());
     let first = adapter
         .generate(first_request)
         .await
@@ -947,10 +950,15 @@ async fn openai_completions_runtime_live_sees_tool_media() {
         prompt_ref,
     )];
     entries.extend(retained(2, &first.result.context_entries));
-    let fixture =
-        tool_media_entries(&blobs, observed.call_id.clone(), entries.len() as u64 + 1).await;
+    let fixture = tool_media_entries_for(
+        &blobs,
+        observed.call_id.clone(),
+        entries.len() as u64 + 1,
+        ToolMediaSet::ImagesOnly,
+    )
+    .await;
     entries.extend(fixture.entries.clone());
-    let mut second_request = generation_request(entries);
+    let mut second_request = deepseek_plain_request(entries);
     second_request.turn_id = TurnId::new(2);
     second_request.request.tools = vec![tool];
     second_request.request.tool_choice = Some(ToolChoice::Auto);
@@ -967,8 +975,8 @@ async fn openai_completions_runtime_live_sees_tool_media() {
 /// accepts and the model can still read, announced with the dimensions the
 /// model sees.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_sees_oversized_image() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn deepseek_completions_runtime_live_sees_oversized_image() {
     use support::media::{OVERSIZED_SHOWN_AT, oversized_png, texts_containing};
     let blobs = Arc::new(InMemoryBlobStore::new());
     let image_ref = blobs
@@ -990,9 +998,9 @@ async fn openai_completions_runtime_live_sees_oversized_image() {
     let mut image = entry(1, user.clone(), source.clone(), image_ref);
     image.content.media_type = Some("image/png".to_owned());
     image.preview = Some("[image]".to_owned());
-    let request = generation_request(vec![image, entry(2, user, source, question_ref)]);
+    let request = deepseek_plain_request(vec![image, entry(2, user, source, question_ref)]);
 
-    let execution = live_adapter(blobs.clone())
+    let execution = deepseek_live_adapter(blobs.clone())
         .generate(request)
         .await
         .expect("generate from oversized image");

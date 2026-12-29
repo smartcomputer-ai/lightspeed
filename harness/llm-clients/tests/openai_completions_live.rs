@@ -15,14 +15,12 @@ use support::{
     required_first_env_or_dotenv_var,
 };
 
-/// OpenAI's Chat Completions API refuses function tools on GPT-6 models
-/// unless reasoning effort is `none` (and `gpt-6.2-sol` takes no `none`),
-/// and GPT-6 without reasoning misreads small test images. These suites send
-/// tools and images through that API, so they default to `gpt-5.5`.
+/// OpenAI refuses tools over Chat Completions unless reasoning effort is `none`. This is
+/// the newest model that takes it.
 fn live_model() -> String {
     env_or_dotenv_var("OPENAI_COMPLETIONS_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.5".to_string())
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
 }
 
 fn live_client() -> Client {
@@ -48,7 +46,7 @@ fn live_client() -> Client {
 }
 
 fn deepseek_model() -> String {
-    env_or_dotenv_var("DEEPSEEK_COMPLETIONS_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".to_owned())
+    env_or_dotenv_var("DEEPSEEK_COMPLETIONS_MODEL").unwrap_or_else(|_| "deepseek-flash".to_owned())
 }
 
 fn deepseek_client() -> Client {
@@ -111,7 +109,8 @@ fn part(kind: &str, field: &str, value: serde_json::Value) -> CompletionContent 
 }
 
 /// 32x32 solid red PNG.
-const RED_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg==";
+/// 128x128. The model misreads much smaller images.
+const RED_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAIAAABMXPacAAAAyElEQVR42u3RQREAAAjDsImYf2WIQQY8clcFTabVYbEAAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAIAAABACAAAAQAgAAAEAAAAgBAAAAAcAEAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAACAEAAAAgAAAEAIAAABACAAAAQAAAC8KEFbK8D0NOAIb0AAAAASUVORK5CYII=";
 
 fn minimal_pdf(text: &str) -> Vec<u8> {
     let content = format!("BT /F1 24 Tf 72 700 Td ({text}) Tj ET");
@@ -289,7 +288,7 @@ async fn openai_completions_live_image_input() {
             ])),
             ..Default::default()
         }],
-        max_completion_tokens: Some(256),
+        max_completion_tokens: Some(1024),
         ..Default::default()
     };
 
@@ -496,6 +495,7 @@ async fn openai_completions_live_forced_function_call() {
         "Call get_weather for Zurich. Do not answer in natural language.",
     );
     request.tools = Some(vec![tool]);
+    request.reasoning_effort = Some("none".to_owned());
     request.tool_choice = Some(CompletionToolChoice::Function {
         r#type: CompletionToolType::Function,
         function: CompletionToolChoiceFunction {
@@ -533,6 +533,7 @@ async fn openai_completions_live_tool_call_round_trip() {
     tool.function.strict = Some(true);
     let first_request = CreateCompletionRequest {
         model: live_model(),
+        reasoning_effort: Some("none".to_owned()),
         messages: vec![CompletionMessage::user(
             "Use lookup_temperature for Zurich, then report its result.",
         )],
@@ -561,6 +562,7 @@ async fn openai_completions_live_tool_call_round_trip() {
         .expect("tool call id");
     let second_request = CreateCompletionRequest {
         model: live_model(),
+        reasoning_effort: Some("none".to_owned()),
         messages: vec![
             CompletionMessage::user("Use lookup_temperature for Zurich, then report its result."),
             assistant,
@@ -605,6 +607,7 @@ async fn openai_completions_live_parallel_function_calls() {
     );
     let request = CreateCompletionRequest {
         model: live_model(),
+        reasoning_effort: Some("none".to_owned()),
         messages: vec![CompletionMessage::user(
             "Call lookup_temperature once for Zurich and once for Tokyo. Make both calls now and do not answer in prose.",
         )],
@@ -724,7 +727,7 @@ async fn deepseek_completions_live_v4_exact_reasoning_tool_round_trip() {
         }),
     );
     let user = CompletionMessage::user(
-        "Call lookup_temperature for Zurich, then report the returned temperature.",
+        "Call lookup_temperature for the largest city of the country whose capital is Bern, then report the returned temperature.",
     );
     let first_request = CreateCompletionRequest {
         model: deepseek_model(),
@@ -734,7 +737,7 @@ async fn deepseek_completions_live_v4_exact_reasoning_tool_round_trip() {
         // tool_choice parameter. With tools present, omission means auto.
         tool_choice: None,
         max_tokens: Some(512),
-        reasoning_effort: Some("high".to_owned()),
+        reasoning_effort: Some("max".to_owned()),
         extra: BTreeMap::from([("thinking".to_owned(), json!({"type":"enabled"}))]),
         ..Default::default()
     };
@@ -779,7 +782,7 @@ async fn deepseek_completions_live_v4_exact_reasoning_tool_round_trip() {
         tools: Some(vec![tool]),
         tool_choice: None,
         max_tokens: Some(512),
-        reasoning_effort: Some("high".to_owned()),
+        reasoning_effort: Some("max".to_owned()),
         extra: BTreeMap::from([("thinking".to_owned(), json!({"type":"enabled"}))]),
         ..Default::default()
     };

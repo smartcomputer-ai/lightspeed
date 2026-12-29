@@ -3,16 +3,17 @@
 //!
 //! Every `idleCheckSeconds` the loop visits each owned instance that has an
 //! idle policy (recorded as `user.lightspeed.idle` at `target/create`) and
-//! no data connection in progress. A running instance's idle duration is
+//! is not being dialed. A running instance's idle duration is
 //! envd's `env/getIdle` `idleForMs`, read over the guest network, so running
-//! processes, jobs and leftover process groups keep it awake. A paused or
+//! processes, jobs and leftover process groups keep it awake, and so do
+//! requests, but not a data connection that is only open. A paused or
 //! stopped instance has no envd to ask: the loop continues from the idle
 //! duration it recorded when it powered the instance down, plus the time
 //! since, kept in memory. A provider restart, or an instance powered down
 //! by anyone else, starts that clock at zero.
 //!
 //! A data route dial that woke an instance gives it a grace of at least one
-//! `idleCheckSeconds` once the dial's connection ends ([`Wakes`]). Unpausing
+//! `idleCheckSeconds` once the dial is answered ([`Wakes`]). Unpausing
 //! does not reset envd's clock, and a dial that only observes (the
 //! readiness probe's `initialize`) is no `use`, so without the grace the
 //! next pass could power the instance down again before the caller's first
@@ -21,7 +22,9 @@
 //! The most escalated due stage ([`IdlePolicy::due_action`]) beyond the
 //! instance's current power runs as the target's background job, so it is
 //! serialized with controller calls and with the wake a data route dial
-//! starts. An idle close deletes the instance; `target/get` then answers
+//! starts. The job ends the instance's data connections and then asks envd
+//! once more: a request that arrived until then keeps the instance as it is.
+//! An idle close deletes the instance; `target/get` then answers
 //! `notFound`, which Lightspeed records as the provider ending the target.
 
 use std::{
@@ -32,7 +35,7 @@ use std::{
 
 use anyhow::{Context as _, bail};
 use environment_protocol::{
-    ENVD_PROTOCOL_VERSION,
+    ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     control::target::PowerState,
     data::{
         handshake::InitializeParams,
@@ -42,7 +45,7 @@ use environment_protocol::{
     jsonrpc::{self, Id, Request},
     manifest::{DataInitialize, EnvGetIdle},
 };
-use futures_util::{SinkExt as _, StreamExt as _};
+use futures_util::{FutureExt as _, SinkExt as _, StreamExt as _, future::BoxFuture};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
@@ -163,9 +166,9 @@ pub(crate) async fn check_once<B: IncusBackend>(
             clock.0.remove(&name);
             continue;
         };
-        if app.relays.active(&name) {
-            // In use; a dial wakes the instance, so no powered-down clock
-            // applies any more.
+        if app.relays.dialing(&name) {
+            // The dial wakes the instance, so no powered-down clock applies
+            // any more.
             clock.0.remove(&name);
             continue;
         }
@@ -194,11 +197,11 @@ pub(crate) async fn check_once<B: IncusBackend>(
         let Some(action) = escalation(policy, current, idle_for_ms) else {
             continue;
         };
-        // A data connection may have started while envd was asked.
-        if app.relays.active(&name) || app.work.busy(&name) {
+        // A dial may have started while envd was asked.
+        if app.relays.dialing(&name) || app.work.busy(&name) {
             continue;
         }
-        apply(app, &target, action);
+        apply(app, &target, current, action);
         match action.power_state() {
             Some(_) => {
                 clock.0.insert(
@@ -232,22 +235,51 @@ fn escalation(policy: &IdlePolicy, current: PowerState, idle_for_ms: u64) -> Opt
     (target_depth > depth(current)).then_some(action)
 }
 
-/// Start `action` as the target's background job.
-fn apply<B: IncusBackend>(app: &App<B>, target: &OwnedTarget, action: IdleAction) {
+/// Start `action` as the background job of the target, whose power is
+/// `current`.
+fn apply<B: IncusBackend>(
+    app: &App<B>,
+    target: &OwnedTarget,
+    current: PowerState,
+    action: IdleAction,
+) {
     let universe_id = target.universe();
     let name = target.name();
-    match action.power_state() {
-        Some(power) => app.work.start(
-            name,
+    let (kind, job) = match action.power_state() {
+        Some(power) => (
             WorkKind::Power(power),
-            server::power_job(&app.backend, universe_id, name, power),
+            server::power_job(app, universe_id, name, power),
         ),
-        None => app.work.start(
-            name,
-            WorkKind::Close,
-            server::close_job(&app.backend, universe_id, name),
-        ),
+        None => (WorkKind::Close, server::close_job(app, universe_id, name)),
+    };
+    let job = if current == PowerState::Running {
+        unless_used(app, target, job)
+    } else {
+        job
+    };
+    app.work.start(name, kind, job);
+}
+
+/// `job`, which takes a running target down, unless a request reached the
+/// target before its connections ended.
+fn unless_used<B: IncusBackend>(
+    app: &App<B>,
+    target: &OwnedTarget,
+    job: BoxFuture<'static, anyhow::Result<()>>,
+) -> BoxFuture<'static, anyhow::Result<()>> {
+    let app = app.clone();
+    let target = target.clone();
+    async move {
+        app.relays.end(target.name()).await;
+        let still_due = match (&target.idle, read_idle(&app.config, &target).await) {
+            (Some(policy), Ok(report)) => {
+                escalation(policy, PowerState::Running, report.idle_for_ms).is_some()
+            }
+            _ => false,
+        };
+        if still_due { job.await } else { Ok(()) }
     }
+    .boxed()
 }
 
 /// envd's idle report of a running guest, over a data connection of the
@@ -274,6 +306,7 @@ async fn exchange(guest: &mut GuestSocket) -> anyhow::Result<GetIdleResponse> {
         DataInitialize::NAME,
         &InitializeParams {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION,
             client_info: server::server_info(),
         },
     )
@@ -322,7 +355,9 @@ mod tests {
     use super::*;
     use crate::{
         policy::{self, tests::owner},
-        server::tests::{CREDENTIAL, FakeBackend, config_with},
+        server::tests::{
+            CREDENTIAL, FakeBackend, config_with, dial_route, expect_close, serve_routes,
+        },
     };
 
     fn policy() -> IdlePolicy {
@@ -439,14 +474,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn targets_without_a_policy_or_in_use_are_left_alone() {
+    async fn targets_without_a_policy_or_being_dialed_are_left_alone() {
         let (app, backend) = app_with(19091);
         let unpoliced = owner("u", "unpoliced");
         backend.insert(&unpoliced, "small", InstanceStatus::Frozen);
-        let relayed = owner("u", "relayed");
-        backend.insert(&relayed, "small", InstanceStatus::Frozen);
-        backend.update(&relayed, |target| target.idle = Some(policy()));
-        let _hold = app.relays.hold(&policy::instance_name(&relayed));
+        let dialed = owner("u", "dialed");
+        backend.insert(&dialed, "small", InstanceStatus::Frozen);
+        backend.update(&dialed, |target| target.idle = Some(policy()));
+        let _dial = app.relays.dial(&policy::instance_name(&dialed));
         let mut clock = IdleClock::default();
         let start = Instant::now();
         for offset in [0, 1_000] {
@@ -456,16 +491,23 @@ mod tests {
         }
         assert!(backend.power_calls.lock().unwrap().is_empty());
         assert!(backend.get(&unpoliced).is_some());
-        assert!(backend.get(&relayed).is_some());
+        assert!(backend.get(&dialed).is_some());
     }
 
     /// A guest envd stand-in that answers `initialize` and reports
     /// `idle_for_ms` from `env/getIdle`. Returns its port.
     async fn idle_envd(idle_for_ms: u64) -> u16 {
+        reporting_envd(vec![idle_for_ms]).await
+    }
+
+    /// The same with one answer after the other, the last one repeated.
+    async fn reporting_envd(reports: Vec<u64>) -> u16 {
+        let reports = Arc::new(Mutex::new(reports));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
+                let reports = reports.clone();
                 tokio::spawn(async move {
                     let Ok(mut socket) = tokio_tungstenite::accept_async(stream).await else {
                         return;
@@ -479,11 +521,19 @@ mod tests {
                             DataInitialize::NAME => {
                                 serde_json::json!({"protocolVersion": ENVD_PROTOCOL_VERSION})
                             }
-                            EnvGetIdle::NAME => serde_json::to_value(GetIdleResponse {
-                                idle_for_ms,
-                                ..GetIdleResponse::default()
-                            })
-                            .unwrap(),
+                            EnvGetIdle::NAME => {
+                                let mut reports = reports.lock().unwrap();
+                                let idle_for_ms = if reports.len() > 1 {
+                                    reports.remove(0)
+                                } else {
+                                    reports[0]
+                                };
+                                serde_json::to_value(GetIdleResponse {
+                                    idle_for_ms,
+                                    ..GetIdleResponse::default()
+                                })
+                                .unwrap()
+                            }
                             _ => continue,
                         };
                         let response = Response::success(request.id, &result);
@@ -533,6 +583,44 @@ mod tests {
             clock.powered_down_idle(target.name(), now + Duration::from_secs(5)),
             10_000
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_connection_does_not_keep_a_target_awake() {
+        let port = idle_envd(5_000).await;
+        let (app, backend) = app_with(port);
+        let target = running(&backend, "e");
+        let url = serve_routes(app.clone(), &target.owner).await;
+        let mut socket = dial_route(&url).await;
+        check_once(&app, &mut IdleClock::default(), Instant::now())
+            .await
+            .unwrap();
+        // The client has to know that this machine no longer answers.
+        expect_close(&mut socket).await;
+        settle(&app, target.name()).await;
+        assert_eq!(
+            backend.power_calls.lock().unwrap().as_slice(),
+            [PowerState::Paused]
+        );
+        // Its next dial wakes the machine.
+        let _socket = dial_route(&url).await;
+        assert_eq!(
+            backend.power_calls.lock().unwrap().as_slice(),
+            [PowerState::Paused, PowerState::Running]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_that_arrives_before_the_power_down_prevents_it() {
+        let port = reporting_envd(vec![5_000, 0]).await;
+        let (app, backend) = app_with(port);
+        let target = running(&backend, "e");
+        check_once(&app, &mut IdleClock::default(), Instant::now())
+            .await
+            .unwrap();
+        settle(&app, target.name()).await;
+        assert!(backend.power_calls.lock().unwrap().is_empty());
+        assert!(!app.work.busy(target.name()));
     }
 
     #[test]

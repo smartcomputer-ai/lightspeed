@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { answerValues } from "../src/chat/answers.js";
 import { CommandCompletions, parseCommand } from "../src/chat/commands.js";
 import { effortChoices, modelChoices, responseChoices, tokenChoices } from "../src/chat/pickers.js";
-import { chatSettings, parseEffort, parseMaxTokens, sessionConfig } from "../src/chat/settings.js";
+import { chatSettings, defaultConfig, parseEffort, parseMaxTokens, runConfig } from "../src/chat/settings.js";
 import { skillMessage } from "../src/chat/skills.js";
 import { checkSessionId, newSessionId } from "../src/chat/session.js";
 import { clean, duration, elapsed, hanging } from "../src/chat/ui/text.js";
@@ -27,12 +27,20 @@ describe("settings", () => {
 
   it("grants files, web and timers, or nothing at all", () => {
     const model = (apiKind: string) => ({ provider: "p", apiKind, model: "m" });
-    expect(sessionConfig(chatSettings({}, {}))).toEqual({ generation: {}, features: { vfs: { prompts: {} }, timers: {}, web: { fetch: {}, search: {} } } });
-    expect(sessionConfig(chatSettings({ bare: true }, {}))).toEqual({ generation: {} });
+    const config = (flags = {}, onEnvironment = false) => defaultConfig(chatSettings(flags, {}), onEnvironment);
+    expect(config()).toEqual({ workspaces: { instructions: true }, tools: { timers: true, webFetch: true, webSearch: {} } });
+    expect(config({}, true)).toMatchObject({ environmentUse: { access: "exec", instructions: true, skills: true } });
+    expect(config({}, true)).not.toHaveProperty("workspaces");
+    expect(config({ bare: true, effort: "high" })).toEqual({});
     // Only these providers host a search.
-    expect(sessionConfig(chatSettings(model("openai:completions"), {})).features?.web).toEqual({ fetch: {} });
-    expect(sessionConfig(chatSettings(model("anthropic:messages"), {})).features?.web).toEqual({ fetch: {}, search: {} });
-    expect(sessionConfig(chatSettings({ webFetch: false, webSearch: false }, {})).features).not.toHaveProperty("web");
+    expect(config(model("openai:completions")).tools).toEqual({ timers: true, webFetch: true });
+    expect(config(model("anthropic:messages"))).toMatchObject({ model: { providerId: "p", apiKind: "anthropic:messages", model: "m" }, tools: { webSearch: {} } });
+    expect(config({ webFetch: false, webSearch: false }).tools).toEqual({ timers: true });
+  });
+
+  it("sends with a run only what somebody chose", () => {
+    expect(runConfig(chatSettings({}, {}))).toBeUndefined();
+    expect(runConfig(chatSettings({ provider: "p", apiKind: "k", model: "m", effort: "high", maxTokens: "9" }, {}))).toEqual({ model: { providerId: "p", apiKind: "k", model: "m" }, options: { reasoningEffort: "high", maxOutputTokens: 9 } });
   });
 });
 
@@ -137,7 +145,7 @@ describe("text", () => {
 
 it("makes and checks session IDs", () => {
   expect(newSessionId()).not.toBe(newSessionId());
-  expect(newSessionId({ type: "external", environmentId: "e", agentId: "a" })).toMatch(/^session_ext_/);
+  expect(newSessionId(true)).toMatch(/^session_ext_/);
   expect(checkSessionId(newSessionId())).toMatch(/^session_/);
   for (const id of ["", "-a", "a/b", "x".repeat(129)]) expect(() => checkSessionId(id)).toThrow("Invalid session ID");
 });

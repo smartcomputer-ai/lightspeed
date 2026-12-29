@@ -3,9 +3,8 @@ use super::session::{SessionActivity, SessionRecord};
 use crate::external::{ExternalCodec, ExternalEvent, kind as external_kind};
 use crate::{
     ContextEntry, ContextEntryKind, ContextEntrySource, ContextEvent, ContextMessageRole,
-    CoreAgentCodec, CoreAgentEvent, CoreAgentLifecycleEvent, EnvironmentEvent, RunEvent,
-    RunFailureKind, RunId, ToolEvent, WorkspaceAttachmentTarget, event_kind,
-    session::StoredSessionEntry,
+    CoreAgentCodec, CoreAgentEvent, CoreAgentLifecycleEvent, RunEvent, RunFailureKind, RunId,
+    ToolEvent, event_kind, session::StoredSessionEntry,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,8 +44,32 @@ pub struct SessionSummary {
     pub last_message_role: Option<ContextMessageRole>,
     pub last_message_at_ms: Option<u64>,
     pub last_message_origin: Option<String>,
-    pub active_environment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answer_in_question: Option<AnswerInQuestion>,
+    /// The machine that the session works on.
+    pub environment_id: Option<String>,
+    /// The profile that the current configuration was made from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<AppliedProfile>,
     pub attachments: Attachments,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedProfile {
+    pub profile_id: String,
+    pub revision: Option<u64>,
+}
+
+/// The answer a run had given when it was asked about its running commands. If it
+/// stays the run's output, it is what a list shows, and not the reply "done".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AnswerInQuestion {
+    run_id: RunId,
+    preview: Option<String>,
+    at_ms: Option<u64>,
+    origin: Option<String>,
+    /// The latest message of the model since.
+    latest: Option<crate::BlobRef>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,13 +119,12 @@ fn needs_payload(kind: &str) -> bool {
             | event_kind::LIFECYCLE_CONFIG_CHANGED
             | event_kind::CONTEXT_ENTRIES_APPLIED
             | event_kind::CONTEXT_KEY_PREFIX_REPLACED
-            | event_kind::ENVIRONMENT_ACTIVE_SET
-            | event_kind::ENVIRONMENT_ACTIVE_CLEARED
             | event_kind::RUN_COMPLETED
             | event_kind::RUN_FAILED
             | event_kind::RUN_CANCELLED
             | event_kind::RUN_FORCE_CANCELLED
             | event_kind::RUN_QUEUED_CANCELLED
+            | event_kind::RUN_RUNNING_COMMANDS_RAISED
             | event_kind::TOOL_BATCH_PARKED
             | event_kind::TOOL_BATCH_UNPARKED
     )
@@ -204,49 +226,28 @@ pub fn project_summary(
     {
         match event {
             CoreAgentEvent::Lifecycle(
-                CoreAgentLifecycleEvent::Opened { config }
-                | CoreAgentLifecycleEvent::ConfigChanged { config, .. },
+                CoreAgentLifecycleEvent::Opened { config, origin }
+                | CoreAgentLifecycleEvent::ConfigChanged { config, origin, .. },
             ) => {
+                let environment_id = config.environment.map(|machine| machine.environment_id);
                 record.summary.attachments = Attachments {
                     workspaces: config
-                        .features
-                        .vfs
-                        .iter()
-                        .flat_map(|vfs| &vfs.workspaces)
-                        .filter_map(|attachment| match &attachment.target {
-                            WorkspaceAttachmentTarget::Workspace { workspace_id } => {
-                                Some(workspace_id.clone())
-                            }
-                            _ => None,
-                        })
+                        .workspaces
+                        .into_iter()
+                        .flat_map(|workspaces| workspaces.attached)
+                        .map(|attachment| attachment.workspace_id)
                         .collect(),
-                    environments: config
-                        .features
-                        .environments
-                        .iter()
-                        .flat_map(|env| &env.environments)
-                        .map(|attachment| attachment.environment_id.clone())
-                        .collect(),
-                    mcp_servers: config
-                        .features
-                        .mcp
-                        .iter()
-                        .flat_map(|mcp| &mcp.servers)
-                        .map(|attachment| attachment.server_id.clone())
-                        .collect(),
+                    environments: environment_id.iter().cloned().collect(),
+                    mcp_servers: config.mcp_servers,
                 };
+                record.summary.environment_id = environment_id;
+                record.summary.profile = origin.profile_id.map(|profile_id| AppliedProfile {
+                    profile_id,
+                    revision: origin.profile_revision,
+                });
                 record.summary.attachments.workspaces.sort();
                 record.summary.attachments.workspaces.dedup();
-                record.summary.attachments.environments.sort();
-                record.summary.attachments.environments.dedup();
                 record.summary.attachments.mcp_servers.sort();
-                record.summary.attachments.mcp_servers.dedup();
-            }
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                environment_id,
-            }) => record.summary.active_environment_id = Some(environment_id.to_string()),
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentCleared) => {
-                record.summary.active_environment_id = None
             }
             CoreAgentEvent::Tool(ToolEvent::BatchParked { .. }) => {
                 record.summary.activity_phase = Some("awaiting".into())
@@ -254,15 +255,43 @@ pub fn project_summary(
             CoreAgentEvent::Tool(ToolEvent::BatchUnparked { .. }) => {
                 record.summary.activity_phase = None
             }
+            CoreAgentEvent::Run(RunEvent::RunningCommandsRaised { run_id, .. }) => {
+                let summary = &mut record.summary;
+                summary.answer_in_question = Some(AnswerInQuestion {
+                    run_id,
+                    preview: summary.last_message_preview.clone(),
+                    at_ms: summary.last_message_at_ms,
+                    origin: summary.last_message_origin.clone(),
+                    latest: None,
+                });
+            }
             CoreAgentEvent::Run(run) => {
+                let summary = &mut record.summary;
+                let mut answer_of = |run_id| {
+                    summary
+                        .answer_in_question
+                        .take_if(|answer| answer.run_id == run_id)
+                };
                 let (run_id, status, failure_kind) = match run {
-                    RunEvent::Completed { run_id, .. } => (run_id, LastRunStatus::Completed, None),
+                    RunEvent::Completed { run_id, output } => {
+                        if let Some(answer) = answer_of(run_id)
+                            && answer.latest.is_some()
+                            && answer.latest != output.map(|output| output.content_ref)
+                        {
+                            record.summary.last_message_preview = answer.preview;
+                            record.summary.last_message_at_ms = answer.at_ms;
+                            record.summary.last_message_origin = answer.origin;
+                        }
+                        (run_id, LastRunStatus::Completed, None)
+                    }
                     RunEvent::Failed { run_id, failure } => {
+                        answer_of(run_id);
                         (run_id, LastRunStatus::Failed, Some(failure.kind))
                     }
                     RunEvent::Cancelled { run_id }
                     | RunEvent::ForceCancelled { run_id }
                     | RunEvent::QueuedCancelled { run_id, .. } => {
+                        answer_of(run_id);
                         (run_id, LastRunStatus::Cancelled, None)
                     }
                     _ => return,
@@ -293,6 +322,11 @@ pub fn project_summary(
                     let Some(preview) = content.and_then(|content| plain_preview(&content)) else {
                         continue;
                     };
+                    if let Some(answer) = &mut record.summary.answer_in_question
+                        && role == ContextMessageRole::Assistant
+                    {
+                        answer.latest = Some(message.content.content_ref.clone());
+                    }
                     record.summary.last_message_preview = Some(preview);
                     record.summary.last_message_role = Some(role);
                     record.summary.last_message_at_ms = Some(entry.observed_at_ms);
@@ -363,7 +397,7 @@ fn project_external(record: &mut SessionRecord, event: ExternalEvent, at_ms: u64
         } => {
             summary.external_agent_id = Some(agent_id);
             summary.external_cwd = cwd;
-            summary.active_environment_id = Some(environment_id.clone());
+            summary.environment_id = Some(environment_id.clone());
             summary.attachments.environments = vec![environment_id];
         }
         ExternalEvent::CapabilitiesNegotiated {
@@ -532,7 +566,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn projection_replays_activity_terminal_state_and_preserves_unrelated_failures() {
         use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
-        use crate::{EnvironmentId, InteractionEvent, SessionId};
+        use crate::{InteractionEvent, SessionId};
         let initial = InMemorySessionStore::new()
             .create_session(CreateSession {
                 session_id: SessionId::new("summary-replay"),
@@ -548,9 +582,7 @@ mod tests {
         let run_id = RunId::new(1);
         let events = [
             CoreAgentEvent::Run(RunEvent::Started { run_id }),
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                environment_id: EnvironmentId::new("machine"),
-            }),
+            CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentCleared),
             CoreAgentEvent::Interaction(InteractionEvent::RunParked { run_id }),
             CoreAgentEvent::Interaction(InteractionEvent::RunUnparked { run_id }),
             CoreAgentEvent::Run(RunEvent::QueuedCancelled {
@@ -629,6 +661,168 @@ mod tests {
         let before = record.clone();
         project_summary(&mut record, &unrelated, |_| None);
         assert_eq!(record, before);
+    }
+
+    /// The reply to the question about running commands is not the run's output, unless
+    /// the model went on working after it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_summary_follows_the_configuration_and_its_origin() {
+        use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
+        let mut record = InMemorySessionStore::new()
+            .create_session(CreateSession {
+                session_id: crate::SessionId::new("summary-config"),
+                display_name: None,
+                display_name_source: None,
+                metadata: Default::default(),
+                origin: None,
+                delete_after_close_ms: None,
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        let mut config = crate::SessionConfig::new(crate::ModelSelection {
+            api_kind: crate::ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "model".to_owned(),
+        });
+        config.environment = Some(crate::SessionEnvironment {
+            environment_id: "build".to_owned(),
+            directory: None,
+        });
+        config.mcp_servers = vec!["wiki".to_owned(), "github".to_owned()];
+        let opened = CoreAgentLifecycleEvent::Opened {
+            config: config.clone(),
+            origin: crate::ConfigOrigin {
+                config_revision: 1,
+                profile_id: Some("coder".to_owned()),
+                profile_revision: Some(7),
+            },
+        };
+        config.environment = None;
+        let changed = CoreAgentLifecycleEvent::ConfigChanged {
+            config,
+            revision: 1,
+            origin: Default::default(),
+        };
+        let mut seq = 0;
+        let mut project = |event| {
+            seq += 1;
+            let encoded = CoreAgentCodec
+                .encode_uncommitted(&crate::UncommittedCoreAgentEvent {
+                    observed_at_ms: seq,
+                    joins: Default::default(),
+                    event: CoreAgentEvent::Lifecycle(event),
+                })
+                .unwrap();
+            let entry = StoredSessionEntry {
+                position: crate::SessionPosition {
+                    seq: crate::session::EventSeq::new(seq),
+                },
+                observed_at_ms: encoded.observed_at_ms,
+                joins: encoded.joins,
+                event: encoded.event,
+            };
+            project_summary(&mut record, &entry, |_| None);
+            record.summary.clone()
+        };
+        let summary = project(opened);
+        assert_eq!(summary.environment_id.as_deref(), Some("build"));
+        assert_eq!(summary.attachments.environments, ["build"]);
+        assert_eq!(summary.attachments.mcp_servers, ["github", "wiki"]);
+        assert_eq!(
+            summary.profile,
+            Some(AppliedProfile {
+                profile_id: "coder".to_owned(),
+                revision: Some(7),
+            })
+        );
+        let summary = project(changed);
+        assert_eq!(summary.environment_id, None);
+        assert!(summary.attachments.environments.is_empty());
+        assert_eq!(summary.profile, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_list_shows_the_answer_that_is_the_output_of_the_run() {
+        use crate::storage::{CreateSession, InMemorySessionStore, SessionStore};
+        let initial = InMemorySessionStore::new()
+            .create_session(CreateSession {
+                session_id: crate::SessionId::new("summary-question"),
+                display_name: None,
+                display_name_source: None,
+                metadata: Default::default(),
+                origin: None,
+                delete_after_close_ms: None,
+                created_at_ms: 1,
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new(1);
+        let message = |id: u64, text: &str| {
+            CoreAgentEvent::Context(ContextEvent::entries_applied(
+                id,
+                vec![ContextEntry {
+                    entry_id: crate::ContextEntryId::new(id),
+                    key: None,
+                    kind: ContextEntryKind::Message {
+                        role: ContextMessageRole::Assistant,
+                    },
+                    source: ContextEntrySource::AssistantOutput {
+                        run_id,
+                        turn_id: crate::TurnId::new(id),
+                    },
+                    content: crate::ContentRef::text(crate::BlobRef::from_bytes(text.as_bytes())),
+                    preview: Some(text.to_owned()),
+                    token_estimate: None,
+                    origin: None,
+                    provenance_ref: None,
+                    supersedes: Default::default(),
+                }],
+            ))
+        };
+        for (output, shown) in [
+            ("It runs on port 3000.", "It runs on port 3000."),
+            ("Done.", "Done."),
+        ] {
+            let mut record = initial.clone();
+            for (index, event) in [
+                CoreAgentEvent::Run(RunEvent::Started { run_id }),
+                message(1, "It runs on port 3000."),
+                CoreAgentEvent::Run(RunEvent::RunningCommandsRaised {
+                    run_id,
+                    promise_ids: Vec::new(),
+                }),
+                message(2, "Done."),
+                CoreAgentEvent::Run(RunEvent::Completed {
+                    run_id,
+                    output: Some(crate::ContentRef::text(crate::BlobRef::from_bytes(
+                        output.as_bytes(),
+                    ))),
+                }),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let encoded = CoreAgentCodec
+                    .encode_uncommitted(&crate::UncommittedCoreAgentEvent {
+                        observed_at_ms: 10 + index as u64,
+                        joins: Default::default(),
+                        event,
+                    })
+                    .unwrap();
+                let entry = StoredSessionEntry {
+                    position: crate::SessionPosition {
+                        seq: crate::session::EventSeq::new(index as u64 + 1),
+                    },
+                    observed_at_ms: encoded.observed_at_ms,
+                    joins: encoded.joins,
+                    event: encoded.event,
+                };
+                project_summary(&mut record, &entry, |_| None);
+            }
+            assert_eq!(record.summary.last_message_preview.as_deref(), Some(shown));
+            assert_eq!(record.summary.answer_in_question, None);
+        }
     }
 
     #[test]

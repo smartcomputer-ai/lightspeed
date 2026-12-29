@@ -55,6 +55,29 @@ async def test_shared_wire_cases(item):
         assert not http.is_closed
 
 
+@pytest.mark.asyncio
+async def test_start_read_and_cancel_one_command():
+    seen = []
+
+    def respond(request):
+        seen.append(f"{request.method} {request.url.raw_path.decode().removeprefix('/api/v1/universes/u')}")
+        if len(seen) == 1:
+            assert json.loads(request.content) == {"commandId": "check", "argv": ["make"], "secrets": "none"}
+        return httpx.Response(200, json={"command": {"environmentId": "machine", "commandId": "check", "status": "running"}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        async with AsyncLightspeedClient("http://localhost/api/v1", universe="u", http_client=http) as client:
+            started = await client.start_environment_command("machine", "check", argv=["make"], secrets="none")
+            assert started["command"]["status"] == "running"
+            await client.read_environment_command("machine", "check", wait_ms=30000, wake=False)
+            await client.cancel_environment_command("machine", "check", force=True)
+    assert seen == [
+        "POST /environments/machine/commands",
+        "GET /environments/machine/commands/check?waitMs=30000&wake=false",
+        "POST /environments/machine/commands/check/cancel",
+    ]
+
+
 def test_only_verbs_with_a_json_body_send_one():
     endpoint = "http://localhost/api/v1"
     method, url, body = implementation._prepare_request("session/delete", {"sessionId": "s", "cascade": True}, endpoint, "u")

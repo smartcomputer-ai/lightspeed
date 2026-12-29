@@ -70,20 +70,35 @@ pub trait AgentApiService: Send + Sync {
         params: ProfileDeleteParams,
     ) -> Result<ProfileDeleteResponse, AgentApiError>;
 
-    async fn apply_profile(
+    async fn list_profile_revisions(
         &self,
-        params: ProfileApplyParams,
-    ) -> Result<ProfileApplyResponse, AgentApiError>;
-
-    async fn session_config_options(
-        &self,
-        params: SessionConfigOptionsParams,
-    ) -> Result<SessionConfigOptionsResponse, AgentApiError>;
+        params: ProfileRevisionListParams,
+    ) -> Result<ProfileRevisionListResponse, AgentApiError>;
 
     async fn put_session_config(
         &self,
         params: SessionConfigPutParams,
     ) -> Result<SessionConfigPutResponse, AgentApiError>;
+
+    async fn put_session_environment(
+        &self,
+        params: SessionEnvironmentPutParams,
+    ) -> Result<SessionEnvironmentPutResponse, AgentApiError>;
+
+    async fn start_external_session(
+        &self,
+        params: ExternalSessionStartParams,
+    ) -> Result<SessionStartResponse, AgentApiError>;
+
+    async fn read_external_session(
+        &self,
+        params: ExternalSessionReadParams,
+    ) -> Result<ExternalSessionReadResponse, AgentApiError>;
+
+    async fn put_external_session(
+        &self,
+        params: ExternalSessionPutParams,
+    ) -> Result<ExternalSessionPutResponse, AgentApiError>;
 
     async fn read_session(
         &self,
@@ -189,16 +204,6 @@ pub trait AgentApiService: Send + Sync {
         params: SkillListParams,
     ) -> Result<SkillListResponse, AgentApiError>;
 
-    async fn activate_session_environment(
-        &self,
-        params: SessionEnvironmentActivateParams,
-    ) -> Result<SessionEnvironmentActivateResponse, AgentApiError>;
-
-    async fn deactivate_session_environment(
-        &self,
-        params: SessionEnvironmentDeactivateParams,
-    ) -> Result<SessionEnvironmentDeactivateResponse, AgentApiError>;
-
     async fn create_environment(
         &self,
         params: EnvironmentCreateParams,
@@ -290,35 +295,60 @@ pub trait AgentApiService: Send + Sync {
         ))
     }
 
-    async fn bind_environment_credential(
+    async fn put_environment_variables(
         &self,
-        params: EnvironmentCredentialBindParams,
-    ) -> Result<EnvironmentCredentialBindResponse, AgentApiError>;
+        params: EnvironmentVariablePutParams,
+    ) -> Result<EnvironmentVariablePutResponse, AgentApiError>;
 
-    async fn list_environment_credentials(
+    async fn list_environment_variables(
         &self,
-        params: EnvironmentCredentialListParams,
-    ) -> Result<EnvironmentCredentialListResponse, AgentApiError>;
+        params: EnvironmentVariableListParams,
+    ) -> Result<EnvironmentVariableListResponse, AgentApiError>;
 
-    async fn unbind_environment_credential(
+    async fn delete_environment_variable(
         &self,
-        params: EnvironmentCredentialUnbindParams,
-    ) -> Result<EnvironmentCredentialUnbindResponse, AgentApiError>;
+        params: EnvironmentVariableDeleteParams,
+    ) -> Result<EnvironmentVariableDeleteResponse, AgentApiError>;
 
-    async fn create_environment_jobs(
+    async fn put_environment_workspaces(
         &self,
-        params: EnvironmentJobCreateParams,
-    ) -> Result<EnvironmentJobCreateResponse, AgentApiError>;
+        params: EnvironmentWorkspacePutParams,
+    ) -> Result<EnvironmentWorkspacePutResponse, AgentApiError>;
 
-    async fn read_environment_jobs(
+    async fn list_environment_workspaces(
         &self,
-        params: EnvironmentJobReadParams,
-    ) -> Result<EnvironmentJobReadResponse, AgentApiError>;
+        params: EnvironmentWorkspaceListParams,
+    ) -> Result<EnvironmentWorkspaceListResponse, AgentApiError>;
 
-    async fn cancel_environment_jobs(
+    async fn delete_environment_workspace(
         &self,
-        params: EnvironmentJobCancelParams,
-    ) -> Result<EnvironmentJobCancelResponse, AgentApiError>;
+        params: EnvironmentWorkspaceDeleteParams,
+    ) -> Result<EnvironmentWorkspaceDeleteResponse, AgentApiError>;
+
+    async fn read_environment_network(
+        &self,
+        params: EnvironmentNetworkReadParams,
+    ) -> Result<EnvironmentNetworkReadResponse, AgentApiError>;
+
+    async fn update_environment_network(
+        &self,
+        params: EnvironmentNetworkUpdateParams,
+    ) -> Result<EnvironmentNetworkUpdateResponse, AgentApiError>;
+
+    async fn start_environment_command(
+        &self,
+        params: EnvironmentCommandStartParams,
+    ) -> Result<EnvironmentCommandStartResponse, AgentApiError>;
+
+    async fn read_environment_command(
+        &self,
+        params: EnvironmentCommandReadParams,
+    ) -> Result<EnvironmentCommandReadResponse, AgentApiError>;
+
+    async fn cancel_environment_command(
+        &self,
+        params: EnvironmentCommandCancelParams,
+    ) -> Result<EnvironmentCommandCancelResponse, AgentApiError>;
 
     async fn create_environment_registration_key(
         &self,
@@ -392,10 +422,30 @@ pub trait AgentApiService: Send + Sync {
         params: VfsWorkspaceUpdateParams,
     ) -> Result<VfsWorkspaceUpdateResponse, AgentApiError>;
 
+    async fn update_vfs_workspace_files(
+        &self,
+        params: VfsWorkspaceFilesUpdateParams,
+    ) -> Result<VfsWorkspaceFilesUpdateResponse, AgentApiError>;
+
     async fn delete_vfs_workspace(
         &self,
         params: VfsWorkspaceDeleteParams,
     ) -> Result<VfsWorkspaceDeleteResponse, AgentApiError>;
+
+    async fn list_vfs_workspace_environments(
+        &self,
+        params: VfsWorkspaceEnvironmentListParams,
+    ) -> Result<VfsWorkspaceEnvironmentListResponse, AgentApiError>;
+
+    async fn list_vfs_workspace_revisions(
+        &self,
+        params: VfsWorkspaceRevisionListParams,
+    ) -> Result<VfsWorkspaceRevisionListResponse, AgentApiError>;
+
+    async fn restore_vfs_workspace_revision(
+        &self,
+        params: VfsWorkspaceRevisionRestoreParams,
+    ) -> Result<VfsWorkspaceRevisionRestoreResponse, AgentApiError>;
 
     /// Create-or-replace an MCP server document. `expected_revision` is
     /// checked only when the record already exists.

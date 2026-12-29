@@ -47,6 +47,9 @@ fn create(request: &str, environment: &str, at: i64) -> CreateEnvironment {
         idle: None,
         display_name: None,
         metadata: BTreeMap::new(),
+        variables: BTreeMap::new(),
+        network: None,
+        workspaces: BTreeMap::new(),
         created_at_ms: at,
     }
 }
@@ -67,6 +70,8 @@ fn build(version: &str) -> DaemonBuild {
         version: Some(version.to_owned()),
         git_sha: Some("aaaa".to_owned()),
         protocol_version: 4,
+        protocol_revision: 0,
+        os: None,
     }
 }
 
@@ -75,6 +80,8 @@ fn observed(phase: TargetPhase, power: Option<PowerState>, at: i64) -> ObservedT
         phase,
         power,
         message: None,
+        mounts: Vec::new(),
+        network: None,
         observed_at_ms: at,
     }
 }
@@ -606,6 +613,8 @@ async fn failing_applies_to_provisioning_and_open_rows_only() {
                 version: None,
                 git_sha: None,
                 protocol_version: 3,
+                protocol_revision: 0,
+                os: None,
             }),
             at_ms: 3_000,
         })
@@ -2662,7 +2671,7 @@ fn states_and_close_reasons_round_trip_their_stored_names() {
 }
 
 #[test]
-fn only_retrievable_credentials_may_be_bound_into_an_environment() {
+fn only_retrievable_credentials_may_supply_a_variable() {
     let credential_id = CredentialId::new("cred_repo");
     assert_eq!(
         require_bindable_credential(&credential_id, CredentialExposure::Retrievable),
@@ -2670,12 +2679,12 @@ fn only_retrievable_credentials_may_be_bound_into_an_environment() {
     );
     assert_eq!(
         require_bindable_credential(&credential_id, CredentialExposure::Brokered),
-        Err(EnvironmentCredentialSourceRefusal::BrokeredCredential { credential_id })
+        Err(EnvironmentVariableSourceRefusal::BrokeredCredential { credential_id })
     );
 }
 
 #[test]
-fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
+fn only_a_model_api_key_provider_credential_may_supply_a_variable() {
     let provider_id = CredentialProviderId::new("model:openai");
     assert_eq!(
         require_bindable_provider(&provider_id, CredentialProviderKind::ModelApiKey, true),
@@ -2684,17 +2693,17 @@ fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
     // A provider whose vault keeps its key from machines is refused.
     assert_eq!(
         require_bindable_provider(&provider_id, CredentialProviderKind::ModelApiKey, false),
-        Err(EnvironmentCredentialSourceRefusal::ProviderNotBindable {
+        Err(EnvironmentVariableSourceRefusal::ProviderNotBindable {
             provider_id: provider_id.clone(),
         })
     );
 
     // A GitHub App's credential is its private key; the refusal names the
-    // credential to bind in its place.
+    // credential to use in its place.
     let github = CredentialProviderId::new("github");
     assert_eq!(
         require_bindable_provider(&github, CredentialProviderKind::GitHubApp, true),
-        Err(EnvironmentCredentialSourceRefusal::GitHubAppProvider {
+        Err(EnvironmentVariableSourceRefusal::GitHubAppProvider {
             provider_id: github,
         })
     );
@@ -2708,7 +2717,7 @@ fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
     ] {
         assert_eq!(
             require_bindable_provider(&provider_id, kind, true),
-            Err(EnvironmentCredentialSourceRefusal::NotModelApiKeyProvider {
+            Err(EnvironmentVariableSourceRefusal::NotModelApiKeyProvider {
                 provider_id: provider_id.clone(),
             }),
             "{kind:?}"
@@ -2716,43 +2725,415 @@ fn only_a_model_api_key_provider_credential_may_be_bound_into_an_environment() {
     }
 }
 
-#[test]
-fn a_credential_source_names_its_vault() {
-    let vault_id = Uuid::from_u128(9);
-    let source = EnvironmentCredentialSource::Credential {
-        credential_id: CredentialId::new("cred_repo"),
-        vault_id,
-    };
-    assert_eq!(source.vault_id(), vault_id);
-    let json = serde_json::to_value(&source).unwrap();
-    assert_eq!(
-        json,
-        serde_json::json!({
-            "type": "credential",
-            "credential_id": "cred_repo",
-            "vault_id": vault_id.to_string(),
-        })
-    );
-    assert_eq!(
-        serde_json::from_value::<EnvironmentCredentialSource>(json).unwrap(),
-        source
-    );
-    let provider = EnvironmentCredentialSource::ProviderKey {
-        provider_id: CredentialProviderId::new("model:openai"),
-        vault_id,
-    };
-    assert_eq!(provider.vault_id(), vault_id);
+fn plain(value: &str) -> EnvironmentVariableDraft {
+    EnvironmentVariableDraft {
+        source: EnvironmentVariableSource::Value {
+            value: value.to_owned(),
+        },
+        delivery: EnvironmentVariableDelivery::Value,
+        description: None,
+        metadata: BTreeMap::new(),
+    }
+}
+
+fn put_variables(
+    environment: &str,
+    variables: &[(&str, &str)],
+    at_ms: i64,
+) -> PutEnvironmentVariables {
+    PutEnvironmentVariables {
+        environment_id: EnvironmentId::new(environment),
+        variables: variables
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), plain(value)))
+            .collect(),
+        create_only: false,
+        at_ms,
+    }
 }
 
 #[test]
-fn a_stored_secret_is_not_a_credential_source() {
-    // Only credentials and model provider keys can be bound; a bare secret id
-    // has no exposure rule to check and is not a source.
-    let error = serde_json::from_value::<EnvironmentCredentialSource>(serde_json::json!({
-        "type": "direct_secret",
-        "secret_id": "authsec_1",
-    }));
-    assert!(error.is_err());
+fn a_secret_names_its_vault_and_a_plain_value_has_none() {
+    let vault_id = Uuid::from_u128(9);
+    let secret = EnvironmentVariableSource::Credential {
+        credential_id: CredentialId::new("cred_repo"),
+        vault_id,
+    };
+    assert_eq!(secret.vault_id(), Some(vault_id));
+    assert!(secret.is_secret());
+    let provider = EnvironmentVariableSource::ProviderKey {
+        provider_id: CredentialProviderId::new("model:openai"),
+        vault_id,
+    };
+    assert_eq!(provider.vault_id(), Some(vault_id));
+    let value = plain("eu-west-1").source;
+    assert_eq!(value.vault_id(), None);
+    assert!(!value.is_secret());
+}
+
+#[test]
+fn reserved_and_malformed_variable_names_cannot_be_set() {
+    for name in ["AWS_REGION", "_x", "a1", "HOMEPAGE", "MY_PATH"] {
+        assert!(validate_settable_variable_name(name).is_ok(), "{name}");
+    }
+    for name in [
+        "PATH",
+        "Path",
+        "HOME",
+        "LIGHTSPEED_TOKEN",
+        "lightspeed_x",
+        "",
+        "1A",
+        "A-B",
+        "A B",
+        "Ä",
+        &"A".repeat(129),
+    ] {
+        assert!(validate_settable_variable_name(name).is_err(), "{name}");
+    }
+}
+
+#[test]
+fn a_file_cannot_have_the_name_of_a_windows_device() {
+    let draft = |delivery| EnvironmentVariableDraft {
+        source: EnvironmentVariableSource::Value {
+            value: "x".to_owned(),
+        },
+        delivery,
+        description: None,
+        metadata: BTreeMap::new(),
+    };
+    for name in ["AUX", "con", "NUL", "COM1", "lpt9"] {
+        let refused = draft(EnvironmentVariableDelivery::File).validate(name);
+        assert!(refused.is_err(), "{name}");
+        let value = draft(EnvironmentVariableDelivery::Value).validate(name);
+        assert!(value.is_ok(), "{name}");
+    }
+    for name in ["AUX_FILE", "COM", "COM10", "CONSOLE"] {
+        let file = draft(EnvironmentVariableDelivery::File).validate(name);
+        assert!(file.is_ok(), "{name}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn variables_are_set_together_or_not_at_all() {
+    let (_, store) = store().await;
+    let environment = open_provisioned(&store, "env-1").await.environment_id;
+    let written = store
+        .put_variables(put_variables("env-1", &[("B", "2"), ("A", "1")], 3_000))
+        .await
+        .expect("put");
+    assert_eq!(
+        written
+            .iter()
+            .map(|record| record.name.as_str())
+            .collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    // One bad entry keeps the good one from being written.
+    assert!(
+        store
+            .put_variables(put_variables("env-1", &[("C", "3"), ("PATH", "/x")], 3_100))
+            .await
+            .is_err()
+    );
+    // A second writer that only means to create does not replace the first.
+    assert!(matches!(
+        store
+            .put_variables(PutEnvironmentVariables {
+                create_only: true,
+                ..put_variables("env-1", &[("A", "other"), ("D", "4")], 3_200)
+            })
+            .await,
+        Err(EnvironmentRegistryError::AlreadyExists { id, .. }) if id == "env-1/A"
+    ));
+    let listed = store.list_variables(&environment).await.expect("list");
+    assert_eq!(listed, written);
+
+    // Replacing keeps when it was created.
+    let replaced = store
+        .put_variables(put_variables("env-1", &[("A", "new")], 4_000))
+        .await
+        .expect("replace");
+    assert_eq!(
+        (replaced[0].created_at_ms, replaced[0].updated_at_ms),
+        (3_000, 4_000)
+    );
+    store
+        .delete_variable(&environment, "B")
+        .await
+        .expect("delete");
+    assert!(matches!(
+        store.delete_variable(&environment, "B").await,
+        Err(EnvironmentRegistryError::NotFound { .. })
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn names_that_differ_only_in_case_do_not_share_a_machine() {
+    let (_, store) = store().await;
+    open_provisioned(&store, "env-1").await;
+    store
+        .put_variables(put_variables("env-1", &[("Token", "1")], 3_000))
+        .await
+        .expect("put");
+    assert!(
+        store
+            .put_variables(put_variables("env-1", &[("TOKEN", "2")], 3_100))
+            .await
+            .is_err()
+    );
+    assert!(
+        store
+            .put_variables(put_variables("env-1", &[("x", "1"), ("X", "2")], 3_200))
+            .await
+            .is_err()
+    );
+    store
+        .put_variables(put_variables("env-1", &[("Token", "2")], 3_300))
+        .await
+        .expect("the same name is replaced");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_new_environment_has_its_variables_and_network_from_the_start() {
+    let (_, store) = store().await;
+    let request = CreateEnvironment {
+        variables: [("AWS_REGION".to_owned(), plain("eu-west-1"))].into(),
+        network: Some(EnvironmentNetworkDraft {
+            access: NetworkAccess::Restricted,
+            destinations: [destination("ledger", "ledger-db.internal", &[1521])].into(),
+        }),
+        ..create("r-1", "env-1", 2_000)
+    };
+    let created = store
+        .create_environment(request.clone())
+        .await
+        .expect("create");
+    let network = store
+        .read_network(&created.environment_id)
+        .await
+        .expect("network");
+    assert_eq!(network.revision, 1);
+    assert_eq!(network.access, NetworkAccess::Restricted);
+    assert_eq!(network.next_attempt_at_ms, Some(2_000));
+    // While the machine is being created, its creation carries the network.
+    assert!(store.list_network_work(9_000, 10).await.unwrap().is_empty());
+
+    // A retry returns the environment and leaves later changes alone.
+    store
+        .put_variables(put_variables(
+            "env-1",
+            &[("AWS_REGION", "us-east-1")],
+            3_000,
+        ))
+        .await
+        .expect("change");
+    store.create_environment(request).await.expect("retry");
+    let variables = store
+        .list_variables(&created.environment_id)
+        .await
+        .expect("variables");
+    assert_eq!(variables.len(), 1);
+    assert_eq!(variables[0].source, plain("us-east-1").source);
+}
+
+fn destination(
+    name: &str,
+    host: &str,
+    ports: &[u16],
+) -> (DestinationName, EnvironmentDestinationDraft) {
+    (
+        DestinationName::new(name).unwrap(),
+        EnvironmentDestinationDraft {
+            host: NetworkHost::new(host).unwrap(),
+            ports: ports.to_vec(),
+            description: None,
+            metadata: BTreeMap::new(),
+        },
+    )
+}
+
+fn network_change(environment: &str, at_ms: i64) -> ChangeEnvironmentNetwork {
+    ChangeEnvironmentNetwork {
+        environment_id: EnvironmentId::new(environment),
+        access: None,
+        put: BTreeMap::new(),
+        create_only: false,
+        remove: BTreeSet::new(),
+        at_ms,
+    }
+}
+
+fn reported(revision: u64) -> NetworkObservation {
+    NetworkObservation {
+        revision,
+        access: NetworkAccess::Restricted,
+        destinations: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_network_change_is_owed_until_the_provider_reports_its_revision() {
+    let (_, store) = store().await;
+    let environment = open_provisioned(&store, "env-1").await.environment_id;
+    assert_eq!(
+        store.read_network(&environment).await.unwrap(),
+        EnvironmentNetworkRecord::unset(environment.clone())
+    );
+
+    let changed = store
+        .change_network(ChangeEnvironmentNetwork {
+            access: Some(NetworkAccess::Restricted),
+            put: [destination("wiki", "wiki.example.com", &[])].into(),
+            ..network_change("env-1", 3_000)
+        })
+        .await
+        .expect("restrict");
+    assert_eq!(changed.revision, 1);
+    assert_eq!(
+        changed.destinations.values().next().unwrap().ports,
+        [DEFAULT_DESTINATION_PORT]
+    );
+    assert_eq!(store.list_network_work(2_999, 10).await.unwrap(), []);
+    assert_eq!(store.list_network_work(3_000, 10).await.unwrap().len(), 1);
+
+    // A failed attempt waits, with a reason people can read.
+    let waiting = store
+        .schedule_network_attempt(ScheduleNetworkAttempt {
+            environment_id: environment.clone(),
+            revision: 1,
+            next_attempt_at_ms: Some(5_000),
+            attempts: 1,
+            message: Some("the provider did not answer".to_owned()),
+        })
+        .await
+        .expect("schedule");
+    assert_eq!(waiting.attempts, 1);
+    assert_eq!(store.list_network_work(4_000, 10).await.unwrap(), []);
+
+    // A newer change is due at once, and the outcome of the older attempt no
+    // longer matters.
+    store
+        .change_network(ChangeEnvironmentNetwork {
+            put: [destination("db", "10.0.0.5", &[5432, 5432, 5433])].into(),
+            ..network_change("env-1", 4_000)
+        })
+        .await
+        .expect("add");
+    store
+        .schedule_network_attempt(ScheduleNetworkAttempt {
+            environment_id: environment.clone(),
+            revision: 1,
+            next_attempt_at_ms: None,
+            attempts: 0,
+            message: None,
+        })
+        .await
+        .expect("late outcome");
+    let current = store.read_network(&environment).await.unwrap();
+    assert_eq!(
+        (current.revision, current.next_attempt_at_ms),
+        (2, Some(4_000))
+    );
+    assert_eq!(
+        current.destinations[&DestinationName::new("db").unwrap()].ports,
+        [5432, 5433]
+    );
+
+    for (revision, owed) in [(1, true), (2, false)] {
+        store
+            .record_target_observation(observation(
+                &environment,
+                Some("target-env-1"),
+                ObservedTarget {
+                    network: Some(reported(revision)),
+                    ..observed(TargetPhase::Active, None, 6_000 + revision as i64)
+                },
+            ))
+            .await
+            .expect("report");
+        assert_eq!(
+            store
+                .read_network(&environment)
+                .await
+                .unwrap()
+                .next_attempt_at_ms
+                .is_some(),
+            owed,
+            "revision {revision}"
+        );
+    }
+}
+
+#[test]
+fn writing_what_is_there_already_changes_nothing() {
+    let mut record = EnvironmentNetworkRecord::unset(EnvironmentId::new("env-1"));
+    let change = |at_ms| ChangeEnvironmentNetwork {
+        access: Some(NetworkAccess::Restricted),
+        put: [destination("wiki", "wiki.example.com", &[443])].into(),
+        ..network_change("env-1", at_ms)
+    };
+    assert!(change(1_000).apply(&mut record, true).unwrap());
+    let before = record.clone();
+    assert!(!change(2_000).apply(&mut record, true).unwrap());
+    assert_eq!(record, before);
+}
+
+#[test]
+fn nobody_is_owed_a_change_of_a_connected_machine() {
+    let mut record = EnvironmentNetworkRecord::unset(EnvironmentId::new("env-1"));
+    ChangeEnvironmentNetwork {
+        access: Some(NetworkAccess::Restricted),
+        ..network_change("env-1", 1_000)
+    }
+    .apply(&mut record, false)
+    .unwrap();
+    assert_eq!(record.access, NetworkAccess::Restricted);
+    assert_eq!((record.revision, record.next_attempt_at_ms), (1, None));
+}
+
+#[test]
+fn a_destination_is_created_once_and_removed_by_name() {
+    let mut record = EnvironmentNetworkRecord::unset(EnvironmentId::new("env-1"));
+    let create = || ChangeEnvironmentNetwork {
+        put: [destination("wiki", "wiki.example.com", &[443])].into(),
+        create_only: true,
+        ..network_change("env-1", 1_000)
+    };
+    create().apply(&mut record, true).unwrap();
+    assert!(matches!(
+        create().apply(&mut record, true),
+        Err(EnvironmentRegistryError::AlreadyExists { .. })
+    ));
+    let remove = |name: &str| ChangeEnvironmentNetwork {
+        remove: [DestinationName::new(name).unwrap()].into(),
+        ..network_change("env-1", 2_000)
+    };
+    assert!(matches!(
+        remove("other").apply(&mut record, true),
+        Err(EnvironmentRegistryError::NotFound { .. })
+    ));
+    assert!(remove("wiki").apply(&mut record, true).unwrap());
+    assert!(record.destinations.is_empty());
+    // Setting and removing one name at once has no meaning.
+    assert!(matches!(
+        ChangeEnvironmentNetwork {
+            put: [destination("wiki", "wiki.example.com", &[443])].into(),
+            ..remove("wiki")
+        }
+        .apply(&mut record, true),
+        Err(EnvironmentRegistryError::InvalidInput { .. })
+    ));
+    // A port nobody can connect to is refused.
+    assert!(
+        ChangeEnvironmentNetwork {
+            put: [destination("bad", "10.0.0.1", &[0])].into(),
+            ..network_change("env-1", 3_000)
+        }
+        .apply(&mut record, true)
+        .is_err()
+    );
 }
 
 #[test]
@@ -2850,4 +3231,22 @@ async fn registering_a_provider_grants_no_implicit_access() {
             .await,
         Err(EnvironmentRegistryError::NotFound { .. })
     ));
+}
+
+#[test]
+fn a_daemon_names_its_system_in_its_target() {
+    for (target, os) in [
+        ("x86_64-unknown-linux-musl", DaemonOs::Linux),
+        ("aarch64-apple-darwin", DaemonOs::Macos),
+        ("x86_64-pc-windows-msvc", DaemonOs::Windows),
+        ("x86_64-unknown-freebsd", DaemonOs::Other),
+    ] {
+        let daemon = ImplementationInfo::new("lightspeed-envd")
+            .and_then(|info| info.with_target(target))
+            .unwrap();
+        assert_eq!(DaemonBuild::from_implementation(&daemon, 8, 0).os, Some(os));
+        assert_eq!(DaemonOs::parse(os.as_str()), Some(os));
+    }
+    let unnamed = ImplementationInfo::new("other-daemon").unwrap();
+    assert_eq!(DaemonBuild::from_implementation(&unnamed, 8, 0).os, None);
 }

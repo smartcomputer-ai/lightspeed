@@ -1,5 +1,8 @@
 //! Bounded installation probes. Only observed shells enter the remote catalog.
-use crate::exec::{AfterExit, ExecOptions, OutputSink, PreparedCommand};
+use crate::{
+    exec::{ExecOptions, OutputSink, PreparedCommand},
+    secrets::DeliveredSecrets,
+};
 use environment_protocol::{
     data::{
         exec::{CommandSpec, ExecInput, ExitStatus, OutputStream, StoppedBy},
@@ -57,9 +60,12 @@ async fn probe(executable: &Path, args: &[&str], scrubbed_env: &[String]) -> Opt
             cwd: None,
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: None,
             input: ExecInput::None {},
             timeout_ms: None,
+            folders: Vec::new(),
         },
+        DeliveredSecrets::default(),
         std::env::current_dir().ok()?,
         &scrubbed_env,
         None,
@@ -70,7 +76,6 @@ async fn probe(executable: &Path, args: &[&str], scrubbed_env: &[String]) -> Opt
             ExecOptions {
                 timeout: Some(Duration::from_secs(3)),
                 terminate_grace: Duration::ZERO,
-                after_exit: AfterExit::Keep,
             },
             4096,
         )

@@ -1,0 +1,28 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "digests": [
+      "sha256:abababababababababababababababababababababababababababababababab",
+      "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ]
+  },
+  "response": {
+    "digests": [
+      "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    ],
+    "partial": [
+      {
+        "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "offset": 4194304
+      }
+    ]
+  },
+  "error": {
+    "code": -32004,
+    "message": "folder ws-skills is not connected",
+    "data": {
+      "kind": "notFound"
+    }
+  }
+}

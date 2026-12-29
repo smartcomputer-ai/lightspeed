@@ -1,8 +1,7 @@
 {
   "params": {
     "processId": "proc-7",
-    "after": 16384,
-    "ack": 16384,
+    "seriesId": "call-17",
     "maxBytes": 65536,
     "waitMs": 20000,
     "returnOn": "anyOutput"
@@ -40,7 +39,6 @@
     "stoppedBy": "terminate",
     "pid": 4242,
     "leftovers": {
-      "disposition": "kept",
       "processes": [
         {
           "pid": 4250,

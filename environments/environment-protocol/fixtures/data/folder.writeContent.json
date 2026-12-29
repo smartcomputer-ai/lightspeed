@@ -1,0 +1,29 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "epoch": 42,
+    "parts": [
+      {
+        "digest": "sha256:abababababababababababababababababababababababababababababababab",
+        "sizeBytes": 5,
+        "data": "aGVsbG8="
+      },
+      {
+        "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "sizeBytes": 8388613,
+        "offset": 8388608,
+        "data": "d29ybGQ="
+      }
+    ]
+  },
+  "response": {},
+  "error": {
+    "code": -32007,
+    "message": "the content does not have its digest",
+    "data": {
+      "kind": "failedPrecondition",
+      "reason": "digestMismatch"
+    }
+  }
+}

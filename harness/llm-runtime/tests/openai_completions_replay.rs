@@ -72,16 +72,8 @@ async fn start_run(
     let action = drive
         .admit_command(
             harness::CoreAgentCommand::OpenSession {
-                config: harness::SessionConfig {
-                    model,
-                    generation: Default::default(),
-                    limits: Default::default(),
-                    context: harness::ContextConfig {
-                        input_limit_tokens: None,
-                        compaction: None,
-                    },
-                    features: Default::default(),
-                },
+                origin: Default::default(),
+                config: harness::SessionConfig::new(model),
             },
             1,
         )
@@ -105,6 +97,7 @@ async fn start_run(
                 notify_on_terminal: Vec::new(),
                 run_config: Default::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
                 source: harness::RunRequestSource::Input {
                     input: vec![ContextEntryInput {
                         kind: ContextEntryKind::Message {

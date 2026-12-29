@@ -88,7 +88,11 @@ impl GatewayAgentApi {
         if owner_state.lifecycle.status != CoreAgentStatus::Open {
             return Err(AgentApiError::rejected("agent message parent is not open"));
         }
-        let features = owner_state.lifecycle.config.as_ref().map(|c| &c.features);
+        let owner_grant = owner_state
+            .lifecycle
+            .config
+            .as_ref()
+            .and_then(SessionConfig::delegation);
         for child in [&sender, &recipient]
             .into_iter()
             .filter(|s| &s.session_id != owner)
@@ -98,16 +102,12 @@ impl GatewayAgentApi {
                 .as_ref()
                 .ok_or_else(outside_relationship)?
                 .agent;
-            require_binding(
-                binding,
-                features.and_then(|f| f.subagents.as_ref()),
-                features.and_then(|f| f.environments.as_ref()),
-            )?;
+            require_binding(binding, owner_grant.as_ref(), owner_state.environment())?;
             if owner == &sender.session_id {
                 require_binding(
                     binding,
                     request.subagents_policy.as_ref(),
-                    request.environment_policy.as_ref(),
+                    request.machine(),
                 )?;
             }
         }
@@ -275,10 +275,10 @@ fn outside_relationship() -> AgentApiError {
 
 fn require_binding(
     binding: &SubagentOriginAgent,
-    grant: Option<&harness::SubagentsFeature>,
-    environments: Option<&harness::EnvironmentsFeature>,
+    grant: Option<&harness::SubagentsConfig>,
+    machine: Option<(&harness::SessionEnvironment, &harness::EnvironmentUse)>,
 ) -> Result<(), AgentApiError> {
-    if grant.is_some_and(|grant| binding.permitted_by(grant, environments)) {
+    if grant.is_some_and(|grant| binding.permitted_by(grant, machine)) {
         Ok(())
     } else {
         Err(AgentApiError::rejected(

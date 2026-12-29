@@ -1,6 +1,7 @@
 //! `fs/scan`: a small, bounded observation of several roots, for catalogs
 //! such as skill and prompt discovery. An observation, not use: it never
-//! resets the idle clock. Large trees go through `transfer/*`.
+//! resets the idle clock. Large trees are connected as folders
+//! (`folder/*`).
 //!
 //! Each root is reported on its own, so one bad entry or one failed root
 //! never hides the others.
@@ -86,7 +87,7 @@ pub struct ScanLimits {
 /// `fs/scan` response: one result per requested root, in request order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanResponse {
     /// Never empty.
     pub roots: Vec<ScanRootResult>,
@@ -98,8 +99,7 @@ pub struct ScanResponse {
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum ScanRootResult {
     /// Every selected entry, plus what was skipped and why.
@@ -139,7 +139,7 @@ pub enum ScanRootResult {
 /// One selected entry below a root.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanEntry {
     /// Relative to the root as requested.
     pub path: TreePath,
@@ -152,7 +152,7 @@ pub struct ScanEntry {
 /// An entry a scan left out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanSkip {
     /// Absent when the entry's name is not UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +163,7 @@ pub struct ScanSkip {
 /// Why a scan left an entry out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum ScanSkipReason {
     /// Larger than `maxFileBytes`.
@@ -177,6 +178,9 @@ pub enum ScanSkipReason {
     NonUtf8Name,
     /// The entry vanished or could not be read during the walk.
     Unreadable,
+    /// A reason this side does not know yet.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Opaque fingerprint of one root's selection, prefixed `scan:v1:`, at most

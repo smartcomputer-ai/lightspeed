@@ -87,9 +87,9 @@ pub struct AgentCallArgs {
     /// Native profile ID from the session's sub-agent catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// An agent advertised by a specific environment in the catalog.
+    /// An agent that the session's machine advertises, by its name in the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_agent: Option<harness::SubagentExternalConfig>,
+    pub environment_agent: Option<String>,
     /// An existing direct child of this parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_session_id: Option<String>,
@@ -104,13 +104,8 @@ impl AgentCallArgs {
     pub fn validate(&self) -> ToolResult<()> {
         match (&self.agent, &self.environment_agent, &self.child_session_id) {
             (Some(agent), None, None) if !agent.trim().is_empty() => {}
-            (None, Some(target), None) => {
-                harness::EnvironmentId::try_new(&target.environment_id).map_err(|error| {
-                    ToolError::InvalidRequest {
-                        message: error.to_string(),
-                    }
-                })?;
-                environment_protocol::ids::ServerName::new(&target.agent_id).map_err(|error| {
+            (None, Some(agent), None) => {
+                environment_protocol::ids::ServerName::new(agent).map_err(|error| {
                     ToolError::InvalidRequest {
                         message: error.to_string(),
                     }
@@ -156,29 +151,25 @@ pub struct SubagentExecutionContext {
     pub child_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<harness::SubagentExternalConfig>,
-    /// Working directory on the target attachment captured for a newly launched external child.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_working_directory: Option<String>,
     /// The parent's grant limits at admission; the prepare activity
     /// attenuates them by the parent's own origin.
     pub grant_limits: SubagentLimits,
-    /// The parent's active environment at admission, or its absence. An
-    /// `inherit` attachment in the child's profile resolves against this
-    /// captured value, so a parent switch after admission or an activity
-    /// retry never changes what the child inherits.
+    /// Where the parent worked at admission. An agent on the machine starts there, and so
+    /// does a child whose profile has no machine of its own. A later move of the parent
+    /// or a repeated activity never changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_active_environment_id: Option<String>,
+    pub parent_environment: Option<harness::SessionEnvironment>,
 }
 
 impl SubagentExecutionContext {
-    pub const VERSION: u32 = 2;
+    pub const VERSION: u32 = 3;
 
     pub fn new(
         parent_session_id: String,
         parent_run_id: u64,
         agent_profile_id: String,
         grant_limits: SubagentLimits,
-        parent_active_environment_id: Option<String>,
+        parent_environment: Option<harness::SessionEnvironment>,
     ) -> Self {
         Self {
             version: Self::VERSION,
@@ -187,9 +178,8 @@ impl SubagentExecutionContext {
             agent_profile_id,
             child_session_id: None,
             external: None,
-            external_working_directory: None,
             grant_limits,
-            parent_active_environment_id,
+            parent_environment,
         }
     }
 }
@@ -223,16 +213,16 @@ pub enum SubagentResultStatus {
     Deadline,
 }
 
-pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v3";
+pub const SUBAGENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.subagents.catalog.v4";
 
-/// The allowed native profiles, advertised environment agents and reachable
+/// The allowed profiles, the agents that the machine advertises, and the reachable
 /// sessions. Changes append a catalog entry at the next context refresh.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentCatalogSnapshot {
     pub schema_version: String,
     pub agents: Vec<SubagentCatalogAgent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub external_agents: Vec<harness::SubagentExternalConfig>,
+    pub environment_agents: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<crate::agent_list::AgentDirectoryEntry>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -255,17 +245,15 @@ pub struct SubagentCatalogAgent {
 impl SubagentCatalogSnapshot {
     pub fn new(
         mut agents: Vec<SubagentCatalogAgent>,
-        mut external_agents: Vec<harness::SubagentExternalConfig>,
+        mut environment_agents: Vec<String>,
         limits: SubagentLimits,
     ) -> Self {
         agents.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
-        external_agents.sort_by(|a, b| {
-            (&a.environment_id, &a.agent_id).cmp(&(&b.environment_id, &b.agent_id))
-        });
+        environment_agents.sort();
         Self {
             schema_version: SUBAGENT_CATALOG_SCHEMA_VERSION.to_owned(),
             agents,
-            external_agents,
+            environment_agents,
             sessions: Vec::new(),
             more_sessions: false,
             limits,
@@ -351,14 +339,8 @@ fn agent_call_input_schema() -> Value {
                 "description": "New native child: profile ID from the catalog. Choose exactly one of agent, environment_agent or child_session_id."
             },
             "environment_agent": {
-                "type": "object",
-                "description": "New external child: copy an advertised environment_id and agent_id pair.",
-                "properties": {
-                    "environment_id": { "type": "string" },
-                    "agent_id": { "type": "string" }
-                },
-                "required": ["environment_id", "agent_id"],
-                "additionalProperties": false
+                "type": "string",
+                "description": "New external child: an agent of this session's machine from the catalog."
             },
             "child_session_id": {
                 "type": "string",
@@ -458,7 +440,7 @@ mod tests {
                 .validate()
                 .is_ok()
         );
-        let environment_agent = json!({"environment_id": "dev", "agent_id": "codex"});
+        let environment_agent = json!("codex");
         let external: AgentCallArgs = serde_json::from_value(
             json!({"environment_agent": environment_agent, "input": "Review", "label": "Reviewer"}),
         )
@@ -467,8 +449,8 @@ mod tests {
         for invalid in [
             json!({"environment_agent": environment_agent, "agent": "codex", "input": "Review"}),
             json!({"environment_agent": environment_agent, "child_session_id": "child-1", "input": "Review"}),
-            json!({"environment_agent": {"environment_id": "", "agent_id": "codex"}, "input": "Review"}),
-            json!({"environment_agent": {"environment_id": "dev", "agent_id": "bad id"}, "input": "Review"}),
+            json!({"environment_agent": "", "input": "Review"}),
+            json!({"environment_agent": "bad id", "input": "Review"}),
             json!({"input": "Review"}),
             json!({"child_session_id": "child-1", "agent": "reviewer", "input": "Review"}),
         ] {

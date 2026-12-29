@@ -18,19 +18,26 @@
 //!   (a repeat answers `closed`), and answers `closed` without `targetId`
 //!   for an owner with nothing;
 //! - optional methods (`target/setPower` without `capabilities.power`,
-//!   `ingress/*` without `capabilities.ingress`) answer
-//!   `capabilityUnavailable`;
+//!   `target/setNetwork` without `capabilities.network`, `ingress/*` without
+//!   `capabilities.ingress`) answer `capabilityUnavailable`;
+//! - without network rules (no `capabilities.network`, or a template
+//!   without `network`), a `target/create` with a `restricted` network
+//!   answers `capabilityUnavailable` and creates nothing;
+//! - with them, the target starts with the network it is created with,
+//!   `target/setNetwork` replaces it, the observation follows the newest
+//!   revision and names every destination in order, a template with
+//!   `addresses` reports a name as `blocked`, and an older revision changes
+//!   nothing;
 //! - when the suite is given the provider's data route base, the created
 //!   target's data route ([`provider_data_route`]) upgrades, refusing at
-//!   most `waking` or `booting` with `Retry-After` on the way; with
+//!   most `waking`, `booting` or `capacity` with `Retry-After` on the way; with
 //!   `capabilities.power` and a template that lists a powered-down state,
 //!   a target moved there by `target/setPower` wakes on the next dial
 //!   (obligation 2); and once the target is closed the route refuses
 //!   410 `gone`.
 //!
-//! Every answer is decoded strictly, so an observation that carries a
-//! member this protocol version does not define fails the check that read
-//! it. Owners are `{universeId, environmentId}`.
+//! Whether a destination is really reachable is not checked: that takes a
+//! program on the target.
 //!
 //! The suite creates one target from the configured template and closes it
 //! again; every other check uses fresh owners that hold nothing. The data
@@ -54,20 +61,24 @@ use std::{
 };
 
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION,
     bytes::SecretString,
     control::{
         handshake::{ControllerInitializeParams, ControllerInitializeResponse},
         ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
+        network::{
+            DestinationState, NetworkAccess, NetworkDestination, NetworkHost, NetworkObservation,
+            NetworkSupport, SetTargetNetworkParams, TargetNetwork,
+        },
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, PowerState,
             SetTargetPowerParams, TargetObservation, TargetOwner, TargetPhase, TargetRef,
         },
-        template::ListTemplatesParams,
+        template::{EnvironmentTemplate, ListTemplatesParams},
     },
     error::{Capability, ErrorData, PreconditionReason, ProtocolErrorKind},
     handshake::Plane,
-    ids::{ProviderTargetId, TemplateId},
+    ids::{DestinationName, ProviderTargetId, TemplateId},
     manifest::{ControllerInitialize, TargetGet},
     routes::{DataRouteBase, DataRouteRefusal, provider_data_route},
 };
@@ -248,7 +259,23 @@ pub async fn run(suite: &ControllerConformance) -> ConformanceReport {
     );
 
     let owner = (suite.owner)();
-    let created = check_create(suite, &client, &owner).await;
+    let template = match find_template(suite, &client, &owner).await {
+        Ok(template) => template,
+        Err(error) => {
+            report.record("template.list", Err(error));
+            let _ = client.close().await;
+            return report;
+        }
+    };
+    report.record("template.list", Ok(()));
+    let network = template.network.filter(|_| initialize.capabilities.network);
+    if network.is_none() {
+        report.record(
+            "target.create.networkUnavailable",
+            check_create_refuses_network(suite, &client).await,
+        );
+    }
+    let created = check_create(suite, &client, &owner, network).await;
     let created_target = created.as_ref().ok().cloned().flatten();
     report.record("target.create", created.map(|_| ()));
     let route = created_target.as_ref().and_then(|target_id| {
@@ -263,21 +290,22 @@ pub async fn run(suite: &ControllerConformance) -> ConformanceReport {
             check_foreign_owner(suite, &client, target_id).await,
         );
     }
+    if let (Some(_), Some(support)) = (&created_target, network) {
+        report.record(
+            "target.setNetwork",
+            check_set_network(suite, &client, &owner, support).await,
+        );
+    }
     if let (Some(target_id), Some(route)) = (&created_target, &route) {
         let upgraded = report.record("dataRoute.upgrade", check_upgrade(suite, route).await);
-        if upgraded && initialize.capabilities.power {
-            match power_down_state(suite, &client, &owner).await {
-                Ok(Some(power)) => {
-                    report.record(
-                        "dataRoute.wake",
-                        check_wake(suite, &client, &owner, target_id, route, power).await,
-                    );
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    report.record("dataRoute.wake", Err(error));
-                }
-            }
+        if upgraded
+            && initialize.capabilities.power
+            && let Some(power) = power_down_state(&template)
+        {
+            report.record(
+                "dataRoute.wake",
+                check_wake(suite, &client, &owner, target_id, route, power).await,
+            );
         }
     }
     let closed = report.record(
@@ -316,6 +344,7 @@ async fn check_repeat_initialize(
     let repeated = client
         .call::<ControllerInitialize>(&ControllerInitializeParams {
             protocol_version: CONTROLLER_PROTOCOL_VERSION,
+            protocol_revision: CONTROLLER_PROTOCOL_REVISION,
             client_info: suite.options.client_info.clone(),
         })
         .await;
@@ -347,6 +376,7 @@ async fn check_initialize_order(suite: &ControllerConformance) -> Check {
         let wrong = CONTROLLER_PROTOCOL_VERSION + 1;
         let params = serde_json::to_value(ControllerInitializeParams {
             protocol_version: wrong,
+            protocol_revision: 0,
             client_info: suite.options.client_info.clone(),
         })
         .map_err(|error| error.to_string())?;
@@ -447,6 +477,19 @@ async fn check_optional_methods(
         expect_capability(powered.map(|_| ()), Capability::Power)
             .map_err(|error| format!("target/setPower without power: {error}"))?;
     }
+    if !initialize.capabilities.network {
+        let set = client
+            .set_target_network(&SetTargetNetworkParams {
+                target: TargetRef {
+                    owner: (suite.owner)(),
+                    target_id: None,
+                },
+                network: restricted(1, &[ADDRESS]),
+            })
+            .await;
+        expect_capability(set.map(|_| ()), Capability::Network)
+            .map_err(|error| format!("target/setNetwork without network: {error}"))?;
+    }
     if !initialize.capabilities.ingress {
         let target = TargetRef {
             owner: (suite.owner)(),
@@ -467,19 +510,205 @@ async fn check_optional_methods(
     Ok(())
 }
 
-/// Create twice for one owner, each answered within the prompt bound, then
-/// wait for the target's id. Returns that id.
-async fn check_create(
+/// Destinations for the network checks: a documentation address and names
+/// that belong to nobody.
+const ADDRESS: (&str, &str) = ("address", "192.0.2.10");
+const RANGE: (&str, &str) = ("range", "198.51.100.0/24");
+const NAME: (&str, &str) = ("name", "conformance.example.com");
+
+fn restricted(revision: u64, destinations: &[(&str, &str)]) -> TargetNetwork {
+    TargetNetwork {
+        revision,
+        access: NetworkAccess::Restricted,
+        destinations: destinations
+            .iter()
+            .map(|(name, host)| NetworkDestination {
+                name: DestinationName::new(*name).expect("valid name"),
+                host: NetworkHost::new(*host).expect("valid host"),
+                ports: vec![443],
+            })
+            .collect(),
+    }
+}
+
+fn create_params(
     suite: &ControllerConformance,
-    client: &ControllerClient,
     owner: &TargetOwner,
-) -> Result<Option<ProviderTargetId>, String> {
-    let params = CreateTargetParams {
+    network: Option<TargetNetwork>,
+) -> CreateTargetParams {
+    CreateTargetParams {
         owner: owner.clone(),
         template_id: suite.template_id.clone(),
         display_name: None,
         idle: None,
+        network,
+    }
+}
+
+/// Where no rules can be enforced, a restricted target must not be created
+/// as an open one.
+async fn check_create_refuses_network(
+    suite: &ControllerConformance,
+    client: &ControllerClient,
+) -> Check {
+    let owner = (suite.owner)();
+    let created = client
+        .create_target(&create_params(
+            suite,
+            &owner,
+            Some(restricted(1, &[ADDRESS])),
+        ))
+        .await;
+    let refused = expect_capability(created.map(|_| ()), Capability::Network);
+    let nothing = expect_kind(
+        get(client, &owner, None).await.map(|_| ()),
+        ProtocolErrorKind::NotFound,
+    );
+    if nothing.is_err() {
+        let _ = close(client, &owner).await;
+    }
+    refused?;
+    nothing.map_err(|error| format!("the refused target/create left a target: {error}"))
+}
+
+/// Replace the network the target was created with, see the newest revision
+/// observed, and see an older one ignored.
+async fn check_set_network(
+    suite: &ControllerConformance,
+    client: &ControllerClient,
+    owner: &TargetOwner,
+    support: NetworkSupport,
+) -> Check {
+    await_network(suite, client, owner, &restricted(1, &[ADDRESS]), support)
+        .await
+        .map_err(|error| format!("network of target/create: {error}"))?;
+    let set = |network: TargetNetwork| {
+        let params = SetTargetNetworkParams {
+            target: TargetRef {
+                owner: owner.clone(),
+                target_id: None,
+            },
+            network,
+        };
+        async move {
+            timed(
+                suite,
+                "target/setNetwork",
+                client.set_target_network(&params),
+            )
+            .await
+        }
     };
+    let second = restricted(2, &[RANGE, NAME]);
+    let answered = set(second.clone()).await?;
+    check_owner_echo(&answered.target, owner)?;
+    await_network(suite, client, owner, &second, support).await?;
+    set(second.clone())
+        .await
+        .map_err(|error| format!("repeated {error}"))?;
+    set(restricted(1, &[ADDRESS]))
+        .await
+        .map_err(|error| format!("older revision: {error}"))?;
+    await_network(suite, client, owner, &second, support)
+        .await
+        .map_err(|error| format!("after an older revision: {error}"))?;
+    let open = TargetNetwork {
+        revision: 3,
+        access: NetworkAccess::Open,
+        destinations: Vec::new(),
+    };
+    set(open.clone()).await?;
+    await_network(suite, client, owner, &open, support).await
+}
+
+/// Observe the target until its network is the wanted revision and no
+/// destination is pending, then check every destination.
+async fn await_network(
+    suite: &ControllerConformance,
+    client: &ControllerClient,
+    owner: &TargetOwner,
+    wanted: &TargetNetwork,
+    support: NetworkSupport,
+) -> Check {
+    let deadline = Instant::now() + suite.settle_timeout;
+    loop {
+        let observed = get(client, owner, None)
+            .await
+            .map_err(|error| format!("target/get: {error}"))?
+            .network;
+        if let Some(network) = &observed
+            && network.revision == wanted.revision
+            && network
+                .destinations
+                .iter()
+                .all(|destination| destination.state != DestinationState::Pending)
+        {
+            return check_network(network, wanted, support);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "the network did not settle at revision {} within {:?} (last {observed:?})",
+                wanted.revision, suite.settle_timeout
+            ));
+        }
+        tokio::time::sleep(suite.poll_interval).await;
+    }
+}
+
+fn check_network(
+    observed: &NetworkObservation,
+    wanted: &TargetNetwork,
+    support: NetworkSupport,
+) -> Check {
+    if observed.access != wanted.access {
+        return Err(format!(
+            "the network is {:?}, expected {:?}",
+            observed.access, wanted.access
+        ));
+    }
+    let names: Vec<_> = observed
+        .destinations
+        .iter()
+        .map(|each| &each.name)
+        .collect();
+    let expected: Vec<_> = wanted.destinations.iter().map(|each| &each.name).collect();
+    if names != expected {
+        return Err(format!(
+            "observed destinations {names:?}, expected {expected:?}"
+        ));
+    }
+    for destination in &observed.destinations {
+        // An installation may block an address of its own accord, so only a
+        // name on a template that knows no names has one right answer.
+        if destination.name.as_str() == NAME.0
+            && support != NetworkSupport::Names
+            && destination.state != DestinationState::Blocked
+        {
+            return Err(format!(
+                "a template with {support:?} reports a name as {:?}",
+                destination.state
+            ));
+        }
+        if destination.state == DestinationState::Blocked && destination.message.is_none() {
+            return Err(format!(
+                "destination {} is blocked without a message",
+                destination.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Create twice for one owner, each answered within the prompt bound, then
+/// wait for the target's id. Returns that id. A template with network rules
+/// gets the first restricted network of [`check_set_network`].
+async fn check_create(
+    suite: &ControllerConformance,
+    client: &ControllerClient,
+    owner: &TargetOwner,
+    network: Option<NetworkSupport>,
+) -> Result<Option<ProviderTargetId>, String> {
+    let params = create_params(suite, owner, network.map(|_| restricted(1, &[ADDRESS])));
     let first = timed(suite, "target/create", client.create_target(&params)).await?;
     let second = timed(
         suite,
@@ -600,20 +829,19 @@ async fn check_close_by_owner(
 }
 
 /// The created target's data route upgrades within the settle timeout,
-/// refusing at most `waking` or `booting` on the way.
+/// refusing at most `waking`, `booting` or `capacity` on the way.
 async fn check_upgrade(suite: &ControllerConformance, route: &str) -> Check {
     let refusals = await_upgrade(route, suite.options.clone(), suite.settle_timeout).await?;
     check_wait_refusals(&refusals)
 }
 
-/// The first powered-down state the configured template lists for
-/// `target/setPower`, if any.
-async fn power_down_state(
+/// The template the suite creates its target from.
+async fn find_template(
     suite: &ControllerConformance,
     client: &ControllerClient,
     owner: &TargetOwner,
-) -> Result<Option<PowerState>, String> {
-    let templates = timed(
+) -> Result<EnvironmentTemplate, String> {
+    let listed = timed(
         suite,
         "template/list",
         client.list_templates(&ListTemplatesParams {
@@ -621,23 +849,28 @@ async fn power_down_state(
         }),
     )
     .await?;
-    let template = templates
+    listed
         .templates
-        .iter()
+        .into_iter()
         .find(|template| template.template_id == suite.template_id)
-        .ok_or_else(|| format!("template/list does not list {}", suite.template_id))?;
-    Ok([
+        .ok_or_else(|| format!("template/list does not list {}", suite.template_id))
+}
+
+/// The first powered-down state the template lists for `target/setPower`, if
+/// any.
+fn power_down_state(template: &EnvironmentTemplate) -> Option<PowerState> {
+    [
         PowerState::Paused,
         PowerState::Suspended,
         PowerState::Stopped,
     ]
     .into_iter()
-    .find(|power| template.power_states.contains(power)))
+    .find(|power| template.power_states.contains(power))
 }
 
 /// Move the target to `power`, wait until it is observed there, then dial
 /// its data route: the dial wakes it and upgrades within the settle
-/// timeout, refusing at most `waking` or `booting` on the way.
+/// timeout, refusing at most `waking`, `booting` or `capacity` on the way.
 async fn check_wake(
     suite: &ControllerConformance,
     client: &ControllerClient,
@@ -691,17 +924,19 @@ async fn check_gone(suite: &ControllerConformance, route: &str) -> Check {
     }
 }
 
-/// A provider data route waits only with `waking` or `booting`; the other
-/// 503 refusals are the gateway's.
+/// A provider data route waits only with `waking`, `booting` or `capacity`;
+/// the other 503 refusals are the gateway's.
 fn check_wait_refusals(refusals: &[DataRouteRefusal]) -> Check {
     match refusals.iter().find(|refusal| {
         !matches!(
             refusal,
-            DataRouteRefusal::Waking {} | DataRouteRefusal::Booting {}
+            DataRouteRefusal::Waking {}
+                | DataRouteRefusal::Booting {}
+                | DataRouteRefusal::Capacity {}
         )
     }) {
         Some(refusal) => Err(format!(
-            "the provider data route refused {refusal}; a provider waits only with waking or booting"
+            "the provider data route refused {refusal}; a provider waits only with waking, booting or capacity"
         )),
         None => Ok(()),
     }

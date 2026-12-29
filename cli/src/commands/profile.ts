@@ -5,7 +5,7 @@ import type { AgentProfile } from "@lightspeed-ai/sdk";
 import type { ConnectionOptions } from "../connection.js";
 import { CliError, escapeControls, printJson, printLine, printRecord, printTable, type Host } from "../output.js";
 import { importProfiles, readImport, validateProfiles, type Report } from "./profile-import.js";
-import { openUniverse, subcommand, wantsJson } from "./shared.js";
+import { openUniverse, subcommand, wantsJson, wholeNumber } from "./shared.js";
 
 export function profileCommand(globals: () => ConnectionOptions, host: Host = process): Command {
   const profile = new Command("profile").alias("profiles").description("Manage reusable agent profiles").option("--json", "Print JSON");
@@ -28,8 +28,9 @@ export function profileCommand(globals: () => ConnectionOptions, host: Host = pr
 
   subcommand(profile, "read", "Read a profile")
     .argument("<profile>", "profile ID", checkProfileId)
-    .action(async (profileId: string, _flags: unknown, command: Command) => {
-      const { profile } = await (await open()).readProfile(profileId);
+    .option("--revision <revision>", "An earlier revision; also works for a deleted profile", wholeNumber)
+    .action(async (profileId: string, { revision }: { revision?: number }, command: Command) => {
+      const { profile } = await (await open()).readProfile(profileId, { revision });
       if (wantsJson(command)) printJson(profile, stdout);
       else printRecord(profile, stdout);
     });
@@ -74,6 +75,20 @@ export function profileCommand(globals: () => ConnectionOptions, host: Host = pr
       const { profile } = await (await open()).deleteProfile(profileId);
       if (wantsJson(command)) printJson(profile, stdout);
       else printLine(escapeControls(`Deleted profile ${profile.profileId}.`), stdout);
+    });
+
+  const revision = profile.command("revision").alias("revisions").description("Look at the earlier revisions of a profile");
+
+  subcommand(revision, "list", "List the saved revisions of a profile, newest first; also works for a deleted one")
+    .argument("<profile>", "profile ID", checkProfileId)
+    .option("--before <revision>", "Only older ones than this", wholeNumber)
+    .option("--limit <count>", "At most this many", wholeNumber)
+    .action(async (profileId: string, { before, limit }: { before?: number; limit?: number }, command: Command) => {
+      const page = await (await open()).listProfileRevisions(profileId, { before, limit });
+      if (wantsJson(command)) return printJson(page, stdout);
+      const rows = (page.revisions ?? []).map(({ savedAtMs, ...shown }) => ({ ...shown, time: new Date(savedAtMs).toISOString() }));
+      printTable(rows, [["revision", "REVISION"], ["time", "TIME"], ["displayName", "NAME"], ["description", "DESCRIPTION"]], "No revisions found.", stdout);
+      if (page.nextBefore !== undefined && page.nextBefore !== null) printLine(`Older ones: --before ${page.nextBefore}`, stdout);
     });
 
   return profile;

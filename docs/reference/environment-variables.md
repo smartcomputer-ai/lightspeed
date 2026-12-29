@@ -44,7 +44,7 @@ These variables configure `lightspeed-runtime`.
 | `LIGHTSPEED_GATEWAY_MAX_BLOB_UPLOAD_BYTES` | `536870912` (512 MiB) | Largest body of one `blobs/upload` request. The runtime writes the body to a temporary file, so it needs that much free temporary space for each upload at the same time. Clients send larger files in parts and join them with `blobs/compose`. The CLI uses parts of 256 MiB (`--part-bytes`). |
 | `TEMPORAL_ADDRESS` | `localhost:7233` | Temporal frontend as `host:port`, or as an `http://` or `https://` URL (`--temporal-target`). `https://` turns TLS on. A user name, path, or query is an error. Without a port, a plain host uses 7233 and a URL the default port of its scheme. |
 | `TEMPORAL_NAMESPACE` | `default` | Temporal namespace (`--namespace`). |
-| `LIGHTSPEED_TASK_QUEUE` | `lightspeed-sessions` | Task queue of the `sessions` role. Deployments that share a namespace need different values for all three queues. |
+| `LIGHTSPEED_TASK_QUEUE` | `lightspeed-sessions` | Task queue of the `sessions` role. The role also uses a second queue, with `-watch` at the end of this name. Deployments that share a namespace need different values for all three queues. |
 | `LIGHTSPEED_TASK_QUEUE_BOTS` | `lightspeed-bots` | Task queue of the `bots` role. |
 | `LIGHTSPEED_TASK_QUEUE_CODE` | `lightspeed-code` | Task queue of the `code` role. |
 | `LIGHTSPEED_CODE_MAX_CONCURRENT_EXECUTIONS` | `4` | Code Mode scripts that one process with the `code` role runs at the same time. |
@@ -227,9 +227,9 @@ The commands that the daemon starts do not see any `LIGHTSPEED_ENVD_*` or
 | `LIGHTSPEED_ENVD_ALLOW_INSECURE_GATEWAY` | `false` | Allow `ws://` to another host, for example inside one trusted cluster. The registration key and all data then travel without encryption. |
 | `LIGHTSPEED_ENVD_ON_CLOSED` | `exit` | What the daemon does after its environment is closed. `exit` ends it with status 4. `park` keeps the process but does nothing more, until a signal ends it with status 0. Use `park` where a supervisor, such as Kubernetes, restarts every process that ends. |
 | `LIGHTSPEED_ENVD_LISTEN` | `127.0.0.1:19091`, if no gateway URL is set | Address to listen on: `host:port`, or `unix:///path` for a Unix socket that only the daemon's user can use. **The listener has no authentication.** |
-| `LIGHTSPEED_ENVD_CWD` | The current folder | Working folder of commands, jobs, and relative paths. |
-| `LIGHTSPEED_ENVD_FS_ROOT` | The root of the file system | Folder that file, search, and transfer tools cannot leave, and in which commands must start. It does not limit what a command can access. |
-| `LIGHTSPEED_ENVD_STATE_DIR` | `$XDG_STATE_HOME/lightspeed-envd`, else `$HOME/.local/state/lightspeed-envd`. On Windows, `lightspeed-envd` in the user's local application data | Folder for the daemon's identity, job records and output, and unfinished transfers. File tools never see it. The daemon does not start if the default would be inside the working folder. Keep the folder across restarts: without it, the daemon registers as a new machine and loses its jobs. |
+| `LIGHTSPEED_ENVD_CWD` | The current folder | Working folder of commands and relative paths. |
+| `LIGHTSPEED_ENVD_FS_ROOT` | The root of the file system | Folder that file and search tools cannot leave, and in which commands must start. It does not limit what a command can access. |
+| `LIGHTSPEED_ENVD_STATE_DIR` | `$XDG_STATE_HOME/lightspeed-envd`, else `$HOME/.local/state/lightspeed-envd`. On Windows, `lightspeed-envd` in the user's local application data | Folder for the daemon's identity, files that are still arriving, and the secrets that [variables](../environments/variables.md#give-a-program-a-file) deliver as files. File tools never see it. The daemon does not start if the default would be inside the working folder. Keep the folder across restarts: without it, the daemon registers as a new machine. |
 | `LIGHTSPEED_ENVD_DISCOVERY_URL` | `https://<gateway-host>/.well-known/lightspeed-envd` | Document that names the daemon build for this deployment, for upgrades. HTTPS, except on the same machine. |
 | `LIGHTSPEED_ENVD_AUTO_UPGRADE` | `false` | Let a registered daemon replace its own program when the gateway speaks another protocol version. Leave it off in containers, and roll out a new image instead. |
 
@@ -327,6 +327,7 @@ which also read the root `.env`. See
 | `LIGHTSPEED_TEST_ACP_ARGV` | Command of an installed ACP agent as a JSON array, such as `["opencode","acp"]`. |
 | `LIGHTSPEED_TEST_PLAYWRIGHT_MCP_ARGV` | Command of an installed Playwright MCP server as a JSON array. |
 | `LIGHTSPEED_KUBERNETES_CONTROLLER_URL`, `LIGHTSPEED_KUBERNETES_CREDENTIAL_FILE`, `LIGHTSPEED_KUBERNETES_WORKLOAD_NAMESPACE`, `LIGHTSPEED_KUBERNETES_TEMPLATE_ID`, `LIGHTSPEED_KUBERNETES_PERSISTENT_TEMPLATE_ID` | The Kubernetes provider under test. `scripts/ci/test-kubernetes-kind.sh` sets them. |
+| `LIGHTSPEED_KUBERNETES_NETWORK_SERVERS`, `LIGHTSPEED_KUBERNETES_NETWORK_NAME` | For the test of restricted networks: two servers as `10.1.0.1:8080 10.1.0.2:8080`, and a host name of the first one. |
 | `LIGHTSPEED_TEST_GATEWAY` | `1` turns on the Python SDK's test against a runtime, with `LIGHTSPEED_API_URL` and `LIGHTSPEED_UNIVERSE`. |
 | `LIGHTSPEED_RUNTIME_TOKEN` | Runtime token for that test and for the SDK examples. |
 | `LIGHTSPEED_TEST_MODEL_CONNECTION`, `LIGHTSPEED_TEST_CONNECTION_CONFIG` | A saved CLI connection for that test, instead of an address and token, and its folder. |
@@ -337,21 +338,19 @@ which also read the root `.env`. See
 | Variable | Purpose |
 | --- | --- |
 | `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` | Keys for live tests and evaluations. |
-| `OPENAI_LIVE_MODEL` | Model for all OpenAI tests that have no more specific setting. |
+| `OPENAI_LIVE_MODEL` | Model for all OpenAI tests that have no more specific setting. Default `gpt-6.2-sol`. |
 | `LIGHTSPEED_OPENAI_MODEL` | First choice for live tests of the runtime. |
 | `OPENAI_RESPONSES_MODEL` | Model for the Responses API. |
 | `OPENAI_RESPONSES_WEB_SEARCH_MODEL`, `OPENAI_RESPONSES_COMPACTION_MODEL`, `OPENAI_RESPONSES_PROMPTS_MODEL` | Models for single Responses tests. |
-| `OPENAI_FAST_MODE_MODEL` | Model for tests of fast mode. Default `gpt-6.1-terra`. |
-| `OPENAI_COMPLETIONS_MODEL` | Model for the Chat Completions API. |
+| `OPENAI_FAST_MODE_MODEL` | Model for tests of fast mode. Default `gpt-6.2-sol`, and `gpt-6.1-terra` for Chat Completions. |
+| `OPENAI_COMPLETIONS_MODEL` | Model for what only OpenAI has in the Chat Completions API. Default `gpt-6.1-terra`. |
 | `OPENAI_COMPLETIONS_API_KEY`, `OPENAI_COMPLETIONS_BASE_URL` | Another key and address for these tests. |
-| `OPENAI_AUDIO_TRANSCRIPTION_MODEL` | Transcription model. Default `gpt-4o-transcribe`. |
+| `OPENAI_AUDIO_TRANSCRIPTION_MODEL` | Transcription model. Default `gpt-transcribe`. |
 | `OPENAI_AUDIO_TRANSCRIPTION_FIXTURE`, `OPENAI_AUDIO_TRANSCRIPTION_FIXTURE_URL` | Audio file in the repository, or its address. The file wins. |
 | `OPENAI_AUDIO_TRANSCRIPTION_EXPECT` | Text that the transcription must contain. |
-| `ANTHROPIC_LIVE_MODEL` | Model for all Anthropic tests that have no more specific setting. Default `claude-opus-5`. |
+| `ANTHROPIC_LIVE_MODEL` | Model for all Anthropic tests that have no more specific setting. Default `claude-opus-5-6`. |
 | `ANTHROPIC_MESSAGES_MODEL` | Model for the Messages API. |
-| `ANTHROPIC_PRESERVED_THINKING_MODEL` | Model for the test of changed history. Default `claude-opus-5-5`. |
-| `ANTHROPIC_TOOL_MEDIA_MODEL` | Model for the test of images and PDFs in tool results. |
-| `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_COMPLETIONS_MODEL` | DeepSeek tests. Default address `https://api.deepseek.com`, default model `deepseek-v4-pro`. |
+| `DEEPSEEK_API_KEY`, `DEEPSEEK_BASE_URL`, `DEEPSEEK_COMPLETIONS_MODEL` | DeepSeek, which also runs the general tests of the Chat Completions API. Default address `https://api.deepseek.com`, default model `deepseek-flash`. |
 | `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `OPENROUTER_QWEN_PROVIDER` | OpenRouter tests. |
 | `QWEN_LIVE_API_KEY`, `QWEN_LIVE_BASE_URL`, `QWEN_LIVE_MODEL` | Qwen tests on a server of your own instead of OpenRouter. |
 

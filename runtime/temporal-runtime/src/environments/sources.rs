@@ -1,7 +1,16 @@
-//! Environment source connections and directory validation; discovery never wakes a machine.
-use crate::{
-    environments::gateway::EnvironmentGatewayClientConfig,
-    environments::resolver::EnvironmentResolver,
+//! Finds instructions, skills and agents on the machine of a session. It never wakes one.
+//!
+//! Instructions and skills are searched in this order: the session's directory, the home
+//! folder of the daemon's user, and the folder of each connected workspace by the id of the
+//! workspace. `.agents` comes before `.lightspeed` in each. If two skills have the same name,
+//! the first one counts. Instructions are all used, in the same order.
+//!
+//! The folder of a workspace that has never been complete is left out, because what is there
+//! may be only a part. The model is told so.
+use crate::environments::{
+    gateway::EnvironmentGatewayClientConfig,
+    resolver::EnvironmentResolver,
+    workspaces::lookup::{absolute_folder, below},
 };
 use environment_client::{ClientError, DataClient};
 use environment_protocol::{
@@ -11,9 +20,10 @@ use environment_protocol::{
     },
     paths::EnvironmentPath,
 };
+use environments::EnvironmentWorkspaceStore;
 use harness::{
-    ContextEntryInput, ContextEntryKey, CoreAgentCommand, EnvironmentId, EnvironmentsFeature,
-    SessionId,
+    ContextEntryInput, ContextEntryKey, CoreAgentCommand, EnvironmentId, EnvironmentUse,
+    SessionEnvironment, SessionId,
     storage::{BlobStore, BlobStoreError},
 };
 use std::{
@@ -24,26 +34,14 @@ use std::{
 /// `clientInfo.name` of discovery connections.
 const SOURCE_DISCOVERY_CLIENT: &str = "lightspeed-source-discovery";
 
-/// The working directory discovery resolves sources against: the
-/// attachment's configured directory, else the daemon's `defaultCwd`. It is
-/// proven to exist by the probe root of each discovery scan, not by a
-/// separate call.
-pub(crate) fn working_directory(
-    configured: Option<&str>,
-    default: &EnvironmentPath,
-) -> Result<EnvironmentPath, String> {
-    let Some(value) = configured else {
-        return Ok(default.clone());
-    };
-    environment_client::paths::absolute(value, default.convention())
-        .map_err(|error| error.to_string())
-}
+/// Most roots of one scan. The protocol allows 32, and one is for the session's directory.
+const MAX_SCAN_ROOTS: usize = 31;
 
 pub(crate) struct Discovery<'a> {
     resolver: Option<&'a EnvironmentResolver>,
     gateway: Option<&'a EnvironmentGatewayClientConfig>,
-    pub feature: Option<&'a EnvironmentsFeature>,
-    pub environment_id: Option<&'a EnvironmentId>,
+    workspaces: Option<&'a dyn EnvironmentWorkspaceStore>,
+    pub machine: Option<(&'a SessionEnvironment, &'a EnvironmentUse)>,
     connection: Option<SourceConnection>,
     // A failed initial platform handshake applies to every source in this refresh.
     connection_error: Option<ObservationError>,
@@ -60,20 +58,48 @@ pub(crate) enum ObservationError {
 pub(crate) struct SourceConnection {
     pub client: DataClient,
     pub initialized: InitializeResponse,
-    pub cwd: EnvironmentPath,
+    pub places: Places,
     // Includes the universe so cached observations cannot cross routes.
     pub identity: String,
 }
 
+/// Where a session works, and where its instructions and skills are.
+pub(crate) struct Places {
+    /// The session's directory.
+    pub directory: EnvironmentPath,
+    /// Where to look, in order.
+    pub folders: Vec<EnvironmentPath>,
+    /// Folders of workspaces that have never been complete.
+    pub incomplete: Vec<EnvironmentPath>,
+}
+
 impl SourceConnection {
-    /// Run a discovery scan with the working-directory probe appended, check
-    /// that probe, and return the response without it. `fs/scan` is an
-    /// observation, so discovery never resets the idle clock.
-    pub async fn scan(&self, mut query: ScanParams) -> Result<ScanResponse, String> {
+    /// Scan the roots of `query`, in several requests if there are too many for one. Each
+    /// also looks at the session's directory: without it, nothing is loaded. `fs/scan` only
+    /// observes, so it never resets the idle clock.
+    pub async fn scan(&self, query: ScanParams) -> Result<ScanResponse, String> {
         if self.initialized.capabilities.filesystem.is_none() {
             return Err("endpoint does not support filesystem source discovery".into());
         }
-        tools::environment::sources::with_working_directory_probe(&mut query, &self.cwd);
+        let parts = query.roots.chunks(MAX_SCAN_ROOTS).map(|roots| {
+            let mut part = ScanParams {
+                roots: roots.to_vec(),
+                ..query.clone()
+            };
+            tools::environment::sources::with_working_directory_probe(
+                &mut part,
+                &self.places.directory,
+            );
+            self.scan_part(part)
+        });
+        let parts = futures_util::future::try_join_all(parts).await?;
+        Ok(ScanResponse {
+            roots: parts.into_iter().flat_map(|part| part.roots).collect(),
+        })
+    }
+
+    async fn scan_part(&self, query: ScanParams) -> Result<ScanResponse, String> {
+        let directory = &self.places.directory;
         let mut scan = self
             .client
             .scan(&query)
@@ -81,11 +107,19 @@ impl SourceConnection {
             .map_err(|error| error.to_string())?;
         match scan.roots.pop() {
             Some(ScanRootResult::Complete { .. } | ScanRootResult::Unchanged { .. }) => Ok(scan),
-            Some(ScanRootResult::Missing { .. }) => {
-                Err(format!("working directory {} does not exist", self.cwd))
+            Some(ScanRootResult::Missing { .. })
+                if is_in_one_of(directory, &self.places.incomplete) =>
+            {
+                Err(format!(
+                    "this session's directory {directory} is in the folder of a workspace that \
+                     is not complete yet"
+                ))
             }
+            Some(ScanRootResult::Missing { .. }) => Err(format!(
+                "this session's directory {directory} does not exist"
+            )),
             Some(ScanRootResult::Failed { error, .. }) => {
-                Err(format!("working directory {}: {error}", self.cwd))
+                Err(format!("this session's directory {directory}: {error}"))
             }
             None => Err("discovery scan answered without its working directory probe".into()),
         }
@@ -108,12 +142,12 @@ impl Discovery<'_> {
                     self.gateway.ok_or_else(|| {
                         ObservationError::Unavailable("environment gateway unavailable".into())
                     })?,
-                    self.feature.ok_or_else(|| {
-                        ObservationError::Invalid("environment feature unavailable".into())
-                    })?,
-                    self.environment_id.ok_or_else(|| {
-                        ObservationError::Invalid("no environment selected".into())
-                    })?,
+                    self.workspaces,
+                    self.machine
+                        .ok_or_else(|| {
+                            ObservationError::Invalid("this session has no environment".into())
+                        })?
+                        .0,
                 )
                 .await?,
             );
@@ -145,42 +179,32 @@ impl<'a> Discovery<'a> {
     pub(crate) fn new(
         resolver: Option<&'a EnvironmentResolver>,
         gateway: Option<&'a EnvironmentGatewayClientConfig>,
-        feature: Option<&'a EnvironmentsFeature>,
-        environment_id: Option<&'a EnvironmentId>,
+        workspaces: Option<&'a dyn EnvironmentWorkspaceStore>,
+        machine: Option<(&'a SessionEnvironment, &'a EnvironmentUse)>,
     ) -> Self {
         Self {
             resolver,
             gateway,
-            feature,
-            environment_id,
+            workspaces,
+            machine,
             connection: None,
             connection_error: None,
         }
     }
 
-    #[tracing::instrument(skip_all, fields(%session_id, environment_id = ?self.environment_id))]
+    #[tracing::instrument(skip_all, fields(%session_id, environment_id = ?self.machine.map(|(machine, _)| &machine.environment_id)))]
     pub(crate) async fn refresh(
         mut self,
         blobs: &dyn BlobStore,
         session_id: &SessionId,
         current_skills: Option<&ContextEntryInput>,
-        discover_agents: bool,
     ) -> Result<Publication, BlobStoreError> {
         let _total = PhaseTimer::new("total");
         let result = async {
-            let observe_agents = discover_agents
-                && self
-                    .feature
-                    .zip(self.environment_id)
-                    .is_some_and(|(feature, id)| {
-                        feature
-                            .attachment(id.as_str())
-                            .is_some_and(|a| a.access.allows_exec())
-                    });
-            let has_sources = self.environment_id.is_some()
-                && self
-                    .feature
-                    .is_some_and(|feature| feature.skills.is_some() || feature.prompts.is_some());
+            let observe_agents = self.machine.is_some_and(|(_, granted)| granted.agents);
+            let has_sources = self
+                .machine
+                .is_some_and(|(_, granted)| granted.skills || granted.instructions);
             // Share one bounded handshake across the discovery sources, including failures.
             let agent_ids = if observe_agents || has_sources {
                 let observation = tokio::time::timeout(Duration::from_secs(4), self.connection())
@@ -232,74 +256,6 @@ fn agent_ids(initialized: &InitializeResponse) -> Vec<String> {
         .collect()
 }
 
-/// Observe advertised agents without waking an environment. The active attachment
-/// has already been observed by source discovery and uses that same handshake.
-pub(crate) async fn attached_agent_ids(
-    resolver: Option<&EnvironmentResolver>,
-    gateway: Option<&EnvironmentGatewayClientConfig>,
-    feature: &EnvironmentsFeature,
-    active: Option<&EnvironmentId>,
-    active_result: Result<Vec<String>, ObservationError>,
-) -> BTreeMap<String, Option<Vec<String>>> {
-    use futures_util::{StreamExt, stream};
-    let mut observations: BTreeMap<_, _> = feature
-        .environments
-        .iter()
-        .filter(|a| a.access.allows_exec())
-        .map(|a| (a.environment_id.clone(), None))
-        .collect();
-    if let Some(id) = active
-        && let Some(value) = observations.get_mut(id.as_str())
-    {
-        *value = observed_agent_ids(active_result);
-    }
-    let (Some(resolver), Some(gateway)) = (resolver, gateway) else {
-        return observations;
-    };
-    let remaining: Vec<_> = observations
-        .keys()
-        .filter(|id| active.is_none_or(|a| a.as_str() != id.as_str()))
-        .cloned()
-        .collect();
-    // Give each eligible machine a turn within the run's discovery budget,
-    // including those queued behind a group of unresponsive routes.
-    const PARALLEL_PROBES: usize = 8;
-    let waves = remaining.len().div_ceil(PARALLEL_PROBES).max(1);
-    let probe_budget = Duration::from_secs(4).div_f64(waves as f64);
-    let checks = stream::iter(remaining)
-        .map(|id| async move {
-            let result = async {
-                let env_id = EnvironmentId::try_new(&id)
-                    .map_err(|error| ObservationError::Invalid(error.to_string()))?;
-                let connection = connect(resolver, gateway, feature, &env_id).await?;
-                let ids = agent_ids(&connection.initialized);
-                tokio::spawn(async move {
-                    let _ = connection.client.close().await;
-                });
-                Ok(ids)
-            };
-            let observed = tokio::time::timeout(probe_budget, result)
-                .await
-                .ok()
-                .and_then(observed_agent_ids);
-            (id, observed)
-        })
-        .buffer_unordered(PARALLEL_PROBES);
-    futures_util::pin_mut!(checks);
-    while let Some((id, result)) = checks.next().await {
-        observations.insert(id, result);
-    }
-    observations
-}
-
-fn observed_agent_ids(result: Result<Vec<String>, ObservationError>) -> Option<Vec<String>> {
-    match result {
-        Ok(ids) => Some(ids),
-        Err(ObservationError::Invalid(_)) => Some(Vec::new()),
-        Err(ObservationError::Unavailable(_)) => None,
-    }
-}
-
 // Drop also records elapsed time when a bounded attempt is cancelled.
 pub(crate) struct PhaseTimer {
     phase: &'static str,
@@ -326,42 +282,91 @@ impl Drop for PhaseTimer {
 async fn connect(
     resolver: &EnvironmentResolver,
     gateway: &EnvironmentGatewayClientConfig,
-    feature: &EnvironmentsFeature,
-    id: &EnvironmentId,
+    workspaces: Option<&dyn EnvironmentWorkspaceStore>,
+    machine: &SessionEnvironment,
 ) -> Result<SourceConnection, ObservationError> {
-    let Some(attachment) = feature.attachment(id.as_str()) else {
-        return Err(ObservationError::Invalid(
-            "active environment is not attached to this session".into(),
-        ));
-    };
+    let id = EnvironmentId::try_new(&machine.environment_id)
+        .map_err(|error| ObservationError::Invalid(error.to_string()))?;
     let environment = {
         let _timer = PhaseTimer::new("registry");
-        resolver.read(id).await.map_err(|error| match error {
+        resolver.read(&id).await.map_err(|error| match error {
             crate::environments::resolver::EnvironmentResolveError::Store(
                 environments::EnvironmentRegistryError::NotFound { .. },
             ) => ObservationError::Invalid(error.to_string()),
             _ => ObservationError::Unavailable(error.to_string()),
         })?
     };
-    let (client, initialized) = connect_for_observation(resolver, gateway, &environment).await?;
+    let connected = async {
+        match workspaces {
+            Some(workspaces) => workspaces
+                .list_connected_workspaces(&id)
+                .await
+                .map_err(|error| ObservationError::Unavailable(error.to_string())),
+            None => Ok(Vec::new()),
+        }
+    };
+    let (connection, connected) = tokio::join!(
+        connect_for_observation(resolver, gateway, &environment),
+        connected,
+    );
+    let (client, initialized) = connection?;
     let identity =
         serde_json::to_string(&(resolver.universe_id(), environment.environment_id.as_str()))
             .expect("source identity is serializable");
-    let cwd = match working_directory(
-        attachment.working_directory.as_deref(),
-        &initialized.default_cwd,
-    ) {
-        Ok(cwd) => cwd,
+    let found = connected
+        .and_then(|connected| places(&initialized, machine.directory.as_deref(), &connected));
+    let places = match found {
+        Ok(places) => places,
         Err(error) => {
             let _ = client.close().await;
-            return Err(ObservationError::Invalid(error));
+            return Err(error);
         }
     };
     Ok(SourceConnection {
         client,
         initialized,
-        cwd,
+        places,
         identity,
+    })
+}
+
+fn is_in_one_of(path: &EnvironmentPath, folders: &[EnvironmentPath]) -> bool {
+    folders.iter().any(|folder| below(path, folder).is_some())
+}
+
+fn places(
+    initialized: &InitializeResponse,
+    directory: Option<&str>,
+    connected: &[environments::EnvironmentWorkspaceRecord],
+) -> Result<Places, ObservationError> {
+    let default = &initialized.default_cwd;
+    let directory = match directory {
+        Some(directory) => {
+            environment_client::paths::resolve(default, directory).map_err(|error| {
+                ObservationError::Invalid(format!("this session's directory {directory}: {error}"))
+            })?
+        }
+        None => default.clone(),
+    };
+    let (complete, incomplete): (Vec<_>, Vec<_>) = connected
+        .iter()
+        .partition(|record| record.sync.synced.is_some());
+    let paths = |records: Vec<&environments::EnvironmentWorkspaceRecord>| {
+        let paths = records.into_iter();
+        paths
+            .filter_map(|record| absolute_folder(record, Some(default)))
+            .collect::<Vec<_>>()
+    };
+    let incomplete = paths(incomplete);
+    let mut folders = vec![directory.clone()];
+    folders.extend(initialized.home_directory.clone());
+    folders.extend(paths(complete));
+    let mut seen = std::collections::BTreeSet::new();
+    folders.retain(|folder| !is_in_one_of(folder, &incomplete) && seen.insert(folder.clone()));
+    Ok(Places {
+        directory,
+        folders,
+        incomplete,
     })
 }
 
@@ -441,30 +446,182 @@ async fn connect_for_observation(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
+    fn machine(default: &str, home: Option<&str>) -> InitializeResponse {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../environments/environment-protocol/fixtures/data/initialize.json"
+        ))
+        .unwrap();
+        let mut response: InitializeResponse =
+            serde_json::from_value(fixture["response"].clone()).unwrap();
+        response.default_cwd = EnvironmentPath::new(default).unwrap();
+        response.home_directory = home.map(|home| EnvironmentPath::new(home).unwrap());
+        response
+    }
+
     #[test]
-    fn the_working_directory_is_configured_or_the_daemon_default() {
-        let default = EnvironmentPath::new("/workspace").unwrap();
-        assert_eq!(working_directory(None, &default).unwrap(), default);
+    fn a_directory_is_below_the_default_one_or_absolute() {
+        let directory = |default, directory| {
+            places(&machine(default, None), directory, &[])
+                .map(|places| places.directory.as_str().to_owned())
+        };
+        assert_eq!(directory("/workspace", None).unwrap(), "/workspace");
+        for (given, expected) in [
+            ("shop", "/workspace/shop"),
+            ("trees/../shop/", "/workspace/shop"),
+            ("/srv/app/./src/..", "/srv/app"),
+        ] {
+            assert_eq!(directory("/workspace", Some(given)).unwrap(), expected);
+        }
+        assert!(directory("/workspace", Some("/../escape")).is_err());
+        for (given, expected) in [(r"d:\build\src\..", "D:/build"), ("shop", "C:/work/shop")] {
+            assert_eq!(directory("C:/work", Some(given)).unwrap(), expected);
+        }
+        for given in [r"C:relative", "/srv/app"] {
+            assert!(directory("C:/work", Some(given)).is_err(), "{given}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_searched_once() {
+        let folders = |directory| {
+            let places = places(&machine("/work", Some("/work")), directory, &[]).unwrap();
+            texts(&places.folders)
+        };
+        assert_eq!(folders(None), ["/work"]);
+        assert_eq!(folders(Some("shop")), ["/work/shop", "/work"]);
+    }
+
+    fn texts(paths: &[EnvironmentPath]) -> Vec<String> {
+        let paths = paths.iter();
+        paths.map(|path| path.as_str().to_owned()).collect()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_folder_that_is_not_complete_yet_is_named_and_not_searched() {
+        use crate::environments::workspaces::testing::ConnectedFolder;
+        let record = ConnectedFolder::new("machine").await.record();
+        let library = |synced| {
+            let mut record = record.clone();
+            record.sync.synced = synced;
+            record
+        };
+        let found = |directory, record| {
+            let places = places(&machine("/work", Some("/home/dev")), directory, &[record]);
+            let places = places.unwrap();
+            (texts(&places.folders), texts(&places.incomplete))
+        };
+        let of = |paths: &[&str]| {
+            paths
+                .iter()
+                .map(|path| path.to_string())
+                .collect::<Vec<_>>()
+        };
+        let synced = environments::WorkspaceSynced {
+            state: 1,
+            revision: 1,
+            snapshot_ref: harness::BlobRef::from_bytes(b"tree"),
+        };
         assert_eq!(
-            working_directory(Some("/srv/app/./src/.."), &default)
-                .unwrap()
-                .as_str(),
-            "/srv/app"
+            found(None, library(Some(synced))),
+            (of(&["/work", "/home/dev", "/work/library"]), of(&[]))
         );
-        assert!(working_directory(Some("relative"), &default).is_err());
-        assert!(working_directory(Some("/../escape"), &default).is_err());
-        let windows = EnvironmentPath::new("C:/work").unwrap();
         assert_eq!(
-            working_directory(Some(r"d:\build\src\.."), &windows)
-                .unwrap()
-                .as_str(),
-            "D:/build"
+            found(None, library(None)),
+            (of(&["/work", "/home/dev"]), of(&["/work/library"]))
         );
-        assert!(working_directory(Some(r"C:relative"), &windows).is_err());
-        assert!(working_directory(Some("/srv/app"), &windows).is_err());
+        // The directory of the session is in it, and may be there only in part.
+        assert_eq!(
+            found(Some("library/docs"), library(None)),
+            (of(&["/home/dev"]), of(&["/work/library"]))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn many_folders_are_searched_in_order_and_not_without_the_directory() {
+        use environment_client::ConnectOptions;
+        use environment_daemon::config::{DaemonConfig, ListenAddr};
+
+        // Unix socket paths are short.
+        let files = tempfile::Builder::new()
+            .prefix("ls-src-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = files.path().canonicalize().unwrap();
+        let work = root.join("work");
+        let socket = root.join("daemon.sock");
+        std::fs::create_dir(&work).unwrap();
+        let daemon = environment_daemon::DaemonRuntime::new(DaemonConfig {
+            listen: Some(ListenAddr::Unix(socket.clone())),
+            cwd: work.clone(),
+            fs_root: root.clone(),
+            state_dir: root.join("state"),
+            read_only_fs: true,
+            registration: None,
+            scrubbed_env: Vec::new(),
+        })
+        .unwrap();
+        tokio::spawn(environment_daemon::server::run(daemon.clone()));
+        let endpoint = format!("unix://{}", socket.display());
+        let (client, initialized) = loop {
+            let info = environment_protocol::handshake::ImplementationInfo::new("test");
+            match DataClient::connect_initialized(&endpoint, ConnectOptions::new(info.unwrap()))
+                .await
+            {
+                Ok(connected) => break connected,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let path = |path: std::path::PathBuf| EnvironmentPath::new(path.to_str().unwrap()).unwrap();
+        // More than two requests carry, in an order that is not that of their names.
+        let folders: Vec<_> = (0..40)
+            .rev()
+            .map(|index| path(root.join(format!("folder-{index:02}"))))
+            .collect();
+        for folder in &folders {
+            let skill = std::path::Path::new(folder.as_str()).join(".agents/skills/one");
+            std::fs::create_dir_all(&skill).unwrap();
+            std::fs::write(skill.join("SKILL.md"), "text").unwrap();
+        }
+        let mut connection = SourceConnection {
+            client,
+            initialized,
+            places: Places {
+                directory: path(work),
+                folders,
+                incomplete: Vec::new(),
+            },
+            identity: String::new(),
+        };
+        let query =
+            || tools::environment::sources::scan_query(&connection.places.folders, "skills");
+        let scan = connection.scan(query().unwrap()).await.unwrap();
+        let found: Vec<_> = scan
+            .roots
+            .iter()
+            .filter_map(|root| match root {
+                ScanRootResult::Complete { path, .. } => Some(path.as_str().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = connection
+            .places
+            .folders
+            .iter()
+            .map(|folder| format!("{}/.agents/skills", folder.as_str()))
+            .collect();
+        assert_eq!(found, expected);
+
+        let query = query().unwrap();
+        connection.places.directory = path(root.join("gone"));
+        let error = connection.scan(query.clone()).await.unwrap_err();
+        assert!(error.contains("/gone does not exist"), "{error}");
+        connection.places.incomplete = vec![path(root.join("gone"))];
+        let error = connection.scan(query).await.unwrap_err();
+        assert!(error.contains("is not complete yet"), "{error}");
+        daemon.shutdown().cancel();
     }
 }

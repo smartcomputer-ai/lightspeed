@@ -1,7 +1,5 @@
-use super::api_config::harness_session_config_from_api;
 use super::*;
-use ::profiles::{ProfileError, ProfileSourceExt, ProfileStore};
-use temporal_workflow::SessionProfileInstructions;
+use ::profiles::{ProfileError, ProfileStore};
 
 pub(super) fn merge_profile_start_metadata(
     profile_metadata: Option<&BTreeMap<String, String>>,
@@ -19,12 +17,15 @@ pub(super) fn merge_profile_start_retention(
     explicit.unwrap_or(profile_default)
 }
 
+const DEFAULT_REVISION_LIMIT: u32 = 50;
+const MAX_REVISION_LIMIT: u32 = 200;
+
 impl GatewayAgentApi {
     pub(super) async fn create_profile_record(
         &self,
         params: ProfileCreateParams,
     ) -> Result<ProfileCreateResponse, AgentApiError> {
-        self.validate_profile_model_effort(&params.profile.document)
+        self.validate_profile_model(&params.profile.document)
             .await?;
         let created_at_ms = now_ms()?;
         let profile = self
@@ -39,12 +40,42 @@ impl GatewayAgentApi {
         &self,
         params: ProfileReadParams,
     ) -> Result<ProfileReadResponse, AgentApiError> {
-        let profile = self
+        let profile = match params.revision {
+            None => self.store.read_agent_profile(&params.profile_id).await,
+            Some(revision) => {
+                self.store
+                    .read_agent_profile_revision(&params.profile_id, revision)
+                    .await
+            }
+        }
+        .map_err(map_profile_error)?;
+        Ok(ProfileReadResponse { profile })
+    }
+
+    pub(super) async fn list_profile_revision_records(
+        &self,
+        params: ProfileRevisionListParams,
+    ) -> Result<ProfileRevisionListResponse, AgentApiError> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_REVISION_LIMIT)
+            .clamp(1, MAX_REVISION_LIMIT);
+        // One more tells whether there is another page.
+        let mut revisions = self
             .store
-            .read_agent_profile(&params.profile_id)
+            .list_agent_profile_revisions(&params.profile_id, params.before, limit + 1)
             .await
             .map_err(map_profile_error)?;
-        Ok(ProfileReadResponse { profile })
+        let has_more = revisions.len() > limit as usize;
+        revisions.truncate(limit as usize);
+        let next_before = revisions
+            .last()
+            .filter(|_| has_more)
+            .map(|oldest| oldest.revision);
+        Ok(ProfileRevisionListResponse {
+            revisions,
+            next_before,
+        })
     }
 
     pub(super) async fn list_profile_records(
@@ -63,17 +94,22 @@ impl GatewayAgentApi {
         &self,
         params: ProfilePutParams,
     ) -> Result<ProfilePutResponse, AgentApiError> {
-        self.validate_profile_model_effort(&params.profile.document)
+        self.validate_profile_model(&params.profile.document)
             .await?;
-        let profile = self
+        let saved = self
             .store
             .put_agent_profile(params.profile, params.expected_revision, now_ms()?)
             .await
             .map_err(map_profile_error)?;
         // Bots pin the profile by id: every open bot on it re-applies the
         // new revision at its controller's next idle boundary.
-        self.signal_bots_for_profile(&profile.profile_id).await;
-        Ok(ProfilePutResponse { profile })
+        if saved.added {
+            self.signal_bots_for_profile(&saved.profile.profile_id)
+                .await;
+        }
+        Ok(ProfilePutResponse {
+            profile: saved.profile,
+        })
     }
 
     pub(super) async fn delete_profile_record(
@@ -82,137 +118,11 @@ impl GatewayAgentApi {
     ) -> Result<ProfileDeleteResponse, AgentApiError> {
         let profile = self
             .store
-            .delete_agent_profile(&params.profile_id)
+            .delete_agent_profile(&params.profile_id, now_ms()?)
             .await
             .map_err(map_profile_error)?;
         Ok(ProfileDeleteResponse { profile })
     }
-
-    pub(super) async fn apply_profile_to_session(
-        &self,
-        params: ProfileApplyParams,
-    ) -> Result<ProfileApplyResponse, AgentApiError> {
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let resolved = self.resolve_profile_source(params.profile).await?;
-        let loaded = self.load_session_state(&session_id).await?;
-        let revision = loaded.state.lifecycle.config_revision;
-        if let Some(expected) = params.expected_config_revision
-            && expected != revision
-        {
-            return Err(AgentApiError::conflict(format!(
-                "expected config revision {expected}, got {revision}"
-            )));
-        }
-        let current_model = model_defaults::current_session_model(&loaded.state)?;
-        let profile = Self::profile_intent(&resolved, Some(current_model.clone()))?;
-        if let Some(config) = &profile.config {
-            let effort = config.generation.reasoning_effort.as_deref();
-            if config.model == current_model {
-                self.validate_model_effort(&config.model, effort).await?;
-            } else {
-                self.admit_model(&config.model, effort).await?;
-            }
-        }
-        let applied = self
-            .prepare_session_operation(
-                &session_id,
-                temporal_workflow::SessionOperation::ApplyProfile {
-                    profile,
-                    expected_config_revision: Some(revision),
-                    expected_tools_revision: params.expected_tools_revision,
-                },
-            )
-            .await?;
-        let session = self.project_session_by_id(&session_id).await?;
-        Ok(ProfileApplyResponse { session, applied })
-    }
-
-    pub(super) async fn resolve_profile_source(
-        &self,
-        source: ProfileSource,
-    ) -> Result<ProfileDocument, AgentApiError> {
-        source.validate().map_err(map_profile_error)?;
-        match source {
-            ProfileSource::Named { profile_id } => {
-                let profile = self
-                    .store
-                    .read_agent_profile(&profile_id)
-                    .await
-                    .map_err(map_profile_error)?;
-                Ok(profile.document)
-            }
-            ProfileSource::Inline { profile } => Ok(profile.document),
-        }
-    }
-
-    pub(super) fn merge_profile_start_config(
-        profile_config: Option<api::SessionConfig>,
-        explicit_config: Option<api::SessionConfig>,
-    ) -> Option<api::SessionConfig> {
-        let Some(profile_config) = profile_config else {
-            return explicit_config;
-        };
-        let Some(explicit_config) = explicit_config else {
-            return Some(profile_config);
-        };
-        Some(api::SessionConfig {
-            model: explicit_config.model.or(profile_config.model),
-            generation: explicit_config.generation.or(profile_config.generation),
-            limits: explicit_config.limits.or(profile_config.limits),
-            context: explicit_config.context.or(profile_config.context),
-            features: explicit_config.features.or(profile_config.features),
-        })
-    }
-
-    /// With a current model, apply the profile configuration and preserve an
-    /// omitted model. On creation the caller has already merged configuration
-    /// and sets the environment candidate itself.
-    pub(super) fn profile_intent(
-        profile: &ProfileDocument,
-        current_model: Option<ModelSelection>,
-    ) -> Result<temporal_workflow::SessionProfileIntent, AgentApiError> {
-        let config = if let Some(current_model) = current_model {
-            profile
-                .config
-                .clone()
-                .map(|config| harness_session_config_from_api(config, current_model))
-                .transpose()?
-        } else {
-            None
-        };
-        let environment = config
-            .as_ref()
-            .map(|config| default_environment_id(&config.features))
-            .transpose()?
-            .flatten();
-        Ok(temporal_workflow::SessionProfileIntent {
-            config,
-            instructions: profile
-                .instructions
-                .clone()
-                .map(session_instructions_from_api)
-                .transpose()?,
-            environment,
-        })
-    }
-}
-
-/// The attachment a profile activates when the session has no active
-/// environment.
-pub(super) fn default_environment_id(
-    features: &harness::FeaturesConfig,
-) -> Result<Option<harness::EnvironmentId>, AgentApiError> {
-    features
-        .environments
-        .as_ref()
-        .and_then(|environments| environments.default_attachment())
-        .map(|attachment| {
-            harness::EnvironmentId::try_new(attachment.environment_id.clone())
-                .map_err(|error| AgentApiError::invalid_request(error.to_string()))
-        })
-        .transpose()
 }
 
 pub(super) fn map_profile_error(error: ProfileError) -> AgentApiError {
@@ -223,6 +133,9 @@ pub(super) fn map_profile_error(error: ProfileError) -> AgentApiError {
         ProfileError::NotFound { profile_id } => {
             AgentApiError::not_found(format!("agent profile not found: {profile_id}"))
         }
+        error @ ProfileError::RevisionNotFound { .. } => {
+            AgentApiError::not_found(error.to_string())
+        }
         ProfileError::RevisionConflict {
             profile_id,
             expected,
@@ -230,54 +143,15 @@ pub(super) fn map_profile_error(error: ProfileError) -> AgentApiError {
         } => AgentApiError::conflict(format!(
             "agent profile revision conflict for {profile_id}: expected {expected}, got {actual}"
         )),
+        error @ ProfileError::Unreadable { .. } => AgentApiError::rejected(error.to_string()),
         ProfileError::InvalidInput { message } => AgentApiError::invalid_request(message),
         ProfileError::Store { message } => AgentApiError::internal(message),
     }
 }
 
-/// The edge where a profile's text ref becomes a ref: a value that is not one is
-/// the caller's mistake, refused before anything holds it.
-fn session_instructions_from_api(
-    instructions: ProfileInstructions,
-) -> Result<SessionProfileInstructions, AgentApiError> {
-    Ok(match instructions {
-        ProfileInstructions::Text { text } => SessionProfileInstructions::Text { text },
-        ProfileInstructions::TextRef { blob_ref } => SessionProfileInstructions::TextRef {
-            blob_ref: parse_blob_ref(&blob_ref)?,
-        },
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn default_environment_ids_are_fallible_even_before_config_validation() {
-        let mut features = harness::FeaturesConfig::default();
-        assert_eq!(default_environment_id(&features).unwrap(), None);
-        features.environments = Some(harness::EnvironmentsFeature {
-            environments: vec![harness::EnvironmentAttachment {
-                environment_id: "env_ok".into(),
-                default: true,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-            ..Default::default()
-        });
-        assert_eq!(
-            default_environment_id(&features).unwrap(),
-            Some(harness::EnvironmentId::new("env_ok"))
-        );
-        features.environments.as_mut().unwrap().environments[0].default = false;
-        assert_eq!(default_environment_id(&features).unwrap(), None);
-        features.environments.as_mut().unwrap().environments[0].default = true;
-        for invalid in ["".to_owned(), "env/bad".into(), "a".repeat(129)] {
-            features.environments.as_mut().unwrap().environments[0].environment_id = invalid;
-            let error = default_environment_id(&features).unwrap_err();
-            assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-        }
-    }
 
     #[test]
     fn explicit_start_metadata_overrides_profile_defaults() {

@@ -108,28 +108,20 @@ itself from now on. Keep it, and give every daemon its own.
 
 ## Run a command from a chat
 
-A session can use a machine only if its configuration attaches it. Save this
+A profile says which machine an agent works on, and what it may do there. Save this
 profile as `workstation.json`:
 
 ```json
 {
   "profileId": "workstation",
   "displayName": "Workstation agent",
-  "config": {
-    "features": {
-      "environments": {
-        "environments": [
-          { "environmentId": "workstation", "access": "exec", "default": true }
-        ]
-      }
-    }
-  }
+  "environment": { "environmentId": "workstation" },
+  "environmentUse": { "access": "exec" }
 }
 ```
 
-`exec` lets the agent read and edit files and run commands. `default` makes the
-machine active in new sessions. Import the profile and give an agent with it a
-task:
+`exec` lets the agent read and edit files and run commands. Import the profile and give
+an agent with it a task:
 
 ```bash
 lightspeed profile import workstation.json
@@ -205,13 +197,15 @@ protected network. Other runtimes refuse external environments unless
 | The daemon refuses a `ws://` URL | Plain `ws://` is only for loopback. Use `wss://`, or `--allow-insecure-gateway` on a private network that you trust. |
 | The machine is `ready`, but commands fail to connect | The proxy must forward both `/environments/connect` and `/environments/data` as WebSockets. |
 | The daemon cannot start without the key file | Leave out `--registration-key-file` once the machine is registered. |
-| The agent has no tool for commands | `lightspeed session read SESSION_ID` must show the environment as attached with `exec`, and as the active one. |
+| The agent has no tool for commands | `lightspeed session read SESSION_ID` must show the environment, and `exec` as the access under `Environment use`. |
 | A command is not found | Check the programs and permissions of the daemon's user, and the working directory. |
 
 ## Next
 
-- [Using environments](using-environments.md): access levels, several machines,
+- [Using environments](using-environments.md): access levels, directories,
   profiles and sub-agents.
-- [Processes and jobs](processes-and-jobs.md): longer work and its output.
-- [Environment credentials](credentials.md): secrets for commands.
+- [Commands](commands.md): longer commands and their output.
+- [Connect a workspace](connected-workspaces.md): the same files in Lightspeed and on
+  the machine.
+- [Variables](variables.md): settings and secrets for commands.
 - [Daemon settings](../reference/environment-variables.md#environment-daemon).

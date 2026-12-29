@@ -33,6 +33,9 @@ pub struct DiscoveryDocument {
     pub channel: Option<String>,
     /// The published envd's `ENVD_PROTOCOL_VERSION`.
     pub protocol_version: u32,
+    /// The published envd's `ENVD_PROTOCOL_REVISION`.
+    #[serde(default)]
+    pub protocol_revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_at_ms: Option<i64>,
     /// Archives by Rust target triple.
@@ -67,4 +70,7 @@ pub struct BuildFacts {
     pub target: String,
     /// The binary's `ENVD_PROTOCOL_VERSION`.
     pub protocol_version: u32,
+    /// The binary's `ENVD_PROTOCOL_REVISION`.
+    #[serde(default)]
+    pub protocol_revision: u32,
 }

@@ -8,6 +8,7 @@ use environment_protocol::{
     bytes::ByteChunk,
     data::{
         idle::GetIdleParams,
+        secret::{SecretDelivery, SecretVariable},
         server::{
             JournalRelease, ReadServerParams, ReadServerResponse, SendServerParams,
             SendServerResponse, ServerGapReason, ServerInstanceSelection, ServerInstanceState,
@@ -15,7 +16,7 @@ use environment_protocol::{
             StartServerResponse, StopServerParams,
         },
     },
-    error::{ErrorData, NotFoundReason, PreconditionReason},
+    error::{Capability, ErrorData, NotFoundReason, PreconditionReason},
     handshake::ImplementationInfo,
     ids::{ServerInstanceId, ServerKey, ServerName, ServerOperationId},
 };
@@ -325,9 +326,10 @@ async fn server_credentials_are_spawn_only_for_named_and_keyed_instances() {
             };
             start.release = JournalRelease::Timed;
         }
-        start
-            .secret_env
-            .insert("LS_TEST_TOKEN".into(), "fixture-initial-token".into());
+        start.secret_env.insert(
+            "LS_TEST_TOKEN".into(),
+            SecretVariable::value("fixture-initial-token"),
+        );
         let started = daemon.client.start_server(&start).await.unwrap();
         assert_eq!(started.state, ServerInstanceState::Running {});
         let id = started.keyed.as_ref().map_or_else(
@@ -335,9 +337,10 @@ async fn server_credentials_are_spawn_only_for_named_and_keyed_instances() {
             |keyed| keyed.instance_id.clone(),
         );
 
-        start
-            .secret_env
-            .insert("LS_TEST_TOKEN".into(), "fixture-updated-token".into());
+        start.secret_env.insert(
+            "LS_TEST_TOKEN".into(),
+            SecretVariable::value("fixture-updated-token"),
+        );
         assert_eq!(daemon.client.start_server(&start).await.unwrap(), started);
         let (_, reply) = daemon.call(&id, "check-original", b"check").await;
         assert_eq!(reply.as_deref(), Some(b"matched".as_slice()));
@@ -361,6 +364,24 @@ async fn server_credentials_are_spawn_only_for_named_and_keyed_instances() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_plain_file_setting_can_appear_in_server_output() {
+    let daemon = Daemon::script(
+        r#"read line; printf '{"id":1,"result":%s}\n' "$(cat "$CONFIG")"; read line"#,
+        None,
+    )
+    .await;
+    let mut start = daemon.start_params();
+    let mut config = SecretVariable::value("1");
+    config.delivery = SecretDelivery::PlainFile;
+    start.secret_env.insert("CONFIG".into(), config);
+    start.secret_files = Some(vec!["CONFIG".into()]);
+    daemon.client.start_server(&start).await.unwrap();
+    let id = ServerInstanceId::new(INSTANCE).unwrap();
+    let (_, reply) = daemon.call(&id, "report", b"go").await;
+    assert_eq!(reply.unwrap(), br#"{"id":1,"result":1}"#);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn server_credentials_are_filtered_before_output_is_persisted() {
     let daemon = Daemon::script(
         r#"
@@ -372,9 +393,10 @@ async fn server_credentials_are_filtered_before_output_is_persisted() {
     )
     .await;
     let mut start = daemon.start_params();
-    start
-        .secret_env
-        .insert("LS_TEST_TOKEN".into(), "fixture-output-token".into());
+    start.secret_env.insert(
+        "LS_TEST_TOKEN".into(),
+        SecretVariable::value("fixture-output-token"),
+    );
     daemon.client.start_server(&start).await.unwrap();
 
     let mut cursor = 0;
@@ -418,33 +440,108 @@ async fn server_credentials_are_filtered_before_output_is_persisted() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn server_credentials_cannot_override_configured_or_reserved_variables() {
+async fn reserved_variables_and_undeliverable_secrets_are_refused_before_a_launch() {
+    let daemon = Daemon::script("read line", None).await;
+    let refused = async |change: &dyn Fn(&mut StartServerParams)| {
+        let mut start = daemon.start_params();
+        change(&mut start);
+        let error = daemon.client.start_server(&start).await.unwrap_err();
+        let error = error.protocol_error().expect("a protocol error").clone();
+        assert!(!error.message.contains("fixture-token"));
+        error.data
+    };
+    let secret = || SecretVariable::value("fixture-token");
+    for name in ["LIGHTSPEED_SERVER_KEY", "LIGHTSPEED_ENVD_REGISTRATION_KEY"] {
+        for field in ["env", "secretEnv"] {
+            let data = refused(&|start| {
+                if field == "env" {
+                    start.env.insert(name.into(), "fixture-token".into());
+                } else {
+                    start.secret_env.insert(name.into(), secret());
+                }
+            })
+            .await;
+            assert!(
+                matches!(&data, ErrorData::InvalidParams { field: Some(found), .. } if found == field),
+                "{name}: {data:?}"
+            );
+        }
+    }
+    let data = refused(&|start| {
+        let mut hidden = secret();
+        hidden.delivery = SecretDelivery::Hidden;
+        start.secret_env.insert("LS_TEST_TOKEN".into(), hidden);
+    })
+    .await;
+    assert_eq!(
+        data,
+        ErrorData::CapabilityUnavailable {
+            capability: Capability::SecretHidden
+        }
+    );
+    // Nothing was reserved under the instance id.
+    let started = daemon
+        .client
+        .start_server(&daemon.start_params())
+        .await
+        .unwrap();
+    assert_eq!(started.state, ServerInstanceState::Running {});
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_gets_its_definition_the_request_and_renamed_variables() {
+    let report = r#"
+        read line
+        printf '%s|%s|%s|%s|%s\n' "$OWN" "$SHARED" "$REGION" "${ACCOUNT-unset}" "$(cat "$KEY" | wc -c | tr -d ' ')"
+        read line
+    "#;
+    let agent = |source: &str| {
+        json!({
+            "command": "/bin/sh", "args": ["-c", report],
+            "env": {"OWN": "own", "SHARED": "definition"},
+            "envFrom": {"ACCOUNT": source, "KEY": "LS_KEY"},
+        })
+    };
     let daemon = Daemon::new(
-        json!({"agentServers": {"peer": {
-            "command": "/bin/sh", "args": ["-c", "read line"],
-            "env": {"LS_CONFIGURED_VALUE": "configured"}
-        }}}),
+        json!({"agentServers": {
+            "first": agent("ACCOUNT_A"), "second": agent("ACCOUNT_B"), "third": agent("ACCOUNT_C"),
+        }}),
         None,
     )
     .await;
-    for name in [
-        "LS_CONFIGURED_VALUE",
-        "LIGHTSPEED_SERVER_KEY",
-        "LIGHTSPEED_ENVD_REGISTRATION_KEY",
-    ] {
-        let mut start = daemon.start_params();
-        start.instance = ServerInstanceSelection::Id {
-            instance_id: ServerInstanceId::new(name.to_ascii_lowercase()).unwrap(),
-        };
-        start.secret_env.insert(name.into(), "fixture-token".into());
-        let response = daemon.client.start_server(&start).await.unwrap();
-        let ServerInstanceState::Failed { error } = response.state else {
-            panic!("expected a rejected credential binding for {name}");
-        };
-        assert!(
-            matches!(error.data, ErrorData::InvalidParams { field: Some(ref field), .. } if field == "secretEnv")
+    for (name, account) in [("first", "a"), ("second", "b"), ("third", "unset")] {
+        let id = ServerInstanceId::new(name).unwrap();
+        let mut start = StartServerParams::named(
+            environment_protocol::ids::ServerDriverId::new("acp").unwrap(),
+            ServerName::new(name).unwrap(),
+            id.clone(),
+            None,
         );
-        assert!(!error.message.contains("fixture-token"));
+        start.env = [
+            ("SHARED", "request"),
+            ("REGION", "eu"),
+            ("ACCOUNT", "of the machine"),
+            ("ACCOUNT_A", "a"),
+            ("ACCOUNT_B", "b"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .into();
+        let mut key = SecretVariable::value("12345");
+        key.delivery = SecretDelivery::File;
+        start.secret_env.insert("LS_KEY".into(), key);
+        start.secret_files = Some(vec!["LS_KEY".into()]);
+        let started = daemon.client.start_server(&start).await.unwrap();
+        assert_eq!(started.state, ServerInstanceState::Running {});
+        let (_, reply) = daemon.call(&id, "report", b"go").await;
+        assert_eq!(
+            String::from_utf8(reply.expect("reply")).unwrap(),
+            format!("own|request|eu|{account}|6")
+        );
+        // The variables of the environment may change before a retry.
+        start.env.clear();
+        start.secret_env.clear();
+        start.secret_files = Some(Vec::new());
+        assert_eq!(daemon.client.start_server(&start).await.unwrap(), started);
     }
 }
 

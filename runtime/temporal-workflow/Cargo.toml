@@ -8,6 +8,7 @@ acp = { path = "../../harness/acp" }
 api = { path = "../../api" }
 bots = { path = "../bots" }
 harness = { path = "../../harness/harness", features = ["contract"] }
+profiles = { path = "../profiles" }
 schemars = { version = "1", features = ["uuid1"] }
 sha2 = "0.11"
 hex = "0.4"

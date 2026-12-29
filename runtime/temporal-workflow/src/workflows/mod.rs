@@ -3,7 +3,6 @@ pub mod bots;
 mod cancellation;
 mod code_execution;
 mod emission_signal;
-mod environment_job;
 pub(crate) mod external;
 pub use external::ExternalSessionWorkflow;
 mod session;
@@ -17,7 +16,6 @@ pub(crate) use emission_signal::receive_emission;
 
 pub use bots::{BotControllerWorkflow, BotTriggerFireWorkflow};
 pub use code_execution::CodeExecutionWorkflow;
-pub use environment_job::EnvironmentJobWorkflow;
 pub use session::{AgentSessionWorkflow, run_terminal_emissions};
 pub use subagent_execution::{
     SUBAGENT_SESSION_ID_PREFIX, SubagentExecutionWorkflow, subagent_child_session_id,

@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-use crate::state_db::{self, Durability};
 #[cfg(not(windows))]
-use crate::{exec::spawn_record::SpawnRecord, process_group};
+use crate::exec::spawn_record::{SpawnRecord, end_groups};
+use crate::state_db::{self, Durability};
 
 #[derive(Clone)]
 pub(super) struct ServerStore(Arc<Mutex<Inner>>);
@@ -124,16 +124,14 @@ impl ServerStore {
         // Windows closes the non-inheritable Job Object with the old daemon.
         #[cfg(not(windows))]
         {
-            let boot = process_group::boot_id();
             let mut stmt = tx.prepare(
                 "SELECT spawn FROM server_instances WHERE live = 1 AND spawn IS NOT NULL",
             )?;
+            let mut spawns = Vec::new();
             for spawn in stmt.query_map([], |row| row.get::<_, String>(0))? {
-                let record: SpawnRecord = serde_json::from_str(&spawn?)?;
-                if record.same_boot(boot.as_deref()) {
-                    record.group().signal(process_group::GroupSignal::Kill);
-                }
+                spawns.push(serde_json::from_str::<SpawnRecord>(&spawn?)?);
             }
+            end_groups(&spawns);
         }
         tx.execute(
             "UPDATE server_instances SET state = ?1, live = 0, spawn = NULL, terminal_ms = ?2
@@ -179,9 +177,10 @@ impl ServerStore {
         configured: bool,
         now_ms: i64,
     ) -> Result<StartReservation, ProtocolError> {
-        if !params.secret_env.is_empty() {
+        if !params.env.is_empty() || !params.secret_env.is_empty() || params.secret_files.is_some()
+        {
             return Err(ProtocolError::internal(
-                "server reservation must omit launch secrets",
+                "server reservation must omit launch variables",
             ));
         }
         let params = params.clone();
@@ -750,7 +749,7 @@ fn expire(tx: &Transaction<'_>, now_ms: i64, limits: &ServerLimits) -> Result<us
 }
 
 /// Wall-clock milliseconds, the clock of the record retention. A clock that
-/// jumps forward expires records early, like the job record retention.
+/// jumps forward expires records early.
 pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

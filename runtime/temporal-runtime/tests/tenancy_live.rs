@@ -13,7 +13,7 @@ use harness::SessionId;
 use support::live::{LIVE_TEST_LOCK, require_storage_live_env};
 use temporal_runtime::{
     DeploymentStores, UniverseRuntime,
-    worker::{WorkerActivities, sessions_worker, worker_runtime},
+    worker::{WorkerActivities, worker_runtime},
 };
 use temporal_workflow::{AgentSessionWorkflow, TemporalConnectionConfig, connect_temporal};
 use temporalio_client::{WorkflowQueryOptions, WorkflowTerminateOptions};
@@ -42,9 +42,14 @@ async fn temporal_live_two_universes_share_one_worker_with_isolation() -> anyhow
     )?);
 
     let activities = WorkerActivities::with_runtime(universes.clone());
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue.clone(), activities)?;
+    let mut worker = support::live::SessionsWorkers::new(
+        &runtime,
+        client.clone(),
+        task_queue.clone(),
+        activities,
+    )?;
     let shutdown_worker = worker.shutdown_handle();
-    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    let worker_future = worker.run();
     tokio::pin!(worker_future);
 
     let universe_a = uuid::Uuid::new_v4();
@@ -81,13 +86,13 @@ async fn temporal_live_two_universes_share_one_worker_with_isolation() -> anyhow
             let started = calling(
                 caller.clone(),
                 api.start_session(SessionStartParams {
-                    engine: None,
                     access: None,
                     metadata: Default::default(),
                     session_id: Some(session_id.as_str().to_owned()),
                     display_name: None,
-                    config: None,
                     profile: None,
+                    config: None,
+                    environment: None,
                     delete_after_close_ms: None,
                     integration: None,
                 }),
@@ -145,6 +150,7 @@ async fn temporal_live_two_universes_share_one_worker_with_isolation() -> anyhow
             caller_b.clone(),
             api_b.read_profile(ProfileReadParams {
                 profile_id: profile_id.clone(),
+                revision: None,
             }),
         )
         .await;

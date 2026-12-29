@@ -23,15 +23,56 @@ use temporal_runtime::{
     pg_store_from_env,
     worker::{
         ActivityState, AudioTranscoder, AudioTranscriber, FakeLlm, FakeRuntimeCounters, FakeTools,
-        WorkerActivities, sessions_worker, worker_runtime,
+        WorkerActivities, command_watch_worker, sessions_worker, worker_runtime,
     },
 };
 use temporal_workflow::{
     AgentAdmissionFailureKind, AgentSessionWorkflow, TemporalConnectionConfig, connect_temporal,
 };
 use temporalio_client::{Client, WorkflowQueryOptions, WorkflowTerminateOptions};
+use temporalio_sdk::{Runtime, Worker};
 
 pub static LIVE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The workers of a runtime with the `sessions` role: one for sessions and their work,
+/// and one that waits for running commands and stops them.
+pub struct SessionsWorkers {
+    sessions: Worker,
+    commands: Worker,
+}
+
+impl SessionsWorkers {
+    pub fn new(
+        runtime: &Runtime,
+        client: Client,
+        task_queue: String,
+        activities: WorkerActivities,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            commands: command_watch_worker(
+                runtime,
+                client.clone(),
+                &task_queue,
+                activities.clone(),
+            )?,
+            sessions: sessions_worker(runtime, client, task_queue, activities)?,
+        })
+    }
+
+    pub fn shutdown_handle(&self) -> impl Fn() + use<> {
+        let sessions = self.sessions.shutdown_handle();
+        let commands = self.commands.shutdown_handle();
+        move || {
+            sessions();
+            commands();
+        }
+    }
+
+    pub async fn run(&mut self) -> anyhow::Result<()> {
+        tokio::try_join!(self.sessions.run(), self.commands.run())?;
+        Ok(())
+    }
+}
 
 /// Bound the entire client body, including API calls inside polling loops.
 /// Keep worker polling outside this future so teardown still runs on timeout.
@@ -120,9 +161,10 @@ where
     let runtime = worker_runtime()?;
     let client = connect_temporal(&TemporalConnectionConfig::from_env()?).await?;
     let activities = build_activities(client.clone(), task_queue.clone()).await?;
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue.clone(), activities)?;
+    let mut worker =
+        SessionsWorkers::new(&runtime, client.clone(), task_queue.clone(), activities)?;
     let shutdown_worker = worker.shutdown_handle();
-    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    let worker_future = worker.run();
     tokio::pin!(worker_future);
 
     // A fixture may explicitly target a fresh universe. Preserve its request
@@ -182,19 +224,32 @@ pub async fn upload_snapshot(
     );
     let mut manifest = vfs::VfsSnapshotManifest::empty();
     for (file, uploaded) in files.into_iter().zip(uploaded) {
-        if let Some((parent, _)) = file.path.as_str().rsplit_once('/')
-            && !parent.is_empty()
-        {
-            vfs::create_manifest_directory(&mut manifest, &vfs::VfsPath::parse(parent)?, true)?;
+        let components = file.path.components();
+        let Some((name, parents)) = components.split_last() else {
+            anyhow::bail!("a file cannot be the root");
+        };
+        let mut folder = &mut manifest.root;
+        for parent in parents {
+            let entry = folder
+                .entries
+                .entry((*parent).to_owned())
+                .or_insert_with(|| vfs::VfsEntry::Directory(vfs::VfsDirectory::default()));
+            let vfs::VfsEntry::Directory(child) = entry else {
+                anyhow::bail!("{} is below a file", file.path);
+            };
+            folder = child;
         }
-        vfs::write_manifest_file_ref(
-            &mut manifest,
-            &file.path,
-            harness::BlobRef::parse(&uploaded.blob_ref)?,
-            uploaded.bytes,
-            file.media_type,
-            file.executable,
-        )?;
+        let stored = vfs::VfsFile {
+            blob_ref: harness::BlobRef::parse(&uploaded.blob_ref)?,
+            size_bytes: uploaded.bytes,
+            media_type: file.media_type,
+            executable: file.executable,
+        };
+        manifest.totals.files += 1;
+        manifest.totals.bytes += stored.size_bytes;
+        folder
+            .entries
+            .insert((*name).to_owned(), vfs::VfsEntry::File(stored));
     }
     Ok(api
         .commit_vfs_snapshot(api::VfsSnapshotCommitParams {
@@ -432,6 +487,35 @@ pub async fn wait_for_terminal_run_with_timeout(
     .await
 }
 
+/// A configuration with nothing but a model.
+pub fn config_with_model(model: &ModelSelection) -> api::AgentConfig {
+    api::AgentConfig {
+        model: Some(api_projection::model_to_api(model).into()),
+        ..Default::default()
+    }
+}
+
+/// A change of a configuration that has a model, without any effect on the scripted ones.
+pub fn limit_output(config: &mut api::AgentConfig, max_output_tokens: u32) {
+    let model = config.model.as_mut().expect("a configuration with a model");
+    model.options.max_output_tokens = Some(max_output_tokens);
+}
+
+/// Start a session with a configuration of its own, and everything else left out.
+pub fn session_with(session_id: &SessionId, config: api::AgentConfig) -> api::SessionStartParams {
+    api::SessionStartParams {
+        access: None,
+        metadata: Default::default(),
+        session_id: Some(session_id.as_str().to_owned()),
+        display_name: None,
+        profile: None,
+        config: Some(config),
+        environment: None,
+        delete_after_close_ms: None,
+        integration: None,
+    }
+}
+
 pub async fn start_text_run(
     api: &temporal_runtime::gateway::GatewayAgentApi,
     session_id: &SessionId,
@@ -553,6 +637,35 @@ pub async fn wait_until(
     }
 }
 
+/// Remove a universe that a test created, with everything in it. Nothing may still
+/// work on it.
+pub async fn remove_universe_rows(
+    store: &store_pg::PgStore,
+    universe_id: uuid::Uuid,
+) -> anyhow::Result<()> {
+    let objects = store_pg::list_universe_object_keys(store.pool(), universe_id).await?;
+    let mut tx = store.pool().begin().await?;
+    for query in [
+        "DELETE FROM environments WHERE universe_id=$1",
+        "DELETE FROM session_checkpoints WHERE universe_id=$1",
+        "DELETE FROM cas_blob_edges WHERE universe_id=$1",
+        "DELETE FROM universes WHERE universe_id=$1",
+    ] {
+        sqlx::query(query)
+            .bind(universe_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    let cleanup = store.delete_blob_objects(&objects).await;
+    anyhow::ensure!(
+        cleanup.failures.is_empty(),
+        "object cleanup: {:?}",
+        cleanup.failures
+    );
+    Ok(())
+}
+
 /// Run `body` against a fresh universe on the production wiring: its gateway
 /// from a runtime with `gateway_catalog`, and a sessions worker whose
 /// activities come from a runtime with `worker_catalog`. Passing two catalogs
@@ -584,9 +697,10 @@ where
     let gateway = runtime_with(gateway_catalog).await?;
     let workers = runtime_with(worker_catalog).await?;
     let activities = WorkerActivities::with_runtime(workers);
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue.clone(), activities)?;
+    let mut worker =
+        SessionsWorkers::new(&runtime, client.clone(), task_queue.clone(), activities)?;
     let shutdown_worker = worker.shutdown_handle();
-    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    let worker_future = worker.run();
     tokio::pin!(worker_future);
 
     let universe_id = uuid::Uuid::new_v4();
@@ -649,6 +763,41 @@ pub async fn terminate_live_session(client: &Client, session_id: &SessionId, rea
             .terminate(WorkflowTerminateOptions::builder().reason(reason).build())
             .await;
     }
+}
+
+/// Make Temporal forget the workflow of a session, as a move to another namespace does.
+pub async fn forget_live_session(client: &Client, session_id: &SessionId) -> anyhow::Result<()> {
+    use temporalio_client::{NamespacedClient as _, grpc::WorkflowService};
+    use temporalio_common::protos::temporal::api::{
+        common::v1::WorkflowExecution, workflowservice::v1::DeleteWorkflowExecutionRequest,
+    };
+    let request = DeleteWorkflowExecutionRequest {
+        namespace: client.namespace(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id: temporal_workflow::compose_workflow_id(live_universe_id()?, session_id),
+            run_id: String::new(),
+        }),
+    };
+    WorkflowService::delete_workflow_execution(
+        &mut client.clone(),
+        tonic::IntoRequest::into_request(request),
+    )
+    .await?;
+    let handle = live_workflow_handle(client, session_id)?;
+    wait_until(
+        "Temporal to forget the workflow",
+        // It deletes in the background, and takes its time while other tests run.
+        Duration::from_secs(90),
+        async || {
+            Ok(matches!(
+                handle
+                    .describe(temporalio_client::WorkflowDescribeOptions::default())
+                    .await,
+                Err(temporalio_client::errors::WorkflowInteractionError::NotFound(_))
+            ))
+        },
+    )
+    .await
 }
 
 pub async fn wait_for_admission_failure(
@@ -734,6 +883,7 @@ pub fn provider_key_env(provider_id: &str) -> anyhow::Result<&'static str> {
     match provider_id {
         "openai" => Ok("OPENAI_API_KEY"),
         "anthropic" => Ok("ANTHROPIC_API_KEY"),
+        "deepseek" => Ok("DEEPSEEK_API_KEY"),
         other => anyhow::bail!("no environment variable holds a key for model provider {other}"),
     }
 }
@@ -757,11 +907,17 @@ pub fn provider_put_from_env(
     vault: &str,
     provider_id: &str,
 ) -> anyhow::Result<api::CredentialProviderPutParams> {
+    let endpoint = (provider_id == "deepseek").then(|| api::ModelEndpointConfig {
+        base_url: env::var("DEEPSEEK_BASE_URL")
+            .unwrap_or_else(|_| "https://api.deepseek.com".to_owned()),
+        headers: Default::default(),
+        api_kinds: vec!["openai:completions".to_owned()],
+    });
     Ok(api::CredentialProviderPutParams {
         vault: vault.to_owned(),
         provider_id: provider_id.to_owned(),
         display_name: None,
-        config: api::CredentialProviderConfigInput::ModelApiKey { endpoint: None },
+        config: api::CredentialProviderConfigInput::ModelApiKey { endpoint },
         secret: Some(provider_key_from_env(provider_id)?),
         clear_secret: false,
         dry_run: false,
@@ -772,9 +928,9 @@ pub fn provider_put_from_env(
 /// Handle of the shared vault the live suites keep their model keys in.
 pub const LIVE_TESTS_VAULT: &str = "live-tests";
 
-/// Give a universe a built-in model provider (`openai`, `anthropic`) through
-/// the test-owned shared vault [`LIVE_TESTS_VAULT`], with the key from
-/// `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`. The runtime reads no provider key
+/// Give a universe a built-in model provider (`openai`, `anthropic`, `deepseek`)
+/// through the test-owned shared vault [`LIVE_TESTS_VAULT`], with its key from the
+/// environment. The runtime reads no provider key
 /// from its environment, so a suite that calls a real model provides the
 /// provider it uses.
 ///
@@ -910,21 +1066,18 @@ pub fn openai_live_model() -> ModelSelection {
         model: env::var("LIGHTSPEED_OPENAI_MODEL")
             .or_else(|_| env::var("OPENAI_RESPONSES_MODEL"))
             .or_else(|_| env::var("OPENAI_LIVE_MODEL"))
-            .unwrap_or_else(|_| "gpt-6.1-terra".to_owned()),
+            .unwrap_or_else(|_| "gpt-6.2-sol".to_owned()),
     }
 }
 
-/// OpenAI's Chat Completions API refuses function tools on GPT-6 models
-/// unless reasoning effort is `none`, so sessions with tools on that API
-/// default to `gpt-5.5`.
-pub fn openai_completions_live_model() -> ModelSelection {
+/// OpenAI refuses tools over Chat Completions for its current models, so sessions on
+/// this API run on DeepSeek.
+pub fn chat_completions_live_model() -> ModelSelection {
     ModelSelection {
         api_kind: ProviderApiKind::OpenAiCompletions,
-        provider_id: "openai".to_owned(),
-        model: env::var("LIGHTSPEED_OPENAI_MODEL")
-            .or_else(|_| env::var("OPENAI_COMPLETIONS_MODEL"))
-            .or_else(|_| env::var("OPENAI_LIVE_MODEL"))
-            .unwrap_or_else(|_| "gpt-5.5".to_owned()),
+        provider_id: "deepseek".to_owned(),
+        model: env::var("DEEPSEEK_COMPLETIONS_MODEL")
+            .unwrap_or_else(|_| "deepseek-flash".to_owned()),
     }
 }
 

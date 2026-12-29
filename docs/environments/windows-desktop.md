@@ -93,15 +93,8 @@ Save this profile as `windows-desktop.json`:
 ```json
 {
   "profileId": "windows-desktop",
-  "config": {
-    "features": {
-      "environments": {
-        "environments": [
-          { "environmentId": "windows-desktop", "access": "exec", "default": true }
-        ]
-      }
-    }
-  }
+  "environment": { "environmentId": "windows-desktop" },
+  "environmentUse": { "access": "exec" }
 }
 ```
 

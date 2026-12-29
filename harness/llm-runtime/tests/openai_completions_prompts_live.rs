@@ -2,24 +2,18 @@ use std::sync::Arc;
 
 use harness::{
     ContextEntry, ContextEntryId, ContextEntryKind, ContextEntrySource, ContextMessageRole,
-    ContextSnapshot, LlmGenerationRequest, LlmRequest, ModelSelection, ProviderApiKind, RunId,
-    SessionId, TurnId,
+    ContextSnapshot, LlmGenerationRequest, LlmRequest, ProviderApiKind, RunId, SessionId, TurnId,
     storage::{BlobStore, InMemoryBlobStore},
 };
-use llm_runtime::{LlmGenerationAdapter, OpenAiCompletionsLlmAdapter};
+use llm_runtime::LlmGenerationAdapter;
 use tools::{
-    environment::projection::{
-        FsRoute, FsRouteAccess, FsRouteAvailability, FsRouteSource, VfsCatalog,
-    },
+    environment::projection::{FsRoute, FsRouteAccess, FsRouteAvailability, VfsCatalog},
     fs::FsPath,
 };
 
 mod support;
 
-use support::{
-    openai_completions_live_client, openai_completions_live_model,
-    retrying_openai_completions_client,
-};
+use support::{deepseek_live_adapter, deepseek_live_model};
 
 fn entry(id: u64, kind: ContextEntryKind, content_ref: harness::BlobRef) -> ContextEntry {
     ContextEntry {
@@ -49,11 +43,7 @@ fn request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
         turn_id: TurnId::new(1),
         request: LlmRequest {
             code_mode: None,
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
-                provider_id: "openai".to_owned(),
-                model: openai_completions_live_model(),
-            },
+            model: deepseek_live_model(),
             request_fingerprint: "openai-completions-prompts-live".to_owned(),
             context: ContextSnapshot {
                 api_kind: ProviderApiKind::OpenAiCompletions,
@@ -64,7 +54,8 @@ fn request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
             tools: Vec::new(),
             tool_choice: None,
             output_limit: Some(256),
-            reasoning_effort: None,
+            // Thinking would use up the short output limit.
+            reasoning_effort: Some("none".to_owned()),
             parallel_tool_use: None,
             processing_tier: None,
             compaction: None,
@@ -75,17 +66,14 @@ fn request(entries: Vec<ContextEntry>) -> LlmGenerationRequest {
 }
 
 async fn answer(blobs: Arc<InMemoryBlobStore>, request: LlmGenerationRequest) -> String {
-    let adapter = OpenAiCompletionsLlmAdapter::new(
-        retrying_openai_completions_client(openai_completions_live_client()),
-        blobs.clone(),
-    );
+    let adapter = deepseek_live_adapter(blobs.clone());
     let execution = adapter.generate(request).await.expect("generate");
     support::content_text(blobs.as_ref(), &execution.result.context_entries[0].content).await
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_instruction_prompt_is_authoritative() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn chat_completions_live_instruction_prompt_is_authoritative() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let instructions = blobs
         .insert_text(
@@ -115,8 +103,8 @@ async fn openai_completions_runtime_live_instruction_prompt_is_authoritative() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_vfs_catalog_prompt_preserves_domain_and_access() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn chat_completions_live_vfs_catalog_prompt_preserves_domain_and_access() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let catalog = VfsCatalog::new(
         1,
@@ -124,9 +112,7 @@ async fn openai_completions_runtime_live_vfs_catalog_prompt_preserves_domain_and
             path: FsPath::new("/reference").expect("path"),
             source_path: None,
             access: FsRouteAccess::ReadOnly,
-            source: FsRouteSource::VfsSnapshot {
-                snapshot_ref: blobs.insert_text("snapshot").await,
-            },
+            workspace_id: "reference".to_owned(),
             availability: FsRouteAvailability::Available,
         }],
     );

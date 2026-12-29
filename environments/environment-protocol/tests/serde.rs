@@ -1,7 +1,8 @@
 //! Wire-shape rules that the per-method fixtures do not spell out.
 
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION,
+    ENVD_PROTOCOL_VERSION,
     control::{
         handshake::{ControllerInitializeParams, ControllerInitializeResponse},
         target::{CreateTargetParams, PowerState, TargetObservation, TargetPhase, TargetResponse},
@@ -10,8 +11,10 @@ use environment_protocol::{
     data::{
         exec::{ExecInput, ExitStatus, GapReason, OutputPage},
         handshake::{DataCapabilities, InitializeParams, InitializeResponse},
-        job::{JobDependency, JobReadEntry, JobStatus, ReadJobsResponse, StartJobsParams},
-        process::{ReadProcessParams, ReadProcessResponse},
+        process::{
+            FirstRead, ReadProcessParams, ReadProcessResponse, StartAndReadProcessParams,
+            StartProcessParams, StartProcessResponse,
+        },
         scan::{ScanResponse, ScanRootResult},
         server::StartServerParams,
     },
@@ -36,8 +39,28 @@ fn decode<T: DeserializeOwned>(value: &Value) -> T {
 
 #[test]
 fn data_and_controller_versions_are_independent() {
-    assert_eq!(ENVD_PROTOCOL_VERSION, 7);
-    assert_eq!(CONTROLLER_PROTOCOL_VERSION, 5);
+    assert_eq!((ENVD_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION), (8, 0));
+    assert_eq!(
+        (CONTROLLER_PROTOCOL_VERSION, CONTROLLER_PROTOCOL_REVISION),
+        (6, 0)
+    );
+}
+
+#[test]
+fn a_peer_may_leave_out_its_revision() {
+    for (path, part) in [
+        ("data/initialize.json", "params"),
+        ("data/initialize.json", "response"),
+    ] {
+        let mut value = fixture(path)[part].clone();
+        value.as_object_mut().unwrap().remove("protocolRevision");
+        let revision = if part == "params" {
+            decode::<InitializeParams>(&value).protocol_revision
+        } else {
+            decode::<InitializeResponse>(&value).protocol_revision
+        };
+        assert_eq!(revision, 0);
+    }
 }
 
 #[test]
@@ -89,12 +112,8 @@ fn windows_lifecycle_requires_matching_paths_tree_and_grace() {
     process.tree = ProcessTree::WindowsJobObject;
     process.termination = TerminationMode::ImmediateKill;
     process.interrupt = Default::default();
-    let job = response.capabilities.job.as_mut().unwrap();
-    job.tree = ProcessTree::WindowsJobObject;
-    job.termination = TerminationMode::ImmediateKill;
     assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
     response.limits.process.terminate_grace_ms = 0;
-    response.limits.job.cancel_grace_ms = 0;
     assert_eq!(response.validate_platform(), Err(PlatformError::Lifecycle));
     let server = response.capabilities.server.as_mut().unwrap();
     server.tree = ProcessTree::WindowsJobObject;
@@ -186,6 +205,25 @@ fn initialize_requires_a_readable_largest_message() {
 }
 
 #[test]
+fn a_start_reads_only_when_it_is_asked_to() {
+    let mut value = fixture("data/process.start.json");
+    let params = value["params"].as_object_mut().unwrap();
+    let read: FirstRead = serde_json::from_value(params.remove("read").unwrap()).unwrap();
+    let plain: StartProcessParams = decode(&value["params"]);
+    let request: StartAndReadProcessParams = plain.clone().into();
+    assert_eq!(request.read, None);
+    assert_eq!(serde_json::to_value(&request).unwrap(), value["params"]);
+
+    let reading = plain.and_read(read);
+    assert_eq!(
+        serde_json::to_value(&reading).unwrap(),
+        fixture("data/process.start.json")["params"]
+    );
+    let answer: StartProcessResponse = decode(&json!({"pid": 7}));
+    assert_eq!(answer.read, None);
+}
+
+#[test]
 fn process_reads_require_bounded_waits_and_report_byte_gaps() {
     let mut params = fixture("data/process.read.json")["params"].clone();
     params.as_object_mut().unwrap().remove("waitMs");
@@ -213,37 +251,22 @@ fn process_reads_require_bounded_waits_and_report_byte_gaps() {
 }
 
 #[test]
-fn job_entries_report_unknown_ids_as_errors() {
-    let response: ReadJobsResponse = decode(&fixture("data/job.read.json")["response"]);
-    let JobReadEntry::Error { job_id, error } = &response.jobs[2] else {
-        panic!("expected an error entry");
-    };
-    assert_eq!(job_id.as_str(), "gone");
-    assert_eq!(error.kind(), ProtocolErrorKind::NotFound);
-    let JobReadEntry::Job { summary, .. } = &response.jobs[0] else {
-        panic!("expected a job entry");
-    };
-    assert_eq!(summary.status, JobStatus::Failed);
-    assert!(summary.status.is_terminal());
-    assert!(!JobStatus::Queued.is_terminal());
+fn reads_name_their_position_or_their_series_only_when_asked_to() {
+    let plain = json!({"processId": "p", "maxBytes": 1, "waitMs": 0, "returnOn": "exit"});
+    let mut positioned = plain.clone();
+    positioned["after"] = json!(16);
+    positioned["ack"] = json!(16);
+    for value in [plain, positioned] {
+        let params: ReadProcessParams = decode(&value);
+        assert_eq!(params.series_id, None);
+        assert_eq!(serde_json::to_value(&params).unwrap(), value);
+    }
+    let named: ReadProcessParams = decode(&fixture("data/process.read.json")["params"]);
+    assert_eq!(named.series_id.as_deref(), Some("call-17"));
 }
 
 #[test]
-fn job_dependencies_are_kind_tagged() {
-    let params: StartJobsParams = decode(&fixture("data/job.start.json")["params"]);
-    assert!(matches!(
-        &params.jobs[1].depends_on[0],
-        JobDependency::Name { name } if name.as_str() == "setup"
-    ));
-    assert!(
-        serde_json::from_value::<JobDependency>(
-            json!({"kind": "jobId", "jobId": "a", "name": "b"})
-        )
-        .is_err()
-    );
-    let mut job = fixture("data/job.start.json")["params"].clone();
-    job["jobs"][0]["namespace"] = json!("shared");
-    assert!(serde_json::from_value::<StartJobsParams>(job).is_err());
+fn commands_can_take_pipe_input() {
     let pipe = json!({"argv": ["cat"], "input": {"kind": "pipe"}});
     let spec: environment_protocol::data::exec::CommandSpec = decode(&pipe);
     assert_eq!(spec.input, ExecInput::Pipe {});
@@ -289,9 +312,29 @@ fn owners_name_only_the_universe_and_environment() {
         serde_json::from_value::<environment_protocol::control::target::GetTargetParams>(params)
             .is_err()
     );
+}
+
+#[test]
+fn a_target_reports_its_network_and_mounts() {
+    use environment_protocol::control::{network::DestinationState, target::MountAccess};
+
     let mut observation = fixture("controller/target.get.json")["response"].clone();
-    observation["target"]["daemonReady"] = json!(true);
-    assert!(serde_json::from_value::<TargetResponse>(observation).is_err());
+    let target = decode::<TargetResponse>(&observation).target;
+    let network = target.network.expect("network");
+    assert_eq!(network.revision, 3);
+    assert_eq!(network.destinations[0].state, DestinationState::Active);
+    assert_eq!(network.destinations[1].state, DestinationState::Blocked);
+    assert_eq!(target.mounts[0].access, MountAccess::ReadOnly);
+
+    // What a later revision adds is skipped or read as unknown.
+    observation["target"]["phase"] = json!("hibernating");
+    observation["target"]["network"]["destinations"][0]["state"] = json!("throttled");
+    let target = decode::<TargetResponse>(&observation).target;
+    assert_eq!(target.phase, TargetPhase::Unknown);
+    assert_eq!(
+        target.network.expect("network").destinations[0].state,
+        DestinationState::Unknown
+    );
 }
 
 #[test]
@@ -328,13 +371,13 @@ fn controller_ingress_requires_explicit_origin_in_both_directions() {
 }
 
 #[test]
-fn controller_capabilities_name_power_and_ingress_only() {
-    let response: ControllerInitializeResponse =
-        decode(&fixture("controller/initialize.json")["response"]);
-    assert!(response.capabilities.power && response.capabilities.ingress);
-    let mut routed = fixture("controller/initialize.json")["response"].clone();
-    routed["routes"] = json!({"data": "wss://p.example/routes"});
-    assert!(serde_json::from_value::<ControllerInitializeResponse>(routed).is_err());
+fn controller_capabilities_are_off_unless_named() {
+    let mut value = fixture("controller/initialize.json")["response"].clone();
+    let named = decode::<ControllerInitializeResponse>(&value).capabilities;
+    assert!(named.power && named.ingress && named.network);
+    value["capabilities"] = json!({});
+    let none = decode::<ControllerInitializeResponse>(&value).capabilities;
+    assert!(!none.power && !none.ingress && !none.network);
 }
 
 #[test]
@@ -342,9 +385,6 @@ fn the_receipt_is_nested_and_typed() {
     let response: RegisterResponse =
         decode(&fixture("registration/registration.register.json")["response"]);
     assert_eq!(response.receipt.daemon_id.as_str(), "daemon_3b3b");
-    let mut flattened = fixture("registration/registration.register.json")["response"].clone();
-    flattened["environmentId"] = json!("env_1");
-    assert!(serde_json::from_value::<RegisterResponse>(flattened).is_err());
 }
 
 #[test]
@@ -367,7 +407,6 @@ fn server_start_only_selects_an_environment_defined_command() {
     for (field, value) in [
         ("command", json!({"argv": ["other-server"]})),
         ("argv", json!(["other-server"])),
-        ("env", json!({"SERVER_HOME": "/other"})),
     ] {
         let mut override_start = start.clone();
         override_start[field] = value;
@@ -379,12 +418,39 @@ fn server_start_only_selects_an_environment_defined_command() {
 }
 
 #[test]
-fn server_start_serializes_secret_env_without_exposing_values_in_debug() {
+fn secrets_are_not_exposed_in_debug_output() {
     let mut params = fixture("data/server.start.json")["params"].clone();
-    params["secretEnv"] = json!({"TOKEN": "placeholder"});
+    params["secretEnv"] = json!({
+        "TOKEN": {"value": "placeholder"},
+        "KEY": {"value": "placeholder", "as": "file"},
+    });
     let start: StartServerParams = decode(&params);
     assert_eq!(serde_json::to_value(&start).unwrap(), params);
     assert!(!format!("{start:?}").contains("placeholder"));
+}
+
+#[test]
+fn a_secret_is_a_value_unless_it_says_otherwise() {
+    use environment_protocol::data::secret::{SecretDelivery, SecretEncoding, SecretVariable};
+
+    let plain: SecretVariable = decode(&json!({"value": "x"}));
+    assert_eq!(plain, SecretVariable::value("x"));
+    assert_eq!(serde_json::to_value(&plain).unwrap(), json!({"value": "x"}));
+    let file: SecretVariable =
+        decode(&json!({"value": "eA==", "as": "file", "encoding": "base64"}));
+    assert_eq!(file.delivery, SecretDelivery::File);
+    assert_eq!(file.encoding, Some(SecretEncoding::Base64));
+    for invalid in [
+        json!("x"),
+        json!({"value": "x", "as": "environment"}),
+        json!({"value": "x", "encoding": "hex"}),
+        json!({"value": "x", "expiresAtMs": 1}),
+    ] {
+        assert!(
+            serde_json::from_value::<SecretVariable>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
 }
 
 #[test]

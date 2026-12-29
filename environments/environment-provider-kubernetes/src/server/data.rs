@@ -43,6 +43,8 @@ impl Dialer for Routes {
             tokio::time::timeout(data::MAX_HOLD, crate::relay::dial(self.0.as_ref(), target))
                 .await
                 .map_err(|_| DataRouteRefusal::Booting {})??;
-        Ok(Connection { guest, hold: () })
+        // Pods are not powered down, and a closing one ends its daemon, which
+        // closes the connection.
+        Ok(Connection::new(guest, ()))
     }
 }

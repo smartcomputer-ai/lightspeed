@@ -1,13 +1,15 @@
 {
   "params": {
-    "protocolVersion": 5,
+    "protocolVersion": 6,
+    "protocolRevision": 0,
     "clientInfo": {
       "name": "lightspeed-runtime",
       "version": "0.5.0"
     }
   },
   "response": {
-    "protocolVersion": 5,
+    "protocolVersion": 6,
+    "protocolRevision": 0,
     "plane": "controller",
     "serverInfo": {
       "name": "lightspeed-provider-incus",
@@ -15,16 +17,17 @@
     },
     "capabilities": {
       "power": true,
-      "ingress": true
+      "ingress": true,
+      "network": true
     }
   },
   "error": {
     "code": -32005,
-    "message": "protocol version 4 is not supported; this peer speaks 5",
+    "message": "protocol version 5 is not supported; this peer speaks 6",
     "data": {
       "kind": "versionMismatch",
-      "expected": 5,
-      "received": 4
+      "expected": 6,
+      "received": 5
     }
   }
 }

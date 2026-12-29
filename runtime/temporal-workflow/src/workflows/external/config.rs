@@ -3,7 +3,7 @@ use crate::{
     SessionOperation, SessionOperationOutcome, SessionOperationReceipt, SessionOperationRequest,
 };
 use acp::ConfigOption;
-use api::{AgentApiError, ProfileApplySummary};
+use api::AgentApiError;
 use harness::external::ExternalConfigValue as ConfigValue;
 use std::collections::BTreeSet;
 
@@ -86,7 +86,7 @@ fn receipt(
     ctx: &Context,
     s: &Snapshot,
     receipt: SessionOperationReceipt,
-    result: Result<ProfileApplySummary, AgentApiError>,
+    result: Result<(), AgentApiError>,
 ) {
     // The receipt's reader queries the menu and revision right away.
     ctx.state_mut(|w| {
@@ -111,12 +111,7 @@ fn check_menu(driver: &AcpDriver) -> Result<(), AgentApiError> {
 }
 
 fn discovered(ctx: &Context, s: &Snapshot, token: SessionOperationReceipt) {
-    receipt(
-        ctx,
-        s,
-        token,
-        check_menu(&s.driver).map(|()| ProfileApplySummary::default()),
-    );
+    receipt(ctx, s, token, check_menu(&s.driver));
 }
 
 pub(super) async fn start(
@@ -351,15 +346,7 @@ pub(super) async fn ready(
                     .await?;
                 }
                 s.config.partial_write = false;
-                receipt(
-                    ctx,
-                    s,
-                    pending.receipt,
-                    Ok(ProfileApplySummary {
-                        config_changed: changed,
-                        ..Default::default()
-                    }),
-                );
+                receipt(ctx, s, pending.receipt, Ok(()));
                 Ok(())
             } else {
                 instance::prompt(ctx, args, s).await

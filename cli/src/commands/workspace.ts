@@ -51,6 +51,33 @@ export function workspaceCommand(globals: () => ConnectionOptions, host: Host = 
       else printLine(escapeControls(`Deleted workspace ${workspace.workspaceId}.`), stdout);
     });
 
+  const revision = workspace.command("revision").alias("revisions").description("Look at the earlier states of a workspace and restore one");
+
+  subcommand(revision, "list", "List the states that a workspace had, newest first")
+    .argument("<workspace-id>")
+    .option("--before <revision>", "Only older ones than this", wholeNumber)
+    .option("--limit <count>", "At most this many", wholeNumber)
+    .action(async (id: string, { before, limit }: { before?: number; limit?: number }, command: Command) => {
+      const page = await (await open()).listWorkspaceRevisions(id, { before, limit });
+      if (wantsJson(command)) return printJson(page, stdout);
+      const rows = (page.revisions ?? []).map(({ createdAtMs, author, kind, sourceRevision, ...shown }) => ({
+        ...shown,
+        time: new Date(createdAtMs).toISOString(),
+        change: kind === "restore" ? `restore of ${sourceRevision}` : kind === "keptVersion" ? "kept version" : kind,
+        author: "id" in author ? `${author.kind} ${author.id}` : author.kind,
+      }));
+      printTable(rows, [["revision", "REVISION"], ["time", "TIME"], ["change", "CHANGE"], ["author", "BY"], ["files", "FILES"], ["bytes", "BYTES"], ["snapshotRef", "SNAPSHOT"]], "No revisions found.", stdout);
+      if (page.nextBefore !== undefined && page.nextBefore !== null) printLine(`Older ones: --before ${page.nextBefore}`, stdout);
+    });
+
+  subcommand(revision, "restore", "Make an earlier state the newest one, as a new revision")
+    .argument("<workspace-id>")
+    .argument("<revision>", "The revision to go back to", wholeNumber)
+    .option("--expected-revision <revision>", "Refuse if the workspace has another revision", wholeNumber)
+    .action(async (id: string, earlier: number, { expectedRevision }: { expectedRevision?: number }, command: Command) => {
+      show((await (await open()).restoreWorkspaceRevision(id, earlier, { expectedRevision })).workspace, command);
+    });
+
   const snapshot = workspace.command("snapshot").alias("snapshots").description("Upload and download the immutable snapshots that workspaces point at");
 
   subcommand(snapshot, "upload", "Upload a directory as a snapshot and print its reference")

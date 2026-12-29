@@ -23,7 +23,7 @@ the terminal, over HTTP, or with the TypeScript and Python SDKs.
 | Chat, and manage everything from the terminal | [Command line](using-lightspeed/cli.md) |
 | Follow, steer, and stop an agent's work | [Sessions and runs](using-lightspeed/sessions-and-runs.md) |
 | Connect a model provider | [Models and credentials](using-lightspeed/models-and-credentials.md) |
-| Reuse an agent's setup | [Profiles and instructions](using-lightspeed/profiles-and-instructions.md) |
+| Reuse the configuration of an agent | [Profiles and instructions](using-lightspeed/profiles-and-instructions.md) |
 | Give an agent files and procedures | [Workspaces and skills](using-lightspeed/workspaces-and-skills.md) |
 | Give an agent tools | [Tools and MCP](using-lightspeed/tools-and-mcp.md) |
 | Let an agent react to events and schedules | [Bots and triggers](using-lightspeed/bots-and-triggers.md) |

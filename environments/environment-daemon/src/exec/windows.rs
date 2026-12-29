@@ -384,8 +384,9 @@ pub(super) fn spawn<S: OutputSink>(
     redactions: Vec<Vec<u8>>,
     capacity: u64,
 ) -> Result<Execution<S>, ProtocolError> {
+    let cwd = command.cwd.clone();
     spawn_inner(command, sink, options, redactions, capacity)
-        .map_err(|error| ProtocolError::process_failed(format!("native Windows spawn: {error}")))
+        .map_err(|error| super::spawn_error(format!("native Windows spawn: {error}"), &error, &cwd))
 }
 
 fn spawn_inner<S: OutputSink>(

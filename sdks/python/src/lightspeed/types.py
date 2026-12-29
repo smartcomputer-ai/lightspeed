@@ -72,6 +72,17 @@ class AgentNotificationWatchReset(TypedDict):
     params: dict[str, Any]
 
 
+class AgentProfileRevisionSummary(TypedDict):
+    """
+    One saved state of a profile, without its document.
+    """
+
+    description: NotRequired[str | None]
+    displayName: NotRequired[str | None]
+    revision: int
+    savedAtMs: int
+
+
 class AttachmentSourceView(TypedDict):
     """
     Descriptive source, independent of the attachment's immutable content identity.
@@ -480,61 +491,16 @@ class CitationView(TypedDict):
     url: str
 
 
-class CodeModeFeature(TypedDict):
+class CodeMode(TypedDict):
+    maxToolCalls: NotRequired[int | None]
     """
-    Grants JavaScript composition through `code_execute`. Available script tools
-    are the session's ordinary callable tools, optionally narrowed by allowedTools.
-    TypeScript, ambient filesystem/network access, and recursive code execution
-    are unavailable. An empty allowedTools list grants pure computation only.
+    Calls per script, at most 1,024. 128 unless given.
     """
-
-    allowedTools: NotRequired[list[str] | None]
+    timeoutMs: NotRequired[int | None]
     """
-    Logical tool ids (for example vfs.read_file), not provider wire names.
-    Absent permits every currently callable grant; an empty list permits none.
+    Total time of a script, including the tools it waits for; at most 600,000. 60,000
+    unless given.
     """
-    maxCatalogBytes: NotRequired[int]
-    """
-    Pinned callable catalog bytes, at most 8 MiB.
-    """
-    maxMemoryBytes: NotRequired[int]
-    """
-    Interpreter heap, at most 512 MiB.
-    """
-    maxOutputBytes: NotRequired[int]
-    """
-    Combined text() output and return value, at most 8 MiB.
-    """
-    maxOutstandingToolCalls: NotRequired[int]
-    """
-    Concurrent pending calls, at most 64 and no greater than maxToolCalls.
-    """
-    maxRequestBytes: NotRequired[int]
-    """
-    Serialized arguments per tool request, at most 8 MiB.
-    """
-    maxResultBytes: NotRequired[int]
-    """
-    Serialized completion per tool request, at most 8 MiB.
-    """
-    maxSourceBytes: NotRequired[int]
-    """
-    UTF-8 source bytes, at most 1 MiB.
-    """
-    maxStackBytes: NotRequired[int]
-    """
-    Interpreter native stack, at most 8 MiB.
-    """
-    maxToolCalls: NotRequired[int]
-    """
-    Calls per script, at most 1,024.
-    """
-    timeoutMs: NotRequired[int]
-    """
-    Total attempt time including input loading, interpreter capacity waits,
-    JavaScript evaluation, and tool waits; at most 600,000 milliseconds.
-    """
-    version: NotRequired[int]
 
 
 CodeToolProgressPhase: TypeAlias = Literal[
@@ -676,17 +642,6 @@ class ContextCompactionView(TypedDict):
     the standalone policy written into their settings.
     """
     thresholdSource: ContextCompactionThresholdSource
-
-
-class ContextConfig(TypedDict):
-    compaction: NotRequired[CompactionPolicy | None]
-    """
-    Omitted, the run's model default applies, else harness-managed standalone compaction, resolved for each run. Disabled permits explicit API compaction but never automatic compaction or context-limit recovery.
-    """
-    inputLimitTokens: NotRequired[int | None]
-    """
-    Optional input capacity override for this model route. Omission uses the limit known for the run's model (built-in data, the provider, or the deployment); unknown limits recover from context-length errors. Where a limit is known, a run start or steering holding one text entry over it is refused with `invalidRequest`.
-    """
 
 
 class ContextEntryKindViewInstructions(TypedDict):
@@ -1430,12 +1385,11 @@ Who chose the session's current display name, independent of its creator.
 """
 
 
-EnvironmentAccess: TypeAlias = Literal['read', 'edit', 'exec', 'jobs']
+EnvironmentAccess: TypeAlias = Literal['read', 'edit', 'exec']
 """
-Per-attachment environment access, an ordered ladder: `edit` adds file
-editing to `read`, `exec` adds processes, `jobs` adds durable jobs.
-Processes can write files regardless of the file-tool level, so
-read-only files with commands is deliberately not expressible.
+What an agent may do on its machine, an ordered ladder: `edit` adds file editing to
+`read`, `exec` adds commands. Processes can write files regardless of the file tools, so
+read-only files with commands are deliberately not expressible.
 """
 
 
@@ -1459,34 +1413,6 @@ class EnvironmentAgentView(TypedDict):
     """
 
 
-class EnvironmentAttachment(TypedDict):
-    """
-    One environment the session may use. Exactly one of `environmentId` and
-    `inherit` identifies the machine. `inherit` is valid only in a profile
-    document applied to a sub-agent: it resolves to the delegating parent's
-    active environment at spawn and is stored on the child as a concrete id.
-    If the parent's environment is also listed explicitly, the explicit
-    attachment wins; if the parent has none, the inherit attachment is dropped.
-    """
-
-    access: EnvironmentAccess
-    default: NotRequired[bool]
-    """
-    Activated when a profile is applied while the session has no active
-    environment; creation is the trivial case. A `session/config/put` that
-    changes the default activates it when the put leaves nothing active, and
-    refuses a default that cannot be selected. Never overrides a live selection,
-    and an unchanged default never undoes a deliberate deactivation.
-    """
-    environmentId: NotRequired[str | None]
-    inherit: NotRequired[bool]
-    workingDirectory: NotRequired[str | None]
-    """
-    Absolute machine working directory for file tools, commands, jobs,
-    and sources; absent uses the machine's advertised default.
-    """
-
-
 class EnvironmentCloseParams(TypedDict):
     environmentId: str
 
@@ -1505,64 +1431,151 @@ Why an environment is closing or closed.
 """
 
 
-class EnvironmentCredentialListParams(TypedDict):
+class EnvironmentCommandCancelParams(TypedDict):
+    commandId: str
     environmentId: str
-
-
-class EnvironmentCredentialSourceViewCredential(TypedDict):
+    force: NotRequired[bool]
     """
-    A credential. It must be retrievable: a bound value is handed to
-    the commands of the machine in plain form, which is exactly what a
-    brokered credential promises never to do.
-    """
-
-    credentialId: str
-    type: Literal['credential']
-    vault: NotRequired[str | None]
-    """
-    The vault that holds the credential: a shared vault's id or
-    handle, or the universe's id for its own vault. Omit it to have
-    the credential looked up through the universe's vaults when it is
-    bound. Reads return the vault id.
+    End it at once, without a grace period.
     """
 
 
-class EnvironmentCredentialSourceViewProviderKey(TypedDict):
-    """
-    The stored API key of a model API key provider. No other provider
-    kind can be bound; this is the one source whose plain value reaches
-    a machine without a retrievable credential. The provider must allow
-    it (`bindable`).
-    """
-
-    providerId: str
-    type: Literal['providerKey']
-    vault: NotRequired[str | None]
-    """
-    The vault that holds the provider: a shared vault's id or
-    handle, or the universe's id for its own vault. Omit it to have
-    the provider looked up through the universe's vaults when it is
-    bound. Reads return the vault id.
-    """
+class EnvironmentCommandExitViewCode(TypedDict):
+    code: int
+    type: Literal['code']
 
 
-EnvironmentCredentialSourceView: TypeAlias = (
-    EnvironmentCredentialSourceViewCredential
-    | EnvironmentCredentialSourceViewProviderKey
+class EnvironmentCommandExitViewSignal(TypedDict):
+    """
+    Ended by this signal, named like `SIGSEGV`.
+    """
+
+    coreDumped: NotRequired[bool]
+    signal: str
+    type: Literal['signal']
+
+
+EnvironmentCommandExitView: TypeAlias = (
+    EnvironmentCommandExitViewCode | EnvironmentCommandExitViewSignal
 )
 
 
-class EnvironmentCredentialUnbindParams(TypedDict):
-    envName: str
-    environmentId: str
+class EnvironmentCommandOutputGapView(TypedDict):
+    offset: int
+    omittedBytes: int
 
 
-class EnvironmentCredentialView(TypedDict):
-    createdAtMs: int
-    envName: str
+EnvironmentCommandOutputStreamView: TypeAlias = Literal['stdout', 'stderr']
+
+
+class EnvironmentCommandReadParams(TypedDict):
+    after: NotRequired[int | None]
+    """
+    Byte offset to read the output from, such as `output.next` of the page
+    before. Without it and `tailBytes`, the output is read from its beginning.
+    """
+    commandId: str
     environmentId: str
-    source: EnvironmentCredentialSourceView
-    updatedAtMs: int
+    maxBytes: NotRequired[int | None]
+    """
+    Most output bytes to return; 65536 by default.
+    """
+    tailBytes: NotRequired[int | None]
+    """
+    Read the last bytes of the output instead; excludes `after`.
+    """
+    waitMs: NotRequired[int]
+    """
+    Wait this long for the end of the command, at most 30 seconds.
+    """
+    wake: NotRequired[bool]
+    """
+    Whether to wake a machine that is asleep.
+    """
+
+
+EnvironmentCommandReasonView: TypeAlias = Literal[
+    'commandNotFound',
+    'notExecutable',
+    'workingDirectory',
+    'expired',
+    'daemonRestarted',
+    'asleep',
+    'away',
+]
+
+
+EnvironmentCommandSecretSet: TypeAlias = Literal['all', 'none']
+
+
+EnvironmentCommandSecrets: TypeAlias = EnvironmentCommandSecretSet | list[str]
+
+
+class EnvironmentCommandStartParams(TypedDict):
+    """
+    Run one command on an environment, without a session.
+    """
+
+    argv: list[str]
+    """
+    The program and its arguments. No shell reads them.
+    """
+    commandId: str
+    """
+    Chosen by the caller, for this command alone: 1 to 120 letters, digits,
+    `_`, `-`, `.` or `:`, with a letter or digit first. Whoever repeats a
+    start with the same ID and command gets the command that is already
+    there. Another command under the ID is a conflict.
+    """
+    cwd: NotRequired[str | None]
+    """
+    Absolute directory on the machine; absent uses the daemon's default.
+    """
+    env: NotRequired[dict[str, str]]
+    """
+    Counts before a variable of the environment with the same name.
+    """
+    environmentId: str
+    maxBytes: NotRequired[int | None]
+    """
+    Most output bytes to return; 65536 by default.
+    """
+    secrets: NotRequired[EnvironmentCommandSecrets | None]
+    """
+    Which secrets of the environment the command gets: `all`, `none`, or
+    their names. Absent means `all`. Plain variables are always there.
+    """
+    stdin: NotRequired[str | None]
+    """
+    Everything the command can read from its standard input.
+    """
+    timeoutMs: NotRequired[int | None]
+    """
+    Stop the command after this time. Absent means no limit.
+    """
+    waitMs: NotRequired[int]
+    """
+    Wait this long for the end of the command, at most 30 seconds.
+    """
+    wake: NotRequired[bool]
+    """
+    Whether to wake a machine that is asleep. With false, nothing is started
+    there, and the answer says `unavailable`.
+    """
+
+
+EnvironmentCommandStatusView: TypeAlias = (
+    Literal['running']
+    | Literal['exited']
+    | Literal['notStarted']
+    | Literal['lost']
+    | Literal['unavailable']
+)
+
+
+EnvironmentCommandStoppedByView: TypeAlias = Literal[
+    'timeout', 'cancel', 'forcedCancel'
+]
 
 
 class EnvironmentDaemonView(TypedDict):
@@ -1572,8 +1585,63 @@ class EnvironmentDaemonView(TypedDict):
     """
 
     gitSha: NotRequired[str | None]
+    protocolRevision: NotRequired[int]
+    """
+    Counts additions to that version. It may differ from the runtime's.
+    """
     protocolVersion: int
+    """
+    Must equal the runtime's.
+    """
     version: NotRequired[str | None]
+
+
+class EnvironmentDestinationInput(TypedDict):
+    """
+    One destination to set. It replaces the destination of that name as a
+    whole.
+    """
+
+    description: NotRequired[str | None]
+    """
+    What the destination is for, in at most 1,000 bytes.
+    """
+    host: str
+    """
+    A DNS name, `*.` and a name for everything below it, an IP address,
+    or a range such as `10.20.0.0/16`. Lowercase, without scheme, port or
+    path.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Caller metadata, for whoever wrote the destination.
+    """
+    ports: NotRequired[list[int]]
+    """
+    TCP ports; omit them for 443.
+    """
+
+
+EnvironmentDestinationStateView: TypeAlias = Literal['active', 'pending', 'blocked']
+
+
+class EnvironmentDestinationView(TypedDict):
+    createdAtMs: int
+    description: NotRequired[str | None]
+    host: str
+    message: NotRequired[str | None]
+    """
+    Why it is blocked, or what is worth knowing if it is not.
+    """
+    metadata: NotRequired[dict[str, str]]
+    name: str
+    ports: list[int]
+    state: NotRequired[EnvironmentDestinationStateView | None]
+    """
+    What the provider last reported about this destination; absent when
+    nothing enforces the network.
+    """
+    updatedAtMs: int
 
 
 class EnvironmentExternalCreateParams(TypedDict):
@@ -1585,7 +1653,7 @@ class EnvironmentExternalCreateParams(TypedDict):
     """
     environmentId: NotRequired[str | None]
     """
-    The id profiles and bindings use for the environment. Omit it to have
+    The id profiles use for the environment. Omit it to have
     one allocated. An id already in use is a conflict.
     """
     metadata: NotRequired[dict[str, str]]
@@ -1605,7 +1673,7 @@ disconnected. Policy of the registration key that admitted it.
 class EnvironmentIdlePolicyView(TypedDict):
     """
     Staged idle policy the provider applies. Thresholds are milliseconds of
-    envd-reported idle time (running processes, jobs and leftover process
+    envd-reported idle time (running processes and leftover process
     groups hold it at zero) and must be non-decreasing in the order pause,
     suspend, stop, close. Stages whose power state the template does not
     support are skipped.
@@ -1645,26 +1713,158 @@ class EnvironmentMcpServerView(TypedDict):
     """
 
 
+class EnvironmentMissingVariableView(TypedDict):
+    """
+    A variable that a command was started without, and why.
+    """
+
+    name: str
+    reason: str
+
+
+EnvironmentMountAccessView: TypeAlias = Literal['readOnly', 'readWrite']
+
+
+class EnvironmentMountView(TypedDict):
+    """
+    A folder of the host that a machine sees.
+    """
+
+    access: EnvironmentMountAccessView
+    guestPath: str
+    hostPath: NotRequired[str | None]
+    """
+    Where the folder is on the host, if the provider tells.
+    """
+    share: NotRequired[str | None]
+    """
+    The provider's name for the shared folder.
+    """
+
+
+EnvironmentNetworkAccessView: TypeAlias = Literal['open', 'restricted']
+
+
+class EnvironmentNetworkEnforcementViewNotEnforced(TypedDict):
+    """
+    Nothing enforces the restriction: the machine was connected by
+    someone, or its provider cannot do it.
+    """
+
+    message: str
+    status: Literal['notEnforced']
+
+
+class EnvironmentNetworkEnforcementViewPending(TypedDict):
+    """
+    The provider has not applied the latest change yet. Lightspeed keeps
+    trying. Until then, the rules from before it are in place.
+    """
+
+    message: NotRequired[str | None]
+    status: Literal['pending']
+
+
+class EnvironmentNetworkEnforcementViewEnforced(TypedDict):
+    """
+    The provider reports the latest change as applied. A destination can
+    still be `blocked`.
+    """
+
+    status: Literal['enforced']
+
+
+EnvironmentNetworkEnforcementView: TypeAlias = (
+    EnvironmentNetworkEnforcementViewNotEnforced
+    | EnvironmentNetworkEnforcementViewPending
+    | EnvironmentNetworkEnforcementViewEnforced
+)
+
+
+class EnvironmentNetworkInput(TypedDict):
+    """
+    The network a new environment starts with.
+    """
+
+    access: EnvironmentNetworkAccessView
+    """
+    Required, so that destinations alone are never mistaken for a
+    restriction.
+    """
+    destinations: NotRequired[dict[str, EnvironmentDestinationInput]]
+    """
+    The destinations, by name.
+    """
+
+
+class EnvironmentNetworkReadParams(TypedDict):
+    environmentId: str
+
+
+EnvironmentNetworkSupportView: TypeAlias = Literal['addresses', 'names']
+"""
+What the network rules of a template's machines can express.
+"""
+
+
+class EnvironmentNetworkUpdateParams(TypedDict):
+    """
+    Changes to an environment's network. All of them are applied or none, as
+    one revision. Whatever is not named stays as it is.
+    """
+
+    access: NotRequired[EnvironmentNetworkAccessView | None]
+    """
+    Omit it to keep the current access.
+    """
+    createOnly: NotRequired[bool]
+    """
+    Refuse the request as a conflict if one of the destinations to set
+    exists already.
+    """
+    destinations: NotRequired[dict[str, EnvironmentDestinationInput]]
+    """
+    Destinations to set, by name.
+    """
+    environmentId: str
+    removeDestinations: NotRequired[list[str]]
+    """
+    Names of destinations to remove. Each must exist.
+    """
+
+
+class EnvironmentNetworkView(TypedDict):
+    """
+    Where the programs of an environment may connect to. Outgoing connections
+    only.
+    """
+
+    access: EnvironmentNetworkAccessView
+    destinations: list[EnvironmentDestinationView]
+    """
+    In name order.
+    """
+    enforcement: NotRequired[EnvironmentNetworkEnforcementView | None]
+    """
+    Whether the restriction is in place. Present exactly while `access`
+    is `restricted`.
+    """
+    environmentId: str
+    revision: int
+    """
+    Goes up with every change.
+    """
+
+
+EnvironmentOsView: TypeAlias = Literal['linux', 'macos', 'windows', 'other']
+
+
 EnvironmentPowerStateView: TypeAlias = (
     Literal['running'] | Literal['paused'] | Literal['suspended'] | Literal['stopped']
 )
 """
 Power state of a provisioned environment's target.
 """
-
-
-class EnvironmentPromptsConfig(TypedDict):
-    """
-    Prompt loading scope resolved on the selected machine, never on the worker.
-    """
-
-    roots: NotRequired[list[str] | None]
-    """
-    Optional source directories, absolute or relative to the environment
-    working directory. Explicit nonempty lists replace all defaults,
-    including home roots. Defaults are .agents/prompts and
-    .lightspeed/prompts under working directory and execution home.
-    """
 
 
 class EnvironmentProtocols(TypedDict):
@@ -1708,7 +1908,7 @@ class EnvironmentRegisteredPutParams(TypedDict):
     displayName: NotRequired[str | None]
     environmentId: str
     """
-    The id profiles and bindings use for the environment.
+    The id profiles use for the environment.
     """
     metadata: NotRequired[dict[str, str]]
     name: str
@@ -1875,20 +2075,6 @@ plaintext cannot leak through derived logging; it is shown once.
 """
 
 
-class EnvironmentSkillsConfig(TypedDict):
-    """
-    Skill discovery scope resolved on the selected machine, never on the worker.
-    """
-
-    roots: NotRequired[list[str] | None]
-    """
-    Optional source directories, absolute or relative to the environment
-    working directory. Explicit nonempty lists replace all defaults,
-    including home roots. Defaults are .agents/skills and
-    .lightspeed/skills under working directory and execution home.
-    """
-
-
 class EnvironmentSourceViewExternal(TypedDict):
     endpoint: str
     """
@@ -2004,6 +2190,11 @@ class EnvironmentTemplateView(TypedDict):
     Idle policy targets get when `environments/create` names none.
     """
     metadata: NotRequired[dict[str, str]]
+    network: NotRequired[EnvironmentNetworkSupportView | None]
+    """
+    What the network rules of this template's machines can express;
+    absent if its provider cannot enforce a restricted network.
+    """
     powerStates: list[EnvironmentPowerStateView]
     """
     Power states `environments/power/put` can move targets of this
@@ -2039,38 +2230,281 @@ class EnvironmentUpdateParams(TypedDict):
     """
 
 
-class EnvironmentsFeature(TypedDict):
+class EnvironmentUse(TypedDict):
     """
-    Grants session environments. The `environments` list is the allowed set:
-    the session can select, read, and run work only on a listed machine, each
-    with its own access grant and working directory. The installed tool
-    surface is the union of every attachment's grant; a call the active
-    machine's grant does not cover fails at execution, so switching machines
-    never changes the toolset. `{}` grants the feature with no reachable
+    How an agent may use whichever machine it works on. Nothing here is about one certain
     machine.
     """
 
-    environments: NotRequired[list[EnvironmentAttachment]]
+    access: EnvironmentAccess
+    agents: NotRequired[bool]
     """
-    The environments this session may use; unique ids, at most one
-    default, at most one `inherit` (profiles only).
+    Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
     """
-    prompts: NotRequired[EnvironmentPromptsConfig | None]
+    instructions: NotRequired[bool]
     """
-    Independent environment prompt loading; absent disables sourced instructions.
+    Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's
+    directory, the home folder on the machine, and every connected workspace.
     """
-    selection: NotRequired[bool]
+    mcpServers: NotRequired[bool]
     """
-    Exposes `environment_list`, `environment_activate`, and
-    `environment_deactivate` over the attached environments.
-    `environment_read` is available whenever environments are enabled, and
-    external API/profile activation remains available when this is false.
+    Offer the MCP servers that are installed on the machine. The model searches for their
+    tools, which are named `<server>__<tool>`. Needs `exec`.
+
+    A server's process is shared by the session's calls and keeps its state, such as an
+    open browser page, until it has been unused for a while.
     """
-    skills: NotRequired[EnvironmentSkillsConfig | None]
+    skills: NotRequired[bool]
     """
-    Independent environment skill discovery. Absent disables discovery.
+    Find skills in `.agents/skills` and `.lightspeed/skills` in the same places.
     """
-    version: NotRequired[int]
+
+
+class EnvironmentVariableDeleteParams(TypedDict):
+    environmentId: str
+    name: str
+
+
+EnvironmentVariableDeliveryView: TypeAlias = Literal['value', 'file']
+
+
+class EnvironmentVariableListParams(TypedDict):
+    environmentId: str
+
+
+class EnvironmentVariableSourceViewValue(TypedDict):
+    """
+    A plain setting. Everyone who can read the environment can read it,
+    so it is no place for a secret.
+    """
+
+    type: Literal['value']
+    value: str
+
+
+class EnvironmentVariableSourceViewCredential(TypedDict):
+    """
+    A credential. It must be retrievable: its value is handed to the
+    commands of the machine, which is exactly what a brokered credential
+    promises never to do.
+    """
+
+    credentialId: str
+    type: Literal['credential']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the credential: a shared vault's id or
+    handle, or the universe's id for its own vault. Omit it to have
+    the credential looked up through the universe's vaults when the
+    variable is set. Reads return the vault id.
+    """
+
+
+class EnvironmentVariableSourceViewProviderKey(TypedDict):
+    """
+    The stored API key of a model API key provider. No other provider
+    kind can be used; this is the one source whose plain value reaches a
+    machine without a retrievable credential. The provider must allow it
+    (`bindable`).
+    """
+
+    providerId: str
+    type: Literal['providerKey']
+    vault: NotRequired[str | None]
+    """
+    The vault that holds the provider: a shared vault's id or
+    handle, or the universe's id for its own vault. Omit it to have
+    the provider looked up through the universe's vaults when the
+    variable is set. Reads return the vault id.
+    """
+
+
+EnvironmentVariableSourceView: TypeAlias = (
+    EnvironmentVariableSourceViewValue
+    | EnvironmentVariableSourceViewCredential
+    | EnvironmentVariableSourceViewProviderKey
+)
+"""
+Where the content of a variable comes from.
+"""
+
+
+EnvironmentVariableView = TypedDict(
+    'EnvironmentVariableView',
+    {
+        'as': NotRequired[EnvironmentVariableDeliveryView],
+        'createdAtMs': int,
+        'description': NotRequired[str | None],
+        'environmentId': str,
+        'metadata': NotRequired[dict[str, str]],
+        'name': str,
+        'problem': NotRequired[str | None],
+        'source': EnvironmentVariableSourceView,
+        'updatedAtMs': int,
+    },
+)
+
+
+EnvironmentWorkspaceAccess: TypeAlias = Literal['read', 'edit']
+"""
+Which changes a connected workspace takes over.
+"""
+
+
+class EnvironmentWorkspaceDeleteParams(TypedDict):
+    environmentId: str
+    force: NotRequired[bool]
+    """
+    Disconnect at once, without a last sync. What was changed on the machine
+    and has not been synced stays only there.
+    """
+    workspaceId: str
+
+
+EnvironmentWorkspaceLeftBehindReason: TypeAlias = Literal[
+    'generated',
+    'ignored',
+    'tooManyNew',
+    'tooLarge',
+    'changesTooOften',
+    'notAFile',
+    'unsupportedName',
+    'unreadable',
+    'notStorable',
+    'other',
+]
+
+
+class EnvironmentWorkspaceLeftBehindView(TypedDict):
+    """
+    A file or a whole folder that stays on the machine only.
+    """
+
+    files: int
+    """
+    Files below it, or 1.
+    """
+    filesTruncated: NotRequired[bool]
+    """
+    There are more files than were counted.
+    """
+    path: str
+    """
+    Relative to the folder.
+    """
+    reason: EnvironmentWorkspaceLeftBehindReason
+
+
+class EnvironmentWorkspaceLimitsInput(TypedDict):
+    """
+    From which size on new files on the machine are held back, until somebody
+    excludes them with a pattern or lets them through.
+    """
+
+    maxFileBytes: NotRequired[int | None]
+    """
+    Size of one file, 1 GiB unless given.
+    """
+    maxNewBytes: NotRequired[int | None]
+    """
+    New bytes below one folder, 2 GiB unless given.
+    """
+    maxNewFiles: NotRequired[int | None]
+    """
+    New files below one folder, 5,000 unless given and at most 100,000.
+    """
+
+
+class EnvironmentWorkspaceLimitsView(TypedDict):
+    maxFileBytes: int
+    maxNewBytes: int
+    maxNewFiles: int
+
+
+class EnvironmentWorkspaceListParams(TypedDict):
+    environmentId: str
+
+
+class EnvironmentWorkspaceRefusedView(TypedDict):
+    message: str
+    path: str
+    """
+    Relative to the folder.
+    """
+
+
+EnvironmentWorkspaceSyncStatus: TypeAlias = (
+    Literal['upToDate'] | Literal['syncing'] | Literal['waiting'] | Literal['stopped']
+)
+
+
+class EnvironmentWorkspaceSyncView(TypedDict):
+    """
+    How far the two sides are the same.
+    """
+
+    leftBehind: NotRequired[list[EnvironmentWorkspaceLeftBehindView]]
+    """
+    What stays on the machine only.
+    """
+    message: NotRequired[str | None]
+    """
+    Why it waits or has stopped.
+    """
+    refused: NotRequired[list[EnvironmentWorkspaceRefusedView]]
+    """
+    Files of the workspace that the machine could not take. Lightspeed tries
+    them again.
+    """
+    revision: NotRequired[int | None]
+    """
+    The revision of the workspace that the folder has. Absent until the folder
+    was complete once, and while a new disk is filled.
+    """
+    sinceMs: int
+    """
+    Since when it has this status.
+    """
+    status: EnvironmentWorkspaceSyncStatus
+    syncedAtMs: NotRequired[int | None]
+    """
+    When the last sync finished.
+    """
+
+
+class EnvironmentWorkspaceView(TypedDict):
+    """
+    A workspace that is a folder on the machine.
+    """
+
+    access: EnvironmentWorkspaceAccess
+    awaitsEarlierChanges: NotRequired[bool]
+    """
+    The machine may have changes from before `edit` became `read`. They are in no
+    revision until the first complete sync since, which keeps those that it replaces.
+    """
+    createdAtMs: int
+    description: NotRequired[str | None]
+    disconnecting: NotRequired[bool]
+    """
+    It is being disconnected, after a last sync.
+    """
+    environmentId: str
+    folderPath: NotRequired[str | None]
+    """
+    Where the folder is on the machine, once the machine has said so.
+    """
+    limits: EnvironmentWorkspaceLimitsView
+    metadata: NotRequired[dict[str, str]]
+    path: str
+    """
+    As it was asked for: absolute, or below the directory that commands
+    start in.
+    """
+    patterns: NotRequired[list[str]]
+    sync: EnvironmentWorkspaceSyncView
+    updatedAtMs: int
+    workspaceId: str
 
 
 class EventCursor(TypedDict):
@@ -2176,10 +2610,64 @@ Diagnostic only: the transcript and the run lifecycle never depend on it.
 """
 
 
+class ExternalOptionBoolean(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: bool
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    type: Literal['boolean']
+
+
+class ExternalOptionChoice(TypedDict):
+    description: NotRequired[str | None]
+    name: str
+    value: str
+
+
+class ExternalOptionEntry1(TypedDict):
+    group: str
+    name: str
+    options: list[ExternalOptionChoice]
+
+
+ExternalOptionEntry: TypeAlias = ExternalOptionChoice | ExternalOptionEntry1
+
+
 ExternalOptionValue: TypeAlias = str | bool
 
 
-ExternalSessionConfigKind: TypeAlias = Literal['external']
+class ExternalSessionPutParams(TypedDict):
+    """
+    Replaces the options of an idle session. Leaving one out releases it, and the agent may keep
+    its current value. The same options leave the revision untouched.
+    """
+
+    expectedRevision: NotRequired[int | None]
+    """
+    Refuse if the options have another revision; absent replaces unconditionally.
+    """
+    options: dict[str, ExternalOptionValue]
+    sessionId: str
+
+
+class ExternalSessionReadParams(TypedDict):
+    sessionId: str
+
+
+class ExternalSessionView(TypedDict):
+    """
+    The agent of an external session.
+    """
+
+    agentId: str
+    directory: NotRequired[str | None]
+    environmentId: str
+    options: NotRequired[dict[str, ExternalOptionValue]]
+    """
+    The options that somebody set. The others follow the agent's own settings; see
+    `session/external/read`.
+    """
 
 
 class GitHubInstallationView(TypedDict):
@@ -2425,17 +2913,6 @@ class InteractionView(TypedDict):
     subject: InteractionSubjectView
 
 
-class LimitsConfig(TypedDict):
-    """
-    Limits applied to every run of the session unless the run sets its own.
-    """
-
-    maxTurns: NotRequired[int | None]
-    """
-    Model turns a run may start, at least 1. A run that needs another turn past this fails with `limitExceeded` once its tool calls have results; a final answer on the last allowed turn completes normally. Each run counts from zero, and omission means no limit.
-    """
-
-
 class LlmUsageView(TypedDict):
     """
     Provider-reported token usage for generations and compactions, or their sum. Every
@@ -2457,26 +2934,6 @@ class LlmUsageView(TypedDict):
     outputTokens: NotRequired[int | None]
     reasoningTokens: NotRequired[int | None]
     totalTokens: NotRequired[int | None]
-
-
-class McpServerAttachment(TypedDict):
-    """
-    A selected universe MCP server. Its catalog record owns connection,
-    execution, exposure, approval, and auth; the attachment may only narrow the
-    record's tool allowlist for this session. A request that newly names a
-    server it cannot resolve is refused. Once attached, or when brought in by a
-    profile, a server that is disabled, deleted, or otherwise unusable is left out
-    of later runs and the model is told, so a catalog action never stops the
-    session.
-    """
-
-    serverId: str
-    tools: NotRequired[list[str] | None]
-    """
-    Non-empty subset of the record's allowed tools exposed to this
-    session, under both injection and search; absent exposes the record's
-    full allowlist.
-    """
 
 
 class McpServerAuthPolicyNone(TypedDict):
@@ -3005,7 +3462,7 @@ class PollHttpAuth(TypedDict):
 PollHttpMethod: TypeAlias = Literal['GET', 'POST']
 
 
-class PollSourceHttp(TypedDict):
+class PollSource1(TypedDict):
     """
     Where a poll trigger reads from.
     """
@@ -3021,57 +3478,20 @@ class PollSourceHttp(TypedDict):
     url: str
 
 
-class PollSourceExec(TypedDict):
-    """
-    Where a poll trigger reads from.
-    """
-
-    argv: list[str]
-    cwd: NotRequired[str | None]
-    environmentId: NotRequired[str | None]
-    """
-    Universe environment the command runs in (woken on use); absent
-    runs in the bot's own environment (the profile's `existing`
-    one), resolved at fire time.
-    """
-    kind: Literal['exec']
-    timeoutMs: NotRequired[int | None]
-    """
-    Job wall-clock budget; also bounds the fire activity's wait.
-    """
-
-
-PollSource: TypeAlias = PollSourceHttp | PollSourceExec
+PollSource: TypeAlias = PollSource1
 """
 Where a poll trigger reads from.
 """
 
 
-class ProfileApplySummary(TypedDict):
-    activeEnvironmentChanged: bool
-    configChanged: bool
-    instructionsChanged: bool
-
-
 ProfileId: TypeAlias = str
 
 
-class ProfileInstructionsText(TypedDict):
-    text: str
-    type: Literal['text']
-
-
-class ProfileInstructionsTextRef(TypedDict):
+class ProfileLifecycle(TypedDict):
+    deleteAfterCloseMs: NotRequired[int | None]
     """
-    Borrowed CAS content: saving a profile does not retain the blob. Use
-    inline text, or keep this ref retained by another durable resource.
+    Hide a session this long after it was closed. Absent keeps it until somebody deletes it.
     """
-
-    blobRef: str
-    type: Literal['textRef']
-
-
-ProfileInstructions: TypeAlias = ProfileInstructionsText | ProfileInstructionsTextRef
 
 
 class ProfileListParams(TypedDict):
@@ -3080,25 +3500,37 @@ class ProfileListParams(TypedDict):
 
 class ProfileReadParams(TypedDict):
     profileId: ProfileId
-
-
-class ProfileSessionRetention(TypedDict):
+    revision: NotRequired[int | None]
     """
-    Root-session retention policy supplied by a profile at session creation.
-    """
-
-    deleteAfterCloseMs: int
-    """
-    Positive close-relative automatic-deletion duration.
+    Absent reads the current revision. With a revision, a deleted profile can be
+    read too.
     """
 
 
-class ProfileSourceNamed(TypedDict):
-    kind: Literal['named']
+class ProfileRevisionListParams(TypedDict):
+    before: NotRequired[int | None]
+    """
+    Only revisions older than this one. Pass nextBefore of the previous page.
+    """
+    limit: NotRequired[int | None]
+    """
+    At most this many revisions, 50 unless given and never more than 200.
+    """
     profileId: ProfileId
 
 
-PromiseSourceKind: TypeAlias = Literal['timer', 'workflow']
+class ProfileRevisionListResponse(TypedDict):
+    nextBefore: NotRequired[int | None]
+    """
+    Present when there are older revisions.
+    """
+    revisions: NotRequired[list[AgentProfileRevisionSummary]]
+    """
+    Newest first.
+    """
+
+
+PromiseSourceKind: TypeAlias = Literal['timer', 'workflow'] | Literal['command']
 """
 Where a promise's answer comes from.
 """
@@ -3259,7 +3691,9 @@ class RunFailureView(TypedDict):
 class RunLimitsConfig(TypedDict):
     maxTurns: NotRequired[int | None]
     """
-    Model turns this run may start, at least 1, in place of the session's `maxTurns`.
+    Model turns this run may start, at least 1. If it needs another one, it fails with
+    `limitExceeded` once its tool calls have results; a final answer on the last allowed
+    turn completes normally. Omitted, there is no limit.
     """
 
 
@@ -3274,7 +3708,7 @@ class RunListParams(TypedDict):
 
 class RunModelFactsView(TypedDict):
     """
-    Model facts a run recorded when it was accepted. Later catalog changes
+    Model facts a run recorded when it started. Later catalog changes
     apply from the next run on.
     """
 
@@ -3295,9 +3729,36 @@ class RunModelFactsView(TypedDict):
     """
 
 
+class RunModelOptions(TypedDict):
+    """
+    See [`ModelOptions`].
+    """
+
+    maxOutputTokens: NotRequired[int | None]
+    parallelToolUse: NotRequired[bool | None]
+    processingTier: NotRequired[ModelProcessingTier | None]
+    reasoningEffort: NotRequired[str | None]
+
+
 class RunReadParams(TypedDict):
     runId: str
     sessionId: str
+
+
+class RunStartConfig(TypedDict):
+    limits: NotRequired[RunLimitsConfig | None]
+    model: NotRequired[ModelConfig | None]
+    """
+    Optional model override within the session's provider identity and API
+    kind. Changing either requires a new session, even before the first run.
+    Any model on that route may be named, whatever context the session
+    retains; one the deployment does not allow is refused with
+    `modelNotAllowed`.
+    """
+    options: NotRequired[RunModelOptions | None]
+    """
+    Options of the model for this run, in place of the session's.
+    """
 
 
 RunStatus: TypeAlias = Literal[
@@ -3411,34 +3872,6 @@ class SessionCloseParams(TypedDict):
     sessionId: str
 
 
-class SessionConfigChoice(TypedDict):
-    description: NotRequired[str | None]
-    name: str
-    value: str
-
-
-class SessionConfigOptionBoolean(TypedDict):
-    category: NotRequired[str | None]
-    currentValue: bool
-    description: NotRequired[str | None]
-    id: str
-    name: str
-    type: Literal['boolean']
-
-
-class SessionConfigOptionsParams(TypedDict):
-    sessionId: str
-
-
-class SessionConfigSelectEntry1(TypedDict):
-    group: str
-    name: str
-    options: list[SessionConfigChoice]
-
-
-SessionConfigSelectEntry: TypeAlias = SessionConfigChoice | SessionConfigSelectEntry1
-
-
 class SessionDeleteParams(TypedDict):
     cascade: NotRequired[bool]
     """
@@ -3492,43 +3925,36 @@ class SessionDraftChangeRemove(TypedDict):
 SessionDraftKind: TypeAlias = Literal['assistant', 'reasoning', 'tool']
 
 
-SessionEngine: TypeAlias = Literal['core', 'external']
-
-
-class SessionEngineInputCore(TypedDict):
+class SessionEnvironment(TypedDict):
     """
-    The external launch is owned and advertised by the selected environment.
-    """
+    Where a session works: a machine, a directory, or both.
 
-    type: Literal['core']
-
-
-class SessionEngineInputExternal(TypedDict):
-    """
-    The external launch is owned and advertised by the selected environment.
+    The machine is the session's, else the profile's. The directory is the session's; else the
+    profile's, but only on the profile's own machine; else the machine's root directory. So a
+    session that sets only a directory stays on the machine of its profile.
     """
 
-    agentId: str
-    cwd: NotRequired[str | None]
+    directory: NotRequired[str | None]
     """
-    Absolute path in the environment. Omit to use envd's working directory.
+    Where commands start and relative paths point. A relative one is below the root
+    directory of the machine. It has to exist.
     """
-    environmentId: str
-    type: Literal['external']
+    environmentId: NotRequired[str | None]
 
 
-SessionEngineInput: TypeAlias = SessionEngineInputCore | SessionEngineInputExternal
-"""
-The external launch is owned and advertised by the selected environment.
-"""
+class SessionEnvironmentPutParams(TypedDict):
+    """
+    Chooses where the session works. It takes effect in the next run that starts.
+    """
 
-
-class SessionEnvironmentActivateParams(TypedDict):
-    environmentId: str
-    sessionId: str
-
-
-class SessionEnvironmentDeactivateParams(TypedDict):
+    environment: SessionEnvironment | None
+    """
+    Null removes the session's own choice, so that the one of its profile counts again.
+    """
+    expectedConfigRevision: NotRequired[int | None]
+    """
+    Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
+    """
     sessionId: str
 
 
@@ -3541,7 +3967,7 @@ class SessionEventKindViewExternalSessionOpened(TypedDict):
     """
 
     agentId: str
-    cwd: NotRequired[str | None]
+    directory: NotRequired[str | None]
     driver: str
     environmentId: str
     type: Literal['externalSessionOpened']
@@ -3572,12 +3998,6 @@ class SessionEventKindViewExternalConversationLost(TypedDict):
 class SessionEventKindViewSessionOpened(TypedDict):
     model: NotRequired[ModelConfig | None]
     type: Literal['sessionOpened']
-
-
-class SessionEventKindViewSessionConfigChanged(TypedDict):
-    model: NotRequired[ModelConfig | None]
-    revision: int
-    type: Literal['sessionConfigChanged']
 
 
 class SessionEventKindViewWorkflowToolsConfigured(TypedDict):
@@ -3732,6 +4152,17 @@ class SessionEventKindViewInteractionExpired(TypedDict):
     type: Literal['interactionExpired']
 
 
+class SessionEventKindViewRunRunningCommandsRaised(TypedDict):
+    """
+    The run has its answer, but these commands of it still run. The model is
+    asked once whether they should go on.
+    """
+
+    promiseIds: list[str]
+    runId: str
+    type: Literal['runRunningCommandsRaised']
+
+
 class SessionEventKindViewRunCompleted(TypedDict):
     output: NotRequired[ContentRefView | None]
     runId: str
@@ -3771,6 +4202,10 @@ class SessionEventKindViewRunCancelled(TypedDict):
 
 
 class SessionEventKindViewPromiseCreated(TypedDict):
+    command: NotRequired[str | None]
+    """
+    The start of the command, for a promise that stands for one.
+    """
     promiseId: str
     source: PromiseSourceKind
     type: Literal['promiseCreated']
@@ -3779,12 +4214,17 @@ class SessionEventKindViewPromiseCreated(TypedDict):
 class SessionEventKindViewPromiseResolved(TypedDict):
     payloadRef: NotRequired[str | None]
     promiseId: str
+    summary: NotRequired[str | None]
+    """
+    How the work ended, such as "finished with exit code 1".
+    """
     type: Literal['promiseResolved']
 
 
 class SessionEventKindViewPromiseFailed(TypedDict):
     errorRef: NotRequired[str | None]
     promiseId: str
+    summary: NotRequired[str | None]
     type: Literal['promiseFailed']
 
 
@@ -3794,8 +4234,21 @@ class SessionEventKindViewPromiseCancelled(TypedDict):
 
 
 class SessionEventKindViewPromiseDetached(TypedDict):
+    notify: bool
+    """
+    Whether a run starts when the work ends.
+    """
     promiseId: str
     type: Literal['promiseDetached']
+
+
+class SessionEventKindViewPromiseDelivered(TypedDict):
+    """
+    The model got these results, or was told that they are there.
+    """
+
+    promiseIds: list[str]
+    type: Literal['promiseDelivered']
 
 
 class SessionEventKindViewTurnStarted(TypedDict):
@@ -3894,11 +4347,6 @@ class SessionEventKindViewToolsPatched(TypedDict):
     upserted: list[str]
 
 
-class SessionEventKindViewActiveEnvironmentChanged(TypedDict):
-    environmentId: NotRequired[str | None]
-    type: Literal['activeEnvironmentChanged']
-
-
 class SessionEventKindViewToolCallStarted(TypedDict):
     batchId: str
     callId: str
@@ -3968,147 +4416,6 @@ class SessionFollowParams(TypedDict):
     sessionId: str
 
 
-SessionJobCancelScopeView: TypeAlias = Literal['job', 'dependents']
-
-
-class SessionJobDependencyInput(TypedDict):
-    jobId: NotRequired[str | None]
-    name: NotRequired[str | None]
-
-
-SessionJobDependencyPolicyView: TypeAlias = Literal['allSucceeded', 'allTerminal']
-
-
-class SessionJobExitViewCode(TypedDict):
-    """
-    Normal exit with this status code.
-    """
-
-    code: int
-    type: Literal['code']
-
-
-class SessionJobExitViewSignal(TypedDict):
-    """
-    Killed by this signal, named like `SIGSEGV`.
-    """
-
-    coreDumped: NotRequired[bool]
-    signal: str
-    type: Literal['signal']
-
-
-SessionJobExitView: TypeAlias = SessionJobExitViewCode | SessionJobExitViewSignal
-"""
-How a job's root process ended.
-"""
-
-
-class SessionJobHandleInput(TypedDict):
-    environmentId: str
-    jobId: str
-
-
-class SessionJobHandleView(TypedDict):
-    environmentId: str
-    jobId: str
-
-
-SessionJobOutputGapReasonView: TypeAlias = Literal['overflow', 'expired']
-
-
-class SessionJobOutputGapView(TypedDict):
-    """
-    Output bytes in `[offset, offset + omittedBytes)` that cannot be
-    returned.
-    """
-
-    offset: int
-    omittedBytes: int
-    reason: SessionJobOutputGapReasonView
-
-
-SessionJobOutputStreamView: TypeAlias = Literal['stdout', 'stderr']
-
-
-class SessionJobStartSpecInput(TypedDict):
-    argv: list[str]
-    cwd: NotRequired[str | None]
-    dependencyPolicy: NotRequired[SessionJobDependencyPolicyView]
-    dependsOn: NotRequired[list[SessionJobDependencyInput]]
-    env: NotRequired[dict[str, str]]
-    jobId: NotRequired[str | None]
-    name: NotRequired[str | None]
-    queueKey: NotRequired[str | None]
-    stdin: NotRequired[str | None]
-    timeoutMs: NotRequired[int | None]
-
-
-SessionJobStatusView: TypeAlias = (
-    Literal['running']
-    | Literal['queued']
-    | Literal['succeeded']
-    | Literal['failed']
-    | Literal['timedOut']
-    | Literal['cancelled']
-    | Literal['dependencyFailed']
-    | Literal['interrupted']
-)
-"""
-Job lifecycle. `queued` and `running` are live; the rest are terminal.
-"""
-
-
-SessionJobStoppedByView: TypeAlias = Literal['timeout', 'terminate', 'kill']
-"""
-Why Lightspeed stopped a running job.
-"""
-
-
-class SessionJobSummaryView(TypedDict):
-    """
-    What a job is and how it ended. Instants are the environment's wall
-    clock.
-    """
-
-    cancelRequestedAtMs: NotRequired[int | None]
-    """
-    When a cancel reached the job while it ran.
-    """
-    createdAtMs: int
-    dependencies: NotRequired[list[str]]
-    durationMs: NotRequired[int | None]
-    """
-    Run time from start to finish, immune to clock jumps.
-    """
-    exit: NotRequired[SessionJobExitView | None]
-    """
-    How the job's root process ended, once it ran and exited.
-    """
-    failure: NotRequired[str | None]
-    finishedAtMs: NotRequired[int | None]
-    jobId: str
-    name: NotRequired[str | None]
-    orphanedDescendants: NotRequired[bool]
-    """
-    True when the job's root process exited while descendants it spawned
-    were still running; the host terminated them best-effort at job
-    completion.
-    """
-    queueKey: NotRequired[str | None]
-    queuedAtMs: NotRequired[int | None]
-    requestId: str
-    """
-    The start request that created the job; part of its identity.
-    """
-    startedAtMs: NotRequired[int | None]
-    status: SessionJobStatusView
-    stoppedBy: NotRequired[SessionJobStoppedByView | None]
-    """
-    Set when Lightspeed stopped the running job.
-    """
-
-
 class SessionLastRunView(TypedDict):
     failureKind: NotRequired[RunFailureKindView | None]
     finishedAtMs: int
@@ -4151,6 +4458,10 @@ class SessionListParams(TypedDict):
     """
     Only sub-agent sessions this session delegated directly.
     """
+    profileId: NotRequired[ProfileId | None]
+    """
+    Only sessions that use this profile, on whichever revision.
+    """
     subagent: NotRequired[bool | None]
     """
     Only sub-agent sessions (`true`), or only root sessions (`false`).
@@ -4189,6 +4500,10 @@ class SessionMutationView(TypedDict):
 
     activity: SessionActivity
     configRevision: int
+    """
+    Goes up with every change of the session's profile, configuration or environment, or of
+    an external agent's options. A new revision of the profile doesn't change it.
+    """
     contextRevision: int
     headCursor: NotRequired[EventCursor | None]
     id: str
@@ -4196,6 +4511,32 @@ class SessionMutationView(TypedDict):
 
 
 SessionOriginKind: TypeAlias = Literal['subagent']
+
+
+class SessionProfile(TypedDict):
+    """
+    The profile that a session uses. With neither `revision` nor `follow`, it stays on the
+    revision that is current at that moment.
+    """
+
+    follow: NotRequired[bool]
+    """
+    Always use the latest revision, from the next run after it was saved.
+    """
+    profileId: ProfileId
+    revision: NotRequired[int | None]
+    """
+    Stay on this revision. Excludes `follow`.
+    """
+
+
+class SessionProfileSummary(TypedDict):
+    follow: NotRequired[bool]
+    profileId: NotRequired[str]
+    revision: NotRequired[int | None]
+    """
+    The revision that the session's configuration was made from.
+    """
 
 
 class SessionReadParams(TypedDict):
@@ -4296,10 +4637,6 @@ class SubagentAgentPin1(TypedDict):
     revision: int
 
 
-class SubagentAgentRef(TypedDict):
-    profileId: ProfileId
-
-
 class SubagentEnvironmentAgent(TypedDict):
     """
     Identifies an advertised agent on its environment.
@@ -4318,43 +4655,29 @@ class SubagentLimitsView(TypedDict):
     """
 
 
-class SubagentsFeature(TypedDict):
+class Subagents(TypedDict):
     """
-    Grants `agent_run` and `agent_delegate` over the listed profiles and
-    environment agents. Every outstanding assignment counts against the root
-    session's concurrency limit. Nested grants can further narrow the limits.
+    Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
+    delegated work, also that of agents on the machine. Every outstanding assignment counts
+    against the root session's limit. Nested grants can only narrow the limits.
     """
 
-    agents: NotRequired[list[SubagentAgentRef]]
+    agents: NotRequired[list[ProfileId]]
     """
-    Native delegates available by profile ID.
+    IDs of profiles.
     """
-    allowEnvironmentAgents: NotRequired[bool]
+    maxConcurrent: NotRequired[int | None]
     """
-    Allow delegation to agents advertised by attached environments with exec or jobs access.
+    Outstanding assignments across the delegation tree. 8 unless given.
     """
-    maxConcurrent: NotRequired[int]
+    maxDepth: NotRequired[int | None]
     """
-    Maximum outstanding assignments across the delegation tree.
-    """
-    maxDepth: NotRequired[int]
-    """
-    A child at depth `d` may spawn only while `d + 1 <= maxDepth`.
+    A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
     """
     runTimeoutMs: NotRequired[int | None]
     """
-    Per-child run deadline in milliseconds. Omit it for no time limit.
+    Deadline for each run of a child in milliseconds. No limit unless given.
     """
-    version: NotRequired[int]
-
-
-class TimersFeature(TypedDict):
-    """
-    Grants timer promises through the sleep tool plus the base concurrency
-    tools (await/cancel/detach).
-    """
-
-    version: NotRequired[int]
 
 
 TokenEndpointAuthMethod: TypeAlias = Literal[
@@ -4439,28 +4762,6 @@ class ToolCallMediaView(TypedDict):
     kind: MediaKind
     mime: str
     name: NotRequired[str | None]
-
-
-class ToolChoiceAuto(TypedDict):
-    type: Literal['auto']
-
-
-class ToolChoiceNone(TypedDict):
-    type: Literal['none']
-
-
-class ToolChoiceRequiredAny(TypedDict):
-    type: Literal['requiredAny']
-
-
-class ToolChoiceSpecific(TypedDict):
-    toolId: str
-    type: Literal['specific']
-
-
-ToolChoice: TypeAlias = (
-    ToolChoiceAuto | ToolChoiceNone | ToolChoiceRequiredAny | ToolChoiceSpecific
-)
 
 
 class ToolEffectView(TypedDict):
@@ -4644,24 +4945,6 @@ class VaultView(TypedDict):
     vaultId: str
 
 
-class VfsPromptsConfig(TypedDict):
-    roots: NotRequired[list[str] | None]
-    """
-    Absent searches .agents/prompts and .lightspeed/prompts beneath each
-    workspace attachment. Explicit roots replace these defaults and must be
-    non-empty absolute paths contained in workspace attachments.
-    """
-
-
-class VfsSkillsConfig(TypedDict):
-    roots: NotRequired[list[str] | None]
-    """
-    Absent searches .agents/skills and .lightspeed/skills beneath each
-    workspace attachment. Explicit roots replace these defaults and must be
-    non-empty absolute paths contained in workspace attachments.
-    """
-
-
 class VfsSnapshotCommitParams(TypedDict):
     manifest: Any
 
@@ -4697,6 +4980,139 @@ class VfsWorkspaceDeleteParams(TypedDict):
     workspaceId: str
 
 
+class VfsWorkspaceEntryStateFile(TypedDict):
+    """
+    A file with this content.
+    """
+
+    blobRef: str
+    type: Literal['file']
+
+
+class VfsWorkspaceEntryStateDirectory(TypedDict):
+    """
+    A directory, whatever is in it.
+    """
+
+    type: Literal['directory']
+
+
+class VfsWorkspaceEntryStateNothing(TypedDict):
+    """
+    What a path of a workspace holds.
+    """
+
+    type: Literal['nothing']
+
+
+VfsWorkspaceEntryState: TypeAlias = (
+    VfsWorkspaceEntryStateFile
+    | VfsWorkspaceEntryStateDirectory
+    | VfsWorkspaceEntryStateNothing
+)
+"""
+What a path of a workspace holds.
+"""
+
+
+class VfsWorkspaceEnvironmentListParams(TypedDict):
+    workspaceId: str
+
+
+class VfsWorkspaceEnvironmentListResponse(TypedDict):
+    connections: list[EnvironmentWorkspaceView]
+    """
+    In the order of the environment ids.
+    """
+
+
+class VfsWorkspaceFileChangePut(TypedDict):
+    """
+    Write a file. Missing directories above it are created. A directory at the
+    path, or a file above it, is a conflict.
+    """
+
+    blobRef: str
+    """
+    The content, which has to be uploaded already.
+    """
+    executable: NotRequired[bool | None]
+    """
+    Absent keeps what the file at the path has. A new file is not executable.
+    """
+    expected: NotRequired[VfsWorkspaceEntryState | None]
+    """
+    What has to be at the path. Absent replaces any file.
+    """
+    mediaType: NotRequired[str | None]
+    """
+    Absent keeps what the file at the path has.
+    """
+    path: str
+    type: Literal['put']
+
+
+class VfsWorkspaceFileChangeCreateDirectory(TypedDict):
+    """
+    Create a directory and those above it. One that exists stays as it is.
+    """
+
+    path: str
+    type: Literal['createDirectory']
+
+
+class VfsWorkspaceFileChangeRemove(TypedDict):
+    """
+    Remove a file, or a directory with everything in it. Without `expected`, a path
+    that holds nothing is fine.
+    """
+
+    expected: NotRequired[VfsWorkspaceEntryState | None]
+    """
+    What has to be at the path.
+    """
+    path: str
+    type: Literal['remove']
+
+
+class VfsWorkspaceFileChangeMove(TypedDict):
+    """
+    Move a file, or a directory with everything in it. Something at the new path is
+    a conflict, and so is nothing at the old one.
+    """
+
+    expected: NotRequired[VfsWorkspaceEntryState | None]
+    """
+    What has to be at the old path.
+    """
+    newPath: str
+    path: str
+    type: Literal['move']
+
+
+VfsWorkspaceFileChange: TypeAlias = (
+    VfsWorkspaceFileChangePut
+    | VfsWorkspaceFileChangeCreateDirectory
+    | VfsWorkspaceFileChangeRemove
+    | VfsWorkspaceFileChangeMove
+)
+"""
+One change of a workspace's files. Every path is absolute.
+"""
+
+
+class VfsWorkspaceFileConflict(TypedDict):
+    """
+    A path that holds something else than a change expects.
+    """
+
+    found: VfsWorkspaceEntryState
+    """
+    What is there now.
+    """
+    path: str
+
+
 class VfsWorkspaceFileReadParams(TypedDict):
     """
     Read a file from a workspace's current head, by path.
@@ -4706,12 +5122,125 @@ class VfsWorkspaceFileReadParams(TypedDict):
     workspaceId: str
 
 
+class VfsWorkspaceFilesUpdateParams(TypedDict):
+    changes: list[VfsWorkspaceFileChange]
+    """
+    Applied in this order, each to the result of those before it.
+    """
+    expectedRevision: NotRequired[int | None]
+    """
+    Fail if the workspace has another revision, whichever files changed. Usually
+    `expected` of each change is what you want.
+    """
+    workspaceId: str
+
+
 class VfsWorkspaceListParams(TypedDict):
     pass
 
 
 class VfsWorkspaceReadParams(TypedDict):
     workspaceId: str
+
+
+class VfsWorkspaceRevisionAuthorPrincipal(TypedDict):
+    """
+    The actor that the caller named for its request.
+    """
+
+    id: str
+    kind: Literal['principal']
+
+
+class VfsWorkspaceRevisionAuthorSession(TypedDict):
+    """
+    An agent, with its file tools.
+    """
+
+    id: str
+    kind: Literal['session']
+
+
+class VfsWorkspaceRevisionAuthorEnvironment(TypedDict):
+    """
+    Something on a machine that the workspace is connected to.
+    """
+
+    id: str
+    kind: Literal['environment']
+
+
+class VfsWorkspaceRevisionAuthorSystem(TypedDict):
+    """
+    The runtime, or a caller that named nobody.
+    """
+
+    kind: Literal['system']
+
+
+VfsWorkspaceRevisionAuthor: TypeAlias = (
+    VfsWorkspaceRevisionAuthorPrincipal
+    | VfsWorkspaceRevisionAuthorSession
+    | VfsWorkspaceRevisionAuthorEnvironment
+    | VfsWorkspaceRevisionAuthorSystem
+)
+"""
+Who made a revision.
+"""
+
+
+VfsWorkspaceRevisionKind: TypeAlias = Literal['change', 'keptVersion', 'restore']
+"""
+Why a revision exists.
+"""
+
+
+class VfsWorkspaceRevisionListParams(TypedDict):
+    before: NotRequired[int | None]
+    """
+    Only revisions older than this one. Pass nextBefore of the previous page.
+    """
+    limit: NotRequired[int | None]
+    """
+    At most this many revisions, 50 unless given and never more than 200.
+    """
+    workspaceId: str
+
+
+class VfsWorkspaceRevisionRestoreParams(TypedDict):
+    expectedRevision: NotRequired[int | None]
+    """
+    The current revision of the workspace, to fail if somebody changed it.
+    """
+    revision: int
+    """
+    The revision whose state becomes the newest one.
+    """
+    workspaceId: str
+
+
+class VfsWorkspaceRevisionView(TypedDict):
+    """
+    One state that a workspace had.
+    """
+
+    author: VfsWorkspaceRevisionAuthor
+    bytes: int
+    """
+    Total byte size of the state.
+    """
+    createdAtMs: int
+    files: int
+    """
+    File count of the state.
+    """
+    kind: VfsWorkspaceRevisionKind
+    revision: int
+    snapshotRef: str
+    sourceRevision: NotRequired[int | None]
+    """
+    The revision that a restore brought back.
+    """
 
 
 class VfsWorkspaceUpdateParams(TypedDict):
@@ -4753,14 +5282,14 @@ Collections whose list rows can be watched. Each publishes its API family.
 """
 
 
-class WebFetchFeature(TypedDict):
-    pass
-
-
-class WebSearchFeature(TypedDict):
-    allowedDomains: NotRequired[list[str] | None]
+class WebSearch(TypedDict):
     """
-    Absent means all domains; an explicit list must be non-empty.
+    Searches with the model provider. Anthropic accepts only one of the two lists.
+    """
+
+    allowedDomains: NotRequired[list[str]]
+    """
+    Empty means all domains.
     """
     blockedDomains: NotRequired[list[str]]
 
@@ -4955,21 +5484,34 @@ CAS-backed recipe for every invocation.
 
 WorkspaceAccess: TypeAlias = Literal['read', 'edit']
 """
-Per-attachment VFS access; `edit` implies `read`.
+Access to an attached workspace; `edit` implies `read`.
 """
 
 
 class WorkspaceAttachment(TypedDict):
-    """
-    One catalog resource mounted into the session namespace. Exactly one of
-    `workspaceId` and `snapshotRef` names the resource; snapshots are
-    immutable and must be attached with `read` access.
-    """
-
     access: WorkspaceAccess
     path: str
-    snapshotRef: NotRequired[str | None]
-    workspaceId: NotRequired[str | None]
+    """
+    Absolute path that the agent sees. Paths must not overlap.
+    """
+    workspaceId: str
+
+
+class Workspaces(TypedDict):
+    """
+    Workspaces attached to a session without a machine. The file tools work in them: any
+    attachment installs the read tools, and one with `edit` adds the write tools.
+    """
+
+    attached: NotRequired[list[WorkspaceAttachment]]
+    instructions: NotRequired[bool]
+    """
+    Load instructions from `.agents/prompts` and `.lightspeed/prompts` in each workspace.
+    """
+    skills: NotRequired[bool]
+    """
+    Find skills in `.agents/skills` and `.lightspeed/skills` in each workspace.
+    """
 
 
 class AccessInput(TypedDict):
@@ -5633,6 +6175,17 @@ class BotView(TypedDict):
     updatedAtMs: int
 
 
+class ConfigOriginView(TypedDict):
+    configRevision: int
+    profileId: NotRequired[ProfileId | None]
+    profileRevision: NotRequired[int | None]
+
+
+class ConfigRefusalView(TypedDict):
+    message: str
+    origin: ConfigOriginView
+
+
 class ConnectionResponse(TypedDict):
     """
     Connection discovery through the resource HTTP API.
@@ -5828,79 +6381,81 @@ class EnvironmentAgentListResponse(TypedDict):
     """
 
 
-class EnvironmentCreateParams(TypedDict):
-    displayName: NotRequired[str | None]
-    environmentId: NotRequired[str | None]
+class EnvironmentCommandOutputChunkView(TypedDict):
+    dataBase64: str
+    offset: int
     """
-    The id profiles and bindings use for the environment. Omit it to have
-    one allocated. An id already in use is a conflict.
+    Offset of the first byte in the whole output, both streams together.
     """
-    idle: NotRequired[EnvironmentIdlePolicyView | None]
+    stream: EnvironmentCommandOutputStreamView
+
+
+class EnvironmentCommandOutputView(TypedDict):
     """
-    Idle policy passed to the provider in place of the template's `idle`.
-    The provider runs the idle clock; it cannot be changed after create.
+    A page of what the command has written so far.
     """
-    metadata: NotRequired[dict[str, str]]
-    providerId: str
+
+    chunks: NotRequired[list[EnvironmentCommandOutputChunkView]]
     """
-    The provider to create the environment with; it must be available to
-    the universe.
+    In the order of their offsets.
     """
-    requestId: str
+    end: int
     """
-    Stable caller-generated retry identity, unique inside the universe.
-    Retrying with identical inputs returns the same environment.
+    Bytes written so far. The page has everything if it equals `next`.
     """
-    templateId: str
+    gaps: NotRequired[list[EnvironmentCommandOutputGapView]]
     """
-    The provider template to create the environment from.
+    Output between the start of the page and `next` that the machine did
+    not keep.
+    """
+    next: int
+    """
+    Where to read on: pass it as `after`.
     """
 
 
-class EnvironmentCredentialBindParams(TypedDict):
-    envName: str
+class EnvironmentCommandView(TypedDict):
+    """
+    A command as its machine knows it now.
+    """
+
+    commandId: str
     environmentId: str
-    source: EnvironmentCredentialSourceView
-
-
-class EnvironmentCredentialBindResponse(TypedDict):
-    credential: EnvironmentCredentialView
-
-
-class EnvironmentCredentialListResponse(TypedDict):
-    credentials: NotRequired[list[EnvironmentCredentialView]]
-
-
-class EnvironmentCredentialUnbindResponse(TypedDict):
-    credential: EnvironmentCredentialView
-
-
-class EnvironmentJobCancelParams(TypedDict):
-    force: NotRequired[bool]
-    jobs: list[SessionJobHandleInput]
-    scope: NotRequired[SessionJobCancelScopeView]
-
-
-class EnvironmentJobCreateParams(TypedDict):
-    environmentId: str
-    jobs: list[SessionJobStartSpecInput]
-    requestId: str
-
-
-class EnvironmentJobReadParams(TypedDict):
-    after: NotRequired[int | None]
+    exit: NotRequired[EnvironmentCommandExitView | None]
     """
-    Byte offset to read each job's output from: a previous entry's
-    `outputNext`. Omitted with `tailBytes` omitted reads from the start.
+    How the command ended. Present exactly while `status` is `exited`.
     """
-    jobs: list[SessionJobHandleInput]
-    maxBytes: NotRequired[int | None]
+    leftRunning: NotRequired[bool]
     """
-    Most output bytes per job; omit for the server's default page.
+    The command has ended, and processes that it started go on.
     """
-    tailBytes: NotRequired[int | None]
+    message: NotRequired[str | None]
     """
-    Read each job's last `tailBytes` of output instead; excludes `after`.
+    The reason for people.
+    """
+    missingVariables: NotRequired[list[EnvironmentMissingVariableView]]
+    """
+    Variables of the environment that this start could not deliver, with the
+    reason. The command runs without them.
+    """
+    output: NotRequired[EnvironmentCommandOutputView | None]
+    """
+    Present while `status` is `running` or `exited`.
+    """
+    reason: NotRequired[EnvironmentCommandReasonView | None]
+    """
+    Why there is no result, with `notStarted`, `lost` and `unavailable`;
+    absent for a reason that has no name here.
+    """
+    status: EnvironmentCommandStatusView
+    stoppedBy: NotRequired[EnvironmentCommandStoppedByView | None]
+    """
+    Set when the command did not end by itself.
+    """
+    workspaceNotices: NotRequired[list[str]]
+    """
+    What is worth knowing about the folders of connected workspaces, one
+    sentence each, such as one that was not up to date at the start.
     """
 
 
@@ -5937,35 +6492,12 @@ class EnvironmentListParams(TypedDict):
     """
 
 
-class EnvironmentMcpConfig(TypedDict):
-    """
-    How a session uses the MCP servers its active environment advertises:
-    the stdio servers an operator installed on the machine. They are not in
-    the universe catalog, so exposure and approval are set here for all of
-    them.
+class EnvironmentNetworkReadResponse(TypedDict):
+    network: EnvironmentNetworkView
 
-    Lightspeed always runs these servers on the environment and calls them
-    itself, so they work with every model provider. A server's process is
-    shared by the session's calls and keeps its state, such as an open browser
-    page, until it has been unused for a while. The next call then starts a
-    new process and tells the model that the earlier state is gone.
 
-    The servers belong to the active environment and need `exec` access to it.
-    Their tools are named `<server>__<tool>`.
-    """
-
-    approval: NotRequired[RemoteMcpApprovalPolicy]
-    exposure: NotRequired[RemoteMcpExposure]
-    """
-    `search`, the default, lets the model find tools on demand and starts
-    a server only when one is used. `inject` puts every tool into each
-    request, which starts the servers when a turn begins.
-    """
-    servers: NotRequired[list[str] | None]
-    """
-    Non-empty subset of the advertised server names offered to this
-    session; absent offers every advertised server.
-    """
+class EnvironmentNetworkUpdateResponse(TypedDict):
+    network: EnvironmentNetworkView
 
 
 class EnvironmentObservedTargetView(TypedDict):
@@ -5976,6 +6508,10 @@ class EnvironmentObservedTargetView(TypedDict):
     """
 
     message: NotRequired[str | None]
+    mounts: NotRequired[list[EnvironmentMountView]]
+    """
+    Folders of the host that the machine sees.
+    """
     observedAtMs: int
     phase: EnvironmentTargetPhaseView
     power: NotRequired[EnvironmentPowerStateView | None]
@@ -6140,6 +6676,48 @@ class EnvironmentTemplateReadResponse(TypedDict):
     template: EnvironmentTemplateView
 
 
+class EnvironmentVariableDeleteResponse(TypedDict):
+    variable: EnvironmentVariableView
+
+
+EnvironmentVariableInput = TypedDict(
+    'EnvironmentVariableInput',
+    {
+        'as': NotRequired[EnvironmentVariableDeliveryView],
+        'description': NotRequired[str | None],
+        'metadata': NotRequired[dict[str, str]],
+        'source': EnvironmentVariableSourceView,
+    },
+)
+
+
+class EnvironmentVariableListResponse(TypedDict):
+    variables: list[EnvironmentVariableView]
+    """
+    In name order.
+    """
+
+
+class EnvironmentVariablePutParams(TypedDict):
+    createOnly: NotRequired[bool]
+    """
+    Refuse the request as a conflict if one of the names exists already.
+    """
+    environmentId: str
+    variables: dict[str, EnvironmentVariableInput]
+    """
+    The variables to set, by name. Either all of them are set or none.
+    Variables that are not named stay as they are.
+    """
+
+
+class EnvironmentVariablePutResponse(TypedDict):
+    variables: list[EnvironmentVariableView]
+    """
+    The variables as stored, in name order.
+    """
+
+
 class EnvironmentView(TypedDict):
     closeReason: NotRequired[EnvironmentCloseReasonView | None]
     """
@@ -6156,6 +6734,11 @@ class EnvironmentView(TypedDict):
     metadata: NotRequired[dict[str, str]]
     """
     Caller metadata.
+    """
+    os: NotRequired[EnvironmentOsView | None]
+    """
+    The operating system of the machine, as its daemon reports it; absent
+    until known.
     """
     requestId: NotRequired[str | None]
     """
@@ -6176,43 +6759,161 @@ class EnvironmentView(TypedDict):
     updatedAtMs: int
 
 
-class ExternalSessionConfig(TypedDict):
+class EnvironmentWorkspaceDeleteResponse(TypedDict):
+    workspace: EnvironmentWorkspaceView
+    """
+    The connection as it was at its end.
+    """
+
+
+class EnvironmentWorkspaceInput(TypedDict):
+    """
+    One workspace to connect. For one that is connected already, it replaces the
+    settings as a whole, and only the path cannot change.
+    """
+
+    access: EnvironmentWorkspaceAccess
+    """
+    Changing it from `edit` to `read` syncs a last time first. If that is not
+    possible, for example because the machine is asleep, the call fails and
+    nothing is changed. What a program writes on the machine in that very moment
+    can be undone.
+    """
+    description: NotRequired[str | None]
+    """
+    What the folder is for, in at most 1,000 bytes. People see it, and so does
+    an agent that may use the machine.
+    """
+    limits: NotRequired[EnvironmentWorkspaceLimitsInput | None]
+    metadata: NotRequired[dict[str, str]]
+    """
+    Caller metadata, for whoever connected the workspace.
+    """
+    path: NotRequired[str | None]
+    """
+    Where the folder is: an absolute path, or one below the directory that
+    commands start in. It has to be empty or new. Omit it for a folder with the
+    name of the workspace, or to keep the one it has.
+    """
+    patterns: NotRequired[list[str]]
+    """
+    What stays on the machine, in the syntax of a `.gitignore`. `!pattern`
+    brings something back that would stay. Only files that the workspace does
+    not have yet can stay behind.
+    """
+
+
+class EnvironmentWorkspaceListResponse(TypedDict):
+    workspaces: list[EnvironmentWorkspaceView]
+    """
+    In the order of the workspace ids.
+    """
+
+
+class EnvironmentWorkspacePutParams(TypedDict):
+    createOnly: NotRequired[bool]
+    """
+    Refuse the request as a conflict if one of them is connected already.
+    """
+    environmentId: str
+    force: NotRequired[bool]
+    """
+    Switch from `edit` to `read` without a last sync, also while the machine is
+    away, cannot save everything, or is being disconnected. From then on, nothing that was changed on the
+    machine gets into the workspace. When the machine is back, its versions of the
+    workspace's files are replaced and kept as an earlier revision, and its other
+    files stay in the folder.
+    """
+    workspaces: dict[str, EnvironmentWorkspaceInput]
+    """
+    The workspaces to connect, by workspace id. Either all of them are written
+    or none. Connections that are not named stay as they are.
+    """
+
+
+class EnvironmentWorkspacePutResponse(TypedDict):
+    workspaces: list[EnvironmentWorkspaceView]
+    """
+    The connections as stored, in the order of the workspace ids.
+    """
+
+
+class ExternalOptionSelect(TypedDict):
+    category: NotRequired[str | None]
+    currentValue: str
+    description: NotRequired[str | None]
+    id: str
+    name: str
+    options: list[ExternalOptionEntry]
+    type: Literal['select']
+
+
+ExternalOption: TypeAlias = ExternalOptionSelect | ExternalOptionBoolean
+
+
+class ExternalSessionPutResponse(TypedDict):
+    session: SessionMutationView
+
+
+class ExternalSessionReadResponse(TypedDict):
+    available: list[ExternalOption]
+    """
+    What the agent offers, with the current values, in its preferred order.
+    """
     options: dict[str, ExternalOptionValue]
     """
-    Explicit overrides. Omitted IDs follow the harness's settings.
+    The options that somebody set.
     """
-    type: ExternalSessionConfigKind
+    requiresConfirmation: NotRequired[bool]
+    """
+    A previous write may have changed the agent before it failed. Save the wanted options
+    successfully before starting another run.
+    """
+    revision: int
 
 
-class GenerationConfig(TypedDict):
+class ExternalSessionStartParams(TypedDict):
     """
-    Turn-shaping defaults applied to every LLM generation. Per-run overrides
-    ride `session/runs/start`.
+    Start a conversation with an agent that is installed on a machine. It has settings of its
+    own, so there is no profile and no configuration of ours.
     """
 
-    maxOutputTokens: NotRequired[int | None]
+    access: NotRequired[AccessInput | None]
     """
-    Omitted, the model's default applies, else the adapter's.
+    Audience of the new session. Absent means unshared until `session/share`; a retry keeps
+    the original.
     """
-    parallelToolUse: NotRequired[bool | None]
+    agentId: str
     """
-    Whether the model may call several tools in one turn; absent leaves
-    the provider default.
+    One of the agents that `environments/agents/list` names.
     """
-    processingTier: NotRequired[ModelProcessingTier | None]
+    deleteAfterCloseMs: NotRequired[int | None]
     """
-    Provider processing class. In session/profile config this becomes the
-    default for every run; in run config it overrides that run. Currently
-    supported only by the built-in OpenAI provider.
+    Hide the session this long after it was closed. Absent keeps it.
     """
-    reasoningEffort: NotRequired[str | None]
+    directory: NotRequired[str | None]
     """
-    Reasoning effort tier as a provider-native string (e.g. "none",
-    "high", "xhigh", "max"); validated against the model's
-    `reasoningEfforts` when known, else the API kind's vocabulary. Omitted,
-    the model's default applies, else the provider's.
+    Where the agent works. A relative one is below the root directory of the machine, and
+    absent means that directory. It can't be changed later.
     """
-    toolChoice: NotRequired[ToolChoice | None]
+    displayName: NotRequired[str | None]
+    """
+    Cannot contain NUL.
+    """
+    environmentId: str
+    metadata: NotRequired[dict[str, str]]
+    """
+    Like the metadata of `session/start`.
+    """
+    options: NotRequired[dict[str, ExternalOptionValue]]
+    """
+    Options of the agent, by the ids that `session/external/read` names. Applied when the
+    conversation starts.
+    """
+    sessionId: NotRequired[str | None]
+    """
+    Retrying an id returns the session that is there.
+    """
 
 
 class HttpProblem(TypedDict):
@@ -6223,6 +6924,11 @@ class HttpProblem(TypedDict):
 
     deletedUniverse: NotRequired[DeletedUniverseView | None]
     detail: str
+    fileConflicts: NotRequired[list[VfsWorkspaceFileConflict] | None]
+    """
+    Present for a conflict of vfs/workspaces/files/update with files that somebody
+    else changed. Absent if the workspace's revision is another one than expected.
+    """
     kind: AgentApiErrorKind
     modelDefaultSlot: NotRequired[ModelDefaultSlot | None]
     modelRefusal: NotRequired[ModelRefusalView | None]
@@ -6299,21 +7005,6 @@ class McpAdvertisedToolView(TypedDict):
     description: NotRequired[str | None]
     name: str
     title: NotRequired[str | None]
-
-
-class McpFeature(TypedDict):
-    """
-    Grants remote MCP tools by declaring attached servers from the universe MCP
-    catalog. Server ids must be unique; an empty list grants no MCP tools.
-    """
-
-    environment: NotRequired[EnvironmentMcpConfig | None]
-    """
-    Offers the MCP servers installed on the session's active environment.
-    Absent offers none. Requires the `environments` feature.
-    """
-    servers: NotRequired[list[McpServerAttachment]]
-    version: NotRequired[int]
 
 
 class McpServerInput(TypedDict):
@@ -6519,6 +7210,45 @@ class ModelEndpointConfig(TypedDict):
     """
 
 
+class ModelOptions(TypedDict):
+    """
+    Options that apply to every request of the session. A run can set some of them for itself.
+    """
+
+    compaction: NotRequired[CompactionPolicy | None]
+    """
+    Omitted, the model's default applies, else compaction managed by the harness.
+    Disabled permits explicit API compaction but never automatic compaction or
+    context-limit recovery.
+    """
+    inputLimitTokens: NotRequired[int | None]
+    """
+    Input capacity of the model. Omitted, the limit known for the model applies (built-in
+    data, the provider, or the deployment); unknown limits recover from context-length
+    errors. Where a limit is known, a run start or steering holding one text entry over it
+    is refused with `invalidRequest`.
+    """
+    maxOutputTokens: NotRequired[int | None]
+    """
+    Omitted, the model's default applies, else the adapter's.
+    """
+    parallelToolUse: NotRequired[bool | None]
+    """
+    Whether the model may call several tools in one turn; absent leaves the provider
+    default.
+    """
+    processingTier: NotRequired[ModelProcessingTier | None]
+    """
+    Provider processing class. Supported only by the built-in OpenAI provider.
+    """
+    reasoningEffort: NotRequired[str | None]
+    """
+    Reasoning effort tier as a provider-native string (e.g. "none", "high", "xhigh",
+    "max"); validated against the model's `reasoningEfforts` when known, else the API
+    kind's vocabulary. Omitted, the model's default applies, else the provider's.
+    """
+
+
 class ModelView(TypedDict):
     """
     A model route returned directly by a provider API.
@@ -6644,19 +7374,6 @@ class RunListResponse(TypedDict):
     runs: NotRequired[list[RunSummaryView]]
 
 
-class RunStartConfig(TypedDict):
-    generation: NotRequired[GenerationConfig | None]
-    limits: NotRequired[RunLimitsConfig | None]
-    model: NotRequired[ModelConfig | None]
-    """
-    Optional model override within the session's provider identity and API
-    kind. Changing either requires a new session, even before the first run.
-    Any model on that route may be named, whatever context the session
-    retains; one the deployment does not allow is refused with
-    `modelNotAllowed`.
-    """
-
-
 class RunStartResponse(TypedDict):
     run: RunSummaryView
 
@@ -6724,35 +7441,28 @@ class SessionCloseResponse(TypedDict):
     session: SessionMutationView
 
 
-class SessionConfigOptionSelect(TypedDict):
-    category: NotRequired[str | None]
-    currentValue: str
-    description: NotRequired[str | None]
-    id: str
-    name: str
-    options: list[SessionConfigSelectEntry]
-    type: Literal['select']
-
-
-SessionConfigOption: TypeAlias = SessionConfigOptionSelect | SessionConfigOptionBoolean
-
-
-class SessionConfigOptionsResponse(TypedDict):
-    config: ExternalSessionConfig
-    configRevision: int
-    options: list[SessionConfigOption]
-    """
-    Settings advertised by this harness session, in its preferred order.
-    """
-    requiresConfirmation: NotRequired[bool]
-    """
-    A previous write may have changed the harness before it failed. Save
-    the desired configuration successfully before starting another run.
-    """
-
-
 class SessionConfigPutResponse(TypedDict):
     session: SessionMutationView
+
+
+class SessionConfigStatus(TypedDict):
+    """
+    How the active configuration of a session relates to what somebody chose.
+    """
+
+    applied: NotRequired[ConfigOriginView | None]
+    """
+    What the active configuration was made from.
+    """
+    pending: NotRequired[bool]
+    """
+    Something newer is there, and the next run looks at it.
+    """
+    refused: NotRequired[ConfigRefusalView | None]
+    """
+    What did not fit. The session continues with its last working configuration and tries
+    again with every run.
+    """
 
 
 class SessionDraftItemView(TypedDict):
@@ -6776,6 +7486,31 @@ class SessionDraftItemView(TypedDict):
     The item's text from its first byte. Appends may still extend it.
     """
     turnId: NotRequired[str | None]
+
+
+class SessionEnvironmentPutResponse(TypedDict):
+    session: SessionMutationView
+
+
+class SessionEventKindViewSessionConfigChanged(TypedDict):
+    environmentId: NotRequired[str | None]
+    model: NotRequired[ModelConfig | None]
+    origin: NotRequired[ConfigOriginView | None]
+    """
+    What the configuration was made from.
+    """
+    revision: int
+    type: Literal['sessionConfigChanged']
+
+
+class SessionEventKindViewSessionConfigRefused(TypedDict):
+    """
+    Something newer did not fit, and the session continues as it was.
+    """
+
+    message: str
+    origin: ConfigOriginView
+    type: Literal['sessionConfigRefused']
 
 
 class SessionEventKindViewTurnGenerationCompleted(TypedDict):
@@ -6833,60 +7568,6 @@ class SessionEventKindViewCodeToolProgress(TypedDict):
     requestId: NotRequired[str | None]
     status: NotRequired[ToolItemStatus | None]
     type: Literal['codeToolProgress']
-
-
-class SessionJobCancelEntryView(TypedDict):
-    error: NotRequired[str | None]
-    handle: NotRequired[SessionJobHandleView | None]
-    summary: NotRequired[SessionJobSummaryView | None]
-
-
-class SessionJobOutputChunkView(TypedDict):
-    dataBase64: str
-    offset: int
-    """
-    Byte offset of the chunk's first byte in the job's combined output.
-    """
-    stream: SessionJobOutputStreamView
-
-
-class SessionJobReadEntryView(TypedDict):
-    """
-    One job's summary and output page, or why it could not be read: an
-    entry with `error` and no summary names a job the environment does not
-    know (never created, or garbage-collected).
-    """
-
-    error: NotRequired[str | None]
-    handle: NotRequired[SessionJobHandleView | None]
-    outputChunks: NotRequired[list[SessionJobOutputChunkView]]
-    """
-    Output in offset order.
-    """
-    outputEnd: int
-    """
-    Output bytes the job produced so far; final once it is terminal.
-    """
-    outputGaps: NotRequired[list[SessionJobOutputGapView]]
-    """
-    Output ranges between the requested start and `outputNext` that
-    cannot be returned.
-    """
-    outputNext: int
-    """
-    Byte offset to continue reading from: pass it as `after`.
-    """
-    summary: NotRequired[SessionJobSummaryView | None]
-
-
-class SessionJobStartedView(TypedDict):
-    dependencies: NotRequired[list[str]]
-    handle: SessionJobHandleView
-    jobId: str
-    name: NotRequired[str | None]
-    promiseId: NotRequired[str | None]
-    queueKey: NotRequired[str | None]
-    status: SessionJobStatusView
 
 
 class SessionShareResponse(TypedDict):
@@ -6987,6 +7668,23 @@ class ToolCallView(TypedDict):
     """
 
 
+class Tools(TypedDict):
+    """
+    What Lightspeed itself brings. Each is off unless named.
+    """
+
+    codeMode: NotRequired[CodeMode | None]
+    """
+    Lets the agent write JavaScript that calls the session's tools.
+    """
+    timers: NotRequired[bool]
+    """
+    Lets the agent wait for a time with `sleep`.
+    """
+    webFetch: NotRequired[bool]
+    webSearch: NotRequired[WebSearch | None]
+
+
 class TranscriptionFailure(TypedDict):
     kind: TranscriptionFailureKind
     message: str
@@ -7027,44 +7725,19 @@ class UniverseWatchParams(TypedDict):
     """
 
 
-class VfsFeature(TypedDict):
-    """
-    Grants the session virtual filesystem. Workspace attachments declare the
-    session-visible namespace and the VFS catalog is surfaced. The file tool
-    surface is derived from the attachments: any attachment installs the read
-    tools, any `edit` attachment adds the write tools, and with the
-    environments feature granted the matching transfer tools appear. `{}`
-    grants a VFS with no attachments, no tools, and no sourcing.
-    """
-
-    prompts: NotRequired[VfsPromptsConfig | None]
-    """
-    Prompt-instruction sourcing from the VFS. Absent disables loading;
-    an empty block discovers conventional attached roots.
-    """
-    skills: NotRequired[VfsSkillsConfig | None]
-    """
-    Independent VFS skill discovery. Absent disables discovery and removes
-    its runtime catalog; an empty block discovers conventional attached roots.
-    """
-    version: NotRequired[int]
-    workingDirectory: NotRequired[str | None]
-    """
-    Absolute VFS tool working directory; absent uses /.
-    """
-    workspaces: NotRequired[list[WorkspaceAttachment]]
-    """
-    Catalog resources exposed in the session's workspace namespace at
-    disjoint absolute paths.
-    """
-
-
 class VfsWorkspaceCreateResponse(TypedDict):
     workspace: VfsWorkspaceView
 
 
 class VfsWorkspaceDeleteResponse(TypedDict):
     workspace: VfsWorkspaceView
+
+
+class VfsWorkspaceFilesUpdateResponse(TypedDict):
+    workspace: VfsWorkspaceView
+    """
+    The workspace afterwards. It has the old revision if nothing changed.
+    """
 
 
 class VfsWorkspaceListResponse(TypedDict):
@@ -7075,19 +7748,23 @@ class VfsWorkspaceReadResponse(TypedDict):
     workspace: VfsWorkspaceView
 
 
-class VfsWorkspaceUpdateResponse(TypedDict):
+class VfsWorkspaceRevisionListResponse(TypedDict):
+    nextBefore: NotRequired[int | None]
+    """
+    Present when there are older revisions.
+    """
+    revisions: NotRequired[list[VfsWorkspaceRevisionView]]
+    """
+    Newest first.
+    """
+
+
+class VfsWorkspaceRevisionRestoreResponse(TypedDict):
     workspace: VfsWorkspaceView
 
 
-class WebFeature(TypedDict):
-    """
-    Grants network access through the web toolset; `fetch` and `search` are
-    independently granted, and a web block granting neither is rejected.
-    """
-
-    fetch: NotRequired[WebFetchFeature | None]
-    search: NotRequired[WebSearchFeature | None]
-    version: NotRequired[int]
+class VfsWorkspaceUpdateResponse(TypedDict):
+    workspace: VfsWorkspaceView
 
 
 class WorkflowToolCompletionInputPromises(TypedDict):
@@ -7127,6 +7804,18 @@ class WorkflowToolDefinitionInput(TypedDict):
     """
 
 
+class AgentModel(TypedDict):
+    """
+    A model and the options chosen for it. The provider and the API kind are fixed for the
+    lifetime of a session; the model may change.
+    """
+
+    apiKind: str
+    model: str
+    options: NotRequired[ModelOptions]
+    providerId: str
+
+
 class Params4(TypedDict):
     environment: EnvironmentView
 
@@ -7134,6 +7823,123 @@ class Params4(TypedDict):
 class AgentNotificationEnvironmentsChanged(TypedDict):
     method: Literal['environments/changed']
     params: Params4
+
+
+class AgentProfile(TypedDict):
+    """
+    A reusable configuration, and what a session gets from it when it starts.
+    """
+
+    createdAtMs: int
+    description: NotRequired[str | None]
+    displayName: NotRequired[str | None]
+    environment: NotRequired[SessionEnvironment | None]
+    """
+    Where sessions with this profile work, unless they choose themselves. Needs
+    `environmentUse`. If the machine changes here, every session that follows the profile
+    and has not chosen one works there from its next run on.
+    """
+    environmentUse: NotRequired[EnvironmentUse | None]
+    """
+    How the agent may use its machine. Without it, a session can't have one.
+    Excludes `workspaces`.
+    """
+    instructions: NotRequired[str | None]
+    """
+    The agent's role and the rules that always apply.
+    """
+    lifecycle: NotRequired[ProfileLifecycle | None]
+    """
+    What happens to a session over time. Copied when it starts, so that a later change
+    never deletes a session that exists.
+    """
+    mcpServers: NotRequired[list[str]]
+    """
+    IDs of servers from the universe's MCP catalog. A server's record says which tools it
+    offers and whether calls need approval. One that is disabled or gone later is left out
+    of the runs, and the model is told.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Descriptive metadata defaults copied to a session when it starts with this profile.
+    Explicit `session/start` metadata wins key by key. Later changes have no effect on it.
+    """
+    model: NotRequired[AgentModel | None]
+    """
+    Omitted, the session keeps the universe's default model from its start.
+    """
+    profileId: ProfileId
+    revision: int
+    subagents: NotRequired[Subagents | None]
+    """
+    Profiles that the agent can delegate work to.
+    """
+    tools: NotRequired[Tools]
+    """
+    What Lightspeed itself brings.
+    """
+    updatedAtMs: int
+    workspaces: NotRequired[Workspaces | None]
+    """
+    Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+    """
+
+
+class AgentProfileInput(TypedDict):
+    """
+    A reusable configuration, and what a session gets from it when it starts.
+    """
+
+    description: NotRequired[str | None]
+    displayName: NotRequired[str | None]
+    environment: NotRequired[SessionEnvironment | None]
+    """
+    Where sessions with this profile work, unless they choose themselves. Needs
+    `environmentUse`. If the machine changes here, every session that follows the profile
+    and has not chosen one works there from its next run on.
+    """
+    environmentUse: NotRequired[EnvironmentUse | None]
+    """
+    How the agent may use its machine. Without it, a session can't have one.
+    Excludes `workspaces`.
+    """
+    instructions: NotRequired[str | None]
+    """
+    The agent's role and the rules that always apply.
+    """
+    lifecycle: NotRequired[ProfileLifecycle | None]
+    """
+    What happens to a session over time. Copied when it starts, so that a later change
+    never deletes a session that exists.
+    """
+    mcpServers: NotRequired[list[str]]
+    """
+    IDs of servers from the universe's MCP catalog. A server's record says which tools it
+    offers and whether calls need approval. One that is disabled or gone later is left out
+    of the runs, and the model is told.
+    """
+    metadata: NotRequired[dict[str, str]]
+    """
+    Descriptive metadata defaults copied to a session when it starts with this profile.
+    Explicit `session/start` metadata wins key by key. Later changes have no effect on it.
+    """
+    model: NotRequired[AgentModel | None]
+    """
+    Omitted, the session keeps the universe's default model from its start.
+    """
+    profileId: ProfileId
+    subagents: NotRequired[Subagents | None]
+    """
+    Profiles that the agent can delegate work to.
+    """
+    tools: NotRequired[Tools]
+    """
+    What Lightspeed itself brings.
+    """
+    workspaces: NotRequired[Workspaces | None]
+    """
+    Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+    """
 
 
 class BotCloseResponse(TypedDict):
@@ -7814,6 +8620,63 @@ class EnvironmentCloseResponse(TypedDict):
     environment: EnvironmentView
 
 
+class EnvironmentCommandCancelResponse(TypedDict):
+    command: EnvironmentCommandView
+
+
+class EnvironmentCommandReadResponse(TypedDict):
+    command: EnvironmentCommandView
+
+
+class EnvironmentCommandStartResponse(TypedDict):
+    command: EnvironmentCommandView
+
+
+class EnvironmentCreateParams(TypedDict):
+    displayName: NotRequired[str | None]
+    environmentId: NotRequired[str | None]
+    """
+    The id profiles use for the environment. Omit it to have
+    one allocated. An id already in use is a conflict.
+    """
+    idle: NotRequired[EnvironmentIdlePolicyView | None]
+    """
+    Idle policy passed to the provider in place of the template's `idle`.
+    The provider runs the idle clock; it cannot be changed after create.
+    """
+    metadata: NotRequired[dict[str, str]]
+    network: NotRequired[EnvironmentNetworkInput | None]
+    """
+    Where its programs may connect to, from their start. If the template
+    cannot enforce a `restricted` network, the environment becomes
+    `failed` and nothing runs in it. Omit it for an open one.
+    """
+    providerId: str
+    """
+    The provider to create the environment with; it must be available to
+    the universe.
+    """
+    requestId: str
+    """
+    Stable caller-generated retry identity, unique inside the universe.
+    Retrying with identical inputs returns the same environment.
+    """
+    templateId: str
+    """
+    The provider template to create the environment from.
+    """
+    variables: NotRequired[dict[str, EnvironmentVariableInput]]
+    """
+    Variables the environment starts with, by name. Like `network`, they
+    are set when the environment is created; a retry changes neither.
+    """
+    workspaces: NotRequired[dict[str, EnvironmentWorkspaceInput]]
+    """
+    Workspaces that are folders on the machine, by workspace id. Commands
+    wait until each has been complete once.
+    """
+
+
 class EnvironmentCreateResponse(TypedDict):
     environment: EnvironmentView
 
@@ -7824,20 +8687,6 @@ class EnvironmentExternalCreateResponse(TypedDict):
 
 class EnvironmentIngressPutResponse(TypedDict):
     environment: EnvironmentView
-
-
-class EnvironmentJobCancelResponse(TypedDict):
-    jobs: NotRequired[list[SessionJobCancelEntryView]]
-
-
-class EnvironmentJobCreateResponse(TypedDict):
-    environmentId: str
-    jobGroupId: str
-    jobs: NotRequired[list[SessionJobStartedView]]
-
-
-class EnvironmentJobReadResponse(TypedDict):
-    jobs: NotRequired[list[SessionJobReadEntryView]]
 
 
 class EnvironmentListResponse(TypedDict):
@@ -7879,21 +8728,6 @@ class EnvironmentUpdateResponse(TypedDict):
     environment: EnvironmentView
 
 
-class FeaturesConfig(TypedDict):
-    """
-    Capability grants. An absent feature is not granted; `{}` grants it with
-    defaults. Every block carries a behavior `version` that pins semantics.
-    """
-
-    codeMode: NotRequired[CodeModeFeature | None]
-    environments: NotRequired[EnvironmentsFeature | None]
-    mcp: NotRequired[McpFeature | None]
-    subagents: NotRequired[SubagentsFeature | None]
-    timers: NotRequired[TimersFeature | None]
-    vfs: NotRequired[VfsFeature | None]
-    web: NotRequired[WebFeature | None]
-
-
 class McpServerDeleteResponse(TypedDict):
     server: McpServerView
 
@@ -7919,6 +8753,35 @@ class ModelListResponse(TypedDict):
     """
     models: NotRequired[list[ModelView]]
     providers: NotRequired[list[ModelProviderDiscoveryView]]
+
+
+class ProfileCreateParams(TypedDict):
+    profile: AgentProfileInput
+
+
+class ProfileCreateResponse(TypedDict):
+    profile: AgentProfile
+
+
+class ProfileDeleteResponse(TypedDict):
+    profile: AgentProfile
+
+
+class ProfilePutParams(TypedDict):
+    expectedRevision: NotRequired[int | None]
+    """
+    Checked only when the profile already exists; absent replaces (or
+    creates) unconditionally.
+    """
+    profile: AgentProfileInput
+
+
+class ProfilePutResponse(TypedDict):
+    profile: AgentProfile
+
+
+class ProfileReadResponse(TypedDict):
+    profile: AgentProfile
 
 
 class RunAcceptedSourceViewInput(TypedDict):
@@ -7953,58 +8816,6 @@ class RunStartParams(TypedDict):
     active runs and its most recent 256 terminal runs, so a retry older than
     that starts a new run.
     """
-
-
-class SessionConfig(TypedDict):
-    """
-    Session configuration document.
-
-    Sparse and capability-oriented: an omitted section means defaults, an
-    absent feature is not granted (no tools, no access). The document is
-    replaced whole via `session/config/put`; reads return exactly the stored
-    document, so read-modify-write round-trips.
-    """
-
-    context: NotRequired[ContextConfig | None]
-    features: NotRequired[FeaturesConfig | None]
-    generation: NotRequired[GenerationConfig | None]
-    limits: NotRequired[LimitsConfig | None]
-    model: NotRequired[ModelConfig | None]
-    """
-    At creation, omission uses the profile model or universe agentRun
-    default. On configuration replacement or profile application to an
-    existing session, omission preserves its current model. Documents read
-    back from a session always carry the model. Provider identity and API
-    kind are fixed for the session lifetime. The model name may change at
-    any time: retained reasoning and compaction state goes to the new model
-    unchanged, and the provider keeps or drops it. A combination the provider
-    refuses fails that run as `requestRejected`, and the session stays open.
-    """
-
-
-SessionConfigDocument: TypeAlias = ExternalSessionConfig | SessionConfig
-"""
-A session's configuration. The Lightspeed engine uses its existing sparse
-document. An external engine stores selected values by the harness's option ID.
-"""
-
-
-class SessionConfigPutParams(TypedDict):
-    """
-    Replace the configuration of an idle session. For core sessions, an
-    absent feature is revoked and an omitted model preserves the current model.
-    For external sessions, removing an option releases the override. The harness
-    determines its effective value and can retain its current setting.
-    Putting an identical document leaves the revision untouched.
-    """
-
-    config: SessionConfigDocument
-    expectedConfigRevision: NotRequired[int | None]
-    """
-    Checked against the session's current config revision when present;
-    absent replaces unconditionally.
-    """
-    sessionId: str
 
 
 class SessionDraftChangePut(TypedDict):
@@ -8058,7 +8869,8 @@ class SessionEventKindViewRunAccepted(TypedDict):
 
 class SessionEventKindViewRunPrepared(TypedDict):
     """
-    A detached result has been materialized as input for the running model.
+    What the run needs has been looked up, and its first turn can start. `input` is the
+    result that a detached run delivers, and otherwise empty.
     """
 
     input: list[ContextEntryInputView]
@@ -8113,6 +8925,7 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewExternalConversationLost
     | SessionEventKindViewSessionOpened
     | SessionEventKindViewSessionConfigChanged
+    | SessionEventKindViewSessionConfigRefused
     | SessionEventKindViewWorkflowToolsConfigured
     | SessionEventKindViewSystemWorkflowToolConfigured
     | SessionEventKindViewWorkflowToolInvoked
@@ -8130,6 +8943,7 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewInteractionRunUnparked
     | SessionEventKindViewInteractionResponded
     | SessionEventKindViewInteractionExpired
+    | SessionEventKindViewRunRunningCommandsRaised
     | SessionEventKindViewRunCompleted
     | SessionEventKindViewRunFailed
     | SessionEventKindViewRunCancelled
@@ -8138,6 +8952,7 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewPromiseFailed
     | SessionEventKindViewPromiseCancelled
     | SessionEventKindViewPromiseDetached
+    | SessionEventKindViewPromiseDelivered
     | SessionEventKindViewTurnStarted
     | SessionEventKindViewTurnPlanned
     | SessionEventKindViewTurnGenerationRequested
@@ -8155,7 +8970,6 @@ SessionEventKindView: TypeAlias = (
     | SessionEventKindViewSkillCatalogSet
     | SessionEventKindViewToolsReplaced
     | SessionEventKindViewToolsPatched
-    | SessionEventKindViewActiveEnvironmentChanged
     | SessionEventKindViewToolBatchStarted
     | SessionEventKindViewToolCallStarted
     | SessionEventKindViewToolCallCompleted
@@ -8267,10 +9081,6 @@ class SessionSummaryView(TypedDict):
     The audience of the session's root: whether it is shared with the
     universe, and who created it.
     """
-    activeEnvironmentId: NotRequired[str | None]
-    """
-    Environment selected by the session event log.
-    """
     activity: SessionActivity
     """
     What the session is doing now: idle, working on a run, or waiting for
@@ -8295,7 +9105,10 @@ class SessionSummaryView(TypedDict):
     """
     Absent when the session is unnamed or the name's origin is unknown.
     """
-    engine: NotRequired[SessionEngine]
+    environmentId: NotRequired[str | None]
+    """
+    The machine that the session works on.
+    """
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Last observed stopped workflow execution, cleared on recovery.
@@ -8337,6 +9150,10 @@ class SessionSummaryView(TypedDict):
     origin: NotRequired[SessionOriginView | None]
     """
     Sub-agent lineage; absent for root sessions.
+    """
+    profile: NotRequired[SessionProfileSummary | None]
+    """
+    The profile that the session uses.
     """
     retention: SessionRetentionView
     revision: NotRequired[int]
@@ -8410,6 +9227,65 @@ class WorkflowToolDeclarationInput(TypedDict):
     target: WorkflowToolTargetInput
 
 
+class ActiveConfig(TypedDict):
+    """
+    The configuration that the runs of a session use: what its profile or its own
+    comes to, with defaults filled in. It is only read. Change it with `session/config/put` and
+    `session/environment/put`. The instructions are in the session's context.
+    """
+
+    environment: NotRequired[SessionEnvironment | None]
+    """
+    The machine that the session works on. Absent if it has none.
+    """
+    environmentUse: NotRequired[EnvironmentUse | None]
+    mcpServers: NotRequired[list[str]]
+    model: AgentModel
+    subagents: NotRequired[Subagents | None]
+    tools: NotRequired[Tools]
+    workspaces: NotRequired[Workspaces | None]
+
+
+class AgentConfig(TypedDict):
+    """
+    The settings of an agent: the reusable part of a profile, or all of a session that has
+    no profile. Everything may be left out. What is stored is what somebody wrote; defaults
+    are filled in for the session's configuration.
+    """
+
+    environmentUse: NotRequired[EnvironmentUse | None]
+    """
+    How the agent may use its machine. Without it, a session can't have one.
+    Excludes `workspaces`.
+    """
+    instructions: NotRequired[str | None]
+    """
+    The agent's role and the rules that always apply.
+    """
+    mcpServers: NotRequired[list[str]]
+    """
+    IDs of servers from the universe's MCP catalog. A server's record says which tools it
+    offers and whether calls need approval. One that is disabled or gone later is left out
+    of the runs, and the model is told.
+    """
+    model: NotRequired[AgentModel | None]
+    """
+    Omitted, the session keeps the universe's default model from its start.
+    """
+    subagents: NotRequired[Subagents | None]
+    """
+    Profiles that the agent can delegate work to.
+    """
+    tools: NotRequired[Tools]
+    """
+    What Lightspeed itself brings.
+    """
+    workspaces: NotRequired[Workspaces | None]
+    """
+    Workspaces that the agent works in without a machine. Excludes `environmentUse`.
+    """
+
+
 class Params(TypedDict):
     session: SessionSummaryView
 
@@ -8439,49 +9315,6 @@ AgentNotification: TypeAlias = (
     | AgentNotificationWorkspacesRemoved
     | AgentNotificationWatchReset
 )
-
-
-class AgentProfile(TypedDict):
-    config: NotRequired[SessionConfig | None]
-    createdAtMs: int
-    description: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    instructions: NotRequired[ProfileInstructions | None]
-    metadata: NotRequired[dict[str, str]]
-    """
-    Descriptive metadata defaults copied to a session when it is created
-    from this profile. Explicit `session/start` metadata wins key by key.
-    Applying the profile to an existing session does not change metadata.
-    """
-    profileId: ProfileId
-    retention: NotRequired[ProfileSessionRetention | None]
-    """
-    Creation-time session retention default. Absence keeps the tree until
-    manual deletion. Applying a profile to an existing session does not
-    change retention.
-    """
-    revision: int
-    updatedAtMs: int
-
-
-class AgentProfileInput(TypedDict):
-    config: NotRequired[SessionConfig | None]
-    description: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    instructions: NotRequired[ProfileInstructions | None]
-    metadata: NotRequired[dict[str, str]]
-    """
-    Descriptive metadata defaults copied to a session when it is created
-    from this profile. Explicit `session/start` metadata wins key by key.
-    Applying the profile to an existing session does not change metadata.
-    """
-    profileId: ProfileId
-    retention: NotRequired[ProfileSessionRetention | None]
-    """
-    Creation-time session retention default. Absence keeps the tree until
-    manual deletion. Applying a profile to an existing session does not
-    change retention.
-    """
 
 
 class BotStateView(TypedDict):
@@ -8557,62 +9390,6 @@ class DeploymentUniverseReadResponse(TypedDict):
     universe: DeploymentUniverseView
 
 
-class InlineAgentProfile(TypedDict):
-    config: NotRequired[SessionConfig | None]
-    description: NotRequired[str | None]
-    displayName: NotRequired[str | None]
-    instructions: NotRequired[ProfileInstructions | None]
-    metadata: NotRequired[dict[str, str]]
-    """
-    Descriptive metadata defaults copied to a session when it is created
-    from this profile. Explicit `session/start` metadata wins key by key.
-    Applying the profile to an existing session does not change metadata.
-    """
-    retention: NotRequired[ProfileSessionRetention | None]
-    """
-    Creation-time session retention default. Absence keeps the tree until
-    manual deletion. Applying a profile to an existing session does not
-    change retention.
-    """
-
-
-class ProfileCreateParams(TypedDict):
-    profile: AgentProfileInput
-
-
-class ProfileCreateResponse(TypedDict):
-    profile: AgentProfile
-
-
-class ProfileDeleteResponse(TypedDict):
-    profile: AgentProfile
-
-
-class ProfilePutParams(TypedDict):
-    expectedRevision: NotRequired[int | None]
-    """
-    Checked only when the profile already exists; absent replaces (or
-    creates) unconditionally.
-    """
-    profile: AgentProfileInput
-
-
-class ProfilePutResponse(TypedDict):
-    profile: AgentProfile
-
-
-class ProfileReadResponse(TypedDict):
-    profile: AgentProfile
-
-
-class ProfileSourceInline(TypedDict):
-    kind: Literal['inline']
-    profile: InlineAgentProfile
-
-
-ProfileSource: TypeAlias = ProfileSourceNamed | ProfileSourceInline
-
-
 class RunView(TypedDict):
     earlierEventsOmitted: NotRequired[bool]
     """
@@ -8667,6 +9444,31 @@ class RunView(TypedDict):
     absent until the first operation reports usage. The cached share
     (`cachedInputTokens / inputTokens`) is the prompt-cache hit rate.
     """
+
+
+class SessionConfigPutParams(TypedDict):
+    """
+    Exactly one of `profile` and `config`. A session can go from one to the other at any time,
+    also to another profile. It takes effect in the next run that starts, also if a run is
+    active or queued. What doesn't fit is refused, and nothing is saved.
+    """
+
+    config: NotRequired[AgentConfig | None]
+    """
+    Replaces everything that the session had from its profile, also the machine of the
+    profile.
+    """
+    environment: NotRequired[SessionEnvironment | None]
+    """
+    Also choose where the session works, checked and saved together with the rest. Absent
+    keeps the session's own choice, and null removes it.
+    """
+    expectedConfigRevision: NotRequired[int | None]
+    """
+    Refuse if `configRevision` of the session is another one; absent replaces unconditionally.
+    """
+    profile: NotRequired[SessionProfile | None]
+    sessionId: str
 
 
 class SessionDeleteResponse(TypedDict):
@@ -8728,10 +9530,9 @@ class SessionStartParams(TypedDict):
     Audience of the new session, set atomically with its creation. Absent
     means unshared until `session/share`; a retry keeps the original.
     """
-    config: NotRequired[SessionConfigDocument | None]
+    config: NotRequired[AgentConfig | None]
     """
-    Must match the selected engine. External overrides are stored at creation
-    and applied when the harness conversation runs.
+    A configuration of the session's own.
     """
     deleteAfterCloseMs: NotRequired[int | None]
     """
@@ -8743,17 +9544,15 @@ class SessionStartParams(TypedDict):
     """
     Cannot contain NUL.
     """
-    engine: NotRequired[SessionEngineInput | None]
+    environment: NotRequired[SessionEnvironment | None]
     """
-    Immutable engine selection. A new session defaults to the Lightspeed core.
-    A named retry may omit the engine to observe the existing session.
+    Where the session works, if not where its profile says.
     """
     integration: NotRequired[SessionIntegrationInput | None]
     """
     Immutable lifecycle controller and workflow tools connecting this session
     to outside workflows, admitted only when it is first created, with bound
-    dispatch stated explicitly. This document is not part of `SessionConfig`
-    and cannot be changed through `session/config/put`. Retrying an id with an
+    dispatch stated explicitly. It can't be changed later. Retrying an id with an
     integration requires the same one, and a session started without one
     cannot gain one. Any retry of an integrated session answers
     `sessionExecutionStopped` for a stopped workflow execution instead of
@@ -8767,7 +9566,11 @@ class SessionStartParams(TypedDict):
     affects routing, authority, or selection; filter on it with
     `session/list`.
     """
-    profile: NotRequired[ProfileSource | None]
+    profile: NotRequired[SessionProfile | None]
+    """
+    The profile that the session uses. Excludes `config`. With neither, the session has the
+    defaults.
+    """
     sessionId: NotRequired[str | None]
 
 
@@ -8777,11 +9580,11 @@ class SessionView(TypedDict):
     The audience of the session's root: whether it is shared with the
     universe, and who created it.
     """
+    activeConfig: NotRequired[ActiveConfig | None]
+    """
+    What the session's runs really use, with all defaults.
+    """
     activeContext: ContextView
-    activeEnvironmentId: NotRequired[str | None]
-    """
-    The universe environment selected by the session event log.
-    """
     activeRun: NotRequired[RunSummaryView | None]
     """
     The currently executing run, always present when one exists — the
@@ -8795,20 +9598,24 @@ class SessionView(TypedDict):
     a response to a blocking interaction. Lists carry the same value.
     """
     closedAtMs: NotRequired[int | None]
-    config: NotRequired[SessionConfigDocument | None]
-    """
-    The stored sparse config document. Core sessions materialize the model
-    and feature versions at admission. External sessions carry only explicit
-    overrides. Discover their effective values with `session/config/options`.
-    """
+    config: NotRequired[AgentConfig | None]
     configRevision: int
+    """
+    Goes up with every change of the session's profile, configuration or environment, or of
+    an external agent's options. A new revision of the profile doesn't change it.
+    """
+    configStatus: NotRequired[SessionConfigStatus | None]
     createdAtMs: int
     displayName: NotRequired[str | None]
     displayNameSource: NotRequired[DisplayNameSource | None]
     """
     Absent when the session is unnamed or the name's origin is unknown.
     """
-    engine: NotRequired[SessionEngine]
+    environment: NotRequired[SessionEnvironment | None]
+    """
+    What the session chose itself, if anything. Where it really works is in its active
+    configuration.
+    """
     executionFailure: NotRequired[SessionExecutionFailureView | None]
     """
     Set by `session/read` when the session is still open but its workflow
@@ -8816,14 +9623,10 @@ class SessionView(TypedDict):
     the stored log, so `activity` can still say what it last did. Lists do not check
     the execution, so a list and a read of the same session can differ.
     """
-    externalAgentId: NotRequired[str | None]
+    external: NotRequired[ExternalSessionView | None]
     """
-    Environment-defined agent ID selected when an external session opened.
-    """
-    externalCwd: NotRequired[str | None]
-    """
-    Working directory an external session's agent was launched in. Absent
-    when the launch left it to the environment daemon.
+    The installed agent that this session talks to. Absent for a session of Lightspeed's own
+    agent, and there only is a profile or a configuration without it.
     """
     id: str
     integration: NotRequired[SessionIntegrationInput | None]
@@ -8854,11 +9657,20 @@ class SessionView(TypedDict):
     holding the active run and the non-blocking ones still awaiting an
     answer. Answer them with `session/interactions/respond`.
     """
+    profile: NotRequired[SessionProfile | None]
+    """
+    What somebody chose, as given to `session/start` and `session/config/put`: a profile or
+    a configuration.
+    """
     retention: SessionRetentionView
     runs: NotRequired[list[RunSummaryView]]
+    startModel: NotRequired[ModelConfig | None]
+    """
+    The model that the session started with. A configuration without a model uses it.
+    """
     supportsSteering: NotRequired[bool]
     """
-    Whether this engine can inject user input into its active run. External
+    Whether the agent takes user input during its active run. External
     sessions acquire this capability when the current agent negotiates it.
     """
     updatedAtMs: int
@@ -8881,18 +9693,6 @@ class ContextAppendResponse(TypedDict):
     results: list[ContextAppendResult]
 
 
-class ProfileApplyParams(TypedDict):
-    expectedConfigRevision: NotRequired[int | None]
-    expectedToolsRevision: NotRequired[int | None]
-    profile: ProfileSource
-    sessionId: str
-
-
-class ProfileApplyResponse(TypedDict):
-    applied: NotRequired[ProfileApplySummary]
-    session: SessionView
-
-
 class RunReadResponse(TypedDict):
     """
     The projection of one run. A run past the server's detail limit keeps its opening
@@ -8903,14 +9703,6 @@ class RunReadResponse(TypedDict):
     """
 
     run: RunView
-
-
-class SessionEnvironmentActivateResponse(TypedDict):
-    session: SessionView
-
-
-class SessionEnvironmentDeactivateResponse(TypedDict):
-    session: SessionView
 
 
 class SessionReadResponse(TypedDict):

@@ -1073,6 +1073,7 @@ fn builtin_hides_superseded_openai_models_but_keeps_them_usable() {
         "gpt-6-sol",
         "gpt-6.1-sol",
         "gpt-6-astra-healthcare",
+        "gpt-6.2-astra",
     ] {
         let resolved = builtin.resolve("openai", model, None);
         assert!(resolved.is_hidden(), "{model}");
@@ -1120,6 +1121,9 @@ fn builtin_hides_older_families_on_every_provider() {
         "anthropic/claude-opus-4.8",
         "anthropic/claude-sonnet-4.5",
         "anthropic/claude-3.7-sonnet",
+        "anthropic/claude-opus-5.5",
+        "anthropic/claude-sonnet-5",
+        "openai/gpt-6.2-astra-pro",
         "google/gemini-2.5-pro-preview",
     ] {
         assert!(
@@ -1127,7 +1131,12 @@ fn builtin_hides_older_families_on_every_provider() {
             "{model}"
         );
     }
-    for model in ["claude-opus-4-8", "claude-haiku-4-5-20251001"] {
+    for model in [
+        "claude-opus-4-8",
+        "claude-haiku-4-5-20251001",
+        "claude-opus-5-5",
+        "claude-fable-5-1",
+    ] {
         assert!(
             builtin.resolve("anthropic", model, None).is_hidden(),
             "{model}"
@@ -1137,11 +1146,13 @@ fn builtin_hides_older_families_on_every_provider() {
         "openai/gpt-6.2-sol",
         "openai/gpt-6.1-terra",
         "openai/gpt-6.2-sol-pro",
-        "openai/gpt-6.2-astra",
+        "openai/gpt-6.3-astra",
         "deepseek/deepseek-v4-pro",
-        "anthropic/claude-opus-5.5",
-        "anthropic/claude-fable-5.4",
-        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-5.6",
+        "anthropic/claude-opus-5.7",
+        "anthropic/claude-fable-5.2",
+        "anthropic/claude-sonnet-5.6",
+        "anthropic/claude-haiku-5.5",
         "google/gemini-3.5-flash",
         "google/gemini-4-argon",
         "openai/text-embedding-3-large",
@@ -1254,10 +1265,13 @@ fn builtin_openai_efforts_match_the_documented_families() {
         efforts(&["minimal", "low", "medium", "high"])
     );
     assert_eq!(efforts_of("gpt-5-pro"), efforts(&["high"]));
-    assert_eq!(
-        efforts_of("gpt-6.2-sol"),
-        efforts(&["low", "medium", "high", "xhigh", "max"])
-    );
+    for model in ["gpt-6.2-sol", "gpt-6.3-astra"] {
+        assert_eq!(
+            efforts_of(model),
+            efforts(&["low", "medium", "high", "xhigh", "max"]),
+            "{model}"
+        );
+    }
     assert_eq!(efforts_of("gpt-5.3-chat-latest"), None);
     // OpenRouter's vendor-prefixed ids receive the same general facts.
     assert_eq!(
@@ -1341,7 +1355,7 @@ fn builtin_gives_openai_and_anthropic_limits_inputs_and_prices() {
         Some("medium")
     );
 
-    let claude = builtin.resolve("anthropic", "claude-opus-5-5", None);
+    let claude = builtin.resolve("anthropic", "claude-opus-5-6", None);
     assert_eq!(
         claude.facts.input,
         Some(BTreeSet::from([

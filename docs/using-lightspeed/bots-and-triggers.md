@@ -4,7 +4,7 @@ A bot is an agent with an ongoing job. It reacts to events from schedules, webho
 polled sources, or other bots, without someone who opens a session and types a
 message.
 
-A bot consists of a [profile](profiles-and-instructions.md) with the agent's setup, a
+A bot consists of a [profile](profiles-and-instructions.md) with the agent's configuration, a
 **brief** that describes the job, and **triggers** that bring events. A controller in
 the runtime receives each event, chooses the conversation for it, and starts a run.
 Every bot has a **main session**. Triggers can also open separate sessions, for
@@ -45,7 +45,7 @@ lightspeed api bots/create --params release-watch.json
 | Field | Meaning |
 | --- | --- |
 | `botId` | Lowercase letters, digits, and dashes. It cannot change. |
-| `profileId` | The agent's setup. The brief is added to the profile's instructions. |
+| `profileId` | The agent's configuration. The brief is added to the profile's instructions. |
 | `description` | One line that other bots read. |
 | `runsPerDay` | Most runs per UTC day, including those of sub-agents. More work waits for the next day. No limit if missing. |
 | `breaker` | Flood protection. `{ "fires": 50, "windowMs": 60000 }` turns off a trigger that brings more than 50 events in a minute. |
@@ -241,19 +241,6 @@ source needs a token, add `"auth": { "credentialId": "acorn-feed" }` with a retr
 credential. It is sent as a bearer token unless you set `header` and `scheme`. If the
 credential has an audience, the audience must cover the address.
 
-A command can also be the source. It runs on an environment and prints JSON:
-
-```json
-"source": {
-  "kind": "exec",
-  "environmentId": "devbox",
-  "argv": ["gh", "release", "list", "--json", "tagName"]
-}
-```
-
-Without `environmentId`, it runs on the default environment of the bot's profile, even
-if the agent works on another one.
-
 ## Choose where and when events run
 
 Webhooks, polls, and [inboxes](subagents-and-federation.md#connect-two-independent-bots)
@@ -348,8 +335,8 @@ A paused bot delivers no events. Schedules and polls stop, and webhooks answer w
 Events that were already accepted wait, and a run in progress continues. Use
 `{enabled: true}` to resume.
 
-The main session takes a new configuration, and a new version of the profile, when it is
-idle. Other open sessions keep their setup until they close. If the main session
+The main session takes a new configuration, and a new revision of the profile, when it is
+idle. Other open sessions stay as they are until they close. If the main session
 cannot be updated, the bot's status is `attention`, `bots/state/read` shows the error,
 and the bot keeps trying.
 
@@ -378,7 +365,7 @@ Both cannot be undone. Each takes the `botId`:
 - `bots/delete` closes the bot if necessary and removes it with its triggers and events.
   Its ID can be used again.
 
-The conversations stay in both cases, whatever retention the profile sets. Delete them
+The conversations stay in both cases, whatever `lifecycle` the profile has. Delete them
 [like other sessions](sessions-and-runs.md#close-and-retain-a-session). Environments and
 workspaces are not touched.
 

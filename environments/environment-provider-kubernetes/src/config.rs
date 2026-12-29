@@ -9,6 +9,8 @@ use environment_protocol::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::network::{EgressRule, Installation};
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
@@ -19,6 +21,22 @@ pub struct Config {
     pub application_base_url: Option<String>,
     #[serde(default)]
     pub workload_image_pull_secrets: Vec<PullSecret>,
+    /// What machines may reach at most, as the egress rules of a
+    /// NetworkPolicy. Without a rule, nothing.
+    #[serde(default)]
+    pub workload_egress: Vec<EgressRule>,
+    #[serde(default)]
+    pub network_policies: NetworkPolicies,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NetworkPolicies {
+    /// The administrator has seen that the cluster enforces them. Some
+    /// network plugins ignore them without an error, which cannot be told
+    /// from here.
+    #[serde(default)]
+    pub enforced: bool,
 }
 
 #[derive(Deserialize)]
@@ -83,6 +101,7 @@ impl Config {
                 "invalid workload image pull secret name"
             );
         }
+        Installation::new(self.workload_egress.clone())?;
         ensure!(!self.templates.is_empty(), "empty catalog");
         let origin = self.application_origin()?;
         let mut ids = BTreeSet::new();
@@ -219,6 +238,9 @@ impl Template {
             description: None,
             power_states: vec![],
             public_ingress: self.application_port.is_some(),
+            // Depends on the cluster and not on the template.
+            network: None,
+            hidden_secrets: false,
             idle: None,
             deprecated: false,
             metadata,

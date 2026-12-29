@@ -9,8 +9,8 @@
 //! process across calls: every call is one stateless exchange that any
 //! worker can run.
 //!
-//! - **Start.** A keyed start with the session as key returns the session's
-//!   live process or starts its next generation. The daemon stops a process
+//! - **Start.** A keyed start with the session and its directory as key returns
+//!   the live process there or starts its next generation. The daemon stops a process
 //!   after [`IDLE_STOP`] without use.
 //! - **Initialize.** Every call sends the MCP `initialize` request and the
 //!   `initialized` notification under fixed operation ids. The daemon writes
@@ -19,6 +19,9 @@
 //! - **Call.** The request carries the tool call's identity as its JSON-RPC
 //!   id and operation id. Its receipt names the journal position to read
 //!   from, and the reply is the journal line with that id.
+//!
+//! A process keeps the variables it was started with. One that cannot be
+//! delivered is left out, and the call that meets the new process says so.
 //!
 //! A call that is repeated after its process was replaced is answered from
 //! the earlier process's receipt and journal. It is never written to the new
@@ -29,7 +32,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -46,20 +49,28 @@ use environment_protocol::{
             StartServerResponse,
         },
     },
-    error::ErrorData,
+    error::{ErrorData, PreconditionReason},
     ids::{ServerDriverId, ServerInstanceId, ServerKey, ServerName, ServerOperationId},
     paths::EnvironmentPath,
 };
+use environments::{CommandFolders, EnvironmentRegistryError};
 use harness::{ENVIRONMENT_MCP_TOOL_SEPARATOR, RemoteMcpEnvironment, SessionId};
 use llm_runtime::RuntimeMcpTool;
 use rmcp::model::{CallToolResult, ListToolsResult};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
+use tools::environment::variables::MissingVariable;
 
 use crate::{
-    credential_injection::EnvironmentCredentialResolver,
-    environments::{gateway::EnvironmentGatewayClientConfig, resolver::EnvironmentResolver},
+    environment_variables::{
+        EnvironmentVariableResolver, ResolvedVariables, VariableTarget, missing_suffix,
+    },
+    environments::{
+        gateway::EnvironmentGatewayClientConfig,
+        resolver::EnvironmentResolver,
+        workspaces::gate::{FolderGate, FolderReadiness},
+    },
     gateway::service::mcp_discovery::project_tool,
 };
 
@@ -92,6 +103,9 @@ pub(crate) struct EnvironmentMcpError {
     /// The environment may answer a later attempt: it is waking or its
     /// daemon is reconnecting.
     pub transient: bool,
+    /// The variables that the failed process was started without. The
+    /// message names them already.
+    missing: Vec<MissingVariable>,
 }
 
 impl EnvironmentMcpError {
@@ -99,14 +113,23 @@ impl EnvironmentMcpError {
         Self {
             message: message.into(),
             transient: false,
+            missing: Vec::new(),
         }
     }
 
     fn transient(message: impl Into<String>) -> Self {
         Self {
-            message: message.into(),
             transient: true,
+            ..Self::new(message)
         }
+    }
+
+    /// Names the variables that the failed process was started without. They
+    /// may well be the reason.
+    fn without(mut self, missing: Vec<MissingVariable>) -> Self {
+        self.message.push_str(&missing_suffix(&missing));
+        self.missing = missing;
+        self
     }
 }
 
@@ -170,7 +193,7 @@ impl EnvironmentDialer for GatewayDialer {
         use crate::environments::resolver::EnvironmentResolveError;
 
         let id = environments::EnvironmentId::try_new(environment_id.as_str())
-            .map_err(|_| EnvironmentMcpError::new("the active environment id is invalid"))?;
+            .map_err(|_| EnvironmentMcpError::new("the environment's id is invalid"))?;
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
@@ -184,9 +207,9 @@ impl EnvironmentDialer for GatewayDialer {
                 EnvironmentResolveError::NotReady { .. }
                 | EnvironmentResolveError::Unreachable { .. }
                 | EnvironmentResolveError::Store(_) => EnvironmentMcpError::transient(
-                    "the active environment is not ready; try again shortly",
+                    "the environment is not ready; try again shortly",
                 ),
-                _ => EnvironmentMcpError::new("the active environment is no longer available"),
+                _ => EnvironmentMcpError::new("the environment is no longer available"),
             })?;
         let (client, _) = DataClient::connect_initialized(
             &self.gateway.endpoint_for(self.universe_id, &record),
@@ -197,7 +220,7 @@ impl EnvironmentDialer for GatewayDialer {
         .await
         .map_err(|error| {
             tracing::warn!(environment_id = %environment_id, %error, "environment MCP dial failed");
-            EnvironmentMcpError::transient("the active environment is not reachable right now")
+            EnvironmentMcpError::transient("the environment is not reachable right now")
         })?;
         Ok(Arc::new(client))
     }
@@ -211,9 +234,62 @@ pub(crate) struct EnvironmentToolResult {
     /// The call's process replaced an earlier one, and no earlier call has
     /// told the model: the state that process held is gone.
     pub restarted: bool,
+    /// The variables that the call's process was started without, unless an
+    /// earlier call on this worker has told the model.
+    pub missing_variables: Vec<MissingVariable>,
 }
 
 type ToolListKey = (String, String, String);
+
+/// What the processes that this worker started went without, until a call
+/// takes it to the model. Another worker's calls find it in the log only.
+#[derive(Clone, Default)]
+struct IncompleteStarts(Arc<StdMutex<HashMap<ServerInstanceId, IncompleteStart>>>);
+
+struct IncompleteStart {
+    started_at: Instant,
+    missing: Vec<MissingVariable>,
+}
+
+impl IncompleteStarts {
+    /// How long a start waits for a call that never comes.
+    const KEPT: Duration = Duration::from_secs(60 * 60);
+
+    fn record(&self, instance: ServerInstanceId, missing: Vec<MissingVariable>) {
+        if missing.is_empty() {
+            return;
+        }
+        let mut starts = self.lock();
+        starts.retain(|_, start| start.started_at.elapsed() < Self::KEPT);
+        starts.insert(
+            instance,
+            IncompleteStart {
+                started_at: Instant::now(),
+                missing,
+            },
+        );
+    }
+
+    fn of(&self, instance: &ServerInstanceId) -> Vec<MissingVariable> {
+        self.lock()
+            .get(instance)
+            .map(|start| start.missing.clone())
+            .unwrap_or_default()
+    }
+
+    fn take(&self, instance: &ServerInstanceId) -> Vec<MissingVariable> {
+        self.lock()
+            .remove(instance)
+            .map(|start| start.missing)
+            .unwrap_or_default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ServerInstanceId, IncompleteStart>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 struct CachedTools {
     fetched_at: Instant,
@@ -223,16 +299,20 @@ struct CachedTools {
 /// MCP over the servers of sessions' environments.
 pub(crate) struct EnvironmentMcp {
     dialer: Arc<dyn EnvironmentDialer>,
-    credentials: Option<EnvironmentCredentialResolver>,
+    variables: Option<EnvironmentVariableResolver>,
+    folders: Option<FolderGate>,
+    incomplete_starts: IncompleteStarts,
     /// Tool lists by environment, daemon instance and server. A restarted
     /// daemon may run other definitions, so it is listed again.
     tool_lists: Mutex<HashMap<ToolListKey, CachedTools>>,
 }
 
-/// One session's use of the active environment's servers.
+/// One session's use of its machine's servers.
 struct Session {
     channel: Arc<dyn ServerChannel>,
-    credentials: Option<EnvironmentCredentialResolver>,
+    variables: Option<EnvironmentVariableResolver>,
+    folders: Option<FolderGate>,
+    incomplete_starts: IncompleteStarts,
     environment_id: environments::EnvironmentId,
     key: ServerKey,
     cwd: Option<EnvironmentPath>,
@@ -253,13 +333,21 @@ impl EnvironmentMcp {
     pub(crate) fn new(dialer: Arc<dyn EnvironmentDialer>) -> Self {
         Self {
             dialer,
-            credentials: None,
+            variables: None,
+            folders: None,
+            incomplete_starts: IncompleteStarts::default(),
             tool_lists: Mutex::default(),
         }
     }
 
-    pub(crate) fn with_credentials(mut self, credentials: EnvironmentCredentialResolver) -> Self {
-        self.credentials = Some(credentials);
+    pub(crate) fn with_variables(mut self, variables: EnvironmentVariableResolver) -> Self {
+        self.variables = Some(variables);
+        self
+    }
+
+    /// Servers start only once the folders of connected workspaces are in place.
+    pub(crate) fn with_folders(mut self, folders: FolderGate) -> Self {
+        self.folders = Some(folders);
         self
     }
 
@@ -268,13 +356,12 @@ impl EnvironmentMcp {
         session: &SessionId,
         environment: &RemoteMcpEnvironment,
     ) -> Result<(Session, harness::EnvironmentId), EnvironmentMcpError> {
-        let active = environment.active.as_ref().ok_or_else(|| {
-            EnvironmentMcpError::new(
-                "no environment with exec access is active, so its MCP servers are unavailable; \
-                 activate one first",
-            )
+        let machine = environment.machine.as_ref().ok_or_else(|| {
+            EnvironmentMcpError::new("this session has no machine whose MCP servers it may use")
         })?;
-        let channel = self.dialer.dial(&active.environment_id).await?;
+        let id = harness::EnvironmentId::try_new(&machine.environment_id)
+            .map_err(|_| EnvironmentMcpError::new("the environment's id is invalid"))?;
+        let channel = self.dialer.dial(&id).await?;
         let handshake = channel.handshake();
         let servers = handshake
             .capabilities
@@ -282,36 +369,39 @@ impl EnvironmentMcp {
             .iter()
             .flat_map(|capability| &capability.servers)
             .filter(|server| server.driver.as_str() == MCP_DRIVER)
-            .filter(|server| {
-                environment
-                    .servers
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.iter().any(|name| name == server.name.as_str()))
-            })
             .map(|server| server.name.clone())
             .collect();
-        let cwd = active
-            .working_directory
+        let cwd = machine
+            .directory
             .as_ref()
-            .map(EnvironmentPath::new)
+            .map(|directory| environment_client::paths::resolve(&handshake.default_cwd, directory))
             .transpose()
-            .map_err(|_| {
-                EnvironmentMcpError::new("the environment's working directory is not a valid path")
+            .map_err(|error| {
+                EnvironmentMcpError::new(format!("the session's directory is not valid: {error}"))
             })?;
         Ok((
             Session {
-                channel,
-                credentials: self.credentials.clone(),
-                environment_id: environments::EnvironmentId::try_new(
-                    active.environment_id.as_str(),
-                )
-                .map_err(|_| EnvironmentMcpError::new("the active environment id is invalid"))?,
-                key: session_key(session),
+                variables: self.variables.clone(),
+                folders: self.folders.clone(),
+                incomplete_starts: self.incomplete_starts.clone(),
+                environment_id: environments::EnvironmentId::try_new(id.as_str())
+                    .map_err(|_| EnvironmentMcpError::new("the environment's id is invalid"))?,
+                key: process_key(session, cwd.as_ref()),
                 cwd,
                 servers,
+                channel,
             },
-            active.environment_id.clone(),
+            id,
         ))
+    }
+
+    async fn look_at_folders(
+        &self,
+        environment: &RemoteMcpEnvironment,
+    ) -> Option<Result<CommandFolders, EnvironmentRegistryError>> {
+        let machine = environment.machine.as_ref()?;
+        let id = environments::EnvironmentId::try_new(&machine.environment_id).ok()?;
+        Some(self.folders.as_ref()?.look(&id, None).await)
     }
 
     /// The tools of the session's environment servers, named
@@ -329,7 +419,7 @@ impl EnvironmentMcp {
         tools.sort_by(|left, right| left.remote_name.cmp(&right.remote_name));
         Ok(llm_runtime::mcp::McpListing {
             tools,
-            warning: failed.then_some("tools/list failed on an environment MCP server"),
+            warning: failed.map(|_| "tools/list failed on an environment MCP server"),
         })
     }
 
@@ -348,25 +438,26 @@ impl EnvironmentMcp {
         let (tools, failed) = self
             .list_servers(&bound, &environment_id, std::slice::from_ref(&server))
             .await;
-        if failed {
+        if let Some(error) = failed {
             return Err(EnvironmentMcpError::transient(format!(
-                "the tools of MCP server {server} could not be listed; try again shortly"
+                "the tools of MCP server {server} could not be listed; try again shortly{}",
+                missing_suffix(&error.missing)
             )));
         }
         Ok(tools.into_iter().find(|listed| listed.remote_name == tool))
     }
 
     /// The tools of `servers`, from the cache or the session's processes,
-    /// and whether a server could not be listed.
+    /// and the last error of a server that could not be listed.
     async fn list_servers(
         &self,
         bound: &Session,
         environment_id: &harness::EnvironmentId,
         servers: &[ServerName],
-    ) -> (Vec<RuntimeMcpTool>, bool) {
+    ) -> (Vec<RuntimeMcpTool>, Option<EnvironmentMcpError>) {
         let daemon = bound.channel.handshake().daemon_instance_id.to_string();
         let mut tools = Vec::new();
-        let mut failed = false;
+        let mut failed = None;
         for server in servers {
             let key = (
                 environment_id.as_str().to_owned(),
@@ -400,7 +491,7 @@ impl EnvironmentMcp {
                             reason = %error,
                             "environment MCP server could not be listed"
                         );
-                        failed = true;
+                        failed = Some(error);
                         continue;
                     }
                 },
@@ -420,15 +511,28 @@ impl EnvironmentMcp {
         arguments: serde_json::Map<String, Value>,
         call: &str,
     ) -> Result<EnvironmentToolResult, EnvironmentMcpError> {
-        let (bound, environment_id) = self.session(session, environment).await?;
+        // Asked while the machine is dialed, so an answer that is "all up to date" costs
+        // the call no time.
+        let (session, looked) = tokio::join!(
+            self.session(session, environment),
+            self.look_at_folders(environment),
+        );
+        let (bound, environment_id) = session?;
         let (server, remote_tool) = split_tool(tool, &bound.servers).ok_or_else(|| {
             EnvironmentMcpError::new(format!(
-                "the active environment offers no MCP tool {tool}; its tools are named \
+                "the environment offers no MCP tool {tool}; its tools are named \
                  <server>{ENVIRONMENT_MCP_TOOL_SEPARATOR}<tool>"
             ))
         })?;
         let operation = operation_id("call", call);
+        let ensuring = Instant::now();
+        if let Some(looked) = looked {
+            bound.bring_folders_up_to_date(&server, looked).await;
+        }
         let instance = bound.ensure(&server, &operation).await?;
+        // Whatever the folders and the start took longer than usual is missing here, so
+        // that all of it stays inside the deadline of the call.
+        let budget = CALL_BUDGET.min((CALL_BUDGET + START_WAIT).saturating_sub(ensuring.elapsed()));
         let reply = bound
             .request(
                 &server,
@@ -436,23 +540,27 @@ impl EnvironmentMcp {
                 &operation,
                 "tools/call",
                 json!({"name": remote_tool, "arguments": arguments}),
-                CALL_BUDGET,
+                budget,
             )
             .await;
+        // The first call of a process says what it was started without,
+        // whether it succeeds or not.
+        let missing_variables = self.incomplete_starts.take(&instance.instance_id);
         let (result, list_changed) = match reply {
             Ok(reply) => reply,
-            Err(NoReply::Refused(message)) => {
-                return Err(EnvironmentMcpError::new(format!(
-                    "MCP server {server} refused the call: {message}"
-                )));
+            Err(error) => {
+                let error = match error {
+                    NoReply::Refused(message) => EnvironmentMcpError::new(format!(
+                        "MCP server {server} refused the call: {message}"
+                    )),
+                    NoReply::Unknown(reason) => EnvironmentMcpError::new(format!(
+                        "MCP server {server} did not answer: {reason}. Whether the call took \
+                         effect is unknown. Check the current state before repeating it."
+                    )),
+                    NoReply::Channel(error) => error,
+                };
+                return Err(error.without(missing_variables));
             }
-            Err(NoReply::Unknown(reason)) => {
-                return Err(EnvironmentMcpError::new(format!(
-                    "MCP server {server} did not answer: {reason}. Whether the call took effect \
-                     is unknown. Check the current state before repeating it."
-                )));
-            }
-            Err(NoReply::Channel(error)) => return Err(error),
         };
         if list_changed {
             self.tool_lists
@@ -474,11 +582,35 @@ impl EnvironmentMcp {
             result,
             server: server.as_str().to_owned(),
             restarted,
+            missing_variables,
         })
     }
 }
 
 impl Session {
+    /// A call starts with the latest files, like a command. Its server runs already or
+    /// starts next, so nothing about the folders stops the call here: a server that has
+    /// to be started waits for folders that were never complete.
+    async fn bring_folders_up_to_date(
+        &self,
+        server: &ServerName,
+        looked: Result<CommandFolders, EnvironmentRegistryError>,
+    ) {
+        let unreadable = |error: EnvironmentRegistryError| {
+            tracing::warn!(environment_id = %self.environment_id, server = %server, %error, "could not read the connected folders for an environment MCP call");
+        };
+        let mut looked = match looked {
+            Ok(looked) => looked,
+            Err(error) => return unreadable(error),
+        };
+        looked.folders.retain(|folder| folder.synced.is_some());
+        if let Some(gate) = &self.folders
+            && let Err(error) = gate.ready(&self.environment_id, None, looked).await
+        {
+            unreadable(error);
+        }
+    }
+
     /// The session's process of `server`, started and initialized.
     async fn ensure(
         &self,
@@ -490,8 +622,9 @@ impl Session {
             .unwrap_or(u64::MAX)
             .min(limits.max_idle_stop_ms);
         // A live generation keeps its launch environment. Ask envd to reuse
-        // it without consulting the vault or risking a credential-less spawn.
-        let start = |reuse_only, secret_env| StartServerParams {
+        // it without consulting the vault or risking a spawn that nobody
+        // gave the variables to.
+        let start = |reuse_only| StartServerParams {
             driver: ServerDriverId::new(MCP_DRIVER).expect("the MCP driver is a valid id"),
             name: server.clone(),
             instance: ServerInstanceSelection::Key {
@@ -502,32 +635,44 @@ impl Session {
             },
             release: JournalRelease::Timed,
             cwd: self.cwd.clone(),
-            secret_env,
+            env: BTreeMap::new(),
+            secret_env: BTreeMap::new(),
+            secret_files: None,
         };
-        let mut resolver = self.credentials.as_ref();
-        let mut params = start(resolver.is_some(), BTreeMap::new());
+        // The same holds for folders that were never complete: only a new process
+        // waits for them.
+        let mut may_launch = self.variables.is_none() && self.folders.is_none();
+        let mut params = start(!may_launch);
+        let mut missing = Vec::new();
         let mut deadline = Instant::now() + START_WAIT;
         let instance = loop {
             let started = match self.channel.start(&params).await {
                 Ok(started) => started,
                 Err(error) => {
                     // Only a reuse miss permits a launch. Unknown servers and
-                    // transport errors must not trigger credential resolution.
-                    let Some(credentials) = resolver.take().filter(|_| {
-                        matches!(
-                            error.protocol_error().map(|e| &e.data),
-                            Some(ErrorData::NotFound { reason: None })
-                        )
-                    }) else {
-                        return Err(channel_error(server, "start", &error));
-                    };
-                    let secret_env = credentials
-                        .resolve_secret_env(&self.environment_id, &BTreeMap::new())
-                        .await
-                        .map_err(|error| EnvironmentMcpError::new(format!(
-                            "could not resolve environment credentials for MCP server {server}: {error}"
-                        )))?;
-                    params = start(false, secret_env);
+                    // transport errors must not read any secret.
+                    let reuse_missed = matches!(
+                        error.protocol_error().map(|e| &e.data),
+                        Some(ErrorData::NotFound { reason: None })
+                    );
+                    if may_launch || !reuse_missed {
+                        return Err(channel_error(server, "start", &error).without(missing));
+                    }
+                    may_launch = true;
+                    params = start(false);
+                    let ((), resolved) = tokio::try_join!(
+                        self.wait_for_folders(server),
+                        self.resolve_variables(server, &params.env),
+                    )?;
+                    missing = resolved.add_to_server(&mut params);
+                    if !missing.is_empty() {
+                        tracing::warn!(
+                            environment_id = %self.environment_id,
+                            server = %server,
+                            "an environment MCP server starts without all variables{}",
+                            missing_suffix(&missing)
+                        );
+                    }
                     deadline = Instant::now() + START_WAIT;
                     continue;
                 }
@@ -543,18 +688,38 @@ impl Session {
                 ServerInstanceState::Starting {} if Instant::now() < deadline => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
+                ServerInstanceState::Failed { error }
+                    if self.cwd.is_some()
+                        && matches!(
+                            error.data,
+                            ErrorData::NotFound { .. }
+                                | ErrorData::FailedPrecondition {
+                                    reason: PreconditionReason::NotDirectory
+                                }
+                        ) =>
+                {
+                    return Err(EnvironmentMcpError::new(format!(
+                        "MCP server {server} was not started: the session's directory {} does \
+                         not exist or is not a directory",
+                        self.cwd.as_ref().map_or("", EnvironmentPath::as_str)
+                    )));
+                }
                 ServerInstanceState::Failed { .. } => {
                     return Err(EnvironmentMcpError::new(format!(
                         "MCP server {server} could not be started on the environment"
-                    )));
+                    ))
+                    .without(missing));
                 }
                 _ => {
                     return Err(EnvironmentMcpError::transient(format!(
                         "MCP server {server} is not running yet; try again shortly"
-                    )));
+                    ))
+                    .without(missing));
                 }
             }
         };
+        self.incomplete_starts
+            .record(instance.instance_id.clone(), missing);
         // Pipelined: the server reads the handshake before any request, in
         // the order the daemon wrote them. The bytes hold nothing that
         // differs between callers, because the daemon accepts a repeated
@@ -587,9 +752,62 @@ impl Session {
             ),
         ] {
             let operation = operation_id(operation, instance_id.as_str());
-            self.send(server, instance_id, &operation, &message).await?;
+            self.send(server, instance_id, &operation, &message)
+                .await
+                .map_err(|error| error.without(self.incomplete_starts.of(instance_id)))?;
         }
         Ok(instance)
+    }
+
+    async fn wait_for_folders(&self, server: &ServerName) -> Result<(), EnvironmentMcpError> {
+        let Some(folders) = &self.folders else {
+            return Ok(());
+        };
+        let not_started = |reason: &dyn std::fmt::Display| {
+            format!("MCP server {server} was not started: {reason}")
+        };
+        match folders.usable(&self.environment_id).await {
+            Ok(FolderReadiness::Ready(folders)) => {
+                for outdated in &folders.outdated {
+                    tracing::warn!(environment_id = %self.environment_id, server = %server, "an environment MCP server starts although {outdated}");
+                }
+                Ok(())
+            }
+            Ok(FolderReadiness::NotYet(reason)) => {
+                Err(EnvironmentMcpError::transient(not_started(&reason)))
+            }
+            Ok(FolderReadiness::Never(reason)) => {
+                Err(EnvironmentMcpError::new(not_started(&reason)))
+            }
+            Err(error) => {
+                tracing::warn!(environment_id = %self.environment_id, %error, "could not read the connected folders");
+                Err(EnvironmentMcpError::transient(not_started(
+                    &"its folders could not be read right now",
+                )))
+            }
+        }
+    }
+
+    async fn resolve_variables(
+        &self,
+        server: &ServerName,
+        own: &BTreeMap<String, String>,
+    ) -> Result<ResolvedVariables, EnvironmentMcpError> {
+        let Some(variables) = &self.variables else {
+            return Ok(ResolvedVariables::default());
+        };
+        variables
+            .resolve(
+                &self.environment_id,
+                VariableTarget::from(self.channel.handshake()),
+                own,
+            )
+            .await
+            .map_err(|error| {
+                EnvironmentMcpError::transient(format!(
+                    "MCP server {server} was not started: {error}"
+                ))
+            })
     }
 
     fn server_limits(
@@ -790,10 +1008,13 @@ impl Session {
                     LIST_BUDGET,
                 )
                 .await
-                .map_err(|error| match error {
-                    NoReply::Refused(message) => EnvironmentMcpError::new(message),
-                    NoReply::Unknown(reason) => EnvironmentMcpError::new(reason),
-                    NoReply::Channel(error) => error,
+                .map_err(|error| {
+                    match error {
+                        NoReply::Refused(message) => EnvironmentMcpError::new(message),
+                        NoReply::Unknown(reason) => EnvironmentMcpError::new(reason),
+                        NoReply::Channel(error) => error,
+                    }
+                    .without(self.incomplete_starts.of(&instance.instance_id))
                 })?;
             let result: ListToolsResult = serde_json::from_value(result)
                 .map_err(|_| EnvironmentMcpError::new("malformed tools/list result"))?;
@@ -868,14 +1089,17 @@ fn split_tool(tool: &str, servers: &[ServerName]) -> Option<(ServerName, String)
         .max_by_key(|(server, _)| server.as_str().len())
 }
 
-/// The key under which a session's calls share one process. Session ids
-/// and keys share an alphabet; a session id the key grammar still refuses,
-/// by its first character or its length, is replaced by its digest.
-fn session_key(session: &SessionId) -> ServerKey {
-    ServerKey::new(session.as_str()).unwrap_or_else(|_| {
-        ServerKey::new(format!("session-{}", digest(session.as_str())))
-            .expect("a digest is a valid key")
-    })
+/// The key under which a session's calls share one process. A process keeps the directory it
+/// was started in, so a session that has moved to another one gets another process.
+fn process_key(session: &SessionId, directory: Option<&EnvironmentPath>) -> ServerKey {
+    let digested = |subject: &str| {
+        ServerKey::new(format!("session-{}", digest(subject))).expect("a digest is a valid key")
+    };
+    match directory {
+        Some(directory) => digested(&format!("{session}\n{}", directory.as_str())),
+        // Session ids and keys share an alphabet, but not the first character and the length.
+        None => ServerKey::new(session.as_str()).unwrap_or_else(|_| digested(session.as_str())),
+    }
 }
 
 /// An operation id for `subject` in the protocol's id grammar, whatever

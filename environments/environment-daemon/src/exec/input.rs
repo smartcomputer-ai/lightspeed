@@ -20,7 +20,8 @@ use tokio::sync::mpsc;
 use tokio::{io::AsyncWriteExt as _, process::ChildStdin};
 
 /// `VEOF` in the default terminal settings (Ctrl-D): end of input for a
-/// canonical-mode reader at the start of a line.
+/// canonical-mode reader at the start of a line. Within a line it only hands
+/// over what was typed so far, and a second one ends the input.
 const PTY_END_OF_INPUT: u8 = 0x04;
 
 /// Where queued input goes.
@@ -234,13 +235,18 @@ fn write_pty(
     shared: Arc<Shared>,
 ) {
     let mut writer = Some(writer);
+    let mut within_line = false;
     #[cfg(windows)]
     let mut previous_cr = false;
     while let Some(message) = receiver.blocking_recv() {
         let (data, close) = match message {
             Message::Data(data) => (data, false),
+            Message::Close if within_line => (vec![PTY_END_OF_INPUT; 2], true),
             Message::Close => (vec![PTY_END_OF_INPUT], true),
         };
+        if let Some(last) = data.last() {
+            within_line = !matches!(*last, b'\n' | b'\r' | PTY_END_OF_INPUT);
+        }
         let queued_bytes = data.len() as u64;
         #[cfg(windows)]
         let data = {

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{BlobRef, CoreAgentState, DomainError, RunId};
+use crate::{BlobRef, CoreAgentState, DomainError, EnvironmentId, RunId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "contract", derive(schemars::JsonSchema))]
@@ -164,11 +164,27 @@ pub enum PromiseSource {
         invocation_id: String,
         completion_key: String,
     },
+    /// A command that was still running on a machine when its call returned. The
+    /// owning session watches it; no workflow of its own stands behind it.
+    Process {
+        environment_id: EnvironmentId,
+        /// The machine's name for the command, derived from the call that started it.
+        process_id: String,
+        /// The start of the command text, for people and for notes to the model.
+        command: String,
+    },
+}
+
+impl PromiseSource {
+    pub fn is_process(&self) -> bool {
+        matches!(self, Self::Process { .. })
+    }
 }
 
 /// Ownership scope (structured concurrency): run-scoped promises auto-cancel
 /// when their run reaches a terminal state; session-scoped (detached)
-/// promises count as active work until the session closes.
+/// promises count as active work until the session closes, unless they were
+/// detached without a follow-up.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum PromiseScope {
@@ -214,9 +230,34 @@ pub struct Promise {
     pub error_ref: Option<BlobRef>,
     /// Harness-owned hard deadline, independent of any await.
     pub deadline_at_ms: Option<u64>,
+    /// Whether a detached promise starts a follow-up run once it settles. One that
+    /// does not is no work the session waits for: it neither keeps the session open
+    /// nor is it watched, unless an await names it.
+    #[serde(default = "notifies_by_default", skip_serializing_if = "is_true")]
+    pub notify: bool,
+    /// How the work ended, in a few words that follow its name: "finished with exit
+    /// code 1". Set only when the producer said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// The model has the result, or was told about it. Each result is delivered once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivered: bool,
+}
+
+fn notifies_by_default() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl Promise {
+    /// Detached without a follow-up run: nobody waits for it.
+    pub fn is_quiet(&self) -> bool {
+        self.scope == PromiseScope::Session && !self.notify
+    }
+
     /// A parked batch that named this promise already owns delivery.
     pub(crate) fn detached_run_source(
         &self,
@@ -224,6 +265,7 @@ impl Promise {
         event: &Event,
     ) -> Option<crate::RunSource> {
         if self.scope != PromiseScope::Session
+            || !self.notify
             || state.lifecycle.status != crate::CoreAgentStatus::Open
         {
             return None;
@@ -248,7 +290,10 @@ impl Promise {
                 (PromiseStatus::Resolved, payload_ref.clone(), None)
             }
             Event::Failed { error_ref, .. } => (PromiseStatus::Failed, None, error_ref.clone()),
-            Event::Cancelled { .. } | Event::Created { .. } | Event::Detached { .. } => {
+            Event::Cancelled { .. }
+            | Event::Created { .. }
+            | Event::Detached { .. }
+            | Event::Delivered { .. } => {
                 return None;
             }
         };
@@ -287,6 +332,12 @@ impl PromiseComponentState {
         self.pending()
             .filter(move |promise| promise.scope == PromiseScope::Run { run_id })
     }
+
+    /// Detached work the session still waits for. Quiet promises are not part of it.
+    pub fn pending_followups(&self) -> impl Iterator<Item = &Promise> {
+        self.pending()
+            .filter(|promise| promise.scope == PromiseScope::Session && promise.notify)
+    }
 }
 
 /// How a promise reached a terminal state. Used by `ResolvePromise`
@@ -296,8 +347,18 @@ impl PromiseComponentState {
 #[serde(rename_all = "snake_case", tag = "kind")]
 #[cfg_attr(feature = "contract", derive(schemars::JsonSchema))]
 pub enum PromiseResolution {
-    Resolved { payload_ref: Option<BlobRef> },
-    Failed { error_ref: Option<BlobRef> },
+    Resolved {
+        payload_ref: Option<BlobRef>,
+        /// How the work ended, in a few words that follow its name, such as "finished
+        /// with exit code 1".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    Failed {
+        error_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
     Cancelled,
 }
 
@@ -310,16 +371,27 @@ pub enum Event {
     Resolved {
         promise_id: PromiseId,
         payload_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     Failed {
         promise_id: PromiseId,
         error_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     Cancelled {
         promise_id: PromiseId,
     },
     Detached {
         promise_id: PromiseId,
+        /// Whether settling starts a follow-up run.
+        #[serde(default = "notifies_by_default", skip_serializing_if = "is_true")]
+        notify: bool,
+    },
+    /// The model got these results, or was told that they are there.
+    Delivered {
+        promise_ids: Vec<PromiseId>,
     },
 }
 
@@ -365,20 +437,24 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
         Event::Resolved {
             promise_id,
             payload_ref,
+            summary,
         } => {
             let promise = pending_promise_mut(state, promise_id)?;
             promise.status = PromiseStatus::Resolved;
             promise.payload_ref = payload_ref.clone();
+            promise.summary = summary.clone();
             state.promises.settled.push(promise_id.clone());
             Ok(())
         }
         Event::Failed {
             promise_id,
             error_ref,
+            summary,
         } => {
             let promise = pending_promise_mut(state, promise_id)?;
             promise.status = PromiseStatus::Failed;
             promise.error_ref = error_ref.clone();
+            promise.summary = summary.clone();
             state.promises.settled.push(promise_id.clone());
             Ok(())
         }
@@ -388,9 +464,19 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
             state.promises.settled.push(promise_id.clone());
             Ok(())
         }
-        Event::Detached { promise_id } => {
+        Event::Detached { promise_id, notify } => {
             let promise = pending_promise_mut(state, promise_id)?;
             promise.scope = PromiseScope::Session;
+            promise.notify = *notify;
+            Ok(())
+        }
+        Event::Delivered { promise_ids } => {
+            for promise_id in promise_ids {
+                // A promise can leave state between the note about it and this fact.
+                if let Some(promise) = state.promises.promises.get_mut(promise_id) {
+                    promise.delivered = true;
+                }
+            }
             Ok(())
         }
     }
@@ -489,6 +575,7 @@ fn pending_promise_mut<'state>(
 pub const PROMISE_CREATE_EFFECT_KIND: &str = "lightspeed.core.promise.create";
 pub const PROMISE_CANCEL_EFFECT_KIND: &str = "lightspeed.core.promise.cancel";
 pub const PROMISE_DETACH_EFFECT_KIND: &str = "lightspeed.core.promise.detach";
+pub const PROMISE_SETTLE_EFFECT_KIND: &str = "lightspeed.core.promise.settle";
 
 pub const PROMISE_EFFECT_ID: &str = "promise_id";
 pub const PROMISE_EFFECT_SOURCE: &str = "source";
@@ -500,6 +587,13 @@ pub const PROMISE_EFFECT_PRODUCER_WORKFLOW_ID: &str = "producer_workflow_id";
 pub const PROMISE_EFFECT_PRODUCER_WORKFLOW_KIND: &str = "producer_workflow_kind";
 pub const PROMISE_EFFECT_INVOCATION_ID: &str = "invocation_id";
 pub const PROMISE_EFFECT_COMPLETION_KEY: &str = "completion_key";
+pub const PROMISE_EFFECT_SOURCE_PROCESS: &str = "process";
+pub const PROMISE_EFFECT_ENVIRONMENT_ID: &str = "environment_id";
+pub const PROMISE_EFFECT_PROCESS_ID: &str = "process_id";
+pub const PROMISE_EFFECT_COMMAND: &str = "command";
+pub const PROMISE_EFFECT_NOTIFY: &str = "notify";
+pub const PROMISE_EFFECT_SUMMARY: &str = "summary";
+pub const PROMISE_EFFECT_PAYLOAD: &str = "payload";
 
 /// Build the creation effect a tool executor attaches to its call result.
 pub fn promise_create_effect(
@@ -544,6 +638,20 @@ pub fn promise_create_effect(
                 completion_key.clone(),
             );
         }
+        PromiseSource::Process {
+            environment_id,
+            process_id,
+            command,
+        } => {
+            for (key, value) in [
+                (PROMISE_EFFECT_SOURCE, PROMISE_EFFECT_SOURCE_PROCESS),
+                (PROMISE_EFFECT_ENVIRONMENT_ID, environment_id.as_str()),
+                (PROMISE_EFFECT_PROCESS_ID, process_id),
+                (PROMISE_EFFECT_COMMAND, command),
+            ] {
+                data.insert(key.to_owned(), value.to_owned());
+            }
+        }
     }
     if let Some(deadline_at_ms) = deadline_at_ms {
         data.insert(
@@ -574,13 +682,34 @@ pub fn promise_cancel_effect(promise_id: &PromiseId) -> crate::ToolEffect {
 /// Build the effect a detach tool attaches after validating ownership. The
 /// drive turns this into `Promise(Detached)` in the same append as the tool
 /// call completion.
-pub fn promise_detach_effect(promise_id: &PromiseId) -> crate::ToolEffect {
+pub fn promise_detach_effect(promise_id: &PromiseId, notify: bool) -> crate::ToolEffect {
     let mut data = BTreeMap::new();
     data.insert(PROMISE_EFFECT_ID.to_owned(), promise_id.as_str().to_owned());
+    if !notify {
+        data.insert(PROMISE_EFFECT_NOTIFY.to_owned(), false.to_string());
+    }
     crate::ToolEffect {
         kind: PROMISE_DETACH_EFFECT_KIND.to_owned(),
         data,
         refs: BTreeMap::new(),
+    }
+}
+
+/// Build the effect of a call that saw the end of a running command itself, by
+/// reading or stopping it. Its result shows the model that end, so the promise
+/// settles as delivered and nobody is told a second time.
+pub fn promise_settle_effect(
+    promise_id: &PromiseId,
+    payload_ref: BlobRef,
+    summary: String,
+) -> crate::ToolEffect {
+    crate::ToolEffect {
+        kind: PROMISE_SETTLE_EFFECT_KIND.to_owned(),
+        data: BTreeMap::from([
+            (PROMISE_EFFECT_ID.to_owned(), promise_id.as_str().to_owned()),
+            (PROMISE_EFFECT_SUMMARY.to_owned(), summary),
+        ]),
+        refs: BTreeMap::from([(PROMISE_EFFECT_PAYLOAD.to_owned(), payload_ref)]),
     }
 }
 
@@ -622,6 +751,17 @@ pub(crate) fn promise_from_create_effect(
                     .to_owned(),
             ));
         }
+        PROMISE_EFFECT_SOURCE_PROCESS => PromiseSource::Process {
+            environment_id: EnvironmentId::try_new(field(PROMISE_EFFECT_ENVIRONMENT_ID)?).map_err(
+                |error| {
+                    DomainError::InvariantViolation(format!(
+                        "promise create effect has an invalid environment id: {error}"
+                    ))
+                },
+            )?,
+            process_id: field(PROMISE_EFFECT_PROCESS_ID)?,
+            command: field(PROMISE_EFFECT_COMMAND)?,
+        },
         other => {
             return Err(DomainError::InvariantViolation(format!(
                 "unknown promise source kind `{other}`"
@@ -642,47 +782,72 @@ pub(crate) fn promise_from_create_effect(
         payload_ref: None,
         error_ref: None,
         deadline_at_ms,
+        notify: true,
+        summary: None,
+        delivered: false,
     }))
+}
+
+/// The promise an effect of `kind` names; `None` for effects of other kinds.
+fn promise_id_from_effect(
+    effect: &crate::ToolEffect,
+    kind: &str,
+) -> Result<Option<PromiseId>, DomainError> {
+    if effect.kind != kind {
+        return Ok(None);
+    }
+    let promise_id = effect.data.get(PROMISE_EFFECT_ID).ok_or_else(|| {
+        DomainError::InvariantViolation(format!("effect {kind} is missing `promise_id`"))
+    })?;
+    PromiseId::try_new(promise_id.clone())
+        .map(Some)
+        .map_err(|error| {
+            DomainError::InvariantViolation(format!("effect {kind} has an invalid id: {error}"))
+        })
 }
 
 pub(crate) fn promise_id_from_cancel_effect(
     effect: &crate::ToolEffect,
 ) -> Result<Option<PromiseId>, DomainError> {
-    if effect.kind != PROMISE_CANCEL_EFFECT_KIND {
-        return Ok(None);
-    }
-    let Some(promise_id) = effect.data.get(PROMISE_EFFECT_ID) else {
-        return Err(DomainError::InvariantViolation(
-            "promise cancel effect is missing `promise_id`".into(),
-        ));
-    };
-    PromiseId::try_new(promise_id.clone())
-        .map(Some)
-        .map_err(|error| {
-            DomainError::InvariantViolation(format!(
-                "promise cancel effect has an invalid id: {error}"
-            ))
-        })
+    promise_id_from_effect(effect, PROMISE_CANCEL_EFFECT_KIND)
 }
 
-pub(crate) fn promise_id_from_detach_effect(
+/// The promise to detach, and whether it starts a follow-up run once it settles.
+pub(crate) fn detach_from_effect(
     effect: &crate::ToolEffect,
-) -> Result<Option<PromiseId>, DomainError> {
-    if effect.kind != PROMISE_DETACH_EFFECT_KIND {
+) -> Result<Option<(PromiseId, bool)>, DomainError> {
+    let notify = effect
+        .data
+        .get(PROMISE_EFFECT_NOTIFY)
+        .is_none_or(|notify| notify != "false");
+    Ok(promise_id_from_effect(effect, PROMISE_DETACH_EFFECT_KIND)?.map(|id| (id, notify)))
+}
+
+/// A settlement the call's own result already shows to the model.
+pub(crate) struct ObservedSettlement {
+    pub promise_id: PromiseId,
+    pub payload_ref: BlobRef,
+    pub summary: Option<String>,
+}
+
+pub(crate) fn settlement_from_effect(
+    effect: &crate::ToolEffect,
+) -> Result<Option<ObservedSettlement>, DomainError> {
+    let Some(promise_id) = promise_id_from_effect(effect, PROMISE_SETTLE_EFFECT_KIND)? else {
         return Ok(None);
-    }
-    let Some(promise_id) = effect.data.get(PROMISE_EFFECT_ID) else {
-        return Err(DomainError::InvariantViolation(
-            "promise detach effect is missing `promise_id`".into(),
-        ));
     };
-    PromiseId::try_new(promise_id.clone())
-        .map(Some)
-        .map_err(|error| {
-            DomainError::InvariantViolation(format!(
-                "promise detach effect has an invalid id: {error}"
-            ))
-        })
+    let payload_ref = effect
+        .refs
+        .get(PROMISE_EFFECT_PAYLOAD)
+        .cloned()
+        .ok_or_else(|| {
+            DomainError::InvariantViolation("promise settle effect is missing its payload".into())
+        })?;
+    Ok(Some(ObservedSettlement {
+        promise_id,
+        payload_ref,
+        summary: effect.data.get(PROMISE_EFFECT_SUMMARY).cloned(),
+    }))
 }
 
 #[cfg(test)]

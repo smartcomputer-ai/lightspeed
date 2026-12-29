@@ -148,7 +148,7 @@ test("model seeding falls back to Anthropic without an OpenAI key", async () => 
   const runtime = modelRuntime();
   const provider = await seedDevelopmentModelDefaults({ env: { ...modelEnv, OPENAI_API_KEY: "set_your_openai_key", ANTHROPIC_API_KEY: "sk-anthropic" }, fetch: runtime.fetch });
   assert.equal(provider, "anthropic");
-  assert.deepEqual(runtime.defaults(), { revision: 1, agentRun: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-sonnet-5-5" }, speechToText: null });
+  assert.deepEqual(runtime.defaults(), { revision: 1, agentRun: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-opus-5-6" }, speechToText: null });
 });
 
 test("model seeding leaves changed or cleared defaults, and a concurrent update, alone", async () => {

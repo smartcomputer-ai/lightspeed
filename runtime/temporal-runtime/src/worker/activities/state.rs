@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use environments::EnvironmentStore;
+use environments::{EnvironmentStore, EnvironmentVariableStore, EnvironmentWorkspaceStore};
 use harness::{
     CoreAgentLlm, CoreAgentTools, ProviderApiKind,
     storage::{BlobGraphStore, BlobStore, SessionStore},
@@ -23,9 +23,9 @@ use crate::worker::mcp::{
 use crate::worker::mcp_environment::{EnvironmentMcp, GatewayDialer};
 use crate::{
     config::pg_store_from_env,
-    credential_injection::EnvironmentCredentialResolver,
     credential_vaults::{CredentialVaults, UniverseModelProviders},
-    environments::gateway::EnvironmentGatewayClientConfig,
+    environment_variables::EnvironmentVariableResolver,
+    environments::{gateway::EnvironmentGatewayClientConfig, workspaces::gate::FolderGate},
     subagents::{SubagentChildRuntime, SubagentService},
     worker::{BrokerSecretResolver, SessionTools},
 };
@@ -39,6 +39,8 @@ use crate::universe::DeploymentClients;
 
 #[derive(Clone)]
 pub struct StorageActivityDeps {
+    /// Writes what was chosen for a new session. Absent for stores that don't keep it.
+    pub(super) configs: Option<Arc<dyn ::profiles::SessionConfigStore>>,
     pub(super) drafts: Option<Arc<dyn harness::storage::SessionDraftStore>>,
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) blobs: Arc<dyn BlobStore>,
@@ -70,6 +72,10 @@ pub struct RuntimeProjectionActivityDeps {
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) environment_resolver: Option<crate::environments::resolver::EnvironmentResolver>,
     pub(super) environment_gateway: Option<EnvironmentGatewayClientConfig>,
+    /// The variables that the environment catalog names.
+    pub(super) environment_variables: Option<Arc<dyn EnvironmentVariableStore>>,
+    /// The folders of workspaces that it names.
+    pub(super) environment_workspaces: Option<Arc<dyn EnvironmentWorkspaceStore>>,
     pub(super) blobs: Arc<dyn BlobStore>,
     /// Records catalog-, report-, and projection-to-child edges.
     pub(super) blob_graph: Option<Arc<dyn BlobGraphStore>>,
@@ -87,16 +93,13 @@ pub struct AudioActivityDeps {
     pub(super) transcoder: Option<Arc<dyn AudioTranscoder>>,
 }
 
-/// Narrow live-resource dependencies used by environment-job activities.
-/// Session history is intentionally absent: job preparation consumes its
-/// pinned execution context and may read only CAS, environment catalog, and
-/// credential resources.
+/// What activities need that talk to an environment themselves.
 #[derive(Clone)]
-pub struct EnvironmentJobActivityDeps {
-    pub(super) blobs: Arc<dyn BlobStore>,
-    pub(super) blob_graph: Option<Arc<dyn BlobGraphStore>>,
+pub struct EnvironmentActivityDeps {
     pub(super) environments: Arc<dyn EnvironmentStore>,
-    pub(super) credentials: EnvironmentCredentialResolver,
+    pub(super) variables: EnvironmentVariableResolver,
+    /// What an installed agent waits for before it starts.
+    pub(super) folders: FolderGate,
     pub(super) gateway: Option<EnvironmentGatewayClientConfig>,
     pub(super) universe_id: uuid::Uuid,
 }
@@ -127,7 +130,7 @@ pub struct ActivityState {
     pub(super) model_discovery: Option<Arc<ModelDiscoveryService>>,
     pub(super) code_task_queue: String,
     audio: AudioActivityDeps,
-    environment_jobs: Option<EnvironmentJobActivityDeps>,
+    environments: Option<EnvironmentActivityDeps>,
     workflow_tool_executions: Option<WorkflowToolExecutionDeps>,
     subagents: Option<SubagentActivityDeps>,
 }
@@ -141,6 +144,7 @@ impl ActivityState {
     ) -> Self {
         Self {
             storage: StorageActivityDeps {
+                configs: None,
                 drafts: None,
                 sessions,
                 blobs: blobs.clone(),
@@ -166,7 +170,7 @@ impl ActivityState {
                 transcriber: Arc::new(UnavailableAudioTranscriber),
                 transcoder: None,
             },
-            environment_jobs: None,
+            environments: None,
             workflow_tool_executions: None,
             subagents: None,
         }
@@ -190,6 +194,8 @@ impl ActivityState {
             sessions: self.storage.sessions.clone(),
             environment_resolver: None,
             environment_gateway: None,
+            environment_variables: None,
+            environment_workspaces: None,
             blobs: self.storage.blobs.clone(),
             blob_graph: self.storage.blob_graph.clone(),
             workspace_store,
@@ -272,17 +278,16 @@ impl ActivityState {
         let sessions: Arc<dyn SessionStore> = store.clone();
         let blobs: Arc<dyn BlobStore> = store.clone();
         let blob_graph: Arc<dyn BlobGraphStore> = store.clone();
-        let environment_job_blobs = blobs.clone();
-        let environment_job_environments: Arc<dyn EnvironmentStore> = store.clone();
-        let environment_job_credentials =
-            EnvironmentCredentialResolver::from_pg_store(store.clone(), vaults);
+        let environments: Arc<dyn EnvironmentStore> = store.clone();
+        let variables = EnvironmentVariableResolver::from_pg_store(store.clone(), vaults);
         let workspace_store: Arc<dyn VfsWorkspaceStore> = store.clone();
         let profile_store: Arc<dyn ::profiles::ProfileStore> = store.clone();
         let mut state = Self::new(sessions, blobs, llm, tools);
         state.preparation_store = Some(store.clone());
         state.storage.blob_graph = Some(blob_graph.clone());
         state.storage.drafts = Some(store.clone());
-        state.tools.blob_graph = Some(blob_graph.clone());
+        state.storage.configs = Some(store.clone());
+        state.tools.blob_graph = Some(blob_graph);
         let mut state = state
             .with_runtime_projection_deps(workspace_store)
             .with_profile_store(profile_store);
@@ -290,12 +295,13 @@ impl ActivityState {
             projection.environment_resolver = Some(
                 crate::environments::resolver::EnvironmentResolver::from_pg_store(store.clone()),
             );
+            projection.environment_variables = Some(store.clone());
+            projection.environment_workspaces = Some(store.clone());
         }
-        state.environment_jobs = Some(EnvironmentJobActivityDeps {
-            blobs: environment_job_blobs,
-            blob_graph: Some(blob_graph),
-            environments: environment_job_environments,
-            credentials: environment_job_credentials,
+        state.environments = Some(EnvironmentActivityDeps {
+            environments,
+            variables,
+            folders: FolderGate::from_pg_store(&store),
             gateway: None,
             universe_id,
         });
@@ -312,13 +318,13 @@ impl ActivityState {
         self
     }
 
-    /// Use one gateway for idle source discovery and durable environment jobs.
+    /// Use one gateway for idle source discovery and everything else on environments.
     pub fn with_environment_gateway(mut self, gateway: EnvironmentGatewayClientConfig) -> Self {
         if let Some(projection) = self.runtime_projection.as_mut() {
             projection.environment_gateway = Some(gateway.clone());
         }
-        if let Some(environment_jobs) = self.environment_jobs.as_mut() {
-            environment_jobs.gateway = Some(gateway);
+        if let Some(environments) = self.environments.as_mut() {
+            environments.gateway = Some(gateway);
         }
         self
     }
@@ -429,10 +435,11 @@ impl ActivityState {
                 gateway: gateway.clone(),
                 universe_id: store.config().universe_id,
             }))
-            .with_credentials(EnvironmentCredentialResolver::from_pg_store(
+            .with_variables(EnvironmentVariableResolver::from_pg_store(
                 store.clone(),
                 vaults.clone(),
-            )),
+            ))
+            .with_folders(FolderGate::from_pg_store(&store)),
         );
         let runtime_inventory = Arc::new(
             RuntimeMcpInventoryResolver::new(
@@ -518,8 +525,8 @@ impl ActivityState {
         &self.audio
     }
 
-    pub(super) fn environment_jobs(&self) -> Option<&EnvironmentJobActivityDeps> {
-        self.environment_jobs.as_ref()
+    pub(super) fn environments(&self) -> Option<&EnvironmentActivityDeps> {
+        self.environments.as_ref()
     }
 
     pub(super) fn workflow_tool_executions(&self) -> Option<&WorkflowToolExecutionDeps> {

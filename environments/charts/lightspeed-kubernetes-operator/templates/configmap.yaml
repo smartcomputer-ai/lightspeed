@@ -12,6 +12,8 @@
                     "namespace" .Values.workloadNamespace
                     "credentialFile" "/etc/lightspeed/secret/credential"
                     "workloadImagePullSecrets" .Values.workloadImagePullSecrets
+                    "workloadEgress" .Values.workloadEgress
+                    "networkPolicies" (.Values.networkPolicies | default dict)
                     "templates" .Values.templates }}
 {{- with .Values.applicationBaseUrl }}
 {{- $authority := splitList ":" (trimSuffix "/" (trimPrefix "https://" .)) }}

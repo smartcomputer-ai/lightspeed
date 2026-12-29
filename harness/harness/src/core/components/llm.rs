@@ -5,7 +5,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    ActiveRun, CompactionPolicy, ContextSnapshot, CoreAgentState, DomainError, GenerationConfig,
+    ActiveRun, CompactionPolicy, ContextSnapshot, CoreAgentState, DomainError, ModelOptions,
     PlannedRequestState, PlanningError, RunConfig, RunId, SessionId, ToolChoice, ToolKind,
     ToolSpec, TurnId,
 };
@@ -97,7 +97,6 @@ pub struct LlmRequest {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeModePresentation {
-    pub allowed_tools: BTreeSet<crate::ToolId>,
     pub workflow_results: BTreeMap<crate::ToolId, WorkflowToolResultContract>,
 }
 
@@ -174,22 +173,22 @@ pub(crate) fn build_llm_request(
         .model_override
         .clone()
         .unwrap_or_else(|| config.model.clone());
-    let generation = effective_generation(
-        &config.generation,
+    let options = effective_options(
+        &config.options,
         &active_run.run_config,
         &active_run.model_facts.model_defaults,
     );
     let context =
         crate::core::components::context::planned_context_snapshot(state, model.api_kind.clone())?;
     let tools = active_tools(state, &model.api_kind)?;
-    crate::validate_tool_choice_for_tools(&state.tooling.tools, generation.tool_choice.as_ref())?;
+    crate::validate_tool_choice_for_tools(&state.tooling.tools, options.tool_choice.as_ref())?;
     let compaction = crate::effective_compaction_policy(state).map(|effective| effective.policy);
     let code_mode = code_mode_presentation(state, &tools);
     let request_fingerprint = request_fingerprint(
         &model,
         &context,
         &tools,
-        &generation,
+        &options,
         active_run.run_id,
         turn_id,
     )?;
@@ -210,11 +209,11 @@ pub(crate) fn build_llm_request(
         context,
         tools,
         code_mode,
-        tool_choice: generation.tool_choice,
-        output_limit: generation.max_output_tokens,
-        reasoning_effort: generation.reasoning_effort,
-        parallel_tool_use: generation.parallel_tool_use,
-        processing_tier: generation.processing_tier,
+        tool_choice: options.tool_choice,
+        output_limit: options.max_output_tokens,
+        reasoning_effort: options.reasoning_effort,
+        parallel_tool_use: options.parallel_tool_use,
+        processing_tier: options.processing_tier,
         compaction,
         input_types: active_run.model_facts.input_types.clone(),
         params: None,
@@ -225,22 +224,9 @@ fn code_mode_presentation(
     state: &CoreAgentState,
     tools: &[ToolSpec],
 ) -> Option<CodeModePresentation> {
-    let feature = state
-        .lifecycle
-        .config
-        .as_ref()?
-        .features
-        .code_mode
-        .as_ref()?;
+    state.lifecycle.config.as_ref()?.tools.code_mode?;
     let mut presentation = CodeModePresentation::default();
     for tool in tools {
-        if feature
-            .allowed_tools
-            .as_ref()
-            .is_none_or(|allowed| allowed.iter().any(|id| id == tool.id.as_str()))
-        {
-            presentation.allowed_tools.insert(tool.id.clone());
-        }
         if let Some(binding) = state.workflow_tools.binding_for_tool_id(&tool.id) {
             presentation
                 .workflow_results
@@ -362,14 +348,14 @@ pub(crate) fn build_context_compaction_task(
     })
 }
 
-/// Session generation settings overlaid with the run's overrides, with the model's
+/// Session options overlaid with the run's overrides, with the model's
 /// recorded defaults below both for what neither sets.
-fn effective_generation(
-    base: &GenerationConfig,
+fn effective_options(
+    base: &ModelOptions,
     run_config: &RunConfig,
     model_defaults: &crate::ModelSettingDefaults,
-) -> GenerationConfig {
-    GenerationConfig {
+) -> ModelOptions {
+    ModelOptions {
         max_output_tokens: run_config
             .max_output_tokens
             .or(base.max_output_tokens)
@@ -385,6 +371,8 @@ fn effective_generation(
             .or_else(|| base.tool_choice.clone()),
         parallel_tool_use: run_config.parallel_tool_use.or(base.parallel_tool_use),
         processing_tier: run_config.processing_tier.or(base.processing_tier),
+        input_limit_tokens: base.input_limit_tokens,
+        compaction: base.compaction.clone(),
     }
 }
 
@@ -393,7 +381,7 @@ fn active_tools(
     api_kind: &ProviderApiKind,
 ) -> Result<Vec<ToolSpec>, PlanningError> {
     validate_tools_for_api_kind(state.tooling.tools.values(), api_kind)?;
-    let environment = super::tooling::active_mcp_environment(state);
+    let environment = crate::RemoteMcpEnvironment::bound(state);
     Ok(state
         .tooling
         .tools
@@ -402,17 +390,14 @@ fn active_tools(
             let ToolKind::RemoteMcp(remote) = &tool.kind else {
                 return Some(tool.clone());
             };
-            let Some(servers) = &remote.environment else {
+            if remote.environment.is_none() {
                 return Some(tool.clone());
-            };
-            // Environment MCP servers belong to the active environment. A
-            // request built without one carries none of their tools, and one
-            // built with it names that environment for the adapter.
+            }
+            // A request without a machine has none of its tools, and one with it names the
+            // machine for the adapter.
+            environment.machine.as_ref()?;
             let mut bound = remote.clone();
-            bound.environment = Some(crate::RemoteMcpEnvironment {
-                servers: servers.servers.clone(),
-                active: Some(environment.clone()?),
-            });
+            bound.environment = Some(environment.clone());
             Some(ToolSpec {
                 kind: ToolKind::RemoteMcp(bound),
                 ..tool.clone()
@@ -461,14 +446,13 @@ fn request_fingerprint(
     model: &ModelSelection,
     context: &ContextSnapshot,
     tools: &[ToolSpec],
-    generation: &GenerationConfig,
+    options: &ModelOptions,
     run_id: RunId,
     turn_id: TurnId,
 ) -> Result<String, PlanningError> {
-    let encoded = serde_json::to_vec(&(model, context, tools, generation, run_id, turn_id))
-        .map_err(|error| {
-            PlanningError::Rejected(format!("failed to fingerprint request: {error}"))
-        })?;
+    let encoded = serde_json::to_vec(&(model, context, tools, options, run_id, turn_id)).map_err(
+        |error| PlanningError::Rejected(format!("failed to fingerprint request: {error}")),
+    )?;
     let digest = Sha256::digest(encoded);
     Ok(format!(
         "{LLM_REQUEST_FINGERPRINT_PREFIX}{}",
@@ -531,21 +515,15 @@ mod tests {
     fn code_presentation_keeps_completion_facts_without_workflow_routing() {
         let mut state = CoreAgentState::new();
         state.lifecycle.config = Some(crate::SessionConfig {
-            model: ModelSelection {
+            tools: crate::ToolsConfig {
+                code_mode: Some(Default::default()),
+                ..Default::default()
+            },
+            ..crate::SessionConfig::new(ModelSelection {
                 api_kind: ProviderApiKind::OpenAiResponses,
                 provider_id: "test".into(),
                 model: "test".into(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: Default::default(),
-            features: crate::FeaturesConfig {
-                code_mode: Some(crate::CodeModeFeature {
-                    allowed_tools: Some(vec![]),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            })
         });
         let tool = ToolSpec {
             id: crate::ToolId::new("env.job_run"),
@@ -583,7 +561,6 @@ mod tests {
             .bindings
             .insert(binding.definition.workflow_tool_id.clone(), binding);
         let presentation = code_mode_presentation(&state, std::slice::from_ref(&tool)).unwrap();
-        assert!(presentation.allowed_tools.is_empty());
         assert_eq!(
             presentation.workflow_results[&tool.id],
             WorkflowToolResultContract {
@@ -601,18 +578,19 @@ mod tests {
                 .is_none()
         );
         assert!(!encoded.to_string().contains("private-recipe"));
-        state.lifecycle.config.as_mut().unwrap().features.code_mode = None;
+        state.lifecycle.config.as_mut().unwrap().tools.code_mode = None;
         assert!(code_mode_presentation(&state, &[tool]).is_none());
     }
 
     #[test]
-    fn effective_generation_applies_run_overrides() {
-        let base = GenerationConfig {
+    fn effective_options_applies_run_overrides() {
+        let base = ModelOptions {
             max_output_tokens: Some(1024),
             reasoning_effort: Some("high".to_owned()),
             tool_choice: Some(ToolChoice::Auto),
             parallel_tool_use: None,
             processing_tier: Some(crate::ModelProcessingTier::Standard),
+            ..Default::default()
         };
         let run_config = RunConfig {
             max_output_tokens: Some(2048),
@@ -622,7 +600,7 @@ mod tests {
             ..RunConfig::default()
         };
 
-        let resolved = effective_generation(&base, &run_config, &Default::default());
+        let resolved = effective_options(&base, &run_config, &Default::default());
 
         assert_eq!(resolved.max_output_tokens, Some(2048));
         assert_eq!(resolved.reasoning_effort, Some("high".to_owned()));
@@ -635,16 +613,17 @@ mod tests {
     }
 
     #[test]
-    fn effective_generation_falls_back_to_session_defaults() {
-        let base = GenerationConfig {
+    fn effective_options_falls_back_to_session_defaults() {
+        let base = ModelOptions {
             max_output_tokens: Some(1024),
             reasoning_effort: None,
             tool_choice: Some(ToolChoice::Auto),
             parallel_tool_use: Some(true),
             processing_tier: Some(crate::ModelProcessingTier::Flex),
+            ..Default::default()
         };
 
-        let resolved = effective_generation(&base, &RunConfig::default(), &Default::default());
+        let resolved = effective_options(&base, &RunConfig::default(), &Default::default());
 
         assert_eq!(resolved, base);
     }
@@ -656,10 +635,10 @@ mod tests {
             max_output_tokens: Some(4096),
             compaction: None,
         };
-        let session = |effort: Option<&str>, max: Option<u32>| GenerationConfig {
+        let session = |effort: Option<&str>, max: Option<u32>| ModelOptions {
             reasoning_effort: effort.map(str::to_owned),
             max_output_tokens: max,
-            ..GenerationConfig::default()
+            ..ModelOptions::default()
         };
         let run = |effort: Option<&str>, max: Option<u32>| RunConfig {
             reasoning_effort: effort.map(str::to_owned),
@@ -693,16 +672,16 @@ mod tests {
                 1024,
             ),
         ] {
-            let resolved = effective_generation(&session, &run, &defaults);
+            let resolved = effective_options(&session, &run, &defaults);
             assert_eq!(resolved.reasoning_effort.as_deref(), Some(expected_effort));
             assert_eq!(resolved.max_output_tokens, Some(expected_max));
         }
-        let resolved = effective_generation(
-            &GenerationConfig::default(),
+        let resolved = effective_options(
+            &ModelOptions::default(),
             &RunConfig::default(),
             &crate::ModelSettingDefaults::default(),
         );
-        assert_eq!(resolved, GenerationConfig::default());
+        assert_eq!(resolved, ModelOptions::default());
     }
 
     #[test]
@@ -794,9 +773,9 @@ mod tests {
         assert!(message.contains("OpenAiCompletions"));
     }
 
-    /// A session with one attached environment and the spec that stands for
-    /// that environment's MCP servers.
-    fn state_with_environment_mcp(access: crate::EnvironmentAccess) -> CoreAgentState {
+    #[test]
+    fn mcp_tools_of_a_machine_follow_the_configuration() {
+        let api_kind = ProviderApiKind::OpenAiCompletions;
         let mut state = CoreAgentState::new();
         let mut tool = remote_mcp_tool(crate::ENVIRONMENT_MCP_SERVER_ID);
         let ToolKind::RemoteMcp(spec) = &mut tool.kind else {
@@ -804,93 +783,50 @@ mod tests {
         };
         spec.execution = crate::RemoteMcpExecution::Runtime;
         spec.allowed_tools = None;
-        spec.environment = Some(crate::RemoteMcpEnvironment {
-            servers: Some(vec!["browser".to_owned()]),
-            active: None,
-        });
-        state.tooling.tools.insert(tool.id.clone(), tool);
-        state.lifecycle.config = Some(crate::SessionConfig {
-            model: crate::ModelSelection {
-                api_kind: ProviderApiKind::OpenAiCompletions,
+        spec.environment = Some(Default::default());
+        state.tooling.tools.insert(tool.id.clone(), tool.clone());
+        let machine = crate::SessionEnvironment {
+            environment_id: "environment-a".to_owned(),
+            directory: Some("/work".to_owned()),
+        };
+        let config = crate::SessionConfig {
+            environment: Some(machine.clone()),
+            environment_use: Some(crate::EnvironmentUse {
+                access: crate::EnvironmentAccess::Exec,
+                instructions: false,
+                skills: false,
+                mcp_servers: true,
+                agents: false,
+            }),
+            ..crate::SessionConfig::new(crate::ModelSelection {
+                api_kind: api_kind.clone(),
                 provider_id: "provider".to_owned(),
                 model: "model".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: crate::ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: crate::FeaturesConfig {
-                environments: Some(crate::EnvironmentsFeature {
-                    environments: vec![crate::EnvironmentAttachment {
-                        environment_id: "environment-a".to_owned(),
-                        default: false,
-                        access,
-                        working_directory: Some("/work".to_owned()),
-                    }],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        });
-        state
-    }
+            })
+        };
 
-    fn bound_environment(tools: &[ToolSpec]) -> Option<crate::RemoteMcpActiveEnvironment> {
-        tools.iter().find_map(|tool| match &tool.kind {
-            ToolKind::RemoteMcp(spec) => spec.environment.as_ref()?.active.clone(),
-            _ => None,
-        })
-    }
-
-    #[test]
-    fn environment_mcp_tools_follow_the_active_environment_with_exec_access() {
-        let api_kind = ProviderApiKind::OpenAiCompletions;
-        let mut state = state_with_environment_mcp(crate::EnvironmentAccess::Exec);
-        assert!(
-            active_tools(&state, &api_kind).unwrap().is_empty(),
-            "no environment is active, so its servers offer nothing"
-        );
-
-        state.environment.active_environment_id = Some(crate::EnvironmentId::new("environment-a"));
+        state.lifecycle.config = Some(config.clone());
         let tools = active_tools(&state, &api_kind).unwrap();
-        assert_eq!(
-            bound_environment(&tools),
-            Some(crate::RemoteMcpActiveEnvironment {
-                environment_id: crate::EnvironmentId::new("environment-a"),
-                working_directory: Some("/work".to_owned()),
-            }),
-            "the request names the environment its tools run on"
-        );
-        let ToolKind::RemoteMcp(stored) = &state.tooling.tools.values().next().unwrap().kind else {
+        let ToolKind::RemoteMcp(bound) = &tools[0].kind else {
             unreachable!("fixture is remote MCP")
         };
         assert_eq!(
-            stored.environment.as_ref().unwrap().active,
-            None,
+            bound.environment.as_ref().unwrap().machine,
+            Some(machine),
+            "the request names the machine its tools run on"
+        );
+        assert_eq!(
+            state.tooling.tools[&tool.id], tool,
             "session state stays unbound"
         );
 
-        state.environment.active_environment_id = Some(crate::EnvironmentId::new("environment-b"));
-        assert!(
-            active_tools(&state, &api_kind).unwrap().is_empty(),
-            "an environment that is not attached offers nothing"
-        );
-    }
-
-    #[test]
-    fn environment_mcp_tools_need_exec_access_or_more() {
-        use crate::EnvironmentAccess::{Edit, Exec, Jobs, Read};
-        // Access is a ladder: a level that includes running commands
-        // includes running the environment's servers.
-        for (access, offered) in [(Read, false), (Edit, false), (Exec, true), (Jobs, true)] {
-            let mut state = state_with_environment_mcp(access);
-            state.environment.active_environment_id =
-                Some(crate::EnvironmentId::new("environment-a"));
-            let tools = active_tools(&state, &ProviderApiKind::OpenAiCompletions).unwrap();
-            assert_eq!(bound_environment(&tools).is_some(), offered, "{access:?}");
-            assert_eq!(tools.is_empty(), !offered, "{access:?}");
+        let mut without_machine = config.clone();
+        without_machine.environment = None;
+        let mut not_offered = config;
+        not_offered.environment_use.as_mut().unwrap().mcp_servers = false;
+        for config in [without_machine, not_offered] {
+            state.lifecycle.config = Some(config);
+            assert!(active_tools(&state, &api_kind).unwrap().is_empty());
         }
     }
 

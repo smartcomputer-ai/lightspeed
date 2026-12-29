@@ -8,6 +8,7 @@ import { answerableInChat, interactionText } from "../answers.js";
 import { COMMANDS, CommandCompletions, parseCommand, type ChatActions, type SlashCommand } from "../commands.js";
 import { effortChoices, modelChoices, responseChoices, sessionChoices, skillPickerChoices, tokenChoices, type Choice } from "../pickers.js";
 import { type ChatSession, errorText, type StreamState } from "../session.js";
+import { describeProfile } from "../../commands/session-config.js";
 import { type ChatSettings, parseEffort, parseMaxTokens } from "../settings.js";
 import { userLines } from "./entries.js";
 import { Picker } from "./picker.js";
@@ -320,8 +321,13 @@ class ChatApp implements ChatActions {
 
   showStatus(): void {
     const { session } = this;
+    const { configStatus, environment } = session;
+    const profile = describeProfile(session);
     const rows: (readonly [string, string])[] = [
       ...this.options.place, ["Session", [session.displayName, session.id].filter(Boolean).join(" · ")],
+      ...(profile ? [["Profile", profile] as const] : []),
+      ...(environment ? [["Environment", [environment.environmentId, environment.directory].filter(Boolean).join(" · ")] as const] : []),
+      ...(configStatus?.refused ? [["Refused", configStatus.refused.message] as const] : []),
       ...(session.model ? [["Model", `${session.model.model} · ${session.model.providerId} (${session.model.apiKind})`] as const] : []),
       ["Effort", session.settings.effort ?? "default"], ["Token limit", String(session.settings.maxTokens ?? "default")],
     ];

@@ -8,7 +8,7 @@ use std::{env, sync::Arc, time::Duration};
 
 use api::{
     AccessScope, AgentApiService, InputItem, ModelConfig, RunStartConfig, RunStartParams,
-    RunStartSource, RunStatus, SessionConfig, SessionStartParams,
+    RunStartSource, RunStatus, SessionStartParams,
 };
 use harness::SessionId;
 use support::live::{
@@ -18,7 +18,7 @@ use support::live::{
 use temporal_runtime::{
     DeploymentStores, UniverseRuntime,
     gateway::request_context::{RequestContext, with_request_context},
-    worker::{WorkerActivities, sessions_worker, worker_runtime},
+    worker::{WorkerActivities, worker_runtime},
 };
 use temporal_workflow::{AgentSessionWorkflow, TemporalConnectionConfig, connect_temporal};
 use temporalio_client::WorkflowTerminateOptions;
@@ -49,9 +49,10 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
         DeploymentStores::from_env().await?,
     )?);
     let activities = WorkerActivities::with_runtime(universes.clone());
-    let mut worker = sessions_worker(&runtime, client.clone(), task_queue, activities)?;
+    let mut worker =
+        support::live::SessionsWorkers::new(&runtime, client.clone(), task_queue, activities)?;
     let shutdown_worker = worker.shutdown_handle();
-    let worker_future = async { worker.run().await.map_err(anyhow::Error::from) };
+    let worker_future = worker.run();
     tokio::pin!(worker_future);
 
     let universe_id = uuid::Uuid::new_v4();
@@ -74,22 +75,22 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
             )
             .await?;
             api.start_session(SessionStartParams {
-                engine: None,
                 access: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
-                config: Some(
-                    SessionConfig {
-                        model: Some(session_model(
-                            &env::var("ANTHROPIC_LIVE_MODEL")
-                                .unwrap_or_else(|_| "claude-opus-5".to_owned()),
-                        )),
-                        ..SessionConfig::default()
-                    }
-                    .into(),
-                ),
                 profile: None,
+                config: Some(api::AgentConfig {
+                    model: Some(
+                        session_model(
+                            &env::var("ANTHROPIC_LIVE_MODEL")
+                                .unwrap_or_else(|_| "claude-opus-5-6".to_owned()),
+                        )
+                        .into(),
+                    ),
+                    ..Default::default()
+                }),
+                environment: None,
                 delete_after_close_ms: None,
                 integration: None,
             })
@@ -124,7 +125,7 @@ async fn temporal_live_anthropic_run_learns_capacity_and_switches_models() -> an
                         }],
                     },
                     config: Some(RunStartConfig {
-                        model: Some(session_model("claude-sonnet-5-5")),
+                        model: Some(session_model("claude-haiku-5-5")),
                         ..RunStartConfig::default()
                     }),
                 })
@@ -206,18 +207,12 @@ async fn temporal_live_openai_run_learns_capacity_from_the_catalog() -> anyhow::
             let session_id =
                 SessionId::new(format!("run_capacity_{}", uuid::Uuid::new_v4().simple()));
             api.start_session(SessionStartParams {
-                engine: None,
                 access: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
-                config: Some(
-                    SessionConfig {
-                        model: Some(api_projection::model_to_api(&model)),
-                        ..SessionConfig::default()
-                    }
-                    .into(),
-                ),
+                config: Some(support::live::config_with_model(&model)),
+                environment: None,
                 profile: None,
                 delete_after_close_ms: None,
                 integration: None,

@@ -93,12 +93,13 @@ async fn listed_where(store: &PgStore, filter: AccessFilter, request: ListSessio
                 ..request
             },
             &filter,
+            None,
         )
         .await
         .unwrap()
         .sessions
         .into_iter()
-        .map(|(record, _)| record.session_id.as_str().to_owned())
+        .map(|listed| listed.record.session_id.as_str().to_owned())
         .collect();
     ids.sort();
     ids

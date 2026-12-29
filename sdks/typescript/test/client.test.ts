@@ -9,6 +9,26 @@ const hangingFetch = ((_input: RequestInfo | URL, init?: RequestInit) => new Pro
 })) as typeof fetch;
 
 describe("HTTP client", () => {
+  it("starts one command, reads on and cancels it by its id", async () => {
+    const urls: string[] = [];
+    const client = new LightspeedClient({ endpoint: "http://runtime/api/v1", universe: "u",
+      fetch: async (url, init) => {
+        urls.push(`${init?.method} ${String(url).replace("http://runtime/api/v1/universes/u", "")}`);
+        if (urls.length === 1) expect(JSON.parse(String(init?.body))).toEqual({ commandId: "check", argv: ["make"], secrets: ["KEY"], wake: false });
+        return jsonResponse({ command: { environmentId: "machine", commandId: "check", status: "running" } });
+      },
+    });
+    const { command } = await client.startEnvironmentCommand("machine", "check", { argv: ["make"], secrets: ["KEY"], wake: false });
+    expect(command.status).toBe("running");
+    await client.readEnvironmentCommand("machine", "check", { after: 3, waitMs: 30000, wake: false });
+    await client.cancelEnvironmentCommand("machine", "check", { force: true });
+    expect(urls).toEqual([
+      "POST /environments/machine/commands",
+      "GET /environments/machine/commands/check?after=3&waitMs=30000&wake=false",
+      "POST /environments/machine/commands/check/cancel",
+    ]);
+  });
+
   it("sends bearer and actor headers and returns direct DTOs", async () => {
     const client = new LightspeedClient({ endpoint: "http://runtime/api/v1", universe: "u", token: "secret", actor: "a",
       fetch: async function (url, init) {

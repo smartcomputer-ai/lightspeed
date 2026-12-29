@@ -9,9 +9,10 @@ use environment_daemon::{
     config::{DaemonConfig, ListenAddr},
 };
 use environment_protocol::{data::server::StopServerParams, handshake::ImplementationInfo};
-use harness::{EnvironmentId, RemoteMcpActiveEnvironment};
+use harness::{EnvironmentId, SessionEnvironment};
 
 use super::*;
+use crate::environments::workspaces::testing::ConnectedFolder;
 
 const SERVER: &str = include_str!("stdio_server.py");
 
@@ -96,9 +97,11 @@ impl Environment {
         let client = self.connect().await;
         let bound = Session {
             channel: Arc::new(client.clone()),
-            credentials: None,
+            variables: None,
+            folders: None,
+            incomplete_starts: IncompleteStarts::default(),
             environment_id: environments::EnvironmentId::new("environment-a"),
-            key: session_key(session),
+            key: process_key(session, None),
             cwd: None,
             servers: Vec::new(),
         };
@@ -140,12 +143,15 @@ impl EnvironmentDialer for Environment {
     }
 }
 
-fn active(servers: Option<&[&str]>) -> RemoteMcpEnvironment {
+fn active() -> RemoteMcpEnvironment {
+    in_directory(None)
+}
+
+fn in_directory(directory: Option<&str>) -> RemoteMcpEnvironment {
     RemoteMcpEnvironment {
-        servers: servers.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
-        active: Some(RemoteMcpActiveEnvironment {
-            environment_id: EnvironmentId::new("environment-a"),
-            working_directory: None,
+        machine: Some(SessionEnvironment {
+            environment_id: "environment-a".to_owned(),
+            directory: directory.map(str::to_owned),
         }),
     }
 }
@@ -160,7 +166,7 @@ async fn call(
     let called = mcp
         .call_tool(
             &SessionId::new(session),
-            &active(None),
+            &active(),
             tool,
             serde_json::Map::new(),
             call,
@@ -175,9 +181,9 @@ async fn call(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn stdio_mcp_receives_credentials_from_the_active_environment() {
-    use crate::credential_injection::tests::{
-        missing_model_api_key_resolver, model_api_key_resolver,
+async fn stdio_mcp_receives_the_variables_of_the_environment() {
+    use crate::environment_variables::tests::{
+        missing_model_api_key_resolver, model_api_key_resolver, unreadable_resolver,
     };
 
     let script = format!(
@@ -186,14 +192,14 @@ async fn stdio_mcp_receives_credentials_from_the_active_environment() {
     let environment = Arc::new(Environment::with_servers(json!({
         "mcpServers": {"counter": {"command": "python3", "args": ["-u", "-c", script]}},
     })));
-    let active = active(None);
+    let active = active();
     let id = environments::EnvironmentId::try_new(
-        active.active.as_ref().unwrap().environment_id.as_str(),
+        active.machine.as_ref().unwrap().environment_id.as_str(),
     )
     .unwrap();
     let mcp = environment
         .mcp()
-        .with_credentials(model_api_key_resolver(&id).await);
+        .with_variables(model_api_key_resolver(&id).await);
 
     let listing = mcp
         .list_tools(&SessionId::new("session-a"), &active)
@@ -213,11 +219,9 @@ async fn stdio_mcp_receives_credentials_from_the_active_environment() {
         ("1".into(), false)
     );
 
-    // Another worker with no usable key can reuse the live generation, but
-    // must not launch a replacement without resolving credentials again.
-    let unavailable = environment
-        .mcp()
-        .with_credentials(missing_model_api_key_resolver(&id).await);
+    // Another worker that cannot read the variables can reuse the live
+    // generation, but must not launch a replacement without them.
+    let unavailable = environment.mcp().with_variables(unreadable_resolver());
     assert_eq!(
         call(&unavailable, "session-a", "counter__count", "second")
             .await
@@ -233,8 +237,10 @@ async fn stdio_mcp_receives_credentials_from_the_active_environment() {
     assert!(
         error
             .message
-            .contains("could not resolve environment credentials")
+            .contains("the variables of environment environment-a could not be read"),
+        "{error}"
     );
+    assert!(error.transient);
     assert_eq!(
         environment.daemon.idle_report().await.running_server_count,
         0
@@ -245,6 +251,52 @@ async fn stdio_mcp_receives_credentials_from_the_active_environment() {
             .unwrap(),
         ("1".into(), true)
     );
+
+    // Without the key alone, the server starts. This one insists on it and
+    // ends, and the error names what was missing.
+    let without_key = environment
+        .mcp()
+        .with_variables(missing_model_api_key_resolver(&id).await);
+    let error = call(&without_key, "session-b", "counter__count", "fourth")
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("started without OPENAI_API_KEY: model provider openai has no API key yet"),
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_first_call_of_a_server_says_which_variables_it_went_without() {
+    use crate::environment_variables::tests::missing_model_api_key_resolver;
+
+    let environment = Arc::new(Environment::start());
+    let id = environments::EnvironmentId::new("environment-a");
+    let mcp = environment
+        .mcp()
+        .with_variables(missing_model_api_key_resolver(&id).await);
+    let session = SessionId::new("session-a");
+    // Listing starts the process, before the model called anything.
+    mcp.list_tools(&session, &active()).await.unwrap();
+    let missing = async |id: &str| {
+        mcp.call_tool(
+            &session,
+            &active(),
+            "counter__count",
+            serde_json::Map::new(),
+            id,
+        )
+        .await
+        .unwrap()
+        .missing_variables
+    };
+
+    let first = missing("call-1").await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].name, "OPENAI_API_KEY");
+    assert!(missing("call-2").await.is_empty(), "said once");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -253,7 +305,7 @@ async fn tools_are_named_after_the_environment_server_they_run_on() {
     let mcp = environment.mcp();
     let session = SessionId::new("session-a");
 
-    let listing = mcp.list_tools(&session, &active(None)).await.unwrap();
+    let listing = mcp.list_tools(&session, &active()).await.unwrap();
     assert_eq!(listing.warning, None);
     let names: Vec<_> = listing
         .tools
@@ -283,19 +335,6 @@ async fn tools_are_named_after_the_environment_server_they_run_on() {
         Some("Count the calls this process has answered.")
     );
     assert_eq!(listing.tools[0].input_schema["type"], "object");
-
-    let narrowed = mcp
-        .list_tools(&session, &active(Some(&["other"])))
-        .await
-        .unwrap();
-    assert!(
-        narrowed
-            .tools
-            .iter()
-            .all(|tool| tool.remote_name.starts_with("other__")),
-        "the session's subset limits the servers"
-    );
-    assert_eq!(narrowed.tools.len(), 6);
 
     // Listing used the session's own processes, one per server.
     assert_eq!(
@@ -370,6 +409,86 @@ async fn a_session_keeps_one_stateful_process_per_server() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_server_starts_only_once_the_connected_folders_are_in_place() {
+    let environment = Arc::new(Environment::start());
+    let folder = ConnectedFolder::new("environment-a").await;
+    let mcp = environment.mcp().with_folders(folder.gate());
+    let running = async || environment.daemon.idle_report().await.running_server_count;
+
+    let early = call(&mcp, "session-a", "counter__count", "call-1").await;
+    let early = early.expect_err("the folder was never complete");
+    assert!(early.transient, "{early}");
+    assert!(early.message.contains("not started"), "{early}");
+    assert_eq!(running().await, 0);
+
+    folder.stop("the folder is not empty").await;
+    let stopped = call(&mcp, "session-a", "counter__count", "call-2").await;
+    let stopped = stopped.expect_err("nothing can repair it by itself");
+    assert!(!stopped.transient, "{stopped}");
+    assert!(stopped.message.contains("is not empty"), "{stopped}");
+    assert_eq!(running().await, 0);
+
+    folder.complete().await;
+    let (count, _) = call(&mcp, "session-a", "counter__count", "call-3")
+        .await
+        .unwrap();
+    assert_eq!(count, "1");
+
+    // One that runs already goes on, whatever happens to the folder.
+    folder.stop("the disk is full").await;
+    let (count, _) = call(&mcp, "session-a", "counter__count", "call-4")
+        .await
+        .unwrap();
+    assert_eq!(count, "2");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_call_waits_for_no_sync_if_nothing_has_changed() {
+    let environment = Arc::new(Environment::start());
+    let folder = ConnectedFolder::new("environment-a").await;
+    let mcp = environment.mcp().with_folders(folder.gate());
+    folder.complete().await;
+    let asked = folder.requested().await;
+    call(&mcp, "session-a", "counter__count", "call-1")
+        .await
+        .unwrap();
+    assert_eq!(folder.requested().await, asked);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_call_of_a_running_server_starts_with_the_latest_files() {
+    let environment = Arc::new(Environment::start());
+    let folder = ConnectedFolder::new("environment-a").await;
+    folder.complete().await;
+    let mcp = environment.mcp().with_folders(folder.gate());
+    call(&mcp, "session-a", "counter__count", "call-1")
+        .await
+        .unwrap();
+
+    let asked = folder.requested().await;
+    folder.change().await;
+    let mut second = std::pin::pin!(call(&mcp, "session-a", "counter__count", "call-2"));
+    let sync = async {
+        while folder.requested().await == asked {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        early = &mut second => panic!("the call did not wait: {early:?}"),
+        () = sync => {}
+    }
+    folder.complete().await;
+    assert_eq!(second.await.unwrap().0, "2");
+
+    // Nobody syncs any more: it goes on with what is there.
+    folder.change().await;
+    let (count, _) = call(&mcp, "session-a", "counter__count", "call-3")
+        .await
+        .unwrap();
+    assert_eq!(count, "3");
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn concurrent_first_calls_share_one_initialized_process() {
     let environment = Arc::new(Environment::start());
     let mcp = environment.mcp();
@@ -432,9 +551,7 @@ async fn a_replacement_process_is_announced_once_and_never_runs_an_old_call() {
     // Listing starts the replacement, as building a request with injected
     // tools does. The call that follows still tells the model.
     mcp.tool_lists.lock().await.clear();
-    mcp.list_tools(&session, &active(Some(&["counter"])))
-        .await
-        .unwrap();
+    mcp.list_tools(&session, &active()).await.unwrap();
     assert_eq!(
         call(&mcp, "session-a", "counter__count", "call-2")
             .await
@@ -516,7 +633,7 @@ async fn a_server_request_for_roots_is_answered_with_the_working_directory() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn calls_name_a_tool_of_an_offered_server_on_an_active_environment() {
+async fn calls_name_a_tool_of_an_offered_server_on_the_machine() {
     let environment = Arc::new(Environment::start());
     let mcp = environment.mcp();
     let session = SessionId::new("session-a");
@@ -524,30 +641,17 @@ async fn calls_name_a_tool_of_an_offered_server_on_an_active_environment() {
 
     for tool in ["count", "missing__count", "counter__", "counter_count"] {
         let error = mcp
-            .call_tool(&session, &active(None), tool, arguments(), "call-1")
+            .call_tool(&session, &active(), tool, arguments(), "call-1")
             .await
             .err()
             .unwrap_or_else(|| panic!("{tool} named no tool"));
         assert!(error.message.contains("offers no MCP tool"), "{error}");
     }
-    // A server outside the session's subset is not offered.
-    let outside = mcp
-        .call_tool(
-            &session,
-            &active(Some(&["other"])),
-            "counter__count",
-            arguments(),
-            "call-2",
-        )
-        .await
-        .err()
-        .expect("the subset excludes the server");
-    assert!(outside.message.contains("offers no MCP tool"), "{outside}");
     // The server's own refusal reaches the model as it was given.
     let refused = mcp
         .call_tool(
             &session,
-            &active(None),
+            &active(),
             "counter__nothing",
             arguments(),
             "call-3",
@@ -560,21 +664,48 @@ async fn calls_name_a_tool_of_an_offered_server_on_an_active_environment() {
         "{refused}"
     );
 
-    let unbound = RemoteMcpEnvironment {
-        servers: None,
-        active: None,
-    };
-    let inactive = mcp
+    let unbound = RemoteMcpEnvironment { machine: None };
+    let without = mcp
         .call_tool(&session, &unbound, "counter__count", arguments(), "call-4")
         .await
         .err()
-        .expect("no environment is active");
-    assert!(inactive.message.contains("no environment"), "{inactive}");
+        .expect("the session has no machine");
+    assert!(without.message.contains("no machine"), "{without}");
     assert!(mcp.list_tools(&session, &unbound).await.is_err());
     assert_eq!(
         environment.daemon.idle_report().await.running_server_count,
         1,
         "refused calls started nothing but the one server that answered"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_server_runs_in_the_directory_of_the_session() {
+    let environment = Arc::new(Environment::start());
+    std::fs::create_dir(environment.work.join("shop")).unwrap();
+    let mcp = environment.mcp();
+    let session = SessionId::new("session-a");
+    let count = |place: RemoteMcpEnvironment, call: &'static str| {
+        let (mcp, session) = (&mcp, &session);
+        async move {
+            mcp.call_tool(session, &place, "counter__count", Default::default(), call)
+                .await
+        }
+    };
+    count(active(), "call-1").await.unwrap();
+    count(in_directory(Some("shop")), "call-2").await.unwrap();
+    assert_eq!(
+        environment.daemon.idle_report().await.running_server_count,
+        2,
+        "another directory has a process of its own"
+    );
+    let missing = count(in_directory(Some("gone")), "call-3")
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        missing.message.contains("/gone does not exist"),
+        "{missing}"
     );
 }
 
@@ -616,10 +747,16 @@ fn derived_ids_fit_the_protocol_grammar_whatever_their_subject() {
         assert_ne!(operation, operation_id("list", subject));
     }
     assert_eq!(
-        session_key(&SessionId::new("session-a")).as_str(),
+        process_key(&SessionId::new("session-a"), None).as_str(),
         "session-a",
         "a session id that is a valid key is used as it is"
     );
+    let shop = EnvironmentPath::new("/srv/shop").unwrap();
+    let docs = EnvironmentPath::new("/srv/docs").unwrap();
+    let key = |session, directory| process_key(&SessionId::new(session), directory);
+    assert_ne!(key("session-a", Some(&shop)), key("session-a", None));
+    assert_ne!(key("session-a", Some(&shop)), key("session-a", Some(&docs)));
+    assert_ne!(key("session-a", Some(&shop)), key("session-b", Some(&shop)));
 }
 
 /// The runtime MCP executor with no catalog servers, reaching `environment`.
@@ -647,7 +784,7 @@ fn target(approval: harness::RemoteMcpApprovalPolicy) -> harness::RemoteMcpCallT
         server_label: harness::ENVIRONMENT_MCP_SERVER_ID.to_owned(),
         allowed_tools: None,
         approval,
-        environment: Some(active(None)),
+        environment: Some(active()),
     }
 }
 
@@ -662,9 +799,8 @@ fn tool_call(
         turn_id: harness::TurnId::new(1),
         batch_id: harness::ToolBatchId::new(1),
         workspace_attachments: Vec::new(),
-        vfs_working_directory: None,
-        active_environment_id: Some(EnvironmentId::new("environment-a")),
-        environment_policy: None,
+        environment: active().machine,
+        environment_use: None,
         subagents_policy: None,
         code_mode_policy: None,
         promise_id_base: 1,
@@ -677,6 +813,7 @@ fn tool_call(
             workflow_tool: None,
             promise_control: None,
             remote_mcp: Some(remote_mcp),
+            commands: Vec::new(),
         },
         sibling_tool_ids: Vec::new(),
         execution: Default::default(),
@@ -862,10 +999,7 @@ async fn an_unavailable_environment_does_not_fail_a_search() {
     let environment = Arc::new(Environment::start());
     let executor = executor(&environment);
     let mut unbound = target(harness::RemoteMcpApprovalPolicy::Never);
-    unbound.environment = Some(RemoteMcpEnvironment {
-        servers: None,
-        active: None,
-    });
+    unbound.environment = Some(RemoteMcpEnvironment { machine: None });
     let found = executor
         .execute(
             &tool_call(
@@ -879,10 +1013,7 @@ async fn an_unavailable_environment_does_not_fail_a_search() {
         .expect("a search with nothing to offer still answers");
     let (text, is_error) = visible(found);
     assert!(!is_error);
-    assert!(
-        text.contains("no environment with exec access is active"),
-        "{text}"
-    );
+    assert!(text.contains("this session has no machine"), "{text}");
     assert_eq!(
         environment.daemon.idle_report().await.running_server_count,
         0
@@ -916,7 +1047,7 @@ async fn an_installed_playwright_server_keeps_a_page_per_session() {
             let called = mcp
                 .call_tool(
                     &SessionId::new(session),
-                    &active(None),
+                    &active(),
                     tool,
                     arguments.as_object().expect("arguments").clone(),
                     call,
@@ -933,7 +1064,7 @@ async fn an_installed_playwright_server_keeps_a_page_per_session() {
     };
 
     let listing = mcp
-        .list_tools(&SessionId::new("session-a"), &active(None))
+        .list_tools(&SessionId::new("session-a"), &active())
         .await
         .expect("tools");
     assert_eq!(listing.warning, None);

@@ -10,62 +10,94 @@
           "type": "string"
         },
         {
-          "const": "sourceChanged",
-          "description": "A file or directory changed while it was being read.",
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
           "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
-    "AppendTransferInventoryParams": {
+    "ApplyFolderChangesParams": {
       "additionalProperties": false,
-      "description": "`transfer/append` params: add incoming inventory entries in order.\nRetrying an identical page is safe.",
+      "description": "`folder/apply` params: changes, each made in a single step or not at all. The\nfirst one of an epoch takes the folder's `state` away.\n\nThey are made in this order. So what is in a directory is removed before the\ndirectory, and an entry before another one that needs its place, also if\ntheir names differ only in upper and lower case. For everything else it is\nbetter to remove last: a removed file can be the content of another.\n\nNeeds a scan with this `epoch`. If the folder was removed or replaced since,\nnothing is changed, and the answer is `failedPrecondition`\n(`folderNotReady`): scan again.",
       "properties": {
-        "entries": {
-          "description": "At most `limits.filesystem.transfer.maxInventoryPageEntries`.",
+        "changes": {
+          "description": "At most `limits.folder.maxPageEntries`.",
           "items": {
-            "$ref": "#/definitions/InventoryEntry"
+            "$ref": "#/definitions/FolderChange"
           },
           "type": "array"
         },
-        "index": {
-          "description": "Index of the page's first entry: the number of entries appended\nbefore it.",
-          "format": "uint32",
+        "connection": {
+          "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "last": {
-          "description": "This page completes the inventory.",
-          "type": "boolean"
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
+        "finish": {
+          "description": "Finish the sync: the folder has this state, which must be higher than any\nbefore, and the epoch is over. Entries that were not changed keep their\nearlier common state and are reported again. Allowed without changes.\nRepeating the request that finished an epoch answers the same.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
         }
       },
       "required": [
-        "operationId",
-        "index",
-        "entries"
+        "folderId",
+        "connection",
+        "epoch",
+        "changes"
       ],
       "type": "object"
     },
-    "BeginTransferParams": {
-      "additionalProperties": false,
-      "description": "`transfer/begin` params. Idempotent: a repeat with identical input\nreturns the operation's status; different input under the same id is\n`failedPrecondition` (`operationIdInUse`).",
+    "ApplyFolderChangesResponse": {
+      "description": "`folder/apply` response.",
       "properties": {
-        "limits": {
-          "$ref": "#/definitions/TransferLimits"
+        "notApplied": {
+          "description": "All others were made.",
+          "items": {
+            "$ref": "#/definitions/NotApplied"
+          },
+          "type": "array"
         },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        },
-        "selection": {
-          "$ref": "#/definitions/TransferSelection"
+        "status": {
+          "$ref": "#/definitions/FolderStatus"
         }
       },
       "required": [
-        "operationId",
-        "selection",
-        "limits"
+        "status"
+      ],
+      "type": "object"
+    },
+    "AwaitedFolder": {
+      "additionalProperties": false,
+      "description": "What a caller of `folder/wait` knows of one folder.",
+      "properties": {
+        "changeCount": {
+          "description": "The one of the last scan.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "changeCount"
       ],
       "type": "object"
     },
@@ -78,11 +110,6 @@
           "type": "string"
         },
         {
-          "const": "transferCapacity",
-          "description": "The daemon's limit on active transfer operations.",
-          "type": "string"
-        },
-        {
           "const": "rateLimited",
           "description": "A rate limit on the caller's identity.",
           "type": "string"
@@ -91,66 +118,20 @@
           "const": "capacityExhausted",
           "description": "A registration key's limit on active environments.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A limit this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "ByteChunk": {
       "contentEncoding": "base64",
       "description": "Payload bytes, always named `data` on the wire, as padded standard\nbase64.",
       "pattern": "^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$",
       "type": "string"
-    },
-    "CancelJobsParams": {
-      "additionalProperties": false,
-      "description": "`job/cancel` params.",
-      "properties": {
-        "force": {
-          "description": "Force tree termination at once instead of using the advertised\n`termination` mode and `limits.job.cancelGraceMs`.",
-          "type": "boolean"
-        },
-        "jobIds": {
-          "description": "1 to `limits.job.maxRequestJobs` ids.",
-          "items": {
-            "$ref": "#/definitions/JobId"
-          },
-          "type": "array"
-        },
-        "scope": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/JobCancelScope"
-            }
-          ],
-          "description": "`job` by default."
-        }
-      },
-      "required": [
-        "jobIds"
-      ],
-      "type": "object"
-    },
-    "CancelJobsResponse": {
-      "additionalProperties": false,
-      "description": "`job/cancel` response: one entry per affected job, named jobs first in\nrequest order, then dependents, at most `limits.job.maxRequestJobs`\nentries in total.",
-      "properties": {
-        "jobs": {
-          "description": "Never empty.",
-          "items": {
-            "$ref": "#/definitions/JobSummaryEntry"
-          },
-          "type": "array"
-        },
-        "unlistedJobCount": {
-          "description": "Dependents cancelled as well but not listed, beyond the entry limit.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "jobs"
-      ],
-      "type": "object"
     },
     "CancelRequestParams": {
       "additionalProperties": false,
@@ -194,11 +175,6 @@
           "type": "string"
         },
         {
-          "const": "job",
-          "description": "The `job` family.",
-          "type": "string"
-        },
-        {
           "const": "server",
           "description": "The `server` family of supervised, journaled processes.",
           "type": "string"
@@ -212,12 +188,43 @@
           "const": "ingress",
           "description": "The controller's `ingress` capability.",
           "type": "string"
+        },
+        {
+          "const": "network",
+          "description": "The controller's `network` capability, or a template without\n`network`.",
+          "type": "string"
+        },
+        {
+          "const": "folder",
+          "description": "The `folder` family.",
+          "type": "string"
+        },
+        {
+          "const": "folderEdit",
+          "description": "`capabilities.folder.edit`.",
+          "type": "string"
+        },
+        {
+          "const": "secretFile",
+          "description": "`capabilities.secrets.file`.",
+          "type": "string"
+        },
+        {
+          "const": "secretHidden",
+          "description": "`capabilities.secrets.hidden`.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A capability this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "CommandSpec": {
       "additionalProperties": false,
-      "description": "What to run. Shared by `process/start` and `job/start`.",
+      "description": "What `process/start` runs.",
       "properties": {
         "argv": {
           "description": "Program and arguments; `argv[0]` is resolved through `PATH`. Not\nempty.",
@@ -241,6 +248,13 @@
           "description": "Variables added to the daemon's scrubbed environment.",
           "type": "object"
         },
+        "folders": {
+          "description": "Connected folders that have to be in place. If one is not, the start is\n`failedPrecondition` (`folderNotReady`), and nothing runs. Not part of\nwhat makes two starts the same. Requires `capabilities.folder`.",
+          "items": {
+            "$ref": "#/definitions/RequiredFolder"
+          },
+          "type": "array"
+        },
         "input": {
           "allOf": [
             {
@@ -251,10 +265,17 @@
         },
         "secretEnv": {
           "additionalProperties": {
-            "$ref": "#/definitions/SecretString"
+            "$ref": "#/definitions/SecretVariable"
           },
-          "description": "Like `env`, but every value is redacted from the command's output.",
+          "description": "Secrets and plain files, by variable name. Only secrets are masked\nin the command's output. No name is also in `env`.",
           "type": "object"
+        },
+        "secretFiles": {
+          "description": "The names of all variables this environment delivers as files, also of\nthose that `secretEnv` leaves out here; one that `secretEnv` delivers\nas a file and this list omits is `invalidParams`. Files of any other\nname are removed before the start. Absent when the caller does not\nknow the complete list, in which case no file is removed.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "timeoutMs": {
           "description": "Stop deadline from start. On expiry the daemon stops the owned tree using\nthe family's advertised `termination` mode and grace, and records\n`stoppedBy: timeout`. Absent means no deadline.",
@@ -268,10 +289,91 @@
       ],
       "type": "object"
     },
+    "ConnectFolderParams": {
+      "additionalProperties": false,
+      "description": "`folder/connect` params. Repeating it with the same `connection` changes\nthe access, the patterns and the limits; the path stays.",
+      "properties": {
+        "access": {
+          "$ref": "#/definitions/FolderAccess"
+        },
+        "adopt": {
+          "description": "Take a directory with content as it is; the folder is `fresh`. For a\nconnection that this daemon does not remember although it had it.\nWithout this, the first connect of a directory that is not empty is\n`failedPrecondition` (`notEmpty`).",
+          "type": "boolean"
+        },
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "description": "Caller-chosen, unique on this daemon.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/definitions/FolderLimits"
+        },
+        "path": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/FolderPath"
+            }
+          ],
+          "description": "Where the folder is. A relative one starts at `defaultCwd`. It must not\noverlap another folder, or hold the daemon's own files. It is made if it\ndoes not exist yet."
+        },
+        "patterns": {
+          "description": "Patterns in the syntax of a `.gitignore`, after those of the\nmachine's own files: an entry they match that the common state does\nnot have stays on the machine only. `!pattern` brings one back, here\nand in `.lightspeedignore` also one that is `generated` or `tooManyNew`.\nWhat is in a directory that is brought back comes with it. As in Git,\nnothing comes back from below an excluded directory: bring the directory\nback first. At most 1000 patterns.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "path",
+        "access",
+        "limits"
+      ],
+      "type": "object"
+    },
     "ContentDigest": {
       "description": "`sha256:` followed by 64 lowercase hex digits: the digest of a file's raw\nbytes, independent of its path and mode.",
       "pattern": "^sha256:[0-9a-f]{64}$",
       "type": "string"
+    },
+    "ContentPart": {
+      "additionalProperties": false,
+      "description": "Content for a later or the same `folder/apply`.",
+      "properties": {
+        "data": {
+          "$ref": "#/definitions/ByteChunk"
+        },
+        "digest": {
+          "$ref": "#/definitions/ContentDigest"
+        },
+        "offset": {
+          "description": "The parts of one content may come in any order, several at the same\ntime, and also again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sizeBytes": {
+          "description": "Size of the whole content.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "digest",
+        "sizeBytes",
+        "data"
+      ],
+      "type": "object"
     },
     "CreateDirectoryParams": {
       "additionalProperties": false,
@@ -291,7 +393,6 @@
       "type": "object"
     },
     "CreateDirectoryResponse": {
-      "additionalProperties": false,
       "description": "`fs/createDirectory` response.",
       "type": "object"
     },
@@ -303,7 +404,6 @@
       "type": "string"
     },
     "DataCapabilities": {
-      "additionalProperties": false,
       "description": "Capability families. A present family means its base methods exist; a\nfamily's fields are facts that vary per instance. A request to an\nabsent family, or one needing an absent fact, is\n`capabilityUnavailable`.",
       "properties": {
         "filesystem": {
@@ -312,15 +412,15 @@
               "$ref": "#/definitions/FilesystemCapabilities"
             }
           ],
-          "description": "`fs/*` (search, glob and scan included); `transfer/*` needs its own fact."
+          "description": "`fs/*` (search, glob and scan included)."
         },
-        "job": {
+        "folder": {
           "anyOf": [
             {
-              "$ref": "#/definitions/JobCapabilities"
+              "$ref": "#/definitions/FolderCapabilities"
             }
           ],
-          "description": "`job/*`."
+          "description": "`folder/*` with `access: read`, and `folders` of a command."
         },
         "process": {
           "anyOf": [
@@ -329,6 +429,14 @@
             }
           ],
           "description": "`process/*`."
+        },
+        "secrets": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SecretCapabilities"
+            }
+          ],
+          "description": "How secrets reach commands and servers besides as the value of a\nvariable, which every daemon does."
         },
         "server": {
           "anyOf": [
@@ -342,14 +450,18 @@
       "type": "object"
     },
     "DataLimits": {
-      "additionalProperties": false,
       "description": "Operational ceilings this daemon enforces. A request above a ceiling is\n`invalidParams` naming the field and the ceiling; nothing is clamped.",
       "properties": {
         "filesystem": {
           "$ref": "#/definitions/FilesystemLimits"
         },
-        "job": {
-          "$ref": "#/definitions/JobLimits"
+        "folder": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FolderCeilings"
+            }
+          ],
+          "description": "Present exactly when the daemon advertises the `folder` capability."
         },
         "maxConcurrentRequests": {
           "description": "Requests in flight per connection before `busy`; at least\n`MIN_CONCURRENT_REQUESTS`.",
@@ -358,7 +470,7 @@
           "type": "integer"
         },
         "maxWaitMs": {
-          "description": "Largest `waitMs` of `process/read`, `job/read`, and `server/read`.",
+          "description": "Largest `waitMs` of `process/start`, `process/read`, `process/wait`\nand `server/read`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -379,7 +491,6 @@
         "maxConcurrentRequests",
         "maxWaitMs",
         "process",
-        "job",
         "filesystem"
       ],
       "type": "object"
@@ -392,7 +503,6 @@
       "type": "string"
     },
     "DirectoryEntry": {
-      "additionalProperties": false,
       "description": "One `fs/readDirectory` entry.",
       "properties": {
         "metadata": {
@@ -411,6 +521,30 @@
         "name",
         "metadata"
       ],
+      "type": "object"
+    },
+    "DisconnectFolderParams": {
+      "additionalProperties": false,
+      "description": "`folder/disconnect` params. The directory stays as an ordinary one. An\nunknown folder is fine.",
+      "properties": {
+        "connection": {
+          "description": "A folder connected under a higher number is left as it is.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection"
+      ],
+      "type": "object"
+    },
+    "DisconnectFolderResponse": {
+      "description": "`folder/disconnect` response.",
       "type": "object"
     },
     "DisplayName": {
@@ -435,10 +569,9 @@
       "type": "string"
     },
     "ErrorData": {
-      "description": "The `data` member of an error object: the kind and its typed fields.\n\nKinds without fields are empty struct variants rather than unit\nvariants: serde does not apply `deny_unknown_fields` to the unit\nvariants of an internally tagged enum, and every kind must refuse\nunknown members.",
+      "description": "The `data` member of an error object: the kind and its typed fields.\n`ProtocolError` says how a kind this side does not know yet is read.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "parseError",
@@ -451,7 +584,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "invalidRequest",
@@ -464,7 +596,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "methodNotFound",
@@ -477,7 +608,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "ceiling": {
               "description": "The advertised ceiling the value exceeded.",
@@ -500,7 +630,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "notInitialized",
@@ -513,7 +642,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "expected": {
               "description": "The version of the peer that sent this error.",
@@ -540,7 +668,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "notFound",
@@ -560,7 +687,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "alreadyExists",
@@ -573,7 +699,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "failedPrecondition",
@@ -590,7 +715,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "permissionDenied",
@@ -610,7 +734,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "capability": {
               "$ref": "#/definitions/Capability"
@@ -627,7 +750,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "busy",
@@ -653,7 +775,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "deadlineExceeded",
@@ -666,7 +787,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "expired",
@@ -679,7 +799,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "aborted",
@@ -699,7 +818,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "payloadTooLarge",
@@ -724,11 +842,18 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "processFailed",
               "type": "string"
+            },
+            "reason": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/StartFailure"
+                }
+              ],
+              "description": "Set when a start failed for a reason that the system names."
             }
           },
           "required": [
@@ -737,7 +862,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "unavailable",
@@ -755,7 +879,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "internal",
@@ -767,7 +890,8 @@
           ],
           "type": "object"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "internal"
     },
     "ExecInput": {
       "description": "Standard input of a command.",
@@ -806,7 +930,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A persistent pipe fed by `process/write` until closed. Processes\nonly; `job/start` refuses it with `invalidParams`.",
+          "description": "A persistent pipe fed by `process/write` until closed.",
           "properties": {
             "kind": {
               "const": "pipe",
@@ -840,7 +964,6 @@
       "description": "How the root process ended.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "description": "Native exit status. Windows preserves all 32 bits by interpreting the\nunsigned process code as signed i32 (for example 0xC0000005 is -1073741819).\nWindows forced termination also uses a native code, never a fake signal.",
           "properties": {
             "code": {
@@ -859,7 +982,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "Killed by this signal.",
           "properties": {
             "coreDumped": {
@@ -876,6 +998,57 @@
           "required": [
             "kind",
             "signal"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ExpectedEntry": {
+      "description": "What an entry has to be for a change to be made.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "It has no local change.",
+          "properties": {
+            "kind": {
+              "const": "common",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "It is this, as a scan reported it.",
+          "properties": {
+            "content": {
+              "$ref": "#/definitions/TreeContent"
+            },
+            "kind": {
+              "const": "entry",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "content"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Nothing is there.",
+          "properties": {
+            "kind": {
+              "const": "absent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }
@@ -900,7 +1073,6 @@
       ]
     },
     "FileMetadata": {
-      "additionalProperties": false,
       "description": "One file-entry shape for `fs/getMetadata` and `fs/readDirectory`.",
       "properties": {
         "createdAtMs": {
@@ -946,6 +1118,37 @@
       ],
       "type": "object"
     },
+    "FilePart": {
+      "additionalProperties": false,
+      "description": "Which part of a file a request carries. The daemon collects the parts of a `path`\nand `digest` in order, for as long as it runs, also over several connections. Parts\nthat nobody continues are dropped after a while, and the oldest ones earlier if there\nare too many.\n\nNothing is lost when an answer is: send any part again, and `receivedBytes` says\nwhere to go on. Once all of them are here, any part has the file written, so one that\ncould not be written is not sent again. Whether it was written, its digest says.\n\nNothing is written after the request was cancelled or its connection closed. The\nconditions of the request are checked with each part, and right before the target is\nreplaced.",
+      "properties": {
+        "digest": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ContentDigest"
+            }
+          ],
+          "description": "Of the whole file. Other content is `failedPrecondition`\n(`digestMismatch`), and nothing is written."
+        },
+        "offset": {
+          "description": "Where `data` begins. What is here already is skipped. A part after a gap\nis not taken, and `receivedBytes` says where the gap begins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sizeBytes": {
+          "description": "Size of the whole file.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "digest",
+        "sizeBytes"
+      ],
+      "type": "object"
+    },
     "FileVersion": {
       "description": "Opaque version token of a file's content and identity. Equal tokens for\none path mean the content is unchanged. 1 to 255 bytes without control\ncharacters.",
       "maxLength": 255,
@@ -954,13 +1157,8 @@
       "type": "string"
     },
     "FilesystemCapabilities": {
-      "additionalProperties": false,
-      "description": "The `filesystem` family: `fs/*`, with optional `transfer/*` support.",
+      "description": "The `filesystem` family: `fs/*`.",
       "properties": {
-        "transfer": {
-          "description": "`transfer/*` supports its journal, recovery and publish guarantees.\nCore file operations do not imply transfer support.",
-          "type": "boolean"
-        },
         "write": {
           "description": "Methods that change the filesystem are served; false on a daemon\nstarted read-only.",
           "type": "boolean"
@@ -969,8 +1167,7 @@
       "type": "object"
     },
     "FilesystemLimits": {
-      "additionalProperties": false,
-      "description": "Ceilings of `fs/*` and `transfer/*`.",
+      "description": "Ceilings of `fs/*`.",
       "properties": {
         "glob": {
           "$ref": "#/definitions/GlobCeilings"
@@ -988,7 +1185,7 @@
           "type": "integer"
         },
         "maxWriteFileBytes": {
-          "description": "Largest `data` of `fs/writeFile`.",
+          "description": "Largest `data` of one `fs/writeFile`; a larger file is sent in parts.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -998,9 +1195,6 @@
         },
         "search": {
           "$ref": "#/definitions/SearchCeilings"
-        },
-        "transfer": {
-          "$ref": "#/definitions/TransferCeilings"
         }
       },
       "required": [
@@ -1009,8 +1203,377 @@
         "maxDirectoryEntries",
         "search",
         "glob",
-        "scan",
-        "transfer"
+        "scan"
+      ],
+      "type": "object"
+    },
+    "FirstRead": {
+      "additionalProperties": false,
+      "description": "The first read of a process, made by its `process/start`. It starts at\noffset 0 and otherwise works like a `process/read` with the same members,\nwith one difference: a settled exit that only a start answered still\ncounts as unread, because the caller may repeat the start.",
+      "properties": {
+        "maxBytes": {
+          "description": "Most `data` bytes to return, at most `limits.process.maxReadBytes`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "returnOn": {
+          "$ref": "#/definitions/ReturnOn"
+        },
+        "waitMs": {
+          "description": "How long to wait after the start, at most `limits.maxWaitMs`.\n`$/cancelRequest` ends the wait early; the start is answered all the\nsame.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxBytes",
+        "waitMs",
+        "returnOn"
+      ],
+      "type": "object"
+    },
+    "FolderAccess": {
+      "description": "What may cross in which direction.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "The runtime's tree comes to the machine. Changed files are put back,\nand entries that exist only on the machine are left alone: a scan\ndoes not report them, unless one was in the way of a change.",
+          "type": "string"
+        },
+        {
+          "const": "edit",
+          "description": "Changes on the machine also go back.",
+          "type": "string"
+        }
+      ]
+    },
+    "FolderCapabilities": {
+      "description": "The `folder` family: `folder/*`.",
+      "properties": {
+        "edit": {
+          "description": "`access: edit`.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "FolderCeilings": {
+      "description": "Ceilings of `folder/*`.",
+      "properties": {
+        "maxContentBytes": {
+          "description": "Content in one message, before its encoding.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxCountedFiles": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxEntries": {
+          "description": "Entries one folder may have in common.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxFileBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxFolders": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxLeftBehind": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxPageEntries": {
+          "description": "Entries, changes or digests in one message.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxFolders",
+        "maxEntries",
+        "maxFileBytes",
+        "maxPageEntries",
+        "maxContentBytes",
+        "maxLeftBehind",
+        "maxCountedFiles"
+      ],
+      "type": "object"
+    },
+    "FolderChange": {
+      "additionalProperties": false,
+      "description": "One entry to change. It counts as made if the entry is `target` already.\n\nIf `expected` says the same as `target`, an `entry` with this content or\n`absent` without a target, both sides have had it. Then only the common state\nmoves, whatever is on the disk now: that is the next local change.\n\nThe common state is always a tree: the directories around an entry that gets\none get it too.",
+      "properties": {
+        "expected": {
+          "$ref": "#/definitions/ExpectedEntry"
+        },
+        "path": {
+          "$ref": "#/definitions/TreePath"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TreeContent"
+            }
+          ],
+          "description": "What it becomes, on the disk and in the common state; absent removes it.\nFiles have a digest. Missing parent directories are made, and have a\ncommon state too. A directory is removed if it is empty. If it holds\nsomething without a common state, it stays on the disk and only leaves\nthe common state; if an entry below has one, it is `changed`. A file can\ntake the place of an empty directory, and a directory that of a file. If\na directory in the place of a file holds only entries that stay on the\nmachine, it is `refused`: they are not destroyed for it.\n\nWhere upper and lower case are the same, what is there under another\nspelling is another entry, and the change is `notStorable`. Only what\nnobody needs under that name gets the one of the change: a directory that\nscans do not report, and with `access: read` what was renamed here."
+        }
+      },
+      "required": [
+        "path",
+        "expected"
+      ],
+      "type": "object"
+    },
+    "FolderCondition": {
+      "description": "Whether both sides can go on from where they were.",
+      "oneOf": [
+        {
+          "const": "known",
+          "description": "The common state is known.",
+          "type": "string"
+        },
+        {
+          "const": "fresh",
+          "description": "There is none: the folder is new, was replaced or removed as a whole, or\nthe daemon lost its memory. What is in it now counts as local. It stays\nso until the first sync finishes. An entry that already reports a\ncommon state has it from a sync that was interrupted.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "It cannot be read or written at the moment; `message` says why.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A condition this side does not know yet; treat it as `unavailable`.",
+          "type": "string"
+        }
+      ],
+      "x-lightspeed-unknown-value": "unknown"
+    },
+    "FolderContent": {
+      "description": "A part of a file, or why there is none.",
+      "oneOf": [
+        {
+          "description": "Bytes from the wanted offset. The receiver checks the digest of the\nwhole file, since it can change between two parts.",
+          "properties": {
+            "data": {
+              "$ref": "#/definitions/ByteChunk"
+            },
+            "kind": {
+              "const": "data",
+              "type": "string"
+            },
+            "truncated": {
+              "description": "There is more after these bytes.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The file is not what the scan reported any more.",
+          "properties": {
+            "kind": {
+              "const": "changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An answer this side does not know yet; treat it as `changed`.",
+          "properties": {
+            "kind": {
+              "const": "unknown",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ],
+      "x-lightspeed-unknown-value": "unknown"
+    },
+    "FolderEntry": {
+      "description": "One entry of a comparison. With neither `common` nor `current`, the machine\ncould not store the entry before and can now: it needs it again.\n\nA directory without a common state is reported if it is empty or something\nin it is reported too, and not if everything in it stays behind.",
+      "properties": {
+        "common": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TreeContent"
+            }
+          ],
+          "description": "The common state; absent if the entry has none. Files have a digest."
+        },
+        "current": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TreeContent"
+            }
+          ],
+          "description": "What is there now; absent if nothing is. Files have a digest. On a system\nthat cannot store whether a file is executable, that is what the\ncommon state says."
+        },
+        "path": {
+          "$ref": "#/definitions/TreePath"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "FolderLimits": {
+      "additionalProperties": false,
+      "description": "Limits of one folder, chosen by the runtime.",
+      "properties": {
+        "maxEntries": {
+          "description": "Most entries the folder may have in common, at most\n`limits.folder.maxEntries`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxFileBytes": {
+          "description": "A larger file is held back, at most `limits.folder.maxFileBytes`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxNewBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "maxNewFiles": {
+          "description": "New files below one directory, and new bytes, from which on they are\nheld back instead of reported.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "maxEntries",
+        "maxNewFiles",
+        "maxNewBytes",
+        "maxFileBytes"
+      ],
+      "type": "object"
+    },
+    "FolderPath": {
+      "description": "Where a folder goes.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "absolute",
+              "type": "string"
+            },
+            "path": {
+              "$ref": "#/definitions/EnvironmentPath"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Below the daemon's `defaultCwd`.",
+          "properties": {
+            "kind": {
+              "const": "relative",
+              "type": "string"
+            },
+            "path": {
+              "$ref": "#/definitions/TreePath"
+            }
+          },
+          "required": [
+            "kind",
+            "path"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "FolderStatus": {
+      "description": "One connected folder as the daemon has it.",
+      "properties": {
+        "access": {
+          "$ref": "#/definitions/FolderAccess"
+        },
+        "changeCount": {
+          "description": "Another number whenever a comparison finds that something in the folder\nis not as the last one left it: an entry, what stays behind, or the\ncondition. What `folder/apply` does itself does not count. To miss\nnothing, wait with the number of the last scan and not with one of a\nlater answer. See `folder/wait`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "condition": {
+          "$ref": "#/definitions/FolderCondition"
+        },
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "epoch": {
+          "description": "The highest `epoch` seen.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "path": {
+          "$ref": "#/definitions/EnvironmentPath"
+        },
+        "state": {
+          "description": "The number the last finished sync gave; absent while one is under way,\nafter one was interrupted, and for a `fresh` folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "watched": {
+          "description": "Changes are noticed as they happen. Otherwise the daemon compares after\neach command and from time to time.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "epoch",
+        "path",
+        "access",
+        "condition",
+        "changeCount"
       ],
       "type": "object"
     },
@@ -1026,8 +1589,14 @@
           "const": "expired",
           "description": "Already delivered through the daemon cursor (or acknowledged) and\nreleased since.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet. The bytes cannot be returned.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "GetIdleParams": {
       "additionalProperties": false,
@@ -1035,23 +1604,16 @@
       "type": "object"
     },
     "GetIdleResponse": {
-      "additionalProperties": false,
       "description": "`env/getIdle` response.",
       "properties": {
         "idleForMs": {
-          "description": "Milliseconds since the last `use` request, or since running work\nlast ended, whichever is later. Zero while any process, job, or server instance runs\nor any leftover process group has live members; the clock restarts\nwhen the last of them ends.",
+          "description": "Milliseconds since the last `use` request was answered, or since\nrunning work last ended, whichever is later. Zero while a `use`\nrequest is being answered, any process or server instance runs\nor any leftover process group has live members; the clock restarts\nwhen the last of them ends. Open connections do not count.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
         "leftoverProcessGroupCount": {
           "description": "Process groups of exited processes that still have members alive:\nservices a command started and left running. They hold `idleForMs`\nat zero like running work.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "runningJobCount": {
-          "description": "Jobs that are `running`.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
@@ -1082,6 +1644,10 @@
           "description": "Describe the symlink's target instead of the link (subject to\nconfinement).",
           "type": "boolean"
         },
+        "includeDigest": {
+          "description": "Also answer the `digest` of a regular file. The daemon reads all of it for\nthat, so allow a large one its time.",
+          "type": "boolean"
+        },
         "path": {
           "$ref": "#/definitions/EnvironmentPath"
         }
@@ -1092,9 +1658,16 @@
       "type": "object"
     },
     "GetMetadataResponse": {
-      "additionalProperties": false,
       "description": "`fs/getMetadata` response.",
       "properties": {
+        "digest": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContentDigest"
+            }
+          ],
+          "description": "Of the content that `metadata` describes, if `includeDigest` was set. Absent\nfor anything but a regular file, and for one that kept changing while it was\nread."
+        },
         "metadata": {
           "$ref": "#/definitions/FileMetadata"
         }
@@ -1105,7 +1678,6 @@
       "type": "object"
     },
     "GlobCeilings": {
-      "additionalProperties": false,
       "description": "Ceilings of `fs/globFiles` quotas, field for field.",
       "properties": {
         "maxDurationMs": {
@@ -1186,7 +1758,6 @@
       "type": "object"
     },
     "GlobFilesResponse": {
-      "additionalProperties": false,
       "description": "`fs/globFiles` response.",
       "properties": {
         "elapsedMs": {
@@ -1264,7 +1835,6 @@
       "description": "A request id: an integer or a string, echoed in the response."
     },
     "ImplementationInfo": {
-      "additionalProperties": false,
       "description": "What a peer says about its own build: `clientInfo`, `serverInfo` and a\ndaemon's registration `implementation`. Descriptive only; the protocol\nversion alone decides whether two peers can talk, and nothing here\nselects, authenticates or gates. Every field is 1 to 256 bytes without control characters,\nchecked on decode and by every constructor, so a value that would be\nrefused can never be built or sent.",
       "properties": {
         "gitSha": {
@@ -1302,11 +1872,17 @@
       "type": "object"
     },
     "InitializeParams": {
-      "additionalProperties": false,
       "description": "`initialize` params on the data plane.",
       "properties": {
         "clientInfo": {
           "$ref": "#/definitions/ImplementationInfo"
+        },
+        "protocolRevision": {
+          "default": 0,
+          "description": "The client's `ENVD_PROTOCOL_REVISION`; never compared.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         },
         "protocolVersion": {
           "description": "The client's `ENVD_PROTOCOL_VERSION`.",
@@ -1322,7 +1898,6 @@
       "type": "object"
     },
     "InitializeResponse": {
-      "additionalProperties": false,
       "description": "`initialize` response on the data plane.",
       "properties": {
         "capabilities": {
@@ -1371,6 +1946,13 @@
           ],
           "description": "Observations of the execution environment, independent of the client OS."
         },
+        "protocolRevision": {
+          "default": 0,
+          "description": "The daemon's `ENVD_PROTOCOL_REVISION`; never compared.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "protocolVersion": {
           "format": "uint32",
           "minimum": 0,
@@ -1393,7 +1975,6 @@
       "type": "object"
     },
     "InterruptCapabilities": {
-      "additionalProperties": false,
       "description": "Interrupt delivery mechanisms, separately for pipes and terminals. Missing\nflags mean `capabilityUnavailable`, never forced kill presented as interrupt.",
       "properties": {
         "pipe": {
@@ -1404,507 +1985,6 @@
         }
       },
       "type": "object"
-    },
-    "InventoryEntry": {
-      "additionalProperties": false,
-      "description": "One inventory entry. Parents precede children.",
-      "properties": {
-        "content": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/TreeContent"
-            }
-          ],
-          "description": "A file entry always carries its `digest`."
-        },
-        "path": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/TreePath"
-            }
-          ],
-          "description": "Relative to the selected root; `.` is the root itself."
-        }
-      },
-      "required": [
-        "path",
-        "content"
-      ],
-      "type": "object"
-    },
-    "JobCancelScope": {
-      "description": "Which jobs a `job/cancel` affects.",
-      "oneOf": [
-        {
-          "const": "job",
-          "description": "Only the named jobs.",
-          "type": "string"
-        },
-        {
-          "const": "dependents",
-          "description": "The named jobs and every job that transitively depends on them.",
-          "type": "string"
-        }
-      ]
-    },
-    "JobCapabilities": {
-      "additionalProperties": false,
-      "description": "The `job` family: `job/*`. Root completion always sweeps the owned tree.",
-      "properties": {
-        "termination": {
-          "$ref": "#/definitions/TerminationMode"
-        },
-        "tree": {
-          "$ref": "#/definitions/ProcessTree"
-        }
-      },
-      "required": [
-        "tree",
-        "termination"
-      ],
-      "type": "object"
-    },
-    "JobDependency": {
-      "description": "A dependency reference.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "An existing job on this daemon, or one in the same request.",
-          "properties": {
-            "jobId": {
-              "$ref": "#/definitions/JobId"
-            },
-            "kind": {
-              "const": "jobId",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "jobId"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "The `name` of a job in the same `job/start`.",
-          "properties": {
-            "kind": {
-              "const": "name",
-              "type": "string"
-            },
-            "name": {
-              "$ref": "#/definitions/JobName"
-            }
-          },
-          "required": [
-            "kind",
-            "name"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "JobDependencyPolicy": {
-      "description": "What a job waits for from its `dependsOn` jobs.",
-      "oneOf": [
-        {
-          "const": "allSucceeded",
-          "description": "Run once every dependency `succeeded`; any other terminal status\nmakes this job `dependencyFailed`.",
-          "type": "string"
-        },
-        {
-          "const": "allTerminal",
-          "description": "Run once every dependency is terminal, whatever its status.",
-          "type": "string"
-        }
-      ]
-    },
-    "JobId": {
-      "description": "`jobId`: caller-chosen name of one job run on one daemon.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-      "type": "string"
-    },
-    "JobLimits": {
-      "additionalProperties": false,
-      "description": "Ceilings of `job/*`.",
-      "properties": {
-        "cancelGraceMs": {
-          "description": "Grace before forced termination for a non-forced cancel and timeouts;\nzero when `capabilities.job.termination` is `immediateKill`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxReadBytes": {
-          "description": "Largest `maxBytes` of one `job/read`, across its entries.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxRequestJobs": {
-          "description": "Most jobs one `job/start`, `job/read` or `job/cancel` names, and most\nentries a `job/cancel` response lists.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxRetainedOutputBytes": {
-          "description": "Output a job retains: the head and the tail, each half of this; the\nmiddle is an `overflow` gap.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "recordRetentionMs": {
-          "description": "How long a terminal job's record and output are kept.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "maxReadBytes",
-        "maxRequestJobs",
-        "maxRetainedOutputBytes",
-        "recordRetentionMs",
-        "cancelGraceMs"
-      ],
-      "type": "object"
-    },
-    "JobName": {
-      "description": "`name` of a job and `dependsOn {kind: name}`: a caller-chosen name,\nunique within one `job/start`, 1 to 128 bytes without control\ncharacters.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[^\\u0000-\\u001F\\u007F-\\u009F]+$",
-      "type": "string"
-    },
-    "JobReadEntry": {
-      "description": "A `job/read` entry: the job's summary and output page, or why it could\nnot be read (`notFound` for an unknown or garbage-collected job).",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "job",
-              "type": "string"
-            },
-            "output": {
-              "$ref": "#/definitions/OutputPage"
-            },
-            "summary": {
-              "$ref": "#/definitions/JobSummary"
-            }
-          },
-          "required": [
-            "kind",
-            "summary",
-            "output"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "error": {
-              "$ref": "#/definitions/ProtocolError"
-            },
-            "jobId": {
-              "$ref": "#/definitions/JobId"
-            },
-            "kind": {
-              "const": "error",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "jobId",
-            "error"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "JobReadRequest": {
-      "additionalProperties": false,
-      "description": "One entry of a `job/read`. Job reads never consume: without `after` and\n`tailBytes` the page starts at offset 0. One job may be named by several\nentries, such as a head and a tail page.",
-      "properties": {
-        "after": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "jobId": {
-          "$ref": "#/definitions/JobId"
-        },
-        "maxBytes": {
-          "description": "Most `data` bytes for this entry; the request's `maxBytes` still\nbounds the total. Absent: whatever of the request's budget remains.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "tailBytes": {
-          "description": "Start at `end - tailBytes`; excludes `after`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "jobId"
-      ],
-      "type": "object"
-    },
-    "JobRequestId": {
-      "description": "`requestId` of a `job/start` call. Part of each job's identity: a\nretried start with the same request id and spec replays the job; any\nother reuse of the job id is refused.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-      "type": "string"
-    },
-    "JobSpec": {
-      "additionalProperties": false,
-      "description": "One job of a `job/start`.",
-      "properties": {
-        "command": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CommandSpec"
-            }
-          ],
-          "description": "`input` must be `none` or `bytes`."
-        },
-        "dependencyPolicy": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/JobDependencyPolicy"
-            }
-          ],
-          "description": "What \"finish\" means for `dependsOn`; `allSucceeded` by default."
-        },
-        "dependsOn": {
-          "description": "Jobs that must finish first.",
-          "items": {
-            "$ref": "#/definitions/JobDependency"
-          },
-          "type": "array"
-        },
-        "jobId": {
-          "$ref": "#/definitions/JobId"
-        },
-        "name": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/JobName"
-            }
-          ],
-          "description": "Local name other jobs of the same `job/start` can depend on; unique\nwithin the request."
-        },
-        "queueKey": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/QueueKey"
-            }
-          ]
-        }
-      },
-      "required": [
-        "jobId",
-        "command"
-      ],
-      "type": "object"
-    },
-    "JobStatus": {
-      "description": "Job lifecycle. `queued` and `running` are live; the rest are terminal.",
-      "oneOf": [
-        {
-          "enum": [
-            "running"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "queued",
-          "description": "Accepted; waiting for dependencies or its queue.",
-          "type": "string"
-        },
-        {
-          "const": "succeeded",
-          "description": "Exited with code 0.",
-          "type": "string"
-        },
-        {
-          "const": "failed",
-          "description": "Exited otherwise, or could not start.",
-          "type": "string"
-        },
-        {
-          "const": "timedOut",
-          "description": "Its `timeoutMs` expired and the daemon stopped it.",
-          "type": "string"
-        },
-        {
-          "const": "cancelled",
-          "description": "Stopped or never started because of `job/cancel`.",
-          "type": "string"
-        },
-        {
-          "const": "dependencyFailed",
-          "description": "A dependency did not finish as the dependency policy requires.",
-          "type": "string"
-        },
-        {
-          "const": "interrupted",
-          "description": "The daemon stopped while the job was queued or running.",
-          "type": "string"
-        }
-      ]
-    },
-    "JobSummary": {
-      "additionalProperties": false,
-      "description": "What a job is and how it ended. Instants are the guest's wall clock.",
-      "properties": {
-        "cancelRequestedAtMs": {
-          "description": "When a `job/cancel` reached the job while it ran.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "createdAtMs": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "dependsOn": {
-          "description": "Resolved ids of the jobs this one depends on.",
-          "items": {
-            "$ref": "#/definitions/JobId"
-          },
-          "type": "array"
-        },
-        "durationMs": {
-          "description": "Monotonic run time from start to finish, immune to guest clock jumps.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ProtocolError"
-            }
-          ],
-          "description": "Why a `failed` or `interrupted` job produced no exit, or an\ninfrastructure failure while it ran."
-        },
-        "exit": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ExitStatus"
-            }
-          ],
-          "description": "How the root process ended, once it ran and exited."
-        },
-        "finishedAtMs": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "jobId": {
-          "$ref": "#/definitions/JobId"
-        },
-        "leftovers": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/LeftoverReport"
-            }
-          ],
-          "description": "What the daemon swept from the job's group at completion\n(`disposition: swept`)."
-        },
-        "name": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/JobName"
-            }
-          ]
-        },
-        "queueKey": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/QueueKey"
-            }
-          ]
-        },
-        "queuedAtMs": {
-          "description": "When the job became runnable and waited for its queue.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "requestId": {
-          "$ref": "#/definitions/JobRequestId"
-        },
-        "startedAtMs": {
-          "format": "int64",
-          "type": "integer"
-        },
-        "status": {
-          "$ref": "#/definitions/JobStatus"
-        },
-        "stoppedBy": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/StoppedBy"
-            }
-          ],
-          "description": "Set when the daemon stopped the running job: `timeout` for\n`timedOut`, `terminate` or `kill` for a cancel without or with\n`force`."
-        }
-      },
-      "required": [
-        "jobId",
-        "requestId",
-        "status",
-        "createdAtMs"
-      ],
-      "type": "object"
-    },
-    "JobSummaryEntry": {
-      "description": "A job summary, or why the named job could not be found.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "const": "job",
-              "type": "string"
-            },
-            "summary": {
-              "$ref": "#/definitions/JobSummary"
-            }
-          },
-          "required": [
-            "kind",
-            "summary"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "error": {
-              "$ref": "#/definitions/ProtocolError"
-            },
-            "jobId": {
-              "$ref": "#/definitions/JobId"
-            },
-            "kind": {
-              "const": "error",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "jobId",
-            "error"
-          ],
-          "type": "object"
-        }
-      ]
     },
     "JournalRelease": {
       "description": "What releases journal entries.",
@@ -1922,7 +2002,6 @@
       ]
     },
     "KeyedServerInstance": {
-      "additionalProperties": false,
       "description": "The instance a keyed start resolved to.",
       "properties": {
         "generation": {
@@ -1950,23 +2029,95 @@
       ],
       "type": "object"
     },
-    "LeftoverDisposition": {
-      "description": "What the daemon did with leftovers. The policies differ on purpose.",
+    "LeftBehind": {
+      "description": "A file or a whole directory that stays on the machine only.",
+      "properties": {
+        "fileCount": {
+          "description": "Files below it, or 1. Counted up to `limits.folder.maxCountedFiles`.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fileCountTruncated": {
+          "description": "The count stopped there.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "The topmost entry with this reason. If many files directly in a directory\nhave the same one, it is that directory, `.` for the folder itself. In the\nspelling of a tree path, with characters replaced that one cannot have.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/LeftBehindReason"
+        },
+        "unreportedChange": {
+          "description": "Both sides have had this entry or something below it, and what it is now\nis not reported: it counts in `unreportedCount`. These come first.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "reason",
+        "fileCount"
+      ],
+      "type": "object"
+    },
+    "LeftBehindReason": {
+      "description": "Why entries stay on the machine only.",
       "oneOf": [
         {
-          "const": "kept",
-          "description": "Left running (processes): they keep the environment's lifetime and\nare reported until they exit.",
+          "const": "generated",
+          "description": "Generated by its own mark: `.git`, `node_modules`, `__pycache__`, a\ndirectory with `pyvenv.cfg` or `CACHEDIR.TAG`, or a file that a system\nwrites by itself, `.DS_Store` or `Thumbs.db`.",
           "type": "string"
         },
         {
-          "const": "swept",
-          "description": "Terminated when the job finished (jobs); the submitter should fix\nits script's teardown.",
+          "const": "ignored",
+          "description": "`.gitignore`, `.lightspeedignore` or the patterns of the folder.",
+          "type": "string"
+        },
+        {
+          "const": "tooManyNew",
+          "description": "More new files or bytes than the limits allow. Held back until somebody\nexcludes them or lets them through.",
+          "type": "string"
+        },
+        {
+          "const": "tooLarge",
+          "description": "Larger than `maxFileBytes`.",
+          "type": "string"
+        },
+        {
+          "const": "changesTooOften",
+          "description": "Rewritten again and again. It is sent less often. Only with `access:\nedit`: a folder that only receives reports such a file with every scan,\nand only `changeCount` says less often that it changed.",
+          "type": "string"
+        },
+        {
+          "const": "notAFile",
+          "description": "A symlink, device, socket or pipe.",
+          "type": "string"
+        },
+        {
+          "const": "unsupportedName",
+          "description": "A name that a tree cannot hold.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "The user of the daemon may not read it, or another program holds it.",
+          "type": "string"
+        },
+        {
+          "const": "notStorable",
+          "description": "Entries of the runtime that this machine cannot store, such as two\nnames that differ only in upper and lower case.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
           "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "LeftoverProcess": {
-      "additionalProperties": false,
       "description": "One leftover process.",
       "properties": {
         "command": {
@@ -1985,12 +2136,8 @@
       "type": "object"
     },
     "LeftoverReport": {
-      "additionalProperties": false,
-      "description": "Processes of a command's group still alive after its root exited.\nPresent only when there is at least one.",
+      "description": "Processes of a command's group still alive after its root exited.\nPresent only when there is at least one. They keep running and keep the\nenvironment's lifetime, and are reported until they exit.",
       "properties": {
-        "disposition": {
-          "$ref": "#/definitions/LeftoverDisposition"
-        },
         "omittedProcessCount": {
           "description": "Leftovers beyond the listed ones.",
           "format": "uint32",
@@ -2006,34 +2153,59 @@
         }
       },
       "required": [
-        "disposition",
         "processes"
       ],
       "type": "object"
     },
-    "ListTransferMissingParams": {
+    "ListFoldersParams": {
       "additionalProperties": false,
-      "description": "`transfer/listMissing` params.",
+      "description": "`folder/list` params.",
+      "type": "object"
+    },
+    "ListFoldersResponse": {
+      "description": "`folder/list` response: every connected folder.",
       "properties": {
-        "limit": {
-          "description": "Most digests to return, 1 to\n`limits.filesystem.transfer.maxInventoryPageEntries`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
+        "folders": {
+          "items": {
+            "$ref": "#/definitions/FolderStatus"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "operationId",
-        "limit"
+        "folders"
       ],
       "type": "object"
     },
-    "ListTransferMissingResponse": {
+    "ListMissingContentParams": {
       "additionalProperties": false,
-      "description": "`transfer/listMissing` response: digests whose content the daemon still\nneeds. The set shrinks as uploads complete; call again rather than\npaging.",
+      "description": "`folder/listMissing` params.",
+      "properties": {
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digests": {
+          "description": "At most `limits.folder.maxPageEntries`.",
+          "items": {
+            "$ref": "#/definitions/ContentDigest"
+          },
+          "type": "array"
+        },
+        "folderId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "digests"
+      ],
+      "type": "object"
+    },
+    "ListMissingContentResponse": {
+      "description": "`folder/listMissing` response: those the daemon neither has in the folder\nnor received before. For the others, `folder/apply` finds the content also\nafter it has replaced or removed their file itself. If somebody else did, it\nis `missingContent`.",
       "properties": {
         "digests": {
           "items": {
@@ -2041,14 +2213,71 @@
           },
           "type": "array"
         },
-        "remainingCount": {
-          "description": "Missing digests beyond this page.",
+        "partial": {
+          "description": "Those of `digests` of which a beginning is here, from a sync that was\ninterrupted. The others have to be sent from the start.",
+          "items": {
+            "$ref": "#/definitions/PartialContent"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "digests"
+      ],
+      "type": "object"
+    },
+    "NotApplied": {
+      "description": "A change that was not made.",
+      "properties": {
+        "index": {
+          "description": "Its place in `changes`.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "message": {
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/definitions/NotAppliedReason"
         }
       },
+      "required": [
+        "index",
+        "reason"
+      ],
       "type": "object"
+    },
+    "NotAppliedReason": {
+      "description": "Why a change was not made.",
+      "oneOf": [
+        {
+          "const": "changed",
+          "description": "The entry is not what was expected. The common state stays. If a file\nor directory is there that stayed behind because of a pattern or limit,\nscans report it from now on.",
+          "type": "string"
+        },
+        {
+          "const": "missingContent",
+          "description": "The daemon does not have the content. The common state stays.",
+          "type": "string"
+        },
+        {
+          "const": "notStorable",
+          "description": "This machine cannot store the entry. It is in the common state from now on,\nis reported as `notStorable` and not as deleted.",
+          "type": "string"
+        },
+        {
+          "const": "refused",
+          "description": "The system refused, for example because another program holds the file, or\na link is in the way. The common state stays.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet; treat it as `refused`.",
+          "type": "string"
+        }
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "NotFoundReason": {
       "description": "Why a handle, path or identity was not found.",
@@ -2072,21 +2301,27 @@
           "const": "unknownDaemon",
           "description": "A daemon identity the gateway has never admitted presented no\nregistration key.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "OperatingSystem": {
-      "description": "The remote OS. `other` does not imply Unix execution support.",
+      "description": "The remote OS. `other` does not imply Unix execution support; a system this\nside does not know yet reads as `other`.",
       "enum": [
         "linux",
         "macos",
         "windows",
         "other"
       ],
-      "type": "string"
+      "type": "string",
+      "x-lightspeed-unknown-value": "other"
     },
     "OutputChunk": {
-      "additionalProperties": false,
       "description": "Contiguous output bytes from one stream.",
       "properties": {
         "data": {
@@ -2110,7 +2345,6 @@
       "type": "object"
     },
     "OutputGap": {
-      "additionalProperties": false,
       "description": "Output bytes in `[offset, offset + omittedBytes)` that a page cannot\nreturn.",
       "properties": {
         "offset": {
@@ -2135,8 +2369,7 @@
       "type": "object"
     },
     "OutputPage": {
-      "additionalProperties": false,
-      "description": "One page of a handle's output. Returned by `process/read` and in every\n`job/read` entry. A page holds at most\n`MAX_PAGE_CHUNKS` chunks and gaps\ntogether (for `job/read`, across all entries); one that reaches it ends\nearly, and `next` says where to continue.",
+      "description": "One page of a process's output. A page holds at most\n`MAX_PAGE_CHUNKS` chunks and gaps\ntogether; one that reaches it ends early, and `next` says where to\ncontinue.",
       "properties": {
         "chunks": {
           "description": "In offset order, at most `maxBytes` of `data` in total.",
@@ -2172,7 +2405,7 @@
       "type": "object"
     },
     "OutputStream": {
-      "description": "Which descriptor produced a chunk. Jobs never produce `pty`.",
+      "description": "Which descriptor produced a chunk.",
       "oneOf": [
         {
           "enum": [
@@ -2187,6 +2420,25 @@
           "type": "string"
         }
       ]
+    },
+    "PartialContent": {
+      "description": "A content that has not arrived completely.",
+      "properties": {
+        "digest": {
+          "$ref": "#/definitions/ContentDigest"
+        },
+        "offset": {
+          "description": "Everything before it is here. Go on from there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "digest",
+        "offset"
+      ],
+      "type": "object"
     },
     "PathConvention": {
       "description": "Grammar of an environment's native paths, independent of the client's OS.",
@@ -2235,8 +2487,14 @@
           "const": "registrationKeyRevoked",
           "description": "The registration key was revoked.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "Plane": {
       "description": "The plane a connection serves. Each `initialize` response names its\nplane, so a client that reached the wrong socket fails at the handshake.",
@@ -2259,7 +2517,6 @@
       ]
     },
     "PlatformFacts": {
-      "additionalProperties": false,
       "description": "Remote platform discovery. An empty shell catalog means no shell has been\nverified; it is not permission to guess `bash`, `cmd` or PowerShell on PATH.\nThere is at most one selected installation per shell kind. On Windows the\ndefault is PowerShell 7 when verified, otherwise Windows PowerShell; Git Bash\nis available only by explicit selection. No default is allowed when neither\nPowerShell is available. Unix defaults to verified Bash when available.",
       "properties": {
         "defaultShell": {
@@ -2333,7 +2590,7 @@
         },
         {
           "const": "symlinkRejected",
-          "description": "A capture met a symlink that leaves the selection, or one the\nselection's symlink policy rejects.",
+          "description": "The system does not follow this link.",
           "type": "string"
         },
         {
@@ -2352,33 +2609,28 @@
           "type": "string"
         },
         {
-          "const": "jobIdInUse",
-          "description": "A job id is in use by a job with another `requestId` or spec; choose\na new job id.",
-          "type": "string"
-        },
-        {
           "const": "serverInstanceIdInUse",
           "description": "An `server/start` with different input already reserved this `instanceId`.",
           "type": "string"
         },
         {
           "const": "operationIdInUse",
-          "description": "A transfer or server send already reserved this `operationId` for different input.",
-          "type": "string"
-        },
-        {
-          "const": "transferPhase",
-          "description": "The transfer action is not valid in the operation's current phase.",
-          "type": "string"
-        },
-        {
-          "const": "transferOffset",
-          "description": "A transfer write's `offset` is not the digest's next expected offset.",
+          "description": "A server send already reserved this `operationId` for different input.",
           "type": "string"
         },
         {
           "const": "digestMismatch",
           "description": "Uploaded bytes do not hash to their digest.",
+          "type": "string"
+        },
+        {
+          "const": "folderSuperseded",
+          "description": "A folder is connected under a higher number, or a later sync of it has\nstarted.",
+          "type": "string"
+        },
+        {
+          "const": "folderNotReady",
+          "description": "A folder that a command relies on is not connected, or not in the state the\ncommand needs. Nothing was started; sync it and start again. Or a folder\nwas replaced while it was synced: begin with another scan.",
           "type": "string"
         },
         {
@@ -2410,11 +2662,16 @@
           "const": "targetNotActive",
           "description": "A power change on a target whose `phase` is not `active`\n(provisioning, closing, closed or failed).",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A state this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "ProcessCapabilities": {
-      "additionalProperties": false,
       "description": "The `process` family: `process/*`.",
       "properties": {
         "interrupt": {
@@ -2446,11 +2703,10 @@
       "type": "string"
     },
     "ProcessLimits": {
-      "additionalProperties": false,
       "description": "Ceilings of `process/*`.",
       "properties": {
         "maxExitedRetainedBytes": {
-          "description": "Output retained across all exited processes; beyond it the oldest\nare evicted early.",
+          "description": "Output retained across all exited processes; beyond it they are\nevicted early, those whose output was answered completely first and\nthen the oldest.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2462,7 +2718,7 @@
           "type": "integer"
         },
         "maxReadBytes": {
-          "description": "Largest `maxBytes` of one `process/read`.",
+          "description": "Largest `maxBytes` of one `process/read` or `process/start`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2486,7 +2742,7 @@
           "type": "integer"
         },
         "unreadRetentionMs": {
-          "description": "How long an exited process whose output was never fully read stays\nreadable.",
+          "description": "How long an exited process whose output was never fully read stays\nreadable. What a `process/start` answered counts as unread.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2524,23 +2780,102 @@
       ]
     },
     "ProcessTree": {
-      "description": "Ownership model of a process or job. This describes what tree membership\nmeans; it must not be inferred from a numeric PID or a build target string.",
+      "description": "Ownership model of a process. This describes what tree membership\nmeans; it must not be inferred from a numeric PID or a build target string.",
       "oneOf": [
         {
           "const": "posixProcessGroup",
-          "description": "Own process group. Descendants may escape with setsid. On daemon restart,\nidentify surviving groups using boot/creation identity; adopt process\nleftovers and sweep jobs. No guarantee of cleanup at daemon death.",
+          "description": "Own process group. Descendants may escape with setsid. On daemon restart,\nidentify surviving groups using boot/creation identity; adopt\nleftovers. No guarantee of cleanup at daemon death.",
           "type": "string"
         },
         {
           "const": "windowsJobObject",
-          "description": "Non-breakaway Job Object attached before execution, owned by the daemon\nwith non-inheritable handles and kill-on-close. Natural process root exit\nkeeps the job handle and surviving descendants; natural job root exit\nsweeps descendants. Explicit close, timeout, cancellation and daemon death\nterminate the owned tree. Restart never adopts a raw persisted PID.\nRefuse spawn if atomic containment/nested-job constraints cannot be met.",
+          "description": "Non-breakaway Job Object attached before execution, owned by the daemon\nwith non-inheritable handles and kill-on-close. Natural root exit\nkeeps the handle and surviving descendants. Explicit close, timeout, cancellation and daemon death\nterminate the owned tree. Restart never adopts a raw persisted PID.\nRefuse spawn if atomic containment/nested-job constraints cannot be met.",
           "type": "string"
         }
       ]
     },
+    "ProcessWaitEntry": {
+      "description": "The state of one process in a `process/wait` response.",
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "running",
+              "type": "string"
+            },
+            "processId": {
+              "$ref": "#/definitions/ProcessId"
+            }
+          },
+          "required": [
+            "kind",
+            "processId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The root exited and its output settled. The members mean what they\nmean in a `process/read` response.",
+          "properties": {
+            "error": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ProtocolError"
+                }
+              ]
+            },
+            "exit": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ExitStatus"
+                }
+              ]
+            },
+            "kind": {
+              "const": "exited",
+              "type": "string"
+            },
+            "processId": {
+              "$ref": "#/definitions/ProcessId"
+            },
+            "stoppedBy": {
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/StoppedBy"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "processId"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The daemon has no such process: `notFound`, with reason `expired` or\n`daemonRestarted` for one that it knew.",
+          "properties": {
+            "error": {
+              "$ref": "#/definitions/ProtocolError"
+            },
+            "kind": {
+              "const": "error",
+              "type": "string"
+            },
+            "processId": {
+              "$ref": "#/definitions/ProcessId"
+            }
+          },
+          "required": [
+            "kind",
+            "processId",
+            "error"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "ProtocolError": {
-      "additionalProperties": false,
-      "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`.",
+      "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`. An\nerror object of a kind this side does not know yet decodes as the kind its\n`code` stands for, or else as `internal`.",
       "properties": {
         "code": {
           "description": "Fixed by `data.kind`; see `ProtocolErrorKind::code`.",
@@ -2583,13 +2918,6 @@
       ],
       "type": "object"
     },
-    "QueueKey": {
-      "description": "`queueKey`: jobs sharing a key run one at a time, in start order.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-      "type": "string"
-    },
     "ReadDirectoryParams": {
       "additionalProperties": false,
       "description": "`fs/readDirectory` params. Pages in name order.",
@@ -2624,7 +2952,6 @@
       "type": "object"
     },
     "ReadDirectoryResponse": {
-      "additionalProperties": false,
       "description": "`fs/readDirectory` response.",
       "properties": {
         "entries": {
@@ -2677,7 +3004,6 @@
       "type": "object"
     },
     "ReadFileResponse": {
-      "additionalProperties": false,
       "description": "`fs/readFile` response.",
       "properties": {
         "data": {
@@ -2704,60 +3030,52 @@
       ],
       "type": "object"
     },
-    "ReadJobsParams": {
+    "ReadFolderContentParams": {
       "additionalProperties": false,
-      "description": "`job/read` params.",
+      "description": "`folder/readContent` params: many small files, or a part of a large one.",
       "properties": {
-        "jobs": {
-          "description": "1 to `limits.job.maxRequestJobs` entries, each with its own position.",
-          "items": {
-            "$ref": "#/definitions/JobReadRequest"
-          },
-          "type": "array"
-        },
-        "maxBytes": {
-          "description": "Most `data` bytes across all entries, at most\n`limits.job.maxReadBytes`, filled in request order: an entry reached\nafter the budget is spent returns its summary and an empty page at\nits start position. 0 reads only summaries.",
+        "connection": {
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         },
-        "returnOn": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ReturnOn"
-            }
-          ],
-          "description": "`anyOutput`: return when any entry has output past its position or\nchanged status; `exit`: when every entry is terminal; `window`: wait\nthe whole window."
+        "files": {
+          "description": "At least one, at most `limits.folder.maxPageEntries`.",
+          "items": {
+            "$ref": "#/definitions/WantedContent"
+          },
+          "type": "array"
         },
-        "waitMs": {
-          "description": "How long to wait, at most `limits.maxWaitMs`. 0 polls.",
+        "folderId": {
+          "type": "string"
+        },
+        "maxBytes": {
+          "description": "Most bytes over all files, at least 1, at most\n`limits.folder.maxContentBytes`.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
         }
       },
       "required": [
-        "jobs",
-        "maxBytes",
-        "waitMs",
-        "returnOn"
+        "folderId",
+        "connection",
+        "files",
+        "maxBytes"
       ],
       "type": "object"
     },
-    "ReadJobsResponse": {
-      "additionalProperties": false,
-      "description": "`job/read` response: one entry per requested job, in request order.",
+    "ReadFolderContentResponse": {
+      "description": "`folder/readContent` response: one answer for each file from the\nbeginning of the request, until `maxBytes` is reached. At least one.",
       "properties": {
-        "jobs": {
-          "description": "Never empty.",
+        "contents": {
           "items": {
-            "$ref": "#/definitions/JobReadEntry"
+            "$ref": "#/definitions/FolderContent"
           },
           "type": "array"
         }
       },
       "required": [
-        "jobs"
+        "contents"
       ],
       "type": "object"
     },
@@ -2789,6 +3107,13 @@
         "returnOn": {
           "$ref": "#/definitions/ReturnOn"
         },
+        "seriesId": {
+          "description": "Name the series of cursor reads that this one begins, such as those of\none tool call. The cursor also moves for a response that was written to\na connection that had already broken. So if the last series of this\nprocess has the same name, its responses were lost and it begins again:\nthe cursor goes back to where it began. Reads that belong to the series\nleave the member out and go on from the cursor. Excludes `after`,\n`tailBytes` and `ack`.",
+          "maxLength": 128,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+          "type": "string"
+        },
         "tailBytes": {
           "description": "Start at `end - tailBytes` instead (clamped at 0). Non-consuming;\nexcludes `after`.",
           "format": "uint64",
@@ -2811,7 +3136,6 @@
       "type": "object"
     },
     "ReadProcessResponse": {
-      "additionalProperties": false,
       "description": "`process/read` response.",
       "properties": {
         "error": {
@@ -2836,7 +3160,7 @@
               "$ref": "#/definitions/LeftoverReport"
             }
           ],
-          "description": "Group members alive after the root exited (`disposition: kept`),\nsampled when this response was built. Absent while running, when\nnone remain, and on platforms without process enumeration."
+          "description": "Group members alive after the root exited, sampled when this\nresponse was built. Absent while running, when none remain, and on platforms without process enumeration."
         },
         "output": {
           "$ref": "#/definitions/OutputPage"
@@ -2913,7 +3237,6 @@
       "type": "object"
     },
     "ReadServerResponse": {
-      "additionalProperties": false,
       "description": "`server/read` response for a single instance. Entries cover every sequence\nfrom `after + 1` through `next` in order. A missing range is explicit.",
       "properties": {
         "end": {
@@ -2953,99 +3276,6 @@
       ],
       "type": "object"
     },
-    "ReadTransferContentParams": {
-      "additionalProperties": false,
-      "description": "`transfer/read` params: read a captured file's content by digest.",
-      "properties": {
-        "digest": {
-          "$ref": "#/definitions/ContentDigest"
-        },
-        "maxBytes": {
-          "description": "1 to `limits.filesystem.transfer.maxContentChunkBytes`.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "offset": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        }
-      },
-      "required": [
-        "operationId",
-        "digest",
-        "offset",
-        "maxBytes"
-      ],
-      "type": "object"
-    },
-    "ReadTransferContentResponse": {
-      "additionalProperties": false,
-      "description": "`transfer/read` response.",
-      "properties": {
-        "data": {
-          "$ref": "#/definitions/ByteChunk"
-        },
-        "truncated": {
-          "description": "Bytes exist after `offset` plus the length of `data`, as for\n`fs/readFile`.",
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "data"
-      ],
-      "type": "object"
-    },
-    "ReadTransferInventoryParams": {
-      "additionalProperties": false,
-      "description": "`transfer/readInventory` params: page a sealed inventory by index.",
-      "properties": {
-        "index": {
-          "description": "Index of the first entry.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "limit": {
-          "description": "1 to `limits.filesystem.transfer.maxInventoryPageEntries`.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        }
-      },
-      "required": [
-        "operationId",
-        "index",
-        "limit"
-      ],
-      "type": "object"
-    },
-    "ReadTransferInventoryResponse": {
-      "additionalProperties": false,
-      "description": "`transfer/readInventory` response.",
-      "properties": {
-        "entries": {
-          "items": {
-            "$ref": "#/definitions/InventoryEntry"
-          },
-          "type": "array"
-        },
-        "nextIndex": {
-          "description": "Index of the next page; absent after the last entry.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
     "RemoveParams": {
       "additionalProperties": false,
       "description": "`fs/remove` params.",
@@ -3073,7 +3303,6 @@
       "type": "object"
     },
     "RemoveResponse": {
-      "additionalProperties": false,
       "description": "`fs/remove` response.",
       "type": "object"
     },
@@ -3107,8 +3336,33 @@
       "type": "object"
     },
     "RenameResponse": {
-      "additionalProperties": false,
       "description": "`fs/rename` response.",
+      "type": "object"
+    },
+    "RequiredFolder": {
+      "additionalProperties": false,
+      "description": "A folder that a command relies on; see\n`CommandSpec::folders`.",
+      "properties": {
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        },
+        "state": {
+          "description": "The folder's `state` must be this or higher. With `access: read`, it must\nalso have no local change to an entry of its common state.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "state"
+      ],
       "type": "object"
     },
     "ReturnOn": {
@@ -3126,13 +3380,12 @@
         },
         {
           "const": "exit",
-          "description": "Return only at the settled exit (for `job/read`: once every entry is\nterminal), even if more than `maxBytes` of output accumulates.",
+          "description": "Return only at the settled exit, even if more than `maxBytes` of\noutput accumulates.",
           "type": "string"
         }
       ]
     },
     "ScanCeilings": {
-      "additionalProperties": false,
       "description": "Ceilings of `fs/scan`: root and pattern counts, then its quotas.",
       "properties": {
         "maxDurationMs": {
@@ -3177,7 +3430,6 @@
       "type": "object"
     },
     "ScanEntry": {
-      "additionalProperties": false,
       "description": "One selected entry below a root.",
       "properties": {
         "content": {
@@ -3212,6 +3464,87 @@
       "minLength": 9,
       "pattern": "^scan:v1:[^\\u0000-\\u001F\\u007F-\\u009F]+$",
       "type": "string"
+    },
+    "ScanFolderParams": {
+      "additionalProperties": false,
+      "description": "`folder/scan` params. Without `cursor`, compares the folder now: what was\nwritten before the request is in the answer. A cursor whose comparison is\ngone is `expired`: start again without one.",
+      "properties": {
+        "all": {
+          "description": "Report every entry, also those without a local change. One with a common\nstate that stays behind, such as a `notStorable` or `unreadable` one, is\nreported as if it was unchanged.",
+          "type": "boolean"
+        },
+        "complete": {
+          "description": "Somebody relies on it that every change is taken now, such as before a\nfolder is disconnected. Files that change too often are reported as well.\nWhether that was everything, `unreportedCount` of the answer says.",
+          "type": "boolean"
+        },
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cursor": {
+          "description": "The next page of an earlier comparison, which the next one ends.",
+          "type": "string"
+        },
+        "epoch": {
+          "description": "Makes this the epoch of the folder.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        },
+        "limit": {
+          "description": "Most entries to return, at most `limits.folder.maxPageEntries`. There\nare fewer if the message would become too large.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "folderId",
+        "connection",
+        "epoch",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "ScanFolderResponse": {
+      "description": "`folder/scan` response.",
+      "properties": {
+        "entries": {
+          "description": "In the byte order of their paths. None if the folder is `unavailable`.",
+          "items": {
+            "$ref": "#/definitions/FolderEntry"
+          },
+          "type": "array"
+        },
+        "leftBehind": {
+          "description": "With the first page: everything that is left behind, at most\n`limits.folder.maxLeftBehind` with the largest first.",
+          "items": {
+            "$ref": "#/definitions/LeftBehind"
+          },
+          "type": "array"
+        },
+        "nextCursor": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/FolderStatus"
+        },
+        "unreportedCount": {
+          "description": "With the first page: entries of the common state that are not in\n`entries` although they have a local change, or nobody can tell whether\nthey have one. Their version on the machine would be lost if it was\nreplaced now. `notStorable` ones do not count: there is nothing here.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "entries"
+      ],
+      "type": "object"
     },
     "ScanLimits": {
       "additionalProperties": false,
@@ -3297,7 +3630,6 @@
       "type": "object"
     },
     "ScanResponse": {
-      "additionalProperties": false,
       "description": "`fs/scan` response: one result per requested root, in request order.",
       "properties": {
         "roots": {
@@ -3344,7 +3676,6 @@
       "description": "The outcome of one root.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "description": "Every selected entry, plus what was skipped and why.",
           "properties": {
             "canonicalPath": {
@@ -3393,7 +3724,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "The selection matches `ifNoneMatch`.",
           "properties": {
             "fingerprint": {
@@ -3415,7 +3745,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "The root does not exist.",
           "properties": {
             "kind": {
@@ -3433,7 +3762,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "The root could not be scanned; no entries are returned for it.",
           "properties": {
             "error": {
@@ -3457,7 +3785,6 @@
       ]
     },
     "ScanSkip": {
-      "additionalProperties": false,
       "description": "An entry a scan left out.",
       "properties": {
         "path": {
@@ -3509,11 +3836,16 @@
           "const": "unreadable",
           "description": "The entry vanished or could not be read during the walk.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "SearchCeilings": {
-      "additionalProperties": false,
       "description": "Ceilings of `fs/searchText` quotas, field for field.",
       "properties": {
         "maxBytes": {
@@ -3594,7 +3926,6 @@
       "type": "object"
     },
     "SearchTextMatch": {
-      "additionalProperties": false,
       "description": "One matching line.",
       "properties": {
         "line": {
@@ -3651,7 +3982,6 @@
       "type": "object"
     },
     "SearchTextResponse": {
-      "additionalProperties": false,
       "description": "`fs/searchText` response.",
       "properties": {
         "elapsedMs": {
@@ -3733,9 +4063,94 @@
         }
       ]
     },
+    "SecretCapabilities": {
+      "description": "Deliveries of a `SecretVariable`.",
+      "properties": {
+        "file": {
+          "description": "`as: file` and `as: plainFile`.",
+          "type": "boolean"
+        },
+        "hidden": {
+          "description": "`as: hidden`. Only an endpoint outside the machine can keep this\npromise: a daemon that runs as the same user as the programs cannot.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "SecretDelivery": {
+      "description": "How a program gets a secret or a file.",
+      "oneOf": [
+        {
+          "const": "value",
+          "description": "The variable holds the secret.",
+          "type": "string"
+        },
+        {
+          "const": "file",
+          "description": "The variable holds the absolute path of a private file with the\nsecret. The path of a name never changes; the file is replaced as a\nwhole when the secret changes, and removed when a later start's\n`secretFiles` no longer names it. A text secret always ends with a\nline break in the file. Needs `capabilities.secrets.file`.",
+          "type": "string"
+        },
+        {
+          "const": "plainFile",
+          "description": "A plain setting written to a file just like `file`. Its content\nstays visible in output. Needs `capabilities.secrets.file`.",
+          "type": "string"
+        },
+        {
+          "const": "hidden",
+          "description": "The variable holds a placeholder. Whatever carries the program's\nrequests puts the secret in its place, outside the program's reach\nand only toward `audience`. Needs `capabilities.secrets.hidden`.",
+          "type": "string"
+        }
+      ]
+    },
+    "SecretEncoding": {
+      "description": "The encoding of a secret that is not text.",
+      "oneOf": [
+        {
+          "const": "base64",
+          "description": "Padded standard base64.",
+          "type": "string"
+        }
+      ]
+    },
     "SecretString": {
       "description": "A secret value carried on the wire, such as a `secretEnv` value, a\nregistration key or a stream token. It serializes as a plain string;\n`Debug` is redacted so structured logging never prints it.",
       "type": "string"
+    },
+    "SecretVariable": {
+      "additionalProperties": false,
+      "description": "One entry of `secretEnv`. Secrets are masked in the program's output.\nA plain setting can use the same file delivery without masking.",
+      "properties": {
+        "as": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/SecretDelivery"
+            }
+          ],
+          "description": "What the variable holds; the secret itself when absent. Any other\ndelivery needs its capability under `capabilities.secrets`."
+        },
+        "audience": {
+          "description": "The addresses the secret is meant to be sent to, each covering\neverything below it; empty when its owner named none. A statement\nabout the secret, not an instruction: a daemon that keeps the secret\naway from programs must hold to it, and any other daemon may ignore\nit.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "encoding": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SecretEncoding"
+            }
+          ],
+          "description": "How `value` encodes the secret; plain text when absent. An encoded\nsecret can only be delivered as a file, which holds the decoded\nbytes."
+        },
+        "value": {
+          "$ref": "#/definitions/SecretString"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
     },
     "SendServerParams": {
       "additionalProperties": false,
@@ -3759,7 +4174,6 @@
       "type": "object"
     },
     "SendServerResponse": {
-      "additionalProperties": false,
       "description": "`server/send` response.",
       "properties": {
         "outcome": {
@@ -3791,7 +4205,6 @@
       "type": "object"
     },
     "ServerCapabilities": {
-      "additionalProperties": false,
       "description": "Configured servers on the environment. Each pair of `driver` and `name`\noccurs at most once.",
       "properties": {
         "servers": {
@@ -3815,7 +4228,6 @@
       "type": "object"
     },
     "ServerDescriptor": {
-      "additionalProperties": false,
       "description": "Public identity of a server launch definition local to this environment.",
       "properties": {
         "displayName": {
@@ -3868,8 +4280,14 @@
           "const": "lost",
           "description": "These journal entries have been lost. Reaching the backlog cap\napplies backpressure and never causes this gap.",
           "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet. The entries cannot be returned.",
+          "type": "string"
         }
-      ]
+      ],
+      "x-lightspeed-unknown-value": "unknown"
     },
     "ServerInstanceId": {
       "description": "`instanceId`: identity of one launch and its journal, chosen by the\ncaller or, for a keyed start, by envd.",
@@ -3943,7 +4361,6 @@
       "description": "State of the supervised process tree. Terminal states have a settled\njournal end, so readers can drain the tail after any termination.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "starting",
@@ -3956,7 +4373,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "running",
@@ -3969,7 +4385,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "stopping",
@@ -3982,7 +4397,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "Natural exit, after the owned tree and output have settled.",
           "properties": {
             "exit": {
@@ -4000,7 +4414,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "A stop has completed: `server/stop`, an expired read lease or a\ndeliberate daemon shutdown.",
           "properties": {
             "kind": {
@@ -4014,7 +4427,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "Supervision was lost, e.g. by a daemon restart with a live instance.",
           "properties": {
             "kind": {
@@ -4028,7 +4440,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "Launch or capture failed. The error identifies the failure.",
           "properties": {
             "error": {
@@ -4051,7 +4462,6 @@
       "description": "One journal item. Message sequences start at one within each instance.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "properties": {
             "data": {
               "$ref": "#/definitions/ServerMessage"
@@ -4081,7 +4491,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "description": "Unavailable inclusive interval `from..=through`.",
           "properties": {
             "from": {
@@ -4120,7 +4529,6 @@
       "type": "string"
     },
     "ServerLimits": {
-      "additionalProperties": false,
       "description": "Ceilings of `server/*`. Journal occupancy counts only unacknowledged\nmessage bytes plus one LF per message. Acknowledging frees capacity.",
       "properties": {
         "maxIdleStopMs": {
@@ -4243,7 +4651,6 @@
       ]
     },
     "ServerStderrTail": {
-      "additionalProperties": false,
       "description": "Bounded diagnostic bytes, independent of stdout import and acknowledgement.",
       "properties": {
         "data": {
@@ -4263,7 +4670,6 @@
       "type": "object"
     },
     "ShellInfo": {
-      "additionalProperties": false,
       "description": "One verified shell installation. Executables use the environment path grammar;\nversions are observed by the daemon, not inferred from executable names.",
       "properties": {
         "executable": {
@@ -4301,65 +4707,7 @@
       "pattern": "^SIG[A-Z0-9+]{1,16}$",
       "type": "string"
     },
-    "SpecialFilePolicy": {
-      "description": "Devices, FIFOs and sockets met during a capture.",
-      "oneOf": [
-        {
-          "const": "reject",
-          "description": "Fail the operation (`notRegularFile`).",
-          "type": "string"
-        },
-        {
-          "const": "skip",
-          "description": "Leave them out and report them in `skipped`.",
-          "type": "string"
-        }
-      ]
-    },
-    "StartJobsParams": {
-      "additionalProperties": false,
-      "description": "`job/start` params. All-or-nothing: either every job is accepted (or\nreplayed) or none is.",
-      "properties": {
-        "jobs": {
-          "description": "1 to `limits.job.maxRequestJobs` jobs.",
-          "items": {
-            "$ref": "#/definitions/JobSpec"
-          },
-          "type": "array"
-        },
-        "requestId": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/JobRequestId"
-            }
-          ],
-          "description": "Idempotency key of this start. Retrying with the same request id and\nidentical jobs replays the existing jobs; reusing a job id with\nanother request id or spec is `failedPrecondition` (`jobIdInUse`)."
-        }
-      },
-      "required": [
-        "requestId",
-        "jobs"
-      ],
-      "type": "object"
-    },
-    "StartJobsResponse": {
-      "additionalProperties": false,
-      "description": "`job/start` response: one summary per requested job, in request order.",
-      "properties": {
-        "jobs": {
-          "description": "Never empty.",
-          "items": {
-            "$ref": "#/definitions/JobSummary"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "jobs"
-      ],
-      "type": "object"
-    },
-    "StartProcessParams": {
+    "StartAndReadProcessParams": {
       "additionalProperties": false,
       "description": "`process/start` params.",
       "properties": {
@@ -4372,7 +4720,7 @@
               "$ref": "#/definitions/ProcessId"
             }
           ],
-          "description": "Caller-chosen handle, reserved before any side effect: a start whose\nid is already in use (running, retained or remembered by a tombstone)\nis `alreadyExists` and runs nothing."
+          "description": "Caller-chosen handle, reserved before any side effect: whatever a\nstart answers, an id that is already in use (running, retained,\nremembered by a tombstone or from an earlier daemon instance) runs\nnothing. Without `read` that is `alreadyExists`."
         },
         "pty": {
           "anyOf": [
@@ -4381,6 +4729,14 @@
             }
           ],
           "description": "Run under a PTY of this size. The PTY master is the input: `input`\nmust then be `none` or `bytes`, and `process/write` is always\naccepted while the process runs. Requires\n`capabilities.process.pty`."
+        },
+        "read": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FirstRead"
+            }
+          ],
+          "description": "Wait for the process and answer its first page with the start.\n\nIt makes the start repeatable. A caller that lost the answer sends the\nsame request again and gets the process that its first attempt\nstarted, with the output from the beginning. The command must be the\nsame, apart from its variables; another one under the id is\n`alreadyExists`. An id whose process can no longer be read is\n`notFound` with reason `expired` or `daemonRestarted`."
         }
       },
       "required": [
@@ -4389,15 +4745,48 @@
       ],
       "type": "object"
     },
+    "StartFailure": {
+      "description": "Why a command could not be started.",
+      "oneOf": [
+        {
+          "const": "commandNotFound",
+          "description": "There is no such program.",
+          "type": "string"
+        },
+        {
+          "const": "notExecutable",
+          "description": "The program is there, but the system refuses to run it: a missing\npermission, or a format it does not know.",
+          "type": "string"
+        },
+        {
+          "const": "workingDirectory",
+          "description": "`cwd` does not exist or is not a directory.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "A reason this side does not know yet.",
+          "type": "string"
+        }
+      ],
+      "x-lightspeed-unknown-value": "unknown"
+    },
     "StartProcessResponse": {
-      "additionalProperties": false,
-      "description": "`process/start` response, sent once the process runs.",
+      "description": "`process/start` response, sent once the process runs, or once the wait of\n`read` is over.",
       "properties": {
         "pid": {
           "description": "OS pid of the root process; a process group id only on POSIX. Never\na durable identity or a Windows Job Object handle.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "read": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReadProcessResponse"
+            }
+          ],
+          "description": "The first page and the state. Present exactly when the request had\n`read`."
         }
       },
       "required": [
@@ -4425,6 +4814,13 @@
           ],
           "description": "With `name`, selects the launch definition. An unconfigured pair is\n`notFound` (`unknownServer`)."
         },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables supplied only to a newly launched process, over those of its\nlaunch definition. Existing instances keep their environment, so a\nrepeated request may carry other variables than the first one.",
+          "type": "object"
+        },
         "instance": {
           "$ref": "#/definitions/ServerInstanceSelection"
         },
@@ -4441,10 +4837,17 @@
         },
         "secretEnv": {
           "additionalProperties": {
-            "$ref": "#/definitions/SecretString"
+            "$ref": "#/definitions/SecretVariable"
           },
-          "description": "Credentials supplied only to a newly launched process. Existing\ninstances keep their environment. Values are omitted from start receipts.\nLiteral nonempty values are masked in stderr. A stdout frame containing\none fails the instance before journaling rather than rewriting the frame.",
+          "description": "Secrets and plain files, supplied like `env`. No name is in both.\nValues are omitted from start receipts. Literal nonempty secrets are\nmasked in stderr. A stdout frame containing one fails the instance\nbefore journaling. Plain file contents may appear in either stream.",
           "type": "object"
+        },
+        "secretFiles": {
+          "description": "The names of all variables this environment delivers as files, as in a\ncommand's `secretFiles`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -4455,7 +4858,6 @@
       "type": "object"
     },
     "StartServerResponse": {
-      "additionalProperties": false,
       "description": "`server/start` response. Instances still starting may report `starting`\nwhen a concurrent retry observes their reservation.",
       "properties": {
         "keyed": {
@@ -4489,7 +4891,6 @@
       "type": "object"
     },
     "StopServerResponse": {
-      "additionalProperties": false,
       "description": "`server/stop` response. While `stopping`, use `server/read` for the final\nstate and journal position. Stopping preserves journal and send receipts.",
       "properties": {
         "state": {
@@ -4502,7 +4903,7 @@
       "type": "object"
     },
     "StoppedBy": {
-      "description": "Why the daemon stopped a process or job that did not exit on its own.\nSet only when the daemon signalled a root that was still running.",
+      "description": "Why the daemon stopped a process that did not exit on its own.\nSet only when the daemon signalled a root that was still running.",
       "oneOf": [
         {
           "const": "timeout",
@@ -4511,32 +4912,12 @@
         },
         {
           "const": "terminate",
-          "description": "`process/terminate` with `terminate`, or `job/cancel` without\n`force`: stopped using the advertised termination mode.",
+          "description": "`process/terminate` with `terminate`: stopped using the advertised\ntermination mode.",
           "type": "string"
         },
         {
           "const": "kill",
-          "description": "`process/terminate` with `kill`, or `job/cancel` with `force`:\nforced tree termination at once.",
-          "type": "string"
-        }
-      ]
-    },
-    "SymlinkPolicy": {
-      "description": "Symlinks met during a capture.",
-      "oneOf": [
-        {
-          "const": "expandInside",
-          "description": "Capture a link whose target stays inside the selection as the entry\nit points to; a link leaving the selection or a cycle fails the\noperation (`symlinkRejected`). A dangling link inside the selection\nis left out and reported in `skipped` as `symlink`.",
-          "type": "string"
-        },
-        {
-          "const": "skip",
-          "description": "Leave every link out and report it in `skipped`.",
-          "type": "string"
-        },
-        {
-          "const": "reject",
-          "description": "Fail on the first link.",
+          "description": "`process/terminate` with `kill`: forced tree termination at once.",
           "type": "string"
         }
       ]
@@ -4559,7 +4940,6 @@
       "type": "object"
     },
     "TerminateProcessResponse": {
-      "additionalProperties": false,
       "description": "`process/terminate` response, sent once the signal was delivered (any\nescalation continues in the background).",
       "properties": {
         "running": {
@@ -4570,7 +4950,7 @@
       "type": "object"
     },
     "TerminationMode": {
-      "description": "How semantic termination works. Kill always forces the whole owned group/job.",
+      "description": "How semantic termination works. Kill always forces the whole owned tree.",
       "oneOf": [
         {
           "const": "gracefulThenKill",
@@ -4584,409 +4964,10 @@
         }
       ]
     },
-    "TransferCeilings": {
-      "additionalProperties": false,
-      "description": "Ceilings of `transfer/*`: capacity, page and chunk sizes, receipt\nretention, then the per-operation quotas.",
-      "properties": {
-        "maxActiveOperations": {
-          "description": "Operations not yet complete, aborted or failed, across connections;\na begin beyond it is `busy` (`transferCapacity`).",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxContentChunkBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxDepth": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxDurationMs": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxEntries": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxFileBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxInventoryPageEntries": {
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxManifestBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxTotalBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "receiptRetentionMs": {
-          "description": "How long a finished operation's receipt is answered.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "maxActiveOperations",
-        "maxContentChunkBytes",
-        "maxInventoryPageEntries",
-        "receiptRetentionMs",
-        "maxEntries",
-        "maxDepth",
-        "maxFileBytes",
-        "maxTotalBytes",
-        "maxManifestBytes",
-        "maxDurationMs"
-      ],
-      "type": "object"
-    },
-    "TransferLimits": {
-      "additionalProperties": false,
-      "description": "Caller quotas of one operation; each at most its advertised ceiling.",
-      "properties": {
-        "maxDepth": {
-          "description": "The selected root has depth 0.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxDurationMs": {
-          "description": "From begin to commit.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxEntries": {
-          "description": "Entries, the selected root included.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxFileBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxManifestBytes": {
-          "description": "Encoded inventory size.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "maxTotalBytes": {
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "maxEntries",
-        "maxDepth",
-        "maxFileBytes",
-        "maxTotalBytes",
-        "maxManifestBytes",
-        "maxDurationMs"
-      ],
-      "type": "object"
-    },
-    "TransferOnExisting": {
-      "description": "What a materialize does with an existing destination.",
-      "oneOf": [
-        {
-          "const": "error",
-          "description": "Refuse at begin (`alreadyExists`).",
-          "type": "string"
-        },
-        {
-          "const": "replace",
-          "description": "Replace it atomically at commit.",
-          "type": "string"
-        }
-      ]
-    },
-    "TransferOperationId": {
-      "description": "`operationId` of one transfer operation.",
-      "maxLength": 128,
-      "minLength": 1,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
-      "type": "string"
-    },
-    "TransferOperationParams": {
-      "additionalProperties": false,
-      "description": "Params of `transfer/advance`, `transfer/getStatus`, `transfer/commit`\nand `transfer/abort`: each names only the operation.",
-      "properties": {
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        }
-      },
-      "required": [
-        "operationId"
-      ],
-      "type": "object"
-    },
-    "TransferPhase": {
-      "description": "Where an operation stands; see the module docs for the order per\nselection kind.",
-      "oneOf": [
-        {
-          "enum": [
-            "complete",
-            "aborted"
-          ],
-          "type": "string"
-        },
-        {
-          "const": "scanning",
-          "description": "The daemon walks a tree: the capture source, or the destination of a\nmaterialize. Advance until the phase changes.",
-          "type": "string"
-        },
-        {
-          "const": "inventory",
-          "description": "Capture: the inventory is sealed and pageable. Materialize: waiting\nfor appended entries.",
-          "type": "string"
-        },
-        {
-          "const": "content",
-          "description": "Waiting for the content of `transfer/listMissing` digests.",
-          "type": "string"
-        },
-        {
-          "const": "staging",
-          "description": "The daemon assembles the staged tree. Advance until `ready`.",
-          "type": "string"
-        },
-        {
-          "const": "ready",
-          "description": "Ready for `transfer/commit`.",
-          "type": "string"
-        },
-        {
-          "const": "failed",
-          "description": "Stopped by an error; see `error`.",
-          "type": "string"
-        }
-      ]
-    },
-    "TransferSelection": {
-      "description": "What one operation transfers.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Read a file or tree out of the environment.",
-          "properties": {
-            "filter": {
-              "$ref": "#/definitions/TreeFilter"
-            },
-            "kind": {
-              "const": "capture",
-              "type": "string"
-            },
-            "source": {
-              "$ref": "#/definitions/EnvironmentPath"
-            },
-            "specialFiles": {
-              "$ref": "#/definitions/SpecialFilePolicy"
-            },
-            "symlinks": {
-              "$ref": "#/definitions/SymlinkPolicy"
-            }
-          },
-          "required": [
-            "kind",
-            "source"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Write a tree into the environment, replacing `destination` atomically\nat commit.",
-          "properties": {
-            "destination": {
-              "$ref": "#/definitions/EnvironmentPath"
-            },
-            "kind": {
-              "const": "materialize",
-              "type": "string"
-            },
-            "onExisting": {
-              "$ref": "#/definitions/TransferOnExisting"
-            }
-          },
-          "required": [
-            "kind",
-            "destination"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "Write exactly one file with `fs/writeFile` semantics: staged,\natomic, an existing target keeps its permissions, an in-root symlink\nat `destination` is followed.",
-          "properties": {
-            "create": {
-              "$ref": "#/definitions/WriteCondition"
-            },
-            "destination": {
-              "$ref": "#/definitions/EnvironmentPath"
-            },
-            "executable": {
-              "type": "boolean"
-            },
-            "ifMatch": {
-              "anyOf": [
-                {
-                  "$ref": "#/definitions/FileVersion"
-                }
-              ]
-            },
-            "kind": {
-              "const": "writeFile",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "destination"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "TransferSkip": {
-      "additionalProperties": false,
-      "description": "An entry a capture left out.",
-      "properties": {
-        "path": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/TreePath"
-            }
-          ],
-          "description": "Absent when the entry's name is not UTF-8."
-        },
-        "reason": {
-          "$ref": "#/definitions/TransferSkipReason"
-        }
-      },
-      "required": [
-        "reason"
-      ],
-      "type": "object"
-    },
-    "TransferSkipReason": {
-      "description": "Why a capture left an entry out.",
-      "oneOf": [
-        {
-          "const": "symlink",
-          "description": "`symlinks: skip`, or a dangling link under `symlinks: expandInside`.",
-          "type": "string"
-        },
-        {
-          "const": "specialFile",
-          "description": "`specialFiles: skip`.",
-          "type": "string"
-        },
-        {
-          "const": "nonUtf8Name",
-          "description": "The name is not UTF-8; such entries are always skipped.",
-          "type": "string"
-        }
-      ]
-    },
-    "TransferStatus": {
-      "additionalProperties": false,
-      "description": "The operation's status: the response of `transfer/begin`,\n`transfer/advance`, `transfer/getStatus`, `transfer/append`,\n`transfer/commit` and `transfer/abort`.",
-      "properties": {
-        "deadlineAtMs": {
-          "description": "When `maxDurationMs` runs out for an active operation.",
-          "format": "int64",
-          "type": "integer"
-        },
-        "entryCount": {
-          "description": "Entries in the inventory so far.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "error": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ProtocolError"
-            }
-          ],
-          "description": "Why the operation failed; present exactly when `phase` is `failed`."
-        },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        },
-        "phase": {
-          "$ref": "#/definitions/TransferPhase"
-        },
-        "receiptExpiresAtMs": {
-          "description": "When the receipt of a finished (complete, aborted or failed)\noperation stops being answered; afterwards calls are `notFound`\n(`expired`).",
-          "format": "int64",
-          "type": "integer"
-        },
-        "reusedBytes": {
-          "description": "Content bytes satisfied from files already at the destination.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "skipped": {
-          "description": "The first\n`MAX_LISTED_SKIPS` entries a\ncapture left out under its policies.",
-          "items": {
-            "$ref": "#/definitions/TransferSkip"
-          },
-          "type": "array"
-        },
-        "skippedEntryCount": {
-          "description": "Total number of entries left out, listed or not; present whenever it\nis not zero.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "totalBytes": {
-          "description": "File bytes in the inventory so far.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "transferredBytes": {
-          "description": "Content bytes moved over the wire.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "operationId",
-        "phase",
-        "entryCount",
-        "totalBytes",
-        "transferredBytes",
-        "reusedBytes"
-      ],
-      "type": "object"
-    },
     "TreeContent": {
-      "description": "What a tree entry is: a scan entry or a transfer inventory entry.\nDigests identify raw file bytes, not paths or modes.",
+      "description": "What a tree entry is, in a scan or a folder.\nDigests identify raw file bytes, not paths or modes.",
       "oneOf": [
         {
-          "additionalProperties": false,
           "properties": {
             "kind": {
               "const": "directory",
@@ -4999,7 +4980,6 @@
           "type": "object"
         },
         {
-          "additionalProperties": false,
           "properties": {
             "digest": {
               "anyOf": [
@@ -5007,7 +4987,7 @@
                   "$ref": "#/definitions/ContentDigest"
                 }
               ],
-              "description": "Scans: present when `includeDigests` was set. Transfer\ninventories: always present; an appended file entry without it\nis `invalidParams`."
+              "description": "Scans: present when `includeDigests` was set."
             },
             "executable": {
               "type": "boolean"
@@ -5070,11 +5050,120 @@
       "type": "object"
     },
     "TreePath": {
-      "description": "A relative, normalized path below a selected root: segments joined by\n`/`, without empty, `.` or `..` segments. The single segment `.` names\nthe root itself. At most 4096 bytes. Used for scan, inventory and\ntransfer entries.",
+      "description": "A relative, normalized path below a selected root: segments joined by\n`/`, without empty, `.` or `..` segments. The single segment `.` names\nthe root itself. At most 4096 bytes. Used for the entries\nof scans and folders.",
       "maxLength": 4096,
       "minLength": 1,
       "pattern": "^(\\.|(?!\\.\\.?(/|$))[^/\\u0000]+(/(?!\\.\\.?(/|$))[^/\\u0000]+)*)$",
       "type": "string"
+    },
+    "WaitFoldersParams": {
+      "additionalProperties": false,
+      "description": "`folder/wait` params: wait until one of the folders has another\n`changeCount`, and nothing was written to it for `settleMs`. A folder that\nkeeps changing is reported after ten times that. Waiting does not count as use.",
+      "properties": {
+        "folders": {
+          "items": {
+            "$ref": "#/definitions/AwaitedFolder"
+          },
+          "type": "array"
+        },
+        "settleMs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "waitMs": {
+          "description": "At most `limits.maxWaitMs`.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "folders",
+        "settleMs",
+        "waitMs"
+      ],
+      "type": "object"
+    },
+    "WaitFoldersResponse": {
+      "description": "`folder/wait` response: the folders with another `changeCount`, or that\nare not connected under that number any more (left out of `folders`,\nnamed in `gone`). Both empty once the time is over.",
+      "properties": {
+        "folders": {
+          "items": {
+            "$ref": "#/definitions/FolderStatus"
+          },
+          "type": "array"
+        },
+        "gone": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "WaitProcessesParams": {
+      "additionalProperties": false,
+      "description": "`process/wait` params.",
+      "properties": {
+        "processIds": {
+          "description": "1 to `MAX_WAIT_PROCESSES` ids.",
+          "items": {
+            "$ref": "#/definitions/ProcessId"
+          },
+          "type": "array"
+        },
+        "waitMs": {
+          "description": "How long to wait while all of them run, at most `limits.maxWaitMs`. 0\npolls.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "processIds",
+        "waitMs"
+      ],
+      "type": "object"
+    },
+    "WaitProcessesResponse": {
+      "description": "`process/wait` response, sent as soon as one of the processes is no longer\nrunning, or once `waitMs` is over: one entry per requested id, in request\norder. Waiting is not reading: it neither moves a cursor nor starts the\nretention that follows a complete read.",
+      "properties": {
+        "processes": {
+          "description": "Never empty.",
+          "items": {
+            "$ref": "#/definitions/ProcessWaitEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "processes"
+      ],
+      "type": "object"
+    },
+    "WantedContent": {
+      "additionalProperties": false,
+      "description": "Content of one file, by the digest that a scan reported. Only a file that\na scan can report has one.",
+      "properties": {
+        "digest": {
+          "$ref": "#/definitions/ContentDigest"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "$ref": "#/definitions/TreePath"
+        }
+      },
+      "required": [
+        "path",
+        "digest"
+      ],
+      "type": "object"
     },
     "WriteCondition": {
       "description": "When `fs/writeFile` may write.",
@@ -5109,7 +5198,7 @@
               "$ref": "#/definitions/ByteChunk"
             }
           ],
-          "description": "At most `limits.filesystem.maxWriteFileBytes`; larger files go\nthrough `transfer/*` with a `writeFile` selection."
+          "description": "The whole file, or with `part` a part of it. At most\n`limits.filesystem.maxWriteFileBytes`."
         },
         "executable": {
           "description": "Set the execute bits (the read bits' pattern). Without it a new file\ngets the default mode and an existing file keeps its mode.",
@@ -5123,6 +5212,14 @@
           ],
           "description": "Write only when the current file's version equals this token;\notherwise `failedPrecondition` (`ifMatchFailed`)."
         },
+        "part": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FilePart"
+            }
+          ],
+          "description": "`data` is only a part of the file. The file is written once all of it is\nhere, with the other members of the request that completed it."
+        },
         "path": {
           "$ref": "#/definitions/EnvironmentPath"
         }
@@ -5134,21 +5231,60 @@
       "type": "object"
     },
     "WriteFileResponse": {
-      "additionalProperties": false,
       "description": "`fs/writeFile` response.",
       "properties": {
+        "receivedBytes": {
+          "description": "Present while parts are missing: how much of the file is here. The next\npart begins there.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
         "version": {
-          "allOf": [
+          "anyOf": [
             {
               "$ref": "#/definitions/FileVersion"
             }
           ],
-          "description": "Version of the written file."
+          "description": "Version of the written file. Absent while parts of it are missing."
+        }
+      },
+      "type": "object"
+    },
+    "WriteFolderContentParams": {
+      "additionalProperties": false,
+      "description": "`folder/writeContent` params: many small contents, or a part of a large\none. The daemon keeps them until a sync finishes, also over a restart. One\nwhose change was not made stays longer, within bounds, so that the next sync\nneed not send it again: ask with `folder/listMissing`. If too much waits to be\nused, others make room for the new ones, and their changes are\n`missingContent`: send these again, one after the other.",
+      "properties": {
+        "connection": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "folderId": {
+          "type": "string"
+        },
+        "parts": {
+          "description": "At most `limits.folder.maxPageEntries`, and\n`limits.folder.maxContentBytes` of data together.",
+          "items": {
+            "$ref": "#/definitions/ContentPart"
+          },
+          "type": "array"
         }
       },
       "required": [
-        "version"
+        "folderId",
+        "connection",
+        "epoch",
+        "parts"
       ],
+      "type": "object"
+    },
+    "WriteFolderContentResponse": {
+      "description": "`folder/writeContent` response. A complete content that does not have its\ndigest is `failedPrecondition` (`digestMismatch`), and is dropped.",
       "type": "object"
     },
     "WriteProcessParams": {
@@ -5177,7 +5313,6 @@
       "type": "object"
     },
     "WriteProcessResponse": {
-      "additionalProperties": false,
       "description": "`process/write` response.",
       "properties": {
         "acceptedBytes": {
@@ -5191,57 +5326,10 @@
         "acceptedBytes"
       ],
       "type": "object"
-    },
-    "WriteTransferContentParams": {
-      "additionalProperties": false,
-      "description": "`transfer/write` params: upload content for a missing digest. Chunks for\none digest arrive in order; an identical chunk may be retried.\nDifferent digests may be uploaded concurrently.",
-      "properties": {
-        "data": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/ByteChunk"
-            }
-          ],
-          "description": "At most `limits.filesystem.transfer.maxContentChunkBytes`."
-        },
-        "digest": {
-          "$ref": "#/definitions/ContentDigest"
-        },
-        "offset": {
-          "description": "Must equal the digest's next expected offset.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "operationId": {
-          "$ref": "#/definitions/TransferOperationId"
-        }
-      },
-      "required": [
-        "operationId",
-        "digest",
-        "offset",
-        "data"
-      ],
-      "type": "object"
-    },
-    "WriteTransferContentResponse": {
-      "additionalProperties": false,
-      "description": "`transfer/write` response.",
-      "properties": {
-        "nextOffset": {
-          "description": "The digest's next expected offset; equal to its size once complete\nand verified.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "nextOffset"
-      ],
-      "type": "object"
     }
   },
-  "description": "Every wire type of the data plane, protocol version 7.",
-  "title": "Lightspeed environment data plane"
+  "description": "Every wire type of the data plane, protocol version 8.0.",
+  "title": "Lightspeed environment data plane",
+  "x-lightspeed-protocol-revision": 0,
+  "x-lightspeed-protocol-version": 8
 }

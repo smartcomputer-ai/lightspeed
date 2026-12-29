@@ -70,14 +70,15 @@ impl Kubernetes {
         let filter = ListParams::default().labels(&format!("{MANAGED_BY}={MANAGER}"));
         let environments =
             timeout(Duration::from_secs(10), self.environments.list(&filter)).await??;
-        // A healthy namespace costs five lists regardless of the number of
+        // A healthy namespace costs six lists regardless of the number of
         // workspaces. Recheck discrepancies live, just as on the watch path.
-        let (pods, claims, services, sets) = timeout(Duration::from_secs(10), async {
+        let (pods, claims, services, sets, policies) = timeout(Duration::from_secs(10), async {
             tokio::try_join!(
                 self.pods.list(&filter),
                 self.claims.list(&filter),
                 self.services.list(&filter),
                 self.sets.list(&filter),
+                self.policies.list(&filter),
             )
         })
         .await??;
@@ -85,10 +86,12 @@ impl Kubernetes {
         let mut claims = by_name(claims);
         let mut services = by_name(services);
         let mut sets = by_name(sets);
+        let mut policies = by_name(policies);
         let mut candidates = Vec::new();
         for cr in environments {
             let uid = cr.uid().context("missing CR UID")?;
             let child = pod::pod_name(&uid);
+            let differs = self.policy_differs(&cr, policies.remove(&child).as_ref());
             let change = if cr.spec.template.workspace.is_some() {
                 let live = Live {
                     claim: claims.remove(&child),
@@ -100,7 +103,7 @@ impl Kubernetes {
             } else {
                 ephemeral_change(&cr, pods.remove(&child).as_ref())
             };
-            if change {
+            if change || differs {
                 candidates.push(cr.name_any());
             }
         }
@@ -222,6 +225,7 @@ impl Kubernetes {
             }
             return Ok(());
         }
+        self.apply_policy(cr).await?;
         if status.pod_uid.is_some() {
             return Ok(());
         }

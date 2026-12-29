@@ -112,10 +112,13 @@ pub(super) fn tool_batch_abandoned(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn state_with_run(status: RunStatus, batch: Option<u64>) -> CoreAgentState {
+    pub(in super::super) fn state_with_run(
+        status: RunStatus,
+        batch: Option<u64>,
+    ) -> CoreAgentState {
         let mut state = CoreAgentState::default();
         state.runs.active = Some(harness::ActiveRun {
             context_recovery: Default::default(),
@@ -128,6 +131,7 @@ mod tests {
             input_delivered: false,
             run_config: crate::default_run_config(),
             model_facts: Default::default(),
+            awaiting_preparation: false,
             config_revision: 0,
             first_seq: harness::EventSeq::new(1),
             accepted_at_ms: 1,
@@ -144,6 +148,7 @@ mod tests {
             tool_batches: Default::default(),
             completed_tool_batches: Default::default(),
             notify_on_terminal: Vec::new(),
+            running_commands_question: None,
         });
         state
     }

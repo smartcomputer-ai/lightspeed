@@ -52,10 +52,16 @@ pub async fn invoke_run_process(
 
     process
         .run_process(ProcessRequest {
+            process_id: ctx
+                .command
+                .as_ref()
+                .map(|command| command.process_id.clone()),
             argv: args.argv,
             cwd,
             env: args.env,
             secret_env: BTreeMap::new(),
+            secret_files: None,
+            folders: Vec::new(),
             stdin: args.stdin.map(String::into_bytes),
             tty: args.tty,
             timeout_ms: args.timeout_ms.map(|timeout| timeout.min(ceiling)),
@@ -111,6 +117,8 @@ mod tests {
                 stderr: StreamOutput::default(),
                 omitted_bytes: 0,
                 leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
             })
         }
 
@@ -189,7 +197,7 @@ mod tests {
         .unwrap();
         invoke(
             Surface::Canonical,
-            json!({"argv": ["C:\\bin\\tool.exe", "a b", "$literal"], "cwd": "D:\\build"}),
+            json!({"cmd": "tool.exe", "workdir": "D:\\build"}),
         )
         .await
         .unwrap();
@@ -231,7 +239,7 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "-NoProfile" || arg == "-NonInteractive")
         );
-        assert_eq!(requests[4].argv, [r"C:\bin\tool.exe", "a b", "$literal"]);
+        assert_eq!(requests[4].argv[0], r"C:\Windows\powershell.exe");
         assert_eq!(requests[4].cwd.as_ref().unwrap().as_str(), "D:/build");
     }
 
@@ -272,6 +280,30 @@ mod tests {
         assert_eq!(requests[0].max_output_bytes, Some(512 * 1024));
         assert_eq!(requests[0].stdin, Some(b"input".to_vec()));
         assert!(!requests[0].tty);
+        assert_eq!(
+            requests[0].process_id, None,
+            "without a session, the executor names the command"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_calls_name_of_the_command_reaches_the_machine() {
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let mut ctx = context(Some(process.clone()));
+        ctx.command = Some(crate::environment::CommandCall {
+            process_id: "cmd-1".to_owned(),
+            promise_id: harness::PromiseId::from_number(7),
+        });
+        invoke_run_process(
+            &ctx,
+            serde_json::from_value(serde_json::json!({"argv": ["true"]})).unwrap(),
+        )
+        .await
+        .expect("run process");
+        assert_eq!(
+            process.requests.lock().unwrap()[0].process_id.as_deref(),
+            Some("cmd-1")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

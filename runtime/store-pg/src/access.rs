@@ -150,12 +150,15 @@ impl AccessFilterBinds {
     }
 }
 
-/// The content row a resource names.
+/// The content row a resource names. A deleted profile keeps its row and is left out.
 fn content_table(resource: &ResourceRef) -> (&'static str, &'static str) {
     match resource {
         ResourceRef::Session(_) => ("sessions", "session_id"),
         ResourceRef::Bot(_) => ("bots", "bot_id"),
-        ResourceRef::Profile(_) => ("agent_profiles", "profile_id"),
+        ResourceRef::Profile(_) => (
+            "(SELECT universe_id, profile_id FROM agent_profiles WHERE deleted_at_ms IS NULL) p",
+            "profile_id",
+        ),
         ResourceRef::Workspace(_) => ("vfs_workspaces", "workspace_id"),
         ResourceRef::Environment(_) => ("environments", "environment_id"),
         ResourceRef::McpServer(_) => ("mcp_servers", "server_id"),

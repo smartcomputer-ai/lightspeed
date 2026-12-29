@@ -1,25 +1,21 @@
-import { existsSync, readFileSync } from "node:fs";
 import { Command, Option } from "commander";
-import type { InlineAgentProfile, ProfileSource, SessionEngineInput, WorkspaceAccess } from "@lightspeed-ai/sdk";
+import type { WorkspaceAccess } from "@lightspeed-ai/sdk";
+import { type ConfigFlags, configFromFlags, configOptions } from "../commands/session-config.js";
 import { type Connection, type ConnectionOptions, openConnection, universeStatus } from "../connection.js";
 import { type DirectoryScan, scanDirectory, uploadDirectory, withProgress } from "../files/index.js";
 import { CliError, escapeControls, printJson, printTable, UsageError } from "../output.js";
 import { sendOnce } from "./once.js";
-import { ChatSession } from "./session.js";
+import { type ChatStart, ChatSession } from "./session.js";
 import { chatSettings, type SettingFlags } from "./settings.js";
 import { runChatApp } from "./ui/app.js";
 import { ago } from "./ui/text.js";
 
-interface ChatFlags extends SettingFlags {
+interface ChatFlags extends SettingFlags, ConfigFlags {
   session?: string;
   resume?: boolean;
   new?: boolean;
   list?: boolean;
-  profile?: string;
-  profileJson?: string;
-  env?: string;
   agent?: string;
-  cwd?: string;
   workspace?: string;
   upload?: string;
   workspacePath: string;
@@ -29,12 +25,13 @@ interface ChatFlags extends SettingFlags {
   json?: boolean;
 }
 
-const EXISTING = ["profile", "profileJson", "bare", "agent"];
+const CONFIG = ["profile", "revision", "follow", "config"];
+const EXISTING = [...CONFIG, "environment", "directory", "bare", "agent"];
 /** An installed agent brings its own model and tools. */
-const OWN_ENGINE = ["profile", "profileJson", "provider", "apiKind", "model", "effort", "maxTokens", "bare", "workspace", "upload"];
+const NOT_EXTERNAL = [...CONFIG, "provider", "apiKind", "model", "effort", "maxTokens", "bare", "workspace", "upload"];
 
 export function chatCommand(globals: () => ConnectionOptions): Command {
-  return new Command("chat")
+  return configOptions(new Command("chat"))
     .alias("chats")
     .description("Chat with an agent, or send one message and print the reply")
     .argument("[message...]", "send this message, print the reply and exit")
@@ -43,20 +40,16 @@ export function chatCommand(globals: () => ConnectionOptions): Command {
     .addOption(new Option("--continue", "the same as --resume").implies({ resume: true }).hideHelp())
     .addOption(new Option("--new", "start a new session, which is the default").conflicts(["list"]))
     .addOption(new Option("--list", "list recent sessions"))
-    .option("--profile <id>", "start from a saved agent profile")
-    .addOption(new Option("--profile-json <file or JSON>", "start from a profile given here").conflicts("profile"))
     .option("--provider <id>", "model provider, together with --api-kind and --model")
     .option("--api-kind <kind>", "the provider's API, such as openai:responses")
-    .option("--model <name>", "model; without it the universe's default applies")
+    .option("--model <name>", "model; without it the one of the profile or the universe's default applies")
     .option("--effort <level>", "how much the model thinks, such as low, medium or high")
     .option("--max-tokens <number>", "most tokens the model may write per response")
     .option("--no-web-search", "do not let the agent search the web")
     .option("--no-web-fetch", "do not let the agent open web pages")
-    .option("--bare", "grant no features: only the model")
-    .option("--env <id>", "environment that hosts an installed agent, together with --agent")
-    .addOption(new Option("--agent <id>", "chat with this installed agent, such as codex").conflicts(OWN_ENGINE))
-    .option("--cwd <path>", "the agent's working directory on its environment")
-    .option("--workspace <id>", "attach this workspace")
+    .option("--bare", "grant nothing: only the model")
+    .addOption(new Option("--agent <id>", "chat with this agent, such as codex, which is installed on --environment").conflicts(NOT_EXTERNAL))
+    .option("--workspace <id>", "attach this workspace to a session without a profile")
     .addOption(new Option("--upload <directory>", "attach a new workspace with a copy of this directory; nothing is written back").conflicts("workspace"))
     .option("--workspace-path <path>", "where the session sees the workspace", "/workspace")
     .addOption(new Option("--workspace-access <access>", "what the agent may do in it").choices(["read", "edit"]).default("edit"))
@@ -69,11 +62,17 @@ export function chatCommand(globals: () => ConnectionOptions): Command {
 }
 
 async function chat(globals: ConnectionOptions, message: string, flags: ChatFlags): Promise<number> {
-  const engine = engineOf(flags);
-  const settings = chatSettings(engine ? {} : flags, engine ? {} : process.env);
-  const profile = profileOf(flags);
-  if (profile && (flags.bare || flags.webSearch === false || flags.webFetch === false)) {
-    throw new UsageError("A profile decides what its agent may do. Leave out --bare, --no-web-search and --no-web-fetch, or change the profile.");
+  const external = externalFromFlags(flags);
+  const settings = chatSettings(external ? {} : flags, external ? {} : process.env);
+  const chosen: ChatStart = external ? { external } : await configFromFlags(flags, process);
+  if ((chosen.profile || chosen.config) && (flags.bare || flags.webSearch === false || flags.webFetch === false)) {
+    throw new UsageError("A profile or configuration decides what its agent may do. Leave out --bare, --no-web-search and --no-web-fetch, or change it.");
+  }
+  if (chosen.config?.model && flags.model) throw new UsageError("The configuration names a model already. Leave out --model, or change the configuration.");
+  if (chosen.environment && flags.bare) throw new UsageError("--bare grants nothing, so it does not go together with --environment and --directory.");
+  if (flags.workspace !== undefined || flags.upload !== undefined) {
+    if (chosen.profile) throw new UsageError("A profile decides which workspaces its agent has. Attach the workspace there, or leave out --profile.");
+    if (chosen.environment || chosen.config?.environmentUse) throw new UsageError("A session on an environment works with the files there. Connect the workspace to the environment instead.");
   }
   const connection = await openConnection(globals);
   if (!connection.universe) throw new CliError("No universe is selected. Choose one with `lightspeed universe use <id or handle>`, or pass --universe.");
@@ -85,10 +84,7 @@ async function chat(globals: ConnectionOptions, message: string, flags: ChatFlag
   // Read before the session starts, so that a wrong path leaves nothing behind.
   const upload = flags.upload === undefined ? undefined : await scanDirectory(flags.upload);
   const sessionId = flags.resume ? await latestSession(connection) : flags.session;
-  /** What every new session of this chat starts with. */
-  const setup = { ...(engine ? { engine } : {}), ...(profile ? { profile } : {}) };
-  const session = await ChatSession.open(client, { settings, ...setup, ...(sessionId ? { sessionId } : {}), ...(flags.resume ? { existing: true } : {}) });
-  if (upload && session.busy) throw new CliError("Wait for the current run before attaching a workspace.");
+  const session = await ChatSession.open(client, { settings, ...chosen, ...(sessionId ? { sessionId } : {}), ...(flags.resume ? { existing: true } : {}) });
   const workspace = upload ? await uploadWorkspace(connection, upload, flags.json ?? false) : flags.workspace;
   if (workspace) await session.attachWorkspace(workspace, flags.workspacePath, flags.workspaceAccess);
 
@@ -101,7 +97,7 @@ async function chat(globals: ConnectionOptions, message: string, flags: ChatFlag
   const { session: last, exitCode } = await runChatApp({
     session,
     // Another session keeps its own model; the flags were for the first one.
-    openSession: (id, keep) => ChatSession.open(client, id === undefined ? { settings: { ...settings }, ...setup }
+    openSession: (id, keep) => ChatSession.open(client, id === undefined ? { settings: { ...settings }, ...chosen }
       : { settings: keep ?? { ...settings, model: undefined }, sessionId: id, existing: true }),
     place: [["Universe", universeName], ["Server", connection.name && !connection.name.startsWith("dev-") ? `${connection.name} · ${connection.endpoint}` : connection.endpoint]],
     footer: [connection.name?.startsWith("dev-") ? "local" : connection.name ?? new URL(connection.endpoint).host, universeName].join(" / "),
@@ -112,22 +108,11 @@ async function chat(globals: ConnectionOptions, message: string, flags: ChatFlag
   return exitCode;
 }
 
-/** The agent that an environment offers, instead of the runtime's own. */
-export function engineOf({ env, agent, cwd }: Pick<ChatFlags, "env" | "agent" | "cwd">): SessionEngineInput | undefined {
-  if (env === undefined && agent === undefined && cwd === undefined) return undefined;
-  if (env === undefined || agent === undefined) throw new UsageError("--env and --agent belong together, and --cwd needs both.");
-  return { type: "external", environmentId: env, agentId: agent, ...(cwd === undefined ? {} : { cwd }) };
-}
-
-function profileOf({ profile, profileJson }: ChatFlags): ProfileSource | undefined {
-  if (profile) return { kind: "named", profileId: profile };
-  if (!profileJson) return undefined;
-  const text = existsSync(profileJson) ? readFileSync(profileJson, "utf8") : profileJson;
-  try {
-    return { kind: "inline", profile: JSON.parse(text) as InlineAgentProfile };
-  } catch {
-    throw new CliError("--profile-json is neither a file nor valid JSON");
-  }
+/** The agent that an environment offers, instead of Lightspeed's own. */
+function externalFromFlags({ agent: agentId, environment: environmentId, directory }: ChatFlags): ChatStart["external"] {
+  if (agentId === undefined) return undefined;
+  if (environmentId === undefined) throw new UsageError("--agent needs --environment, the environment that has the agent.");
+  return { agentId, environmentId, ...(directory === undefined ? {} : { directory }) };
 }
 
 /** Copy a directory into a new workspace. */

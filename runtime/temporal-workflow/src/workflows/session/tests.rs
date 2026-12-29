@@ -122,6 +122,7 @@ fn source_resolution_emission_queues_pending_resolution_with_producer() {
                 harness::PromiseId::new("promise_1"),
                 harness::PromiseResolution::Resolved {
                     payload_ref: Some(payload_ref.clone()),
+                    summary: None,
                 },
             ),
         )
@@ -136,6 +137,7 @@ fn source_resolution_emission_queues_pending_resolution_with_producer() {
         &pending.resolution,
         harness::PromiseResolution::Resolved {
             payload_ref: Some(actual),
+            ..
         } if actual == &payload_ref
     ));
     assert!(matches!(
@@ -163,6 +165,7 @@ fn duplicate_source_resolution_delivery_is_an_end_to_end_noop() {
         harness::PromiseId::new("promise_1"),
         harness::PromiseResolution::Resolved {
             payload_ref: Some(payload_ref.clone()),
+            summary: None,
         },
     );
     workflow
@@ -237,7 +240,10 @@ fn cross_universe_emission_is_rejected_before_admission() {
                 "other-universe/envjob-job_1".to_owned(),
                 "universe/session_1",
                 harness::PromiseId::new("promise_1"),
-                harness::PromiseResolution::Resolved { payload_ref: None },
+                harness::PromiseResolution::Resolved {
+                    payload_ref: None,
+                    summary: None,
+                },
             ),
         )
         .expect_err("another universe's emission is refused");
@@ -475,7 +481,10 @@ fn transport_work_is_due_until_a_service_pass_so_a_yield_cannot_repeat() {
         .pending_source_resolutions
         .push(PendingSourceResolution {
             promise_id: harness::PromiseId::new("promise_1"),
-            resolution: harness::PromiseResolution::Resolved { payload_ref: None },
+            resolution: harness::PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
             producer: harness::EmissionProducer::Workflow {
                 universe_id: test_universe(),
                 workflow_id: "producer".to_owned(),
@@ -541,10 +550,12 @@ fn any_terminal_outcome_of_the_last_keyed_promise_queues_one_cancel() {
             harness::PromiseEvent::Resolved {
                 promise_id: promise_id.clone(),
                 payload_ref: None,
+                summary: None,
             },
             harness::PromiseEvent::Failed {
                 promise_id: promise_id.clone(),
                 error_ref: None,
+                summary: None,
             },
             harness::PromiseEvent::Cancelled {
                 promise_id: promise_id.clone(),
@@ -608,6 +619,7 @@ fn a_promise_with_no_started_invocation_queues_no_cancel() {
             harness::PromiseEvent::Resolved {
                 promise_id: harness::PromiseId::new(id),
                 payload_ref: None,
+                summary: None,
             },
         ));
     }
@@ -646,6 +658,7 @@ fn past_invocations_cost_a_continued_execution_nothing_and_queued_cancels_travel
         operation_outcomes: Default::default(),
         admission_failures: Vec::new(),
         pending_execution_cancels: workflow.pending_execution_cancels.clone(),
+        pending_command_stops: Default::default(),
     };
     let restored: AgentSessionContinuationState =
         serde_json::from_slice(&serde_json::to_vec(&continuation).unwrap()).unwrap();
@@ -800,51 +813,6 @@ fn only_commands_reissued_from_state_escape_a_rejected_admission() {
     assert!(!drive::reissued_from_state(&request_input_run("client")));
 }
 
-#[test]
-fn a_deferred_toolset_waits_out_a_parked_batch_without_spinning_the_loop() {
-    let mut workflow = workflow_with_parked_tool_batch(AwaitSpec {
-        promise_ids: vec![harness::PromiseId::new("promise_1")],
-        mode: harness::AwaitMode::All,
-        deadline_at_ms: Some(50_000),
-    });
-    let config = crate::default_session_config(harness::ModelSelection {
-        api_kind: harness::ProviderApiKind::OpenAiResponses,
-        provider_id: "openai".to_owned(),
-        model: "gpt-test".to_owned(),
-    });
-    workflow.pending_toolsets.push(preparation::PendingToolset {
-        prepared: crate::SessionToolsetPreparation {
-            source: crate::SessionToolsetSource {
-                config,
-                config_revision: 0,
-                bindings: Default::default(),
-                system_binding_ids: Default::default(),
-            },
-            declarations: Vec::new(),
-            tools: Default::default(),
-            model_facts: Default::default(),
-            mcp_catalog: None,
-        },
-        run_id: RunId::new(2),
-        admission: admission(request_input_run("queued_behind_parked_batch")),
-    });
-    assert!(harness::tools_frozen(&workflow.core_state));
-    assert!(!wait_loop::workflow_state_needs_core_drive_for_state(
-        &workflow
-    ));
-    assert!(!wait_loop::workflow_state_has_immediate_work(&workflow));
-
-    // Once the batch is gone the toolset publishes at the very next wake.
-    let run = workflow.core_state.runs.active.as_mut().unwrap();
-    run.parked_tool_batch = None;
-    run.active_tool_batch_id = None;
-    run.status = RunStatus::Running;
-    assert!(!harness::tools_frozen(&workflow.core_state));
-    assert!(wait_loop::workflow_state_needs_core_drive_for_state(
-        &workflow
-    ));
-}
-
 fn continuation_state(
     admission_failures: Vec<AgentAdmissionFailure>,
 ) -> AgentSessionContinuationState {
@@ -854,6 +822,7 @@ fn continuation_state(
         operation_outcomes: crate::SessionOperationReceipts::default(),
         admission_failures,
         pending_execution_cancels: BTreeSet::from(["execution".to_owned()]),
+        pending_command_stops: Default::default(),
     }
 }
 
@@ -886,6 +855,7 @@ fn request_input_run(submission_id: &str) -> CoreAgentCommand {
         },
         run_config: crate::default_run_config(),
         model_facts: Default::default(),
+        prepare_at_start: true,
     })
 }
 
@@ -915,18 +885,20 @@ fn admission(command: CoreAgentCommand) -> AgentAdmission {
 
 fn agent_session_args_with_close_on_terminal(close_on_terminal: bool) -> AgentSessionArgs {
     AgentSessionArgs {
-        setup: None,
+        chosen_config: None,
         metadata: Default::default(),
         universe_id: test_universe(),
         session_id: SessionId::new("session_test"),
         display_name_source: None,
         display_name: None,
         delete_after_close_ms: None,
-        session_config: crate::default_session_config(harness::ModelSelection {
+        session_config: harness::SessionConfig::new(harness::ModelSelection {
             api_kind: harness::ProviderApiKind::OpenAiResponses,
             provider_id: "openai".to_owned(),
             model: "gpt-test".to_owned(),
         }),
+        config_origin: Default::default(),
+        instructions: None,
         workflow_tools: None,
         continue_as_new_history_threshold: None,
         close_on_terminal,
@@ -1027,6 +999,8 @@ fn pending_unpark(batch_id: u64) -> PendingToolBatchUnpark {
                 result_ref: harness::BlobRef::from_bytes(b"await output"),
                 additional_context: Vec::new(),
                 attachments: Vec::new(),
+                delivered: Vec::new(),
+                visible_ref: None,
             },
         },
     }
@@ -1085,6 +1059,7 @@ fn workflow_with_parked_tool_batch(spec: harness::AwaitSpec) -> AgentSessionWork
         input_delivered: false,
         run_config: crate::default_run_config(),
         model_facts: Default::default(),
+        awaiting_preparation: false,
         config_revision: 0,
         first_seq: EventSeq::new(1),
         accepted_at_ms: 1,
@@ -1104,6 +1079,7 @@ fn workflow_with_parked_tool_batch(spec: harness::AwaitSpec) -> AgentSessionWork
         tool_batches,
         completed_tool_batches: std::collections::BTreeMap::new(),
         notify_on_terminal: Vec::new(),
+        running_commands_question: None,
     });
     workflow
 }
@@ -1620,6 +1596,9 @@ fn workflow_with_start_intent() -> StartIntent {
             payload_ref: None,
             error_ref: None,
             deadline_at_ms: None,
+            delivered: false,
+            notify: true,
+            summary: None,
         },
     );
     StartIntent {
@@ -1661,11 +1640,12 @@ fn workflow_with_turn_in_flight() -> AgentSessionWorkflow {
     let open = drive
         .admit_command(
             CoreAgentCommand::OpenSession {
-                config: crate::default_session_config(harness::ModelSelection {
+                config: harness::SessionConfig::new(harness::ModelSelection {
                     api_kind: harness::ProviderApiKind::OpenAiResponses,
                     provider_id: "openai".into(),
                     model: "gpt-test".into(),
                 }),
+                origin: Default::default(),
             },
             1,
         )
@@ -1680,6 +1660,16 @@ fn workflow_with_turn_in_flight() -> AgentSessionWorkflow {
             CoreAgentAction::GenerateLlm { .. } => {
                 workflow.core_state = drive.state().clone();
                 return workflow;
+            }
+            CoreAgentAction::Idle => {
+                let run = drive.state().runs.active.as_ref().expect("active run");
+                let prepare = CoreAgentCommand::PrepareRun {
+                    run_id: run.run_id,
+                    input: Vec::new(),
+                    model_facts: Default::default(),
+                };
+                let prepared = drive.admit_command(prepare, now).expect("prepare");
+                commit(&mut drive, prepared);
             }
             action => commit(&mut drive, action),
         }
@@ -1778,6 +1768,7 @@ fn a_receiver_hears_of_a_hard_deadline_but_not_its_own_failure_report() {
         promise_entry(harness::PromiseEvent::Failed {
             promise_id: harness::PromiseId::new(id),
             error_ref,
+            summary: None,
         })
     };
     for entry in [
@@ -1806,6 +1797,7 @@ fn delivery_from(producer: &str, promise_id: &str) -> PendingSourceResolution {
         promise_id: harness::PromiseId::new(promise_id),
         resolution: harness::PromiseResolution::Resolved {
             payload_ref: Some(harness::BlobRef::from_bytes(b"forged")),
+            summary: None,
         },
         producer: harness::EmissionProducer::Workflow {
             universe_id: test_universe(),
@@ -1933,27 +1925,38 @@ fn the_ingest_check_runs_for_every_ref_and_every_declared_schema() {
     assert!(needs(
         None,
         &harness::PromiseResolution::Resolved {
-            payload_ref: Some(blob.clone())
+            payload_ref: Some(blob.clone()),
+            summary: None,
         }
     ));
     assert!(needs(
         None,
         &harness::PromiseResolution::Failed {
-            error_ref: Some(blob)
+            error_ref: Some(blob),
+            summary: None,
         }
     ));
     // A schema requires a payload, so its absence is for the check to report.
     assert!(needs(
         Some(&schema),
-        &harness::PromiseResolution::Resolved { payload_ref: None }
+        &harness::PromiseResolution::Resolved {
+            payload_ref: None,
+            summary: None,
+        }
     ));
     assert!(!needs(
         None,
-        &harness::PromiseResolution::Resolved { payload_ref: None }
+        &harness::PromiseResolution::Resolved {
+            payload_ref: None,
+            summary: None,
+        }
     ));
     assert!(!needs(
         Some(&schema),
-        &harness::PromiseResolution::Failed { error_ref: None }
+        &harness::PromiseResolution::Failed {
+            error_ref: None,
+            summary: None,
+        }
     ));
     assert!(!needs(
         Some(&schema),
@@ -2035,6 +2038,9 @@ fn promise_with_source(
         payload_ref: None,
         error_ref: None,
         deadline_at_ms: None,
+        delivered: false,
+        notify: true,
+        summary: None,
     }
 }
 
@@ -2142,6 +2148,9 @@ fn parked_join_reconstructs_wake_from_runtime_owned_terminal_promises() {
             payload_ref: Some(harness::BlobRef::from_bytes(b"receipt")),
             error_ref: None,
             deadline_at_ms: Some(50_000),
+            delivered: false,
+            notify: true,
+            summary: None,
         },
     );
 
@@ -2250,6 +2259,7 @@ fn queued_followups_do_not_spin_while_the_active_run_awaits_a_timer() {
             source: active.source.clone(),
             run_config: active.run_config.clone(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             config_revision: active.config_revision,
             first_seq: EventSeq::new(run_id),
             accepted_at_ms: 1_000,
@@ -2526,614 +2536,113 @@ fn closed_quiescent_workflow_can_complete() {
     assert!(wait_loop::workflow_state_is_closed_and_quiescent(&workflow));
 }
 
+/// Entries of a source stay while the configuration uses it, and leave when it doesn't.
 #[test]
-fn attachment_catalog_survives_selection_changes_and_replays() {
-    fn append(
-        state: &mut CoreAgentState,
-        log: &mut Vec<CoreAgentEntry>,
-        command: CoreAgentCommand,
-    ) {
+fn published_sources_follow_the_configuration() {
+    let mut state = CoreAgentState::new();
+    let mut seq = 0;
+    let mut admit = |state: &mut CoreAgentState, command: CoreAgentCommand| {
         for proposal in harness::admit_command(state, command, 1).unwrap() {
+            seq += 1;
             let entry = CoreAgentEntry {
                 position: SessionPosition {
-                    seq: EventSeq::new(log.len() as u64 + 1),
+                    seq: EventSeq::new(seq),
                 },
                 observed_at_ms: 1,
                 joins: proposal.joins,
                 event: proposal.event,
             };
             harness::apply_event(state, &entry).unwrap();
-            log.push(entry);
         }
-    }
-    fn publication(key: &str, origin: Option<String>) -> CoreAgentCommand {
+    };
+    let config = agent_session_args_with_close_on_terminal(false).session_config;
+    admit(
+        &mut state,
+        CoreAgentCommand::OpenSession {
+            config,
+            origin: Default::default(),
+        },
+    );
+    let publish = |key: &str, origin: &str| {
+        let mut entry = user_input(BlobRef::from_bytes(key.as_bytes())).remove(0);
+        entry.origin = Some(origin.to_owned());
+        entry.kind = if key.starts_with("instructions") {
+            ContextEntryKind::Instructions
+        } else {
+            ContextEntryKind::Catalog {
+                title: "Catalog".into(),
+            }
+        };
         CoreAgentCommand::UpsertContext {
             expected_revision: None,
             key: ContextEntryKey::new(key),
-            entry: ContextEntryInput {
-                origin,
-                kind: ContextEntryKind::Catalog {
-                    title: "Catalog".into(),
-                },
-                content: harness::ContentRef::text(BlobRef::from_bytes(b"catalog")),
-                preview: None,
-                provenance_ref: None,
-                token_estimate: None,
-            },
+            entry,
         }
+    };
+    for (key, origin) in [
+        ("runtime.catalog.skills.vfs", "runtime.vfs.skills"),
+        ("instructions.110.environment", "runtime.environment:first"),
+        (
+            "runtime.catalog.skills.environment",
+            "runtime.environment:first",
+        ),
+        ("runtime.catalog.environments", "runtime.environments"),
+    ] {
+        admit(&mut state, publish(key, origin));
     }
-    let mut state = CoreAgentState::new();
-    let mut log = Vec::new();
-    let mut config = agent_session_args_with_close_on_terminal(false).session_config;
-    config.features.environments = Some(harness::EnvironmentsFeature {
-        environments: ["first", "second"]
-            .into_iter()
-            .map(|id| harness::EnvironmentAttachment {
+    let gone = |state: &CoreAgentState| {
+        [
+            drive::invalid_vfs_skill_catalog_command(state),
+            drive::invalid_environment_prompt_command(state),
+            drive::invalid_environment_catalog_command(state),
+            drive::invalid_environment_attachment_catalog_command(state),
+        ]
+        .map(|command| command.is_some())
+    };
+    assert_eq!(gone(&state), [true; 4]);
+
+    let machine = |id: &str, instructions, skills| {
+        (
+            harness::SessionEnvironment {
                 environment_id: id.into(),
-                default: false,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            })
-            .collect(),
-        ..Default::default()
-    });
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::OpenSession { config },
-    );
-    append(
-        &mut state,
-        &mut log,
-        publication("runtime.catalog.vfs", None),
-    );
-    let vfs = harness::current_context_entry(&state, &ContextEntryKey::new("runtime.catalog.vfs"))
-        .unwrap()
-        .clone();
-    let tools = state.tooling.clone();
-    let key = ContextEntryKey::new("runtime.catalog.environments");
-    for next in [Some("first"), Some("second"), None] {
-        let observed = publication(key.as_str(), Some("runtime.environments".into()));
-        assert!(!drive::environment_attachment_catalog_publication_is_obsolete(&state, &observed));
-        append(&mut state, &mut log, observed.clone());
-        let before = harness::current_context_entry(&state, &key)
-            .unwrap()
-            .clone();
-        let command = match next {
-            Some(id) => CoreAgentCommand::SetActiveEnvironment {
-                environment_id: harness::EnvironmentId::new(id),
+                directory: None,
             },
-            None => CoreAgentCommand::ClearActiveEnvironment,
-        };
-        append(&mut state, &mut log, command);
-        assert!(!drive::environment_attachment_catalog_publication_is_obsolete(&state, &observed));
-        assert!(drive::invalid_environment_attachment_catalog_command(&state).is_none());
-        assert_eq!(harness::current_context_entry(&state, &key), Some(&before));
-        assert_eq!(
-            harness::current_context_entry(&state, &ContextEntryKey::new("runtime.catalog.vfs")),
-            Some(&vfs)
-        );
-        assert_eq!(state.tooling, tools);
-    }
-    let unselected = publication(key.as_str(), Some("runtime.environments".into()));
-    let mut config = state.lifecycle.config.clone().unwrap();
-    config.features.environments = None;
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::ReplaceSessionConfig {
-            expected_revision: None,
-            config,
-        },
-    );
-    assert!(drive::environment_attachment_catalog_publication_is_obsolete(&state, &unselected));
-    let removal = drive::invalid_environment_attachment_catalog_command(&state).unwrap();
-    append(&mut state, &mut log, removal);
-    let mut replayed = CoreAgentState::new();
-    for entry in &log {
-        harness::apply_event(&mut replayed, entry).unwrap();
-    }
-    assert_eq!(state, replayed);
-}
-
-#[test]
-fn environment_catalog_switch_removal_replays_without_mutating_vfs() {
-    fn append(
-        state: &mut CoreAgentState,
-        log: &mut Vec<CoreAgentEntry>,
-        command: CoreAgentCommand,
-    ) {
-        for proposal in harness::admit_command(state, command, 1).unwrap() {
-            let entry = CoreAgentEntry {
-                position: SessionPosition {
-                    seq: EventSeq::new(log.len() as u64 + 1),
-                },
-                observed_at_ms: 1,
-                joins: proposal.joins,
-                event: proposal.event,
-            };
-            harness::apply_event(state, &entry).unwrap();
-            log.push(entry);
-        }
-    }
-    let mut state = CoreAgentState::new();
-    let mut log = Vec::new();
-    let mut config = agent_session_args_with_close_on_terminal(false).session_config;
-    config.features.environments = Some(harness::EnvironmentsFeature {
-        skills: Some(Default::default()),
-        environments: ["first", "second"]
-            .into_iter()
-            .map(|id| harness::EnvironmentAttachment {
-                environment_id: id.to_owned(),
-                default: false,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            })
-            .collect(),
-        ..Default::default()
-    });
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::OpenSession { config },
-    );
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::SetActiveEnvironment {
-            environment_id: harness::EnvironmentId::new("first"),
-        },
-    );
-    // The gateway can submit the first run before any skill catalog exists.
-    assert!(state.context.entries.is_empty());
-    assert!(
-        admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("without-gateway-discovery"),
+            harness::EnvironmentUse {
+                access: harness::EnvironmentAccess::Exec,
+                instructions,
+                skills,
+                mcp_servers: false,
+                agents: false,
+            },
         )
-    );
-    let vfs_key = ContextEntryKey::new("runtime.catalog.skills.vfs");
-    let env_key = ContextEntryKey::new("runtime.catalog.skills.environment");
-    for (key, origin) in [
-        (vfs_key.clone(), None),
-        (
-            env_key.clone(),
-            Some("runtime.environment:first".to_owned()),
-        ),
-    ] {
-        append(
-            &mut state,
-            &mut log,
-            CoreAgentCommand::UpsertContext {
-                expected_revision: None,
-                key,
-                entry: ContextEntryInput {
-                    origin,
-                    kind: ContextEntryKind::Catalog {
-                        title: "Skills".into(),
-                    },
-                    content: harness::ContentRef::text(BlobRef::from_bytes(b"menu")),
-                    preview: None,
-                    provenance_ref: None,
-                    token_estimate: None,
-                },
-            },
-        );
-    }
-    let vfs = harness::current_context_entry(&state, &vfs_key)
-        .unwrap()
-        .clone();
-    let environment_publication = CoreAgentCommand::UpsertContext {
-        expected_revision: None,
-        key: env_key.clone(),
-        entry: harness::current_catalog_inputs(&state)[&env_key].clone(),
     };
-    assert!(!drive::environment_catalog_publication_is_obsolete(
-        &state,
-        &environment_publication
-    ));
-    let mut disabled = state.clone();
-    disabled
-        .lifecycle
-        .config
-        .as_mut()
-        .unwrap()
-        .features
-        .environments
-        .as_mut()
-        .unwrap()
-        .skills = None;
-    assert!(drive::invalid_environment_catalog_command(&disabled).is_some());
-    assert_eq!(
-        harness::current_context_entry(&disabled, &vfs_key),
-        Some(&vfs)
-    );
-    disabled
-        .lifecycle
-        .config
-        .as_mut()
-        .unwrap()
-        .features
-        .environments
-        .as_mut()
-        .unwrap()
-        .skills = Some(Default::default());
-    disabled.lifecycle.config.as_mut().unwrap().features.vfs = None;
-    assert!(drive::invalid_environment_catalog_command(&disabled).is_none());
-
-    // A run submitted without gateway discovery must refresh even when the
-    // previously published catalog is still valid: its source may have changed.
-    assert!(drive::invalid_environment_catalog_command(&state).is_none());
-    assert!(
-        admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("idle")
-        )
-    );
-    append(&mut state, &mut log, request_input_run("queued"));
-    assert!(drive::environment_catalog_publication_is_obsolete(
-        &state,
-        &environment_publication
-    ));
-    assert!(
-        !admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("already-queued")
-        )
-    );
-    // The same boundary handles API selection and recorded selection tool effects.
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::SetActiveEnvironment {
-            environment_id: harness::EnvironmentId::new("second"),
-        },
-    );
-    let removal = drive::invalid_environment_catalog_command(&state).unwrap();
-    assert!(matches!(&removal, CoreAgentCommand::RemoveContext { key, .. } if key == &env_key));
-    assert!(!admissions::should_refresh_runtime_projection_before_admitting(&state, &removal));
-    append(&mut state, &mut log, removal);
-    assert!(harness::current_context_entry(&state, &env_key).is_none());
-    assert_eq!(harness::current_context_entry(&state, &vfs_key), Some(&vfs));
-    let mut replayed = CoreAgentState::new();
-    for entry in &log {
-        harness::apply_event(&mut replayed, entry).unwrap();
-    }
-    assert_eq!(state, replayed);
-}
-
-#[test]
-fn environment_prompt_switch_removal_replays_without_mutating_vfs() {
-    fn append(
-        state: &mut CoreAgentState,
-        log: &mut Vec<CoreAgentEntry>,
-        command: CoreAgentCommand,
-    ) {
-        for proposal in harness::admit_command(state, command, 1).unwrap() {
-            let entry = CoreAgentEntry {
-                position: SessionPosition {
-                    seq: EventSeq::new(log.len() as u64 + 1),
-                },
-                observed_at_ms: 1,
-                joins: proposal.joins,
-                event: proposal.event,
-            };
-            harness::apply_event(state, &entry).unwrap();
-            log.push(entry);
-        }
-    }
-    let mut state = CoreAgentState::new();
-    let mut log = Vec::new();
-    let mut config = agent_session_args_with_close_on_terminal(false).session_config;
-    config.features.environments = Some(harness::EnvironmentsFeature {
-        prompts: Some(Default::default()),
-        environments: ["first", "second"]
-            .into_iter()
-            .map(|id| harness::EnvironmentAttachment {
-                environment_id: id.to_owned(),
-                default: false,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            })
-            .collect(),
-        ..Default::default()
-    });
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::OpenSession { config },
-    );
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::SetActiveEnvironment {
-            environment_id: harness::EnvironmentId::new("first"),
-        },
-    );
-    // Prompt discovery also runs when the gateway has not published instructions.
-    assert!(state.context.entries.is_empty());
-    assert!(
-        admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("without-gateway-discovery"),
-        )
-    );
-    let vfs_key = ContextEntryKey::new("instructions.100.prompts.test");
-    let env_key = ContextEntryKey::new("instructions.110.environment");
-    for (key, origin) in [
-        (vfs_key.clone(), None),
-        (
-            env_key.clone(),
-            Some("runtime.environment:first".to_owned()),
-        ),
+    for (id, instructions, skills, expected) in [
+        ("first", true, true, [true, false, false, false]),
+        ("first", false, true, [true, true, false, false]),
+        ("first", true, false, [true, false, true, false]),
+        ("second", true, true, [true, true, true, false]),
     ] {
-        append(
-            &mut state,
-            &mut log,
-            CoreAgentCommand::UpsertContext {
-                expected_revision: None,
-                key,
-                entry: ContextEntryInput {
-                    origin,
-                    kind: ContextEntryKind::Instructions,
-                    content: harness::ContentRef::text(BlobRef::from_bytes(b"menu")),
-                    preview: None,
-                    provenance_ref: None,
-                    token_estimate: None,
-                },
-            },
-        );
+        let config = state.lifecycle.config.as_mut().unwrap();
+        let (environment, environment_use) = machine(id, instructions, skills);
+        config.environment = Some(environment);
+        config.environment_use = Some(environment_use);
+        assert_eq!(gone(&state), expected, "{id} {instructions} {skills}");
     }
-    let vfs = harness::current_context_entry(&state, &vfs_key)
-        .unwrap()
-        .clone();
-    let mut disabled = state.clone();
-    disabled
-        .lifecycle
-        .config
-        .as_mut()
-        .unwrap()
-        .features
-        .environments
-        .as_mut()
-        .unwrap()
-        .prompts = None;
-    assert!(drive::invalid_environment_prompt_command(&disabled).is_some());
-    assert_eq!(
-        harness::current_context_entry(&disabled, &vfs_key),
-        Some(&vfs)
-    );
-    disabled
-        .lifecycle
-        .config
-        .as_mut()
-        .unwrap()
-        .features
-        .environments
-        .as_mut()
-        .unwrap()
-        .prompts = Some(Default::default());
-    disabled.lifecycle.config.as_mut().unwrap().features.vfs = None;
-    assert!(drive::invalid_environment_prompt_command(&disabled).is_none());
-
-    assert!(drive::invalid_environment_prompt_command(&state).is_none());
-    assert!(
-        admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("idle")
-        )
-    );
-    append(&mut state, &mut log, request_input_run("queued"));
-    assert!(
-        !admissions::should_refresh_runtime_projection_before_admitting(
-            &state,
-            &request_input_run("already-queued")
-        )
-    );
-    // The same boundary handles API selection and recorded selection tool effects.
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::SetActiveEnvironment {
-            environment_id: harness::EnvironmentId::new("second"),
-        },
-    );
-    let removal = drive::invalid_environment_prompt_command(&state).unwrap();
-    assert!(matches!(&removal, CoreAgentCommand::RemoveContext { key, .. } if key == &env_key));
-    assert!(!admissions::should_refresh_runtime_projection_before_admitting(&state, &removal));
-    append(&mut state, &mut log, removal);
-    assert!(harness::current_context_entry(&state, &env_key).is_none());
-    assert_eq!(harness::current_context_entry(&state, &vfs_key), Some(&vfs));
-    let mut replayed = CoreAgentState::new();
-    for entry in &log {
-        harness::apply_event(&mut replayed, entry).unwrap();
-    }
-    assert_eq!(state, replayed);
-}
-
-#[test]
-fn catalog_discovery_is_never_scheduled_for_continuation_or_tool_controls() {
-    let mut state = CoreAgentState::new();
-    state.lifecycle.status = CoreAgentStatus::Open;
-    for command in [
-        CoreAgentCommand::ClearActiveEnvironment,
-        CoreAgentCommand::SetActiveEnvironment {
-            environment_id: harness::EnvironmentId::new("machine"),
-        },
-        CoreAgentCommand::RemoveContext {
-            expected_revision: None,
-            key: ContextEntryKey::new("runtime.catalog.skills.environment"),
-        },
-    ] {
-        assert!(!admissions::should_refresh_runtime_projection_before_admitting(&state, &command));
-    }
-}
-
-#[test]
-fn vfs_skill_revocation_is_source_scoped_and_replays() {
-    fn append(
-        state: &mut CoreAgentState,
-        log: &mut Vec<CoreAgentEntry>,
-        command: CoreAgentCommand,
-    ) {
-        let proposals = harness::admit_command(state, command, 1).unwrap();
-        for proposal in proposals {
-            let entry = CoreAgentEntry {
-                position: SessionPosition {
-                    seq: EventSeq::new(log.len() as u64 + 1),
-                },
-                observed_at_ms: 1,
-                joins: proposal.joins,
-                event: proposal.event,
-            };
-            harness::apply_event(state, &entry).unwrap();
-            log.push(entry);
-        }
-    }
-    let mut state = CoreAgentState::new();
-    let mut log = Vec::new();
-    let mut config = agent_session_args_with_close_on_terminal(false).session_config;
-    config.features.vfs = Some(harness::VfsFeature {
-        workspaces: vec![harness::WorkspaceAttachment {
-            path: "/skills".into(),
-            target: harness::WorkspaceAttachmentTarget::Workspace {
-                workspace_id: "skills".into(),
-            },
-            access: harness::WorkspaceAccess::Read,
-        }],
-        skills: Some(harness::VfsSkillsConfig::default()),
+    let config = state.lifecycle.config.as_mut().unwrap();
+    config.environment = None;
+    config.environment_use = None;
+    config.workspaces = Some(harness::WorkspacesConfig {
+        skills: true,
         ..Default::default()
     });
-    config.features.environments = Some(harness::EnvironmentsFeature {
-        skills: Some(Default::default()),
-        ..Default::default()
-    });
-    append(
+    assert_eq!(gone(&state), [false, true, true, true]);
+    // Somebody else's entry under the same key is not ours to remove.
+    admit(
         &mut state,
-        &mut log,
-        CoreAgentCommand::OpenSession { config },
+        publish("runtime.catalog.skills.vfs", "controller"),
     );
-    let key = ContextEntryKey::new("runtime.catalog.skills.vfs");
-    let env_key = ContextEntryKey::new("runtime.catalog.skills.environment");
-    let entry = ContextEntryInput {
-        origin: Some("runtime.vfs.skills".into()),
-        kind: ContextEntryKind::Catalog {
-            title: "VFS skills".into(),
-        },
-        content: harness::ContentRef::text(BlobRef::from_bytes(b"menu")),
-        preview: None,
-        provenance_ref: None,
-        token_estimate: None,
-    };
-    let publication = CoreAgentCommand::UpsertContext {
-        expected_revision: None,
-        key: key.clone(),
-        entry: entry.clone(),
-    };
-    assert!(!drive::vfs_skill_catalog_publication_is_obsolete(
-        &state,
-        &publication
-    ));
-    append(&mut state, &mut log, publication.clone());
-    let mut environment_entry = entry;
-    environment_entry.origin = None;
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::UpsertContext {
-            expected_revision: None,
-            key: env_key.clone(),
-            entry: environment_entry,
-        },
-    );
-    let environment = harness::current_context_entry(&state, &env_key)
-        .unwrap()
-        .clone();
+    state.lifecycle.config.as_mut().unwrap().workspaces = None;
     assert!(drive::invalid_vfs_skill_catalog_command(&state).is_none());
-    let mut queued = state.clone();
-    let mut queued_log = log.clone();
-    append(&mut queued, &mut queued_log, request_input_run("queued"));
-    assert!(drive::vfs_skill_catalog_publication_is_obsolete(
-        &queued,
-        &publication
-    ));
-    assert!(drive::invalid_vfs_skill_catalog_command(&queued).is_none());
-    let mut config = state.lifecycle.config.clone().unwrap();
-    config.features.vfs.as_mut().unwrap().skills = None;
-    append(
-        &mut state,
-        &mut log,
-        CoreAgentCommand::ReplaceSessionConfig {
-            expected_revision: None,
-            config,
-        },
-    );
-    assert!(drive::vfs_skill_catalog_publication_is_obsolete(
-        &state,
-        &publication
-    ));
-    let removal = drive::invalid_vfs_skill_catalog_command(&state).unwrap();
-    append(&mut state, &mut log, removal);
-    assert!(harness::current_context_entry(&state, &key).is_none());
-    assert_eq!(
-        harness::current_context_entry(&state, &env_key),
-        Some(&environment)
-    );
-    assert!(
-        state
-            .lifecycle
-            .config
-            .as_ref()
-            .unwrap()
-            .features
-            .environments
-            .as_ref()
-            .unwrap()
-            .skills
-            .is_some()
-    );
-    let mut replayed = CoreAgentState::new();
-    for entry in &log {
-        harness::apply_event(&mut replayed, entry).unwrap();
-    }
-    assert_eq!(state, replayed);
-    let mut external = match publication {
-        CoreAgentCommand::UpsertContext { entry, .. } => entry,
-        _ => unreachable!(),
-    };
-    external.origin = Some("controller".into());
-    let command = CoreAgentCommand::UpsertContext {
-        expected_revision: None,
-        key,
-        entry: external,
-    };
-    assert!(!drive::vfs_skill_catalog_publication_is_obsolete(
-        &state, &command
-    ));
-    append(&mut state, &mut log, command);
-    assert!(drive::invalid_vfs_skill_catalog_command(&state).is_none());
-}
-
-#[test]
-fn accepted_submission_skips_new_policy_observations_even_after_config_is_removed() {
-    let mut workflow =
-        workflow_with_parked_tool_batch(await_spec(&["promise_1"], harness::AwaitMode::All, None));
-    workflow
-        .core_state
-        .runs
-        .active
-        .as_mut()
-        .unwrap()
-        .submission_id = Some(SubmissionId::new("accepted"));
-    workflow.core_state.lifecycle.config = None;
-    assert!(preparation::known_submission(
-        &workflow.core_state,
-        &request_input_run("accepted")
-    ));
-    assert!(!preparation::known_submission(
-        &workflow.core_state,
-        &request_input_run("new")
-    ));
 }
 
 #[test]
@@ -3167,10 +2676,10 @@ fn only_a_forced_close_passes_a_pending_compaction() {
             estimated_tokens: None,
         });
     let close = |force| {
-        SessionAdmission::Core(AgentAdmission {
+        SessionAdmission::Core(Box::new(AgentAdmission {
             command: CoreAgentCommand::CloseSession { force },
             correlation_token: None,
-        })
+        }))
     };
     workflow.pending_admissions = vec![close(false)];
     assert!(!admissions::has_admissible_admissions(&workflow));
@@ -3293,4 +2802,4 @@ fn a_query_does_not_read_a_scope_never_opened_as_closed() {
     assert_eq!(error.kind, crate::CodeToolRejectionKind::UnknownScope);
 }
 
-mod detached_runs;
+mod starting_runs;

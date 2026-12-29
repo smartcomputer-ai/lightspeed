@@ -21,6 +21,8 @@ use api::Attribution;
 use async_trait::async_trait;
 use rand::TryRng;
 use sqlx::Row;
+use std::collections::BTreeMap;
+use uuid::Uuid;
 
 use crate::{PgStore, VaultKind};
 
@@ -28,6 +30,41 @@ pub(crate) const LOCAL_KEY_ID: &str = "local-v1";
 const NONCE_LEN: usize = 12;
 
 impl PgStore {
+    /// Read credentials from any vaults at once, each named by its vault and ID. One that
+    /// does not exist is left out.
+    pub async fn read_vault_credentials(
+        &self,
+        credentials: &[(Uuid, CredentialId)],
+    ) -> Result<BTreeMap<(Uuid, CredentialId), CredentialRecord>, CredentialRegistryError> {
+        if credentials.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let vaults = credentials.iter().map(|(vault_id, _)| *vault_id);
+        let ids = credentials.iter().map(|(_, id)| id.as_str());
+        let query = format!(
+            r#"
+            SELECT vault_id, {CREDENTIAL_COLUMNS}
+            FROM credentials
+            WHERE (vault_id, credential_id) IN (SELECT * FROM UNNEST($1::uuid[], $2::text[]))
+            "#
+        );
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(vaults.collect::<Vec<_>>())
+            .bind(ids.collect::<Vec<_>>())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| credential_sql_error("read credentials", error))?;
+        rows.iter()
+            .map(|row| {
+                let vault_id = row
+                    .try_get("vault_id")
+                    .map_err(|error| credential_sql_error("decode credential vault id", error))?;
+                let record = credential_record_from_row(row)?;
+                Ok(((vault_id, record.credential_id.clone()), record))
+            })
+            .collect()
+    }
+
     pub(crate) fn secrets_cipher(
         &self,
     ) -> Result<(Aes256Gcm, &'static str), CredentialRegistryError> {

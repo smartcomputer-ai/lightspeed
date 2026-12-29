@@ -40,8 +40,6 @@ pub struct WriteFileResult {
     pub path: FsPath,
     pub resolved_path: FsPath,
     pub bytes_written: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt: Option<crate::transfer::TransferReceipt>,
 }
 
 impl WriteFileArgs {
@@ -53,19 +51,6 @@ impl WriteFileArgs {
         }
         Ok(())
     }
-}
-
-pub(crate) async fn invoke_builtin_write_file(
-    ctx: crate::builtin::BuiltinToolContext<'_>,
-    args: WriteFileArgs,
-) -> ToolResult<WriteFileResult> {
-    args.validate()?;
-    if args.content_ref.is_some()
-        && let crate::builtin::BuiltinToolContext::Environment(environment) = ctx
-    {
-        return crate::transfer::invoke_write_reference(environment, args).await;
-    }
-    invoke_write_file(ctx.filesystem()?, args).await
 }
 
 pub async fn invoke_write_file(
@@ -103,7 +88,6 @@ pub async fn invoke_write_file(
         path: args.path.presented(&resolved_path),
         resolved_path,
         bytes_written,
-        receipt: None,
     })
 }
 

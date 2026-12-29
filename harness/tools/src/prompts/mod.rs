@@ -16,6 +16,5 @@ pub use assembler::{
 pub use model::*;
 pub use vfs::{
     AttachedVfsPromptRoots, PromptVfsRootError, VfsPromptRootSpec,
-    configured_vfs_prompt_root_specs, conventional_vfs_prompt_root_specs,
-    resolve_attached_vfs_prompt_roots,
+    resolve_attached_vfs_prompt_roots, workspace_prompt_root_specs,
 };

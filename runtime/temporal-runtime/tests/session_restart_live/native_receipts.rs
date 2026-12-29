@@ -112,6 +112,7 @@ async fn native_receipts_survive_pruning_restart_and_internal_retries() -> anyho
                         notify_on_terminal: original.notify_on_terminal.clone(),
                         requested_by: None,
                         model_facts: Default::default(),
+                        prepare_at_start: false,
                     }),
                 }
             };

@@ -3,7 +3,7 @@
 #[cfg(unix)]
 use environment_protocol::data::exec::SignalName;
 use environment_protocol::{
-    data::exec::{ExitStatus, LeftoverDisposition, LeftoverProcess, LeftoverReport},
+    data::exec::{ExitStatus, LeftoverProcess, LeftoverReport},
     limits::{MAX_LEFTOVER_COMMAND_BYTES, MAX_LEFTOVER_PROCESSES},
 };
 
@@ -94,10 +94,7 @@ pub(crate) fn signal_name(raw: i32) -> SignalName {
 /// A report from enumerated members, lowest pid first: at most
 /// `MAX_LEFTOVER_PROCESSES` listed, commands cut to
 /// `MAX_LEFTOVER_COMMAND_BYTES` on a character boundary.
-pub(crate) fn leftover_report(
-    mut members: Vec<(u32, Option<String>)>,
-    disposition: LeftoverDisposition,
-) -> Option<LeftoverReport> {
+pub(crate) fn leftover_report(mut members: Vec<(u32, Option<String>)>) -> Option<LeftoverReport> {
     if members.is_empty() {
         return None;
     }
@@ -116,7 +113,6 @@ pub(crate) fn leftover_report(
         })
         .collect();
     Some(LeftoverReport {
-        disposition,
         processes,
         omitted_process_count,
     })
@@ -167,16 +163,15 @@ mod tests {
             .rev()
             .map(|pid| (pid + 10, Some("é".repeat(1000))))
             .collect();
-        let report = leftover_report(members, LeftoverDisposition::Kept).expect("report");
+        let report = leftover_report(members).expect("report");
         assert_eq!(report.processes.len(), MAX_LEFTOVER_PROCESSES as usize);
         assert_eq!(report.omitted_process_count, 100 - MAX_LEFTOVER_PROCESSES);
         assert_eq!(report.processes[0].pid, 10);
         let command = report.processes[0].command.as_deref().unwrap();
         assert!(command.len() <= MAX_LEFTOVER_COMMAND_BYTES as usize);
         assert!(command.len() >= MAX_LEFTOVER_COMMAND_BYTES as usize - 1);
-        assert!(leftover_report(Vec::new(), LeftoverDisposition::Swept).is_none());
-        let unnamed = leftover_report(vec![(5, Some(String::new()))], LeftoverDisposition::Swept)
-            .expect("report");
+        assert!(leftover_report(Vec::new()).is_none());
+        let unnamed = leftover_report(vec![(5, Some(String::new()))]).expect("report");
         assert_eq!(unnamed.processes[0].command, None);
     }
 }

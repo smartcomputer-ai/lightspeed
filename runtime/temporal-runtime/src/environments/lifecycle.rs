@@ -1,13 +1,15 @@
 //! Environment lifecycle: the API handlers and the reconciler.
 //!
-//! Lightspeed keeps durable retries for the two things it alone decides:
-//! create until accepted (and opened by one data-plane handshake), and
-//! close until gone. Everything a provider does while a target runs —
+//! Lightspeed keeps durable retries for the three things it alone decides:
+//! create until accepted (and opened by one data-plane handshake), close
+//! until gone, and the network of an open target until its provider reports
+//! it as applied. Everything else a provider does while a target runs —
 //! power, idle, wake, ingress — is the provider's; the slow display sweep
 //! only records what it reports, and acts only when it reports the target
 //! failed or gone. Power and ingress API calls are synchronous
 //! pass-throughs that store nothing but the returned observation.
 
+use super::network::network_draft;
 use super::provider_controllers::{
     ControllerDisposition, ControllerError, ControllerFeature, PASS_THROUGH_TIMEOUT,
     ProviderController, ProviderControllerConnector, call_disposition, connect_provider_controller,
@@ -22,23 +24,26 @@ use super::*;
 
 use ::environments::{
     BeginCloseEnvironment, CreateEnvironment, CreateExternalEnvironment, DaemonBuild,
-    DeclareRegisteredEnvironment, DeclaredOutcome, EndProvisionedEnvironment,
-    EnvironmentCloseReason, EnvironmentEndpoint, EnvironmentId, EnvironmentProviderId,
-    EnvironmentProviderStore, EnvironmentProvisionRequestId, EnvironmentRecord,
-    EnvironmentRegistryError, EnvironmentState, EnvironmentStore, EnvironmentTemplateId,
-    FailEnvironment, FinishCloseEnvironment, IngressAccess, ListEnvironments, ObservedTarget,
-    OpenEnvironment, RecordTargetObservation, ReleaseRegisteredEnvironment,
-    ScheduleEnvironmentAttempt, UpdateEnvironment, WAIT_RETRY_AFTER_MS,
+    DeclareRegisteredEnvironment, DeclaredOutcome, DestinationState, EndProvisionedEnvironment,
+    EnvironmentCloseReason, EnvironmentEndpoint, EnvironmentId, EnvironmentNetworkRecord,
+    EnvironmentNetworkStore, EnvironmentProviderId, EnvironmentProviderStore,
+    EnvironmentProvisionRequestId, EnvironmentRecord, EnvironmentRegistryError, EnvironmentState,
+    EnvironmentStore, EnvironmentTemplateId, EnvironmentWaitReason, FailEnvironment,
+    FinishCloseEnvironment, IngressAccess, ListEnvironments, NetworkAccess, NetworkObservation,
+    ObservedTarget, OpenEnvironment, RecordTargetObservation, ReleaseRegisteredEnvironment,
+    ScheduleEnvironmentAttempt, ScheduleNetworkAttempt, UpdateEnvironment, WAIT_RETRY_AFTER_MS,
 };
 use environment_client::{ClientError, DataClient};
 use environment_protocol::{
     control::{
         ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
+        network::SetTargetNetworkParams,
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, SetTargetPowerParams,
             TargetObservation, TargetOwner, TargetPhase, TargetRef,
         },
     },
+    error::{Capability, ErrorData},
     ids::{TemplateId, UniverseId},
     manifest::{IngressEnsure, IngressRemove, TargetSetPower},
     metadata::DisplayName,
@@ -127,6 +132,8 @@ fn observed_target(observation: &TargetObservation, now_ms: i64) -> ObservedTarg
             .message
             .as_ref()
             .map(|message| message.as_str().to_owned()),
+        mounts: observation.mounts.clone(),
+        network: observation.network.clone(),
         observed_at_ms: now_ms,
     }
 }
@@ -178,6 +185,7 @@ impl EnvironmentService {
         Reconciler {
             universe_id: self.store.config().universe_id,
             environments: self.store.as_ref(),
+            networks: self.store.as_ref(),
             providers: self.store.as_ref(),
             connector: self.provider_controller_connector.as_ref(),
             signals: &self.signals,
@@ -303,6 +311,9 @@ impl EnvironmentService {
             .environment_id
             .map(parse_registry_environment_id)
             .transpose()?;
+        let network = params.network.map(network_draft).transpose()?;
+        let variables = self.variables().drafts(params.variables).await?;
+        let workspaces = self.workspaces().drafts(params.workspaces, &[]).await?;
         let environment = EnvironmentStore::create_environment(
             self.store.as_ref(),
             CreateEnvironment {
@@ -313,6 +324,9 @@ impl EnvironmentService {
                 idle,
                 display_name: params.display_name,
                 metadata: validated_caller_metadata(params.metadata)?,
+                variables,
+                network,
+                workspaces,
                 created_at_ms: now_ms()?,
             },
         )
@@ -614,20 +628,16 @@ impl EnvironmentService {
     }
 
     /// Start a work pass, as its own task, for every provider of this
-    /// universe with due provisioning or closing rows and no pass in
-    /// flight; returns how many it started. The caller never waits on a
-    /// provider, so a slow or hung controller delays only its own rows.
+    /// universe with due rows and no pass in flight; returns how many it
+    /// started. The caller never waits on a provider, so a slow or hung
+    /// controller delays only its own rows.
     pub(crate) async fn start_environment_work(
         &self,
         now_ms: i64,
         work: &ProviderWork,
     ) -> Result<usize, AgentApiError> {
         let universe_id = self.store.config().universe_id;
-        let rows = self
-            .store
-            .list_environment_work(now_ms, WORK_BATCH)
-            .await
-            .map_err(map_environments_error)?;
+        let rows = self.reconciler().due_rows(now_ms).await?;
         let mut started = 0;
         for (provider_id, rows) in by_provider(rows) {
             let Some(claim) = work.claim(universe_id, &provider_id) else {
@@ -670,6 +680,7 @@ impl EnvironmentService {
 pub(crate) struct Reconciler<'a> {
     pub(crate) universe_id: uuid::Uuid,
     pub(crate) environments: &'a dyn EnvironmentStore,
+    pub(crate) networks: &'a dyn EnvironmentNetworkStore,
     pub(crate) providers: &'a dyn EnvironmentProviderStore,
     pub(crate) connector: &'a dyn ProviderControllerConnector,
     pub(crate) signals: &'a EnvironmentSignals,
@@ -716,6 +727,36 @@ impl PassOutcome {
     }
 }
 
+/// Send a network to a target's provider. After the first attempt the
+/// provider may have the change already, although its answer was late or got
+/// lost; then its report is enough.
+async fn send_network(
+    controller: &ProviderController,
+    target: TargetRef,
+    network: &EnvironmentNetworkRecord,
+) -> Result<TargetObservation, ClientError> {
+    if network.attempts > 0 {
+        let reported = controller
+            .client
+            .get_target(&GetTargetParams {
+                target: target.clone(),
+            })
+            .await?
+            .target;
+        if network.is_applied(reported.network.as_ref()) {
+            return Ok(reported);
+        }
+    }
+    let response = controller
+        .client
+        .set_target_network(&SetTargetNetworkParams {
+            target,
+            network: network.target_network(),
+        })
+        .await?;
+    Ok(response.target)
+}
+
 /// Group rows by provider; rows without one are not provisioned.
 fn by_provider(
     rows: Vec<EnvironmentRecord>,
@@ -742,7 +783,51 @@ fn step_registry_error(error: &EnvironmentRegistryError) -> Option<String> {
     }
 }
 
+/// Whether the provider answers that it cannot enforce a network. No other
+/// failure says so, and none means that a restriction is in place.
+fn lacks_network(error: &ClientError) -> bool {
+    matches!(
+        error,
+        ClientError::Protocol(error) if error.data == ErrorData::CapabilityUnavailable {
+            capability: Capability::Network,
+        }
+    )
+}
+
+/// Whether the provider is still putting a destination in place.
+fn is_applying(reported: &NetworkObservation) -> bool {
+    reported
+        .destinations
+        .iter()
+        .any(|destination| destination.state == DestinationState::Pending)
+}
+
 impl Reconciler<'_> {
+    /// The rows due at `now_ms`: provisioning and closing ones, and open
+    /// ones whose provider is owed a network change. Each row is listed
+    /// once, so that its provider never gets two calls about it at a time.
+    async fn due_rows(&self, now_ms: i64) -> Result<Vec<EnvironmentRecord>, AgentApiError> {
+        let mut rows = self
+            .environments
+            .list_environment_work(now_ms, WORK_BATCH)
+            .await
+            .map_err(map_environments_error)?;
+        let networks = self
+            .networks
+            .list_network_work(now_ms, WORK_BATCH)
+            .await
+            .map_err(map_environments_error)?;
+        // A row that opened between the two reads is in both; the later one
+        // is right.
+        rows.retain(|row| {
+            networks
+                .iter()
+                .all(|open| open.environment_id != row.environment_id)
+        });
+        rows.extend(networks);
+        Ok(rows)
+    }
+
     /// Work on the rows due at `list_at_ms`; `now_ms` stamps writes and
     /// decides deadlines and backoff. Providers run in parallel, each with
     /// at most [`PROVIDER_CONCURRENCY`] rows in flight over one controller
@@ -752,12 +837,7 @@ impl Reconciler<'_> {
         list_at_ms: i64,
         now_ms: i64,
     ) -> Result<usize, AgentApiError> {
-        let rows = self
-            .environments
-            .list_environment_work(list_at_ms, WORK_BATCH)
-            .await
-            .map_err(map_environments_error)?;
-        let groups = by_provider(rows);
+        let groups = by_provider(self.due_rows(list_at_ms).await?);
         let outcomes = futures_util::future::join_all(
             groups
                 .into_iter()
@@ -840,9 +920,13 @@ impl Reconciler<'_> {
             EnvironmentState::Provisioning if unregistered => {
                 self.fail(row, message, None, now_ms).await
             }
+            EnvironmentState::Open => self.retry_owed_network(row, message, now_ms).await,
             _ => self.backoff(row, message, now_ms).await,
         };
-        result.map_err(map_environments_error)
+        match result {
+            Err(EnvironmentRegistryError::NotFound { .. }) => Ok(false),
+            result => result.map_err(map_environments_error),
+        }
     }
 
     async fn step(
@@ -854,18 +938,20 @@ impl Reconciler<'_> {
         let attempt = match row.state {
             EnvironmentState::Provisioning => self.provision_step(controller, row, now_ms).await,
             EnvironmentState::Closing => self.close_step(controller, row, now_ms).await,
+            EnvironmentState::Open => self.network_step(controller, row, now_ms).await,
             _ => Ok(false),
         };
         match attempt {
             Ok(changed) => Ok(changed),
             Err(EnvironmentRegistryError::NotFound { .. }) => Ok(false),
             Err(error) => match step_registry_error(&error) {
-                Some(message) => self
-                    .backoff(row, &message, now_ms)
-                    .await
-                    .map_err(map_environments_error),
-                None => Err(map_environments_error(error)),
-            },
+                Some(message) if row.state == EnvironmentState::Open => {
+                    self.retry_owed_network(row, &message, now_ms).await
+                }
+                Some(message) => self.backoff(row, &message, now_ms).await,
+                None => Err(error),
+            }
+            .map_err(map_environments_error),
         }
     }
 
@@ -904,7 +990,16 @@ impl Reconciler<'_> {
                             message: format!("template id does not fit the protocol: {error}"),
                         }
                     })?;
-                controller
+                let network = self.networks.read_network(&row.environment_id).await?;
+                let restricted = network.access == NetworkAccess::Restricted;
+                if let Err(unavailable) = controller.require(ControllerFeature::Network) {
+                    if restricted {
+                        let reason = unavailable.to_string();
+                        return self.refuse_restricted(row, &network, &reason, now_ms).await;
+                    }
+                    self.give_up_network(&network, None).await?;
+                }
+                let created = controller
                     .client
                     .create_target(&CreateTargetParams {
                         owner: owner.clone(),
@@ -914,8 +1009,18 @@ impl Reconciler<'_> {
                             .as_deref()
                             .and_then(|name| DisplayName::new(name).ok()),
                         idle: source.idle.clone(),
+                        // Without a network, the target starts open.
+                        network: (controller.capabilities.network && network.revision > 0)
+                            .then(|| network.target_network()),
                     })
-                    .await
+                    .await;
+                match created {
+                    Err(error) if restricted && lacks_network(&error) => {
+                        let reason = controller.call_error(error).to_string();
+                        return self.refuse_restricted(row, &network, &reason, now_ms).await;
+                    }
+                    created => created,
+                }
             }
         };
         let observation = match answer {
@@ -972,6 +1077,12 @@ impl Reconciler<'_> {
                     .await
             }
             TargetPhase::Active => {
+                if let Some(changed) = self
+                    .wait_for_restriction(controller, &recorded, &observation, now_ms)
+                    .await?
+                {
+                    return Ok(changed);
+                }
                 self.open_handshake(controller, &recorded, &owner, now_ms)
                     .await
             }
@@ -1002,6 +1113,220 @@ impl Reconciler<'_> {
                 .await
             }
         }
+    }
+
+    /// A restricted environment opens only once its provider reports the
+    /// restriction, also when it was restricted while its target was being
+    /// created. `None` lets it open.
+    async fn wait_for_restriction(
+        &self,
+        controller: &ProviderController,
+        row: &EnvironmentRecord,
+        observation: &TargetObservation,
+        now_ms: i64,
+    ) -> Result<Option<bool>, EnvironmentRegistryError> {
+        let network = self.networks.read_network(&row.environment_id).await?;
+        let reported = observation.network.as_ref();
+        if network.access == NetworkAccess::Open
+            || (network.is_applied(reported)
+                && reported.is_some_and(|reported| reported.access == NetworkAccess::Restricted))
+        {
+            return Ok(None);
+        }
+        let given_up = network.next_attempt_at_ms.is_none() && network.message.is_some();
+        if reported.is_none() || given_up {
+            let reason = network
+                .message
+                .as_deref()
+                .filter(|_| given_up)
+                .unwrap_or("the provider reports no restriction of this machine");
+            return self
+                .refuse_restricted(row, &network, reason, now_ms)
+                .await
+                .map(Some);
+        }
+        // It may have been in place before, and then nothing is owed.
+        self.follow_network(row, reported, now_ms).await?;
+        self.network_step(controller, row, now_ms).await?;
+        let note = "waiting for the provider to restrict the network".to_owned();
+        self.schedule(row, now_ms + POLL_MS, 0, Some(note), now_ms)
+            .await
+            .map(Some)
+    }
+
+    /// A restricted target must not start without its restriction, so the
+    /// environment fails instead.
+    async fn refuse_restricted(
+        &self,
+        row: &EnvironmentRecord,
+        network: &EnvironmentNetworkRecord,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        self.give_up_network(network, Some(reason)).await?;
+        let message = format!(
+            "this environment needs a restricted network, which its template cannot enforce: {reason}"
+        );
+        self.fail(row, &message, None, now_ms).await
+    }
+
+    /// Send the network change that a row's provider is owed, and record what
+    /// the provider answers, which settles the change once it reports its
+    /// revision.
+    async fn network_step(
+        &self,
+        controller: &ProviderController,
+        row: &EnvironmentRecord,
+        now_ms: i64,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        let network = self.networks.read_network(&row.environment_id).await?;
+        // The pass before may have settled it after this row was listed.
+        if network.next_attempt_at_ms.is_none() {
+            return Ok(false);
+        }
+        if let Err(unavailable) = controller.require(ControllerFeature::Network) {
+            return self
+                .give_up_network(&network, Some(&unavailable.to_string()))
+                .await;
+        }
+        let owner = target_owner(self.universe_id, row)?;
+        let target = TargetRef {
+            owner: owner.clone(),
+            target_id: row
+                .provisioned()
+                .and_then(|source| source.provider_target_id.clone()),
+        };
+        let observation = match send_network(controller, target, &network).await {
+            Ok(observation) => observation,
+            Err(error) if lacks_network(&error) => {
+                let error = controller.call_error(error);
+                return self
+                    .give_up_network(&network, Some(&error.to_string()))
+                    .await;
+            }
+            Err(error) if call_disposition(&error) == ControllerDisposition::Gone => {
+                return self.end(row, now_ms).await;
+            }
+            // Also a refusal is tried again: the rules from before are still
+            // in place, so the provider remains the one to ask.
+            Err(error) => {
+                let error = controller.call_error(error);
+                return self
+                    .retry_network(&network, Some(&error.to_string()), now_ms)
+                    .await;
+            }
+        };
+        if observation.owner != owner {
+            let message = format!(
+                "provider {} answered with another owner's target",
+                controller.provider_id
+            );
+            return self.retry_network(&network, Some(&message), now_ms).await;
+        }
+        let changed = self.record_open(row, &observation, now_ms).await?;
+        if matches!(observation.phase, TargetPhase::Failed | TargetPhase::Closed) {
+            return Ok(changed);
+        }
+        let Some(reported) = &observation.network else {
+            if observation.phase == TargetPhase::Unknown {
+                let reason = "the provider cannot tell the state of this machine";
+                return self.retry_network(&network, Some(reason), now_ms).await;
+            }
+            let reason = "the provider enforces no network rules on this machine";
+            return self.give_up_network(&network, Some(reason)).await;
+        };
+        if !network.is_applied(Some(reported)) {
+            let reason = "the provider is still applying the change";
+            return self.retry_network(&network, Some(reason), now_ms).await;
+        }
+        if is_applying(reported) {
+            return self.retry_network(&network, None, now_ms).await;
+        }
+        Ok(true)
+    }
+
+    /// Ask the provider again when it reports older rules, because it lost a
+    /// change or answered while it was applied, or destinations that are not
+    /// in place yet. Not needed while it is owed a change anyway.
+    async fn follow_network(
+        &self,
+        row: &EnvironmentRecord,
+        reported: Option<&NetworkObservation>,
+        now_ms: i64,
+    ) -> Result<(), EnvironmentRegistryError> {
+        let Some(reported) = reported else {
+            return Ok(());
+        };
+        let network = self.networks.read_network(&row.environment_id).await?;
+        if network.next_attempt_at_ms.is_none()
+            && (!network.is_applied(Some(reported)) || is_applying(reported))
+        {
+            self.retry_network(&network, None, now_ms).await?;
+        }
+        Ok(())
+    }
+
+    /// Nobody can apply the change, so nothing is owed any more. The reason
+    /// is what people see on a restricted network.
+    async fn give_up_network(
+        &self,
+        network: &EnvironmentNetworkRecord,
+        reason: Option<&str>,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        if network.next_attempt_at_ms.is_none() {
+            return Ok(false);
+        }
+        self.schedule_network(network, None, 0, reason).await
+    }
+
+    /// Try the change again after a delay that grows with every attempt.
+    async fn retry_network(
+        &self,
+        network: &EnvironmentNetworkRecord,
+        reason: Option<&str>,
+        now_ms: i64,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        let attempts = network.attempts.saturating_add(1);
+        let next = now_ms.saturating_add(backoff_delay_ms(attempts));
+        self.schedule_network(network, Some(next), attempts, reason)
+            .await
+    }
+
+    async fn schedule_network(
+        &self,
+        network: &EnvironmentNetworkRecord,
+        next_attempt_at_ms: Option<i64>,
+        attempts: u32,
+        reason: Option<&str>,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        let written = self
+            .networks
+            .schedule_network_attempt(ScheduleNetworkAttempt {
+                environment_id: network.environment_id.clone(),
+                revision: network.revision,
+                next_attempt_at_ms,
+                attempts,
+                message: reason
+                    .filter(|_| network.access == NetworkAccess::Restricted)
+                    .map(str::to_owned),
+            })
+            .await?;
+        Ok(written != *network)
+    }
+
+    /// An open row whose provider could not be told, or whose answer could
+    /// not be recorded.
+    async fn retry_owed_network(
+        &self,
+        row: &EnvironmentRecord,
+        message: &str,
+        now_ms: i64,
+    ) -> Result<bool, EnvironmentRegistryError> {
+        let network = self.networks.read_network(&row.environment_id).await?;
+        if network.next_attempt_at_ms.is_none() {
+            return Ok(false);
+        }
+        self.retry_network(&network, Some(message), now_ms).await
     }
 
     /// The only readiness proof: `initialize` over the target's data route.
@@ -1041,9 +1366,12 @@ impl Reconciler<'_> {
                         daemon_build: DaemonBuild::from_implementation(
                             &initialized.server_info,
                             initialized.protocol_version,
+                            initialized.protocol_revision,
                         ),
                         at_ms: now_ms,
                     })
+                    .await?;
+                self.follow_network(row, row.reported_network(), now_ms)
                     .await?;
                 Ok(written.state == EnvironmentState::Open)
             }
@@ -1057,6 +1385,8 @@ impl Reconciler<'_> {
                         version: None,
                         git_sha: None,
                         protocol_version: remote,
+                        protocol_revision: 0,
+                        os: None,
                     }),
                     now_ms,
                 )
@@ -1072,7 +1402,12 @@ impl Reconciler<'_> {
                         row,
                         now_ms.saturating_add(retry_after),
                         0,
-                        Some(format!("waiting for envd: {refusal}")),
+                        Some(match refusal {
+                            DataRouteRefusal::Capacity {} => {
+                                EnvironmentWaitReason::Capacity.to_string()
+                            }
+                            refusal => format!("waiting for envd: {refusal}"),
+                        }),
                         now_ms,
                     )
                     .await
@@ -1265,9 +1600,23 @@ impl Reconciler<'_> {
         if observation.owner != owner {
             return Ok(false);
         }
+        let changed = self.record_open(row, &observation, now_ms).await?;
+        self.follow_network(row, observation.network.as_ref(), now_ms)
+            .await?;
+        Ok(changed)
+    }
+
+    /// Record what the provider reports about an open row's target, and act
+    /// if it failed or is gone.
+    async fn record_open(
+        &self,
+        row: &EnvironmentRecord,
+        observation: &TargetObservation,
+        now_ms: i64,
+    ) -> Result<bool, EnvironmentRegistryError> {
         let recorded = self
             .environments
-            .record_target_observation(observation_request(row, &observation, now_ms))
+            .record_target_observation(observation_request(row, observation, now_ms))
             .await?;
         match observation.phase {
             TargetPhase::Failed => {
@@ -1622,16 +1971,22 @@ fn validated_caller_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::environments::network::network_view;
     use crate::environments::{
         fake_controller::{FAKE_TEMPLATE_ID, FakeController, FakeControllerOptions},
         provider_controllers::WebSocketProviderControllerConnector,
     };
     use ::credentials::SecretValue;
     use ::environments::{
-        EnvironmentProviderBindingStore, InMemoryEnvironmentRegistryStore, PowerState,
-        ProviderCredentialChange, PutEnvironmentProvider, PutEnvironmentProviderBinding,
+        ChangeEnvironmentNetwork, DestinationName, EnvironmentDestinationDraft,
+        EnvironmentNetworkDraft, EnvironmentProviderBindingStore, InMemoryEnvironmentRegistryStore,
+        NetworkHost, PowerState, ProviderCredentialChange, PutEnvironmentProvider,
+        PutEnvironmentProviderBinding,
     };
-    use environment_protocol::ENVD_PROTOCOL_VERSION;
+    use environment_protocol::{
+        ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION, control::network::TargetNetwork,
+        error::ProtocolError,
+    };
 
     #[test]
     fn only_an_explicit_public_request_enables_public_ingress() {
@@ -1754,6 +2109,7 @@ mod tests {
             Reconciler {
                 universe_id: self.store.universe_id(),
                 environments: &self.store,
+                networks: &self.store,
                 providers: &self.store,
                 connector: &WebSocketProviderControllerConnector,
                 signals: &self.signals,
@@ -1761,6 +2117,15 @@ mod tests {
         }
 
         async fn create(&self, name: &str, created_at_ms: i64) -> EnvironmentId {
+            self.create_with_network(name, None, created_at_ms).await
+        }
+
+        async fn create_with_network(
+            &self,
+            name: &str,
+            network: Option<EnvironmentNetworkDraft>,
+            created_at_ms: i64,
+        ) -> EnvironmentId {
             let environment_id = EnvironmentId::new(name);
             self.store
                 .create_environment(CreateEnvironment {
@@ -1771,6 +2136,9 @@ mod tests {
                     idle: None,
                     display_name: Some("Test environment".to_owned()),
                     metadata: BTreeMap::new(),
+                    variables: BTreeMap::new(),
+                    network,
+                    workspaces: BTreeMap::new(),
                     created_at_ms,
                 })
                 .await
@@ -1780,6 +2148,71 @@ mod tests {
 
         async fn read(&self, environment_id: &EnvironmentId) -> EnvironmentRecord {
             self.store.read_environment(environment_id).await.unwrap()
+        }
+
+        async fn network(&self, environment_id: &EnvironmentId) -> EnvironmentNetworkRecord {
+            self.store.read_network(environment_id).await.unwrap()
+        }
+
+        async fn enforcement(
+            &self,
+            environment_id: &EnvironmentId,
+        ) -> Option<EnvironmentNetworkEnforcementView> {
+            network_view(
+                &self.read(environment_id).await,
+                &self.network(environment_id).await,
+            )
+            .enforcement
+        }
+
+        /// Restrict an environment to one address, and answer the revision.
+        async fn restrict(&self, environment_id: &EnvironmentId, host: &str, at_ms: i64) -> u64 {
+            let draft = restricted_to(host);
+            self.store
+                .change_network(ChangeEnvironmentNetwork {
+                    environment_id: environment_id.clone(),
+                    access: Some(draft.access),
+                    put: draft.destinations,
+                    create_only: false,
+                    remove: Default::default(),
+                    at_ms,
+                })
+                .await
+                .unwrap()
+                .revision
+        }
+
+        /// One pass over what is due at `now_ms`.
+        async fn work(&self, now_ms: i64) {
+            self.reconciler().run_work(now_ms, now_ms).await.unwrap();
+        }
+    }
+
+    fn restricted_to(host: &str) -> EnvironmentNetworkDraft {
+        EnvironmentNetworkDraft {
+            access: NetworkAccess::Restricted,
+            destinations: [(
+                DestinationName::new("ledger").unwrap(),
+                EnvironmentDestinationDraft {
+                    host: NetworkHost::new(host).unwrap(),
+                    ports: vec![1521],
+                    description: None,
+                    metadata: BTreeMap::new(),
+                },
+            )]
+            .into(),
+        }
+    }
+
+    fn enforced() -> Option<EnvironmentNetworkEnforcementView> {
+        Some(EnvironmentNetworkEnforcementView::Enforced {})
+    }
+
+    /// The reason of a network that is not enforced.
+    fn not_enforced(enforcement: Option<EnvironmentNetworkEnforcementView>) -> String {
+        match enforcement {
+            Some(EnvironmentNetworkEnforcementView::NotEnforced { message }) => message,
+            other => panic!("expected a network that is not enforced, got {other:?}"),
         }
     }
 
@@ -1954,6 +2387,9 @@ mod tests {
                 idle: None,
                 display_name: None,
                 metadata: BTreeMap::new(),
+                variables: BTreeMap::new(),
+                network: None,
+                workspaces: BTreeMap::new(),
                 created_at_ms: 1_000,
             })
             .await
@@ -2060,5 +2496,479 @@ mod tests {
             fixture.read(&paused).await.display_status(),
             ::environments::EnvironmentDisplayStatus::Paused
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restricted_machine_is_created_with_its_network() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", Some(restricted_to("10.1.2.3")), 1_000)
+            .await;
+        fixture.work(2_000).await;
+        let sent = controller.sent_network("environment_a").await.unwrap();
+        assert_eq!((sent.revision, sent.access), (1, NetworkAccess::Restricted));
+        assert_eq!(sent.destinations[0].host.as_str(), "10.1.2.3");
+        assert_eq!(sent.destinations[0].ports, [1521]);
+        assert_eq!(
+            controller.network_calls().await,
+            0,
+            "the target never had another network"
+        );
+
+        let opened = fixture.read(&environment_id).await;
+        assert_eq!(opened.state, EnvironmentState::Open);
+        let observed = opened.provisioned().unwrap().observed.clone().unwrap();
+        assert_eq!(observed.mounts.len(), 1);
+        assert_eq!(
+            fixture.network(&environment_id).await.next_attempt_at_ms,
+            None
+        );
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_machine_restricted_during_its_creation_opens_restricted() {
+        // An older restriction can still allow a destination we just removed.
+        for initial in [None, Some(restricted_to("10.0.0.2"))] {
+            check_restriction_during_creation(initial).await;
+        }
+    }
+
+    async fn check_restriction_during_creation(initial: Option<EnvironmentNetworkDraft>) {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            booting_dials: 1,
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", initial, 1_000)
+            .await;
+        // The target already exists and its envd still boots.
+        fixture.work(2_000).await;
+        fixture.restrict(&environment_id, "10.0.0.1", 2_500).await;
+        controller.fail_networks(Some(ProtocolError::unavailable("firewall is down")));
+        fixture.work(4_000).await;
+        let waiting = fixture.read(&environment_id).await;
+        assert_eq!(waiting.state, EnvironmentState::Provisioning);
+        assert!(waiting.state_message.unwrap().contains("network"));
+
+        controller.fail_networks(None);
+        fixture.work(6_000).await;
+        fixture.work(8_000).await;
+        assert_eq!(
+            fixture.read(&environment_id).await.state,
+            EnvironmentState::Open
+        );
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_machine_whose_restriction_lapses_waits_for_it_and_does_not_fail() {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            booting_dials: 1,
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", Some(restricted_to("10.0.0.1")), 1_000)
+            .await;
+        fixture.work(2_000).await;
+        let settled = fixture.network(&environment_id).await;
+        assert_eq!(settled.next_attempt_at_ms, None);
+        // A provider that cannot vouch for its rules at the moment.
+        let none = TargetNetwork {
+            revision: 0,
+            access: NetworkAccess::Open,
+            destinations: Vec::new(),
+        };
+        controller.restore_network("environment_a", none).await;
+        fixture.work(4_000).await;
+        assert_eq!(
+            fixture.read(&environment_id).await.state,
+            EnvironmentState::Provisioning
+        );
+        fixture.work(6_000).await;
+        assert_eq!(
+            fixture.read(&environment_id).await.state,
+            EnvironmentState::Open
+        );
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_machine_restricted_during_its_creation_fails_where_nothing_enforces_it() {
+        for options in without_network_rules() {
+            let controller = FakeController::start_with(FakeControllerOptions {
+                booting_dials: 1,
+                ..options
+            })
+            .await
+            .unwrap();
+            let fixture = Fixture::new(&controller).await;
+            let environment_id = fixture.create("environment_a", 1_000).await;
+            fixture.work(2_000).await;
+            fixture.restrict(&environment_id, "10.0.0.1", 2_500).await;
+            fixture.work(4_000).await;
+            assert_eq!(
+                fixture.read(&environment_id).await.state,
+                EnvironmentState::Failed
+            );
+            not_enforced(fixture.enforcement(&environment_id).await);
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_network_change_is_sent_retried_and_settled() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        assert_eq!(controller.sent_network("environment_a").await, None);
+
+        controller.fail_networks(Some(ProtocolError::unavailable("firewall is down")));
+        fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+        fixture.work(3_000).await;
+        let waiting = fixture.network(&environment_id).await;
+        assert_eq!(
+            (waiting.attempts, waiting.next_attempt_at_ms),
+            (1, Some(5_000))
+        );
+        assert!(waiting.message.unwrap().contains("firewall is down"));
+        fixture.work(5_000).await;
+        let waiting = fixture.network(&environment_id).await;
+        assert_eq!(
+            (waiting.attempts, waiting.next_attempt_at_ms),
+            (2, Some(9_000))
+        );
+        assert!(matches!(
+            fixture.enforcement(&environment_id).await,
+            Some(EnvironmentNetworkEnforcementView::Pending { message: Some(_) })
+        ));
+        assert_eq!(
+            fixture.read(&environment_id).await.state,
+            EnvironmentState::Open,
+            "the machine keeps running with the rules from before"
+        );
+
+        controller.fail_networks(None);
+        fixture.work(8_000).await;
+        assert_eq!(controller.network_calls().await, 0, "not due yet");
+        fixture.work(9_000).await;
+        let settled = fixture.network(&environment_id).await;
+        assert_eq!((settled.next_attempt_at_ms, settled.message), (None, None));
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+        fixture.work(10_000).await;
+        assert_eq!(controller.network_calls().await, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_unreachable_provider_is_owed_the_network_and_the_machine_stays_open() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        controller.set_reachable(false);
+        fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+        fixture.work(3_000).await;
+        let waiting = fixture.network(&environment_id).await;
+        assert_eq!(waiting.next_attempt_at_ms, Some(5_000));
+        assert!(waiting.message.unwrap().contains("unreachable"));
+        let environment = fixture.read(&environment_id).await;
+        assert_eq!(environment.state, EnvironmentState::Open);
+        assert_eq!(environment.state_message, None);
+        controller.set_reachable(true);
+        fixture.work(5_000).await;
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn two_quick_changes_end_with_the_second() {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            network_delay: Duration::from_millis(200),
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        let first = fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+        let (_, second) = tokio::join!(fixture.work(3_000), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            fixture.restrict(&environment_id, "10.0.0.2", 3_050).await
+        });
+        assert_eq!(second, first + 1);
+        // The answer to the first change does not settle the second.
+        let owed = fixture.network(&environment_id).await;
+        assert_eq!(
+            (owed.revision, owed.next_attempt_at_ms),
+            (second, Some(3_050))
+        );
+        assert!(matches!(
+            fixture.enforcement(&environment_id).await,
+            Some(EnvironmentNetworkEnforcementView::Pending { message: None })
+        ));
+        fixture.work(4_000).await;
+        let sent = controller.sent_network("environment_a").await.unwrap();
+        assert_eq!(sent.revision, second);
+        assert_eq!(sent.destinations[0].host.as_str(), "10.0.0.2");
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_change_that_takes_longer_is_followed_until_it_is_in_place() {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            network_lag: 1,
+            network_applying: 1,
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+        let state = || async {
+            network_view(
+                &fixture.read(&environment_id).await,
+                &fixture.network(&environment_id).await,
+            )
+        };
+        // The answer still reports the rules from before.
+        fixture.work(3_000).await;
+        assert!(matches!(
+            state().await.enforcement,
+            Some(EnvironmentNetworkEnforcementView::Pending { message: Some(_) })
+        ));
+        // Then the change is there, and its destination not quite.
+        fixture.work(5_000).await;
+        let view = state().await;
+        assert_eq!(view.enforcement, enforced());
+        assert_eq!(
+            view.destinations[0].state,
+            Some(EnvironmentDestinationStateView::Pending)
+        );
+        fixture.work(9_000).await;
+        assert_eq!(
+            state().await.destinations[0].state,
+            Some(EnvironmentDestinationStateView::Active)
+        );
+        assert_eq!(
+            fixture.network(&environment_id).await.next_attempt_at_ms,
+            None
+        );
+        assert_eq!(controller.network_calls().await, 1, "it was sent once");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_new_machine_is_followed_until_its_destinations_are_in_place() {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            network_applying: 1,
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", Some(restricted_to("10.0.0.1")), 1_000)
+            .await;
+        let state = || async {
+            network_view(
+                &fixture.read(&environment_id).await,
+                &fixture.network(&environment_id).await,
+            )
+            .destinations[0]
+                .state
+        };
+        fixture.work(2_000).await;
+        assert_eq!(
+            fixture.read(&environment_id).await.state,
+            EnvironmentState::Open
+        );
+        assert_eq!(
+            state().await,
+            Some(EnvironmentDestinationStateView::Pending)
+        );
+        fixture.work(4_000).await;
+        assert_eq!(state().await, Some(EnvironmentDestinationStateView::Active));
+        assert_eq!(controller.network_calls().await, 0, "it was only asked");
+    }
+
+    /// Providers that cannot enforce a network: one knows no such method,
+    /// the other has a template without rules.
+    fn without_network_rules() -> [FakeControllerOptions; 2] {
+        [
+            FakeControllerOptions {
+                network: false,
+                ..FakeControllerOptions::default()
+            },
+            FakeControllerOptions {
+                network_support: None,
+                ..FakeControllerOptions::default()
+            },
+        ]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_without_network_rules_leaves_a_change_not_enforced() {
+        for options in without_network_rules() {
+            let controller = FakeController::start_with(options).await.unwrap();
+            let fixture = Fixture::new(&controller).await;
+            let environment_id = fixture.create("environment_a", 1_000).await;
+            fixture.work(2_000).await;
+            fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+            fixture.work(3_000).await;
+            let network = fixture.network(&environment_id).await;
+            assert_eq!(network.next_attempt_at_ms, None, "nobody can apply it");
+            let reason = not_enforced(fixture.enforcement(&environment_id).await);
+            assert!(reason.contains("fake"), "{reason}");
+            assert_eq!(
+                fixture.read(&environment_id).await.state,
+                EnvironmentState::Open
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_restricted_machine_is_not_created_where_nothing_enforces_it() {
+        for options in without_network_rules() {
+            let controller = FakeController::start_with(options).await.unwrap();
+            let fixture = Fixture::new(&controller).await;
+            let restricted = fixture
+                .create_with_network("environment_a", Some(restricted_to("10.0.0.1")), 1_000)
+                .await;
+            // An open network needs nobody to enforce it.
+            let open = fixture
+                .create_with_network(
+                    "environment_b",
+                    Some(EnvironmentNetworkDraft {
+                        access: NetworkAccess::Open,
+                        ..restricted_to("10.0.0.1")
+                    }),
+                    1_000,
+                )
+                .await;
+            fixture.work(2_000).await;
+            let failed = fixture.read(&restricted).await;
+            assert_eq!(failed.state, EnvironmentState::Failed);
+            let message = failed.state_message.unwrap();
+            assert!(message.contains("restricted network"), "{message}");
+            not_enforced(fixture.enforcement(&restricted).await);
+            assert_eq!(fixture.read(&open).await.state, EnvironmentState::Open);
+            assert_eq!(controller.target_count().await, 1);
+
+            fixture.work(3_000).await;
+            let network = fixture.network(&open).await;
+            assert_eq!((network.next_attempt_at_ms, network.message), (None, None));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_network_change_finds_out_that_the_target_is_gone() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        controller.end_target("environment_a").await;
+        fixture.restrict(&environment_id, "10.0.0.1", 3_000).await;
+        fixture.work(3_000).await;
+        let closed = fixture.read(&environment_id).await;
+        assert_eq!(closed.state, EnvironmentState::Closed);
+        assert_eq!(
+            closed.close_reason,
+            Some(EnvironmentCloseReason::ProviderEnded)
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_that_lost_a_change_gets_it_again() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", Some(restricted_to("10.0.0.1")), 1_000)
+            .await;
+        fixture.work(2_000).await;
+        let before = controller.sent_network("environment_a").await.unwrap();
+        fixture.restrict(&environment_id, "10.0.0.2", 3_000).await;
+        fixture.work(3_000).await;
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+
+        controller.restore_network("environment_a", before).await;
+        fixture.reconciler().run_display_sweep(4_000).await.unwrap();
+        assert!(matches!(
+            fixture.enforcement(&environment_id).await,
+            Some(EnvironmentNetworkEnforcementView::Pending { .. })
+        ));
+        fixture.work(6_000).await;
+        let sent = controller.sent_network("environment_a").await.unwrap();
+        assert_eq!(sent.destinations[0].host.as_str(), "10.0.0.2");
+        assert_eq!(fixture.enforcement(&environment_id).await, enforced());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_row_is_worked_on_once_per_pass() {
+        let controller = FakeController::start().await.unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let open = fixture.create("environment_a", 1_000).await;
+        fixture.work(2_000).await;
+        fixture.restrict(&open, "10.0.0.1", 3_000).await;
+        // Its creation carries the network of the second one.
+        fixture
+            .create_with_network("environment_b", Some(restricted_to("10.0.0.2")), 3_000)
+            .await;
+        let due: Vec<_> = fixture
+            .reconciler()
+            .due_rows(3_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.environment_id.to_string(), row.state))
+            .collect();
+        assert_eq!(
+            due,
+            [
+                ("environment_b".to_owned(), EnvironmentState::Provisioning),
+                ("environment_a".to_owned(), EnvironmentState::Open),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_provider_of_a_later_revision_works() {
+        let controller = FakeController::start_with(FakeControllerOptions {
+            later_revision: true,
+            ..FakeControllerOptions::default()
+        })
+        .await
+        .unwrap();
+        let fixture = Fixture::new(&controller).await;
+        let environment_id = fixture
+            .create_with_network("environment_a", Some(restricted_to("10.0.0.1")), 1_000)
+            .await;
+        fixture.work(2_000).await;
+        let opened = fixture.read(&environment_id).await;
+        assert_eq!(opened.state, EnvironmentState::Open);
+        assert_eq!(
+            opened.daemon_build.as_ref().unwrap().protocol_revision,
+            ENVD_PROTOCOL_REVISION + 1
+        );
+        fixture.restrict(&environment_id, "10.0.0.2", 3_000).await;
+        fixture.work(3_000).await;
+        let view = network_view(
+            &fixture.read(&environment_id).await,
+            &fixture.network(&environment_id).await,
+        );
+        assert_eq!(view.enforcement, enforced());
+        // A state this runtime does not know is not active.
+        assert_eq!(
+            view.destinations[0].state,
+            Some(EnvironmentDestinationStateView::Blocked)
+        );
+        assert!(view.destinations[0].message.is_some());
     }
 }

@@ -27,4 +27,4 @@ vfs = { path = "../vfs" }
 environment-daemon = { path = "../../environments/environment-daemon" }
 store-fs = { path = "../store-fs" }
 tempfile = "3"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "test-util"] }

@@ -13,7 +13,8 @@
 //! The provider owns its targets' power. `target/setPower` serves manual
 //! changes, the idle loop ([`crate::idle`]) powers idle targets down and
 //! closes them on its own clock, and a data route dial wakes a powered-down
-//! target before it relays.
+//! target before it relays. Whoever powers a target down or closes it ends its
+//! data connections first ([`crate::relay`]).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -169,20 +170,21 @@ impl<B: IncusBackend> Dialer for App<B> {
         if name != policy::instance_name(&owner) {
             return Err(DataRouteRefusal::Gone {}.into());
         }
-        // Hold across the wake, dial, upgrade and entire relay. Dropping the
-        // hold also starts wake grace on refusal or a failed upgrade.
-        let mut hold = self.relays.hold(name);
+        // Hold across the wake and the dial. Dropping the hold starts the wake
+        // grace, however the dial ended.
+        let mut dialing = self.relays.dial(name);
         let result = tokio::time::timeout(
             self.data_route_hold,
-            wake_and_dial(self, &owner, name, &mut hold),
+            wake_and_dial(self, &owner, name, &mut dialing),
         )
         .await;
         match result {
-            Ok(guest) => Ok(Connection {
-                guest: guest?,
-                hold,
-            }),
-            Err(_) if hold.wake_grace.is_some() => Err(DataRouteRefusal::Waking {}.into()),
+            Ok(guest) => {
+                let guest = guest?;
+                let (hold, end) = self.relays.open(name);
+                Ok(Connection { guest, hold, end })
+            }
+            Err(_) if dialing.wake_grace.is_some() => Err(DataRouteRefusal::Waking {}.into()),
             Err(_) => Err(DataRouteRefusal::Booting {}.into()),
         }
     }
@@ -195,7 +197,7 @@ async fn wake_and_dial<B: IncusBackend>(
     app: &App<B>,
     owner: &TargetOwner,
     name: &str,
-    hold: &mut relay::RelayHold,
+    hold: &mut relay::DialHold,
 ) -> Result<GuestSocket, DialRefusal> {
     loop {
         let job = app
@@ -265,7 +267,7 @@ fn wake<B: IncusBackend>(app: &App<B>, owner: &TargetOwner, name: &str) {
     app.work.start(
         name,
         WorkKind::Power(PowerState::Running),
-        power_job(&app.backend, &owner.universe_id, name, PowerState::Running),
+        power_job(app, &owner.universe_id, name, PowerState::Running),
     );
 }
 
@@ -275,6 +277,8 @@ impl<B: IncusBackend> Controller for App<B> {
         ControllerCapabilities {
             power: true,
             ingress: self.config.ingress.is_some(),
+            // The rules of a universe's network apply to all of its VMs.
+            network: false,
         }
     }
 
@@ -338,6 +342,8 @@ fn list_templates<B>(app: &App<B>, _params: ListTemplatesParams) -> ListTemplate
                 description: template.description.clone(),
                 power_states: SUPPORTED_POWER_STATES.to_vec(),
                 public_ingress: template.public_ingress,
+                network: None,
+                hidden_secrets: false,
                 idle: template.idle.clone(),
                 deprecated: template.deprecated,
                 resources: Some(template.resources.clone()),
@@ -462,7 +468,7 @@ async fn set_target_power<B: IncusBackend>(
     if current.power == Some(power) && !observed.slot.as_ref().is_some_and(Slot::running) {
         return observed_response(app, owner, &name, &observed);
     }
-    let job = power_job(&app.backend, &owner.universe_id, &name, power);
+    let job = power_job(app, &owner.universe_id, &name, power);
     let target = mutate(app, owner, &name, WorkKind::Power(power), job)
         .await?
         .ok_or_else(|| ProtocolError::not_found(format!("target {name} disappeared")))?;
@@ -485,7 +491,7 @@ async fn close_target<B: IncusBackend>(
     app.work.start(
         &name,
         WorkKind::Close,
-        close_job(&app.backend, &owner.universe_id, &name),
+        close_job(app, &owner.universe_id, &name),
     );
     wait_for_work(app, &name).await;
     let observed = observe(app, owner, &name).await?;
@@ -502,17 +508,22 @@ async fn close_target<B: IncusBackend>(
     Ok(TargetResponse { target })
 }
 
-/// The background job that moves the instance `name` toward `power`.
+/// The background job that moves the instance `name` toward `power`. Its
+/// connections end before it is powered down.
 pub(crate) fn power_job<B: IncusBackend>(
-    backend: &B,
+    app: &App<B>,
     universe_id: &UniverseId,
     name: &str,
     power: PowerState,
 ) -> BoxFuture<'static, anyhow::Result<()>> {
-    let backend = backend.clone();
+    let backend = app.backend.clone();
+    let relays = app.relays.clone();
     let universe_id = universe_id.clone();
     let name = name.to_owned();
     async move {
+        if power != PowerState::Running {
+            relays.end(&name).await;
+        }
         let target = backend
             .get_owned(&universe_id, &name)
             .await?
@@ -522,17 +533,19 @@ pub(crate) fn power_job<B: IncusBackend>(
     .boxed()
 }
 
-/// The background job that destroys the instance `name`, if it still
-/// exists.
+/// The background job that ends the connections of the instance `name` and
+/// destroys it, if it still exists.
 pub(crate) fn close_job<B: IncusBackend>(
-    backend: &B,
+    app: &App<B>,
     universe_id: &UniverseId,
     name: &str,
 ) -> BoxFuture<'static, anyhow::Result<()>> {
-    let backend = backend.clone();
+    let backend = app.backend.clone();
+    let relays = app.relays.clone();
     let universe_id = universe_id.clone();
     let name = name.to_owned();
     async move {
+        relays.end(&name).await;
         match backend.get_owned(&universe_id, &name).await? {
             Some(target) => backend.delete_vm(&target).await,
             None => Ok(()),
@@ -818,6 +831,8 @@ fn observation<B>(
         power: condition.power,
         message: condition.message,
         ingress,
+        network: None,
+        mounts: Vec::new(),
     })
 }
 
@@ -852,6 +867,8 @@ fn closed(owner: &TargetOwner) -> TargetObservation {
         power: None,
         message: None,
         ingress: None,
+        network: None,
+        mounts: Vec::new(),
     }
 }
 
@@ -1310,6 +1327,7 @@ pub(crate) mod tests {
             template_id: TemplateId::new(template).unwrap(),
             display_name: None,
             idle: None,
+            network: None,
         }
     }
 
@@ -1794,7 +1812,7 @@ pub(crate) mod tests {
 
     /// Serve `app`'s routes on loopback with a short data route hold.
     /// Returns the data route URL of `owner`'s target.
-    async fn serve_routes(mut app: App<FakeBackend>, owner: &TargetOwner) -> String {
+    pub(crate) async fn serve_routes(mut app: App<FakeBackend>, owner: &TargetOwner) -> String {
         app.data_route_hold = Duration::from_millis(1_000);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -1876,7 +1894,6 @@ pub(crate) mod tests {
         let port = silent_envd().await;
         let backend = FakeBackend::default();
         let app = App::new(config_with(port, Some(CREDENTIAL)), backend.clone());
-        let relays = app.relays.clone();
         let owner = owner("u", "e");
         backend.insert(&owner, "small", InstanceStatus::Frozen);
         backend.update(&owner, |target| {
@@ -1890,20 +1907,62 @@ pub(crate) mod tests {
             backend.power_calls.lock().unwrap().as_slice(),
             [PowerState::Running]
         );
-        // The relay holds the instance while it runs.
+        // The grace of the woken instance starts with its dial, however long
+        // the connection stays open.
         let name = policy::instance_name(&owner);
-        assert!(relays.active(&name));
-        assert!(!wakes.within_grace(&name, Instant::now()));
+        assert!(wakes.within_grace(&name, Instant::now()));
         drop(socket);
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while relays.active(&name) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+    }
+
+    /// A machine that is paused or deleted never answers again, so the client
+    /// has to learn that its connection is gone.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_power_down_and_a_close_end_open_connections_first() {
+        let port = silent_envd().await;
+        let backend = FakeBackend::default();
+        let app = App::new(config_with(port, Some(CREDENTIAL)), backend.clone());
+        let owner = owner("u", "e");
+        backend.insert(&owner, "small", InstanceStatus::Running);
+        backend.update(&owner, |target| {
+            target.ipv4_address = Some("127.0.0.1".to_owned());
+        });
+        let url = serve_routes(app.clone(), &owner).await;
+        let target = TargetRef {
+            owner: owner.clone(),
+            target_id: None,
+        };
+
+        let mut paused = dial_route(&url).await;
+        app.set_target_power(SetTargetPowerParams {
+            target: target.clone(),
+            power: PowerState::Paused,
         })
         .await
-        .expect("the relay releases the instance when it ends");
-        // The woken instance has its grace from the end of the connection.
-        assert!(wakes.within_grace(&name, Instant::now()));
+        .expect("pause");
+        expect_close(&mut paused).await;
+        assert_eq!(backend.get(&owner).unwrap().status, InstanceStatus::Frozen);
+
+        // The next dial wakes the machine, and that connection stays open.
+        let mut woken = dial_route(&url).await;
+        assert_eq!(backend.get(&owner).unwrap().status, InstanceStatus::Running);
+        app.close_target(CloseTargetParams { target })
+            .await
+            .expect("close");
+        expect_close(&mut woken).await;
+        assert!(backend.get(&owner).is_none());
+    }
+
+    pub(crate) async fn expect_close(socket: &mut GuestSocket) {
+        let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the connection ends");
+        assert!(
+            matches!(
+                frame,
+                Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+            ),
+            "{frame:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1942,7 +2001,7 @@ pub(crate) mod tests {
 
     /// Open the data route `url` with the configured credential and expect
     /// it to upgrade.
-    async fn dial_route(url: &str) -> GuestSocket {
+    pub(crate) async fn dial_route(url: &str) -> GuestSocket {
         let mut request =
             tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url)
                 .unwrap();

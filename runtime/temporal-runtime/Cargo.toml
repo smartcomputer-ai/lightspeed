@@ -56,6 +56,7 @@ temporalio-sdk = "1"
 temporalio-workflow = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-util = "0.7"
 tonic = "0.14"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 tools = { path = "../../harness/tools" }
@@ -64,6 +65,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 url = "2"
+workspace-sync = { path = "../workspace-sync" }
 
 [dev-dependencies]
 test-support = { path = "../../harness/test-support" }
@@ -72,6 +74,7 @@ dotenvy = "0.15"
 environment-daemon = { path = "../../environments/environment-daemon" }
 futures-util = "0.3"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 
 [[bin]]
 name = "lightspeed-runtime"

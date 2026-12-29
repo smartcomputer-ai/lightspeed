@@ -83,9 +83,7 @@ impl ToolCatalog {
                 .map_err(catalog_error)?;
             }
             let outer = tool.id.as_str() == "code.execute";
-            let callable = !outer
-                && tool.callable_binding.is_some()
-                && presentation.allowed_tools.contains(&tool.id);
+            let callable = !outer && tool.callable_binding.is_some();
             let mut description = code_description(
                 definition.description.as_deref(),
                 tool.name.as_str(),
@@ -134,23 +132,20 @@ impl ToolCatalog {
 
     pub fn runtime_mcp_description(
         &self,
-        id: &ToolId,
         name: &str,
         tool: &crate::mcp::RuntimeMcpTool,
     ) -> Option<String> {
-        self.code_mode.as_ref().map_or_else(
-            || tool.description.clone(),
-            |presentation| {
-                Some(code_description(
-                    tool.description.as_deref(),
-                    name,
-                    tool.output_schema.as_ref(),
-                    presentation.allowed_tools.contains(id),
-                    false,
-                    true,
-                ))
-            },
-        )
+        if self.code_mode.is_none() {
+            return tool.description.clone();
+        }
+        Some(code_description(
+            tool.description.as_deref(),
+            name,
+            tool.output_schema.as_ref(),
+            true,
+            false,
+            true,
+        ))
     }
 
     fn push(&mut self, tool: ResolvedTool) -> LlmAdapterResult<()> {
@@ -449,13 +444,7 @@ mod tests {
                 Some(&ToolId::new(id))
             );
         }
-        for name in [
-            "run_process",
-            "continue_process",
-            "apply_patch",
-            "vfs_apply_patch",
-            "Bash",
-        ] {
+        for name in ["run_process", "continue_process", "apply_patch", "Bash"] {
             assert!(catalog.names.binding(&ToolName::new(name)).is_none());
         }
         for id in ["env.apply_patch", "vfs.apply_patch"] {
@@ -529,6 +518,7 @@ mod tests {
     }
 
     fn read_file_request(
+        read_file: &str,
         api_kind: ProviderApiKind,
         input_types: Option<&[harness::ModelInputType]>,
     ) -> harness::LlmRequest {
@@ -546,11 +536,7 @@ mod tests {
                 entries: Vec::new(),
                 token_estimate: None,
             },
-            tools: vec![
-                builtin("vfs.read_file"),
-                builtin("env.read_file"),
-                builtin("env.grep"),
-            ],
+            tools: vec![builtin(read_file), builtin("env.grep")],
             tool_choice: None,
             output_limit: None,
             reasoning_effort: None,
@@ -588,19 +574,16 @@ mod tests {
             ProviderApiKind::OpenAiCompletions,
             ProviderApiKind::AnthropicMessages,
         ] {
-            let unknown = descriptions(&read_file_request(api_kind.clone(), None)).await;
-            let every = descriptions(&read_file_request(
-                api_kind.clone(),
-                Some(&[Text, Image, Pdf]),
-            ))
-            .await;
-            assert_eq!(unknown, every, "{api_kind:?}");
-            for (types, sentence) in [
-                (&[Text][..], read_file_media_sentence(false, false)),
-                (&[Text, Image][..], read_file_media_sentence(true, false)),
-            ] {
-                let fitted = descriptions(&read_file_request(api_kind.clone(), Some(types))).await;
-                for id in ["vfs.read_file", "env.read_file"] {
+            for id in ["vfs.read_file", "env.read_file"] {
+                let request = |types| read_file_request(id, api_kind.clone(), types);
+                let unknown = descriptions(&request(None)).await;
+                let every = descriptions(&request(Some(&[Text, Image, Pdf]))).await;
+                assert_eq!(unknown, every, "{api_kind:?}");
+                for (types, sentence) in [
+                    (&[Text][..], read_file_media_sentence(false, false)),
+                    (&[Text, Image][..], read_file_media_sentence(true, false)),
+                ] {
+                    let fitted = descriptions(&request(Some(types))).await;
                     let original = &unknown[id];
                     assert!(original.contains(READ_FILE_MEDIA_SENTENCE), "{original}");
                     assert_eq!(
@@ -608,13 +591,17 @@ mod tests {
                         original.replace(READ_FILE_MEDIA_SENTENCE, sentence),
                         "{api_kind:?} {id}"
                     );
+                    assert_eq!(fitted["env.grep"], unknown["env.grep"]);
                 }
-                assert_eq!(fitted["env.grep"], unknown["env.grep"]);
             }
         }
 
         // Code mode rewrites the fitted description, not the stored one.
-        let mut code_mode = read_file_request(ProviderApiKind::OpenAiResponses, Some(&[Text]));
+        let mut code_mode = read_file_request(
+            "vfs.read_file",
+            ProviderApiKind::OpenAiResponses,
+            Some(&[Text]),
+        );
         code_mode.code_mode = Some(harness::CodeModePresentation::default());
         let fitted = descriptions(&code_mode).await;
         let description = &fitted["vfs.read_file"];

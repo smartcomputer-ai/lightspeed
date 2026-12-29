@@ -1,4 +1,5 @@
 //! Selection of explicitly linked attachments for session results.
+use crate::builtin::BuiltinToolContext;
 pub use harness::{Attachment, AttachmentSource, FileAttachment};
 use std::collections::BTreeMap;
 /// File links have a budget independent of native media admission.
@@ -68,8 +69,6 @@ pub fn linked_attachments(
 #[serde(deny_unknown_fields)]
 struct ReferenceArgs {
     path: crate::fs::FsPath,
-    #[serde(default)]
-    snapshot_ref: Option<harness::BlobRef>,
 }
 
 /// Origin is navigation metadata, independent of the immutable content identity.
@@ -88,9 +87,6 @@ fn reference_source(
         vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace } => {
             ("vfs_workspace", workspace.workspace_id.to_string())
         }
-        vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { snapshot_ref } => {
-            ("vfs_snapshot", snapshot_ref.to_string())
-        }
         vfs::ResolvedWorkspaceAttachmentTarget::Unavailable { .. } => return None,
     };
     Some(AttachmentSource {
@@ -100,53 +96,33 @@ fn reference_source(
     })
 }
 
-/// Resolve exactly one immutable manifest selection. Does not read file bytes.
+/// Stores one file as it is now, unless its content is stored already, and refers to it.
+/// The content never gets into the answer.
 pub(crate) async fn invoke_reference(
-    ctx: &crate::fs::FsToolContext,
-    mounts: &[vfs::ResolvedWorkspaceAttachment],
+    ctx: BuiltinToolContext<'_>,
     arguments: serde_json::Value,
 ) -> crate::error::ToolResult<crate::runtime::ToolInvocationOutput> {
     use crate::fs::tools::{invalid_request, resolve_path};
     let args: ReferenceArgs = crate::runtime::decode_args(arguments)?;
-    let (entry, name, source) = if let Some(snapshot_ref) = args.snapshot_ref {
-        let path = vfs::VfsPath::parse(args.path.as_str())
-            .map_err(|error| invalid_request(error.to_string()))?;
-        let manifest = vfs::read_snapshot_manifest(ctx.blobs.as_ref(), &snapshot_ref)
-            .await
-            .map_err(|error| invalid_request(error.to_string()))?;
-        let node = vfs::lookup_snapshot_path(&manifest, &path)
-            .map_err(|error| invalid_request(error.to_string()))?;
-        let vfs::VfsNode::File(file) = node else {
-            return Err(invalid_request(
-                "reference requires a file, not a directory",
-            ));
-        };
-        (
-            vfs::VfsEntry::File(file.clone()),
-            path.as_str().to_owned(),
+    let source_of = |path: &crate::fs::FsPath| match ctx {
+        BuiltinToolContext::Vfs { attachments, .. } => reference_source(path, attachments),
+        BuiltinToolContext::Environment(environment) => {
+            let id = environment.environment_id.clone()?;
             Some(AttachmentSource {
-                kind: "vfs_snapshot".into(),
-                id: snapshot_ref.to_string(),
-                path: path.as_str().trim_start_matches('/').into(),
-            }),
-        )
-    } else {
-        let path = resolve_path(ctx, &args.path)?;
-        (
-            ctx.fs.export_vfs(&path).await?,
-            path.to_string(),
-            reference_source(&path, mounts),
-        )
+                kind: "environment".into(),
+                id,
+                path: path.to_string(),
+            })
+        }
     };
-    let vfs::VfsEntry::File(file) = entry else {
-        return Err(invalid_request(
-            "reference requires a file, not a directory",
-        ));
-    };
+    let ctx = ctx.filesystem()?;
+    let path = resolve_path(ctx, &args.path)?;
+    let file = ctx.fs.store_file(&path).await?;
+    let (name, source) = (path.to_string(), source_of(&path));
     let stored = ctx.blobs.stat_blob(&file.blob_ref).await?;
     if stored.byte_len != file.size_bytes {
         return Err(invalid_request(
-            "manifest file size differs from stored content",
+            "the size of the file differs from its stored content",
         ));
     }
     let mut descriptor = FileAttachment::new(
@@ -259,49 +235,37 @@ mod tests {
     async fn reference_exports_metadata_without_reading_file_bytes() {
         let store = Arc::new(InMemoryBlobStore::new());
         let content = store.put_bytes(b"report".to_vec()).await.unwrap();
-        let mut manifest = vfs::VfsSnapshotManifest::empty();
-        vfs::write_manifest_file(
+        let snapshot = vfs::create_inline_snapshot(
             store.as_ref(),
-            &mut manifest,
-            &vfs::VfsPath::parse("/report.md").unwrap(),
-            b"report".to_vec(),
-            Some("text/markdown".into()),
-            false,
+            None,
+            vfs::CreateInlineSnapshotRequest::new(vec![
+                vfs::InlineFile::new("/report.md", b"report".to_vec())
+                    .unwrap()
+                    .with_media_type("text/markdown"),
+            ]),
         )
         .await
-        .unwrap();
-        let snapshot = vfs::commit_snapshot_manifest(store.as_ref(), None, manifest)
-            .await
-            .unwrap()
-            .snapshot_ref;
+        .unwrap()
+        .snapshot_ref;
         let store = Arc::new(MetadataOnlyStore {
             inner: store,
             file: content.clone(),
         });
-        let fs = crate::fs::VfsSnapshotFileSystem::new(store.clone(), snapshot.clone())
-            .await
-            .unwrap();
+        let fs = crate::fs::VfsSnapshotFileSystem::new(store.clone(), snapshot);
         let ctx = crate::fs::FsToolContext::new(Arc::new(fs), store);
-        let result = invoke_reference(&ctx, &[], serde_json::json!({"path":"/report.md"}))
+        let ctx = BuiltinToolContext::Vfs {
+            filesystem: &ctx,
+            attachments: &[],
+        };
+        let result = invoke_reference(ctx, serde_json::json!({"path":"/report.md"}))
             .await
             .unwrap();
         assert!(result.effects.is_empty());
         assert_eq!(result.attachments.len(), 1);
         assert_eq!(result.attachments[0].content_ref(), &content);
         assert!(result.attachments[0].context_entry().is_none());
-        let explicit = invoke_reference(
-            &ctx,
-            &[],
-            serde_json::json!({"path":"/report.md", "snapshot_ref": snapshot}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            explicit.attachments[0].handle(),
-            result.attachments[0].handle()
-        );
         assert!(
-            invoke_reference(&ctx, &[], serde_json::json!({"path":"/"}))
+            invoke_reference(ctx, serde_json::json!({"path":"/"}))
                 .await
                 .is_err()
         );

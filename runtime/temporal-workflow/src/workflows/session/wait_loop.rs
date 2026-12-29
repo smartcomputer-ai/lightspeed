@@ -2,6 +2,11 @@ use super::*;
 use crate::workflows::WorkflowContextExt as _;
 
 pub(super) async fn wait_for_workflow_work(ctx: &mut WorkflowContext<AgentSessionWorkflow>) {
+    wait_for_work(ctx).await;
+    ctx.state_mut(|state| state.history_grew = false);
+}
+
+async fn wait_for_work(ctx: &mut WorkflowContext<AgentSessionWorkflow>) {
     let now = workflow_time_ms(ctx);
     if workflow_has_immediate_work(ctx, now) {
         return;
@@ -50,6 +55,7 @@ pub(super) fn workflow_state_has_immediate_work(state: &AgentSessionWorkflow) ->
         || awaits::has_satisfied_await(state)
         || promise_sources::has_immediate_work(state)
         || workflow_starts::has_immediate_work(state)
+        || state.history_grew
         || workflow_state_needs_core_drive_for_state(state)
 }
 
@@ -122,18 +128,18 @@ pub(super) fn workflow_state_needs_core_drive(ctx: &WorkflowContext<AgentSession
 
 pub(super) fn workflow_state_needs_core_drive_for_state(state: &AgentSessionWorkflow) -> bool {
     state.ready
-        && ((!state.pending_toolsets.is_empty() && !harness::tools_frozen(&state.core_state))
+        && (
             // Queued runs cannot start behind an active run. Treating them
             // as immediate work while it is parked spins without yielding,
             // preventing Temporal timers and incoming controls from advancing.
-            || (state.core_state.runs.active.is_none()
-                && !state.core_state.runs.queued.is_empty())
-            || state.core_state.context.compaction.is_pending()
-            || state.core_state.runs.active.as_ref().is_some_and(|run| {
-                awaits::parked_tool_batch(&state.core_state).is_none()
-                    && !(run.status == harness::RunStatus::Parked
-                        && run.open_interactions().next().is_some())
-            }))
+            (state.core_state.runs.active.is_none() && !state.core_state.runs.queued.is_empty())
+                || state.core_state.context.compaction.is_pending()
+                || state.core_state.runs.active.as_ref().is_some_and(|run| {
+                    awaits::parked_tool_batch(&state.core_state).is_none()
+                        && !(run.status == harness::RunStatus::Parked
+                            && run.open_interactions().next().is_some())
+                })
+        )
 }
 
 fn nearest_workflow_wake_ms(ctx: &WorkflowContext<AgentSessionWorkflow>) -> Option<u64> {
@@ -192,8 +198,6 @@ pub(super) fn history_rollover_due(
 pub(super) fn workflow_state_allows_continue_as_new(state: &AgentSessionWorkflow) -> bool {
     state.ready
         && code_tools::is_quiescent(state)
-        && state.run_preparation.is_none()
-        && state.pending_toolsets.is_empty()
         && state.pending_admissions.is_empty()
         && state.pending_tool_batch_unparks.is_empty()
         && state.pending_emissions.is_empty()
@@ -211,14 +215,13 @@ pub(super) fn workflow_state_is_closed_and_quiescent(state: &AgentSessionWorkflo
     state.initialized
         && code_tools::is_quiescent(state)
         && state.core_state.lifecycle.status == CoreAgentStatus::Closed
-        && state.run_preparation.is_none()
-        && state.pending_toolsets.is_empty()
         && state.pending_admissions.is_empty()
         && state.pending_tool_batch_unparks.is_empty()
         && state.pending_emissions.is_empty()
         && state.pending_source_resolutions.is_empty()
         && state.pending_promise_cancellations.is_empty()
         && state.pending_execution_cancels.is_empty()
+        && state.pending_command_stops.is_empty()
         && state.core_state.runs.active.is_none()
         && state.core_state.runs.queued.is_empty()
 }

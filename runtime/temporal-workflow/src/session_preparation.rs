@@ -1,8 +1,8 @@
 //! Durable session preparation requests. These carry intent and references,
 //! never credentials or provider transport payloads.
 use harness::{
-    CoreAgentState, SessionConfig, SessionId, ToolId, ToolSpec, WorkflowToolBinding,
-    WorkflowToolDeclaration, WorkflowToolId,
+    CoreAgentState, SessionConfig, ToolId, ToolSpec, WorkflowToolBinding, WorkflowToolDeclaration,
+    WorkflowToolId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,30 +29,21 @@ impl SessionToolsetSource {
     }
 }
 
-/// The workspaces and environments a session configuration attaches, in
-/// document order and without repeats: what must exist in the universe when the
-/// configuration is admitted. A snapshot attachment names immutable content, not
-/// a resource, and is admitted as content instead. MCP servers are not here:
-/// a catalog action must not stop a session already holding one, so resolving
-/// the attachment decides what happens to a missing server.
-pub fn attached_resources(features: &harness::FeaturesConfig) -> Vec<api::ResourceRef> {
-    let workspaces = features
-        .vfs
+/// The machine and the workspaces that a configuration names: what must exist in the
+/// universe before a session uses it. MCP servers are not here: one that has gone away is
+/// left out of the runs instead.
+pub fn attached_resources(config: &SessionConfig) -> Vec<api::ResourceRef> {
+    let machine = config
+        .environment
         .iter()
-        .flat_map(|vfs| &vfs.workspaces)
-        .filter_map(|attachment| match &attachment.target {
-            harness::WorkspaceAttachmentTarget::Workspace { workspace_id } => {
-                Some(api::ResourceRef::Workspace(workspace_id.clone()))
-            }
-            harness::WorkspaceAttachmentTarget::Snapshot { .. } => None,
-        });
-    let environments = features
-        .environments
+        .map(|environment| api::ResourceRef::Environment(environment.environment_id.clone()));
+    let workspaces = config
+        .workspaces
         .iter()
-        .flat_map(|environments| &environments.environments)
-        .map(|attachment| api::ResourceRef::Environment(attachment.environment_id.clone()));
+        .flat_map(|workspaces| &workspaces.attached)
+        .map(|attachment| api::ResourceRef::Workspace(attachment.workspace_id.clone()));
     let mut resources = Vec::new();
-    for resource in workspaces.chain(environments) {
+    for resource in machine.chain(workspaces) {
         if !resources.contains(&resource) {
             resources.push(resource);
         }
@@ -65,63 +56,10 @@ pub struct SessionToolsetPreparation {
     pub source: SessionToolsetSource,
     pub declarations: Vec<WorkflowToolDeclaration>,
     pub tools: BTreeMap<ToolId, ToolSpec>,
-    /// What is known about `SessionToolsetRequest::run_model`, recorded on the run.
-    /// Empty when the request named no model or nothing describes it. Flattened, so
-    /// a preparation held in workflow state from when the input limit was the only
-    /// fact decodes with just that.
-    #[serde(flatten)]
-    pub model_facts: harness::RunModelFacts,
     /// What the model is told about attached MCP servers left out of `tools`.
     /// Absent when every attachment resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_catalog: Option<harness::ContextEntryInput>,
-}
-
-/// A profile's instructions as a workflow carries them. Unlike the public document,
-/// a borrowed blob is a typed ref, so the gateway's refresh of input blobs sees it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SessionProfileInstructions {
-    Text { text: String },
-    TextRef { blob_ref: harness::BlobRef },
-}
-
-/// The resolved profile is captured at submission so workflow retries do not
-/// reread a mutable named profile. Configuration has already been translated
-/// into the harness's provider-neutral document.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionProfileIntent {
-    pub config: Option<SessionConfig>,
-    pub instructions: Option<SessionProfileInstructions>,
-    /// The environment to activate when the session has none after the
-    /// configuration is applied: the config's default attachment, or a
-    /// creation-time override. Never overrides a live selection.
-    pub environment: Option<harness::EnvironmentId>,
-}
-
-impl SessionProfileIntent {
-    /// Only prepare a fill candidate when the proposed configuration will
-    /// leave no active environment. An unused default may be unavailable
-    /// without blocking an update that preserves the current selection.
-    pub(crate) fn environment_to_prepare(
-        &self,
-        state: &CoreAgentState,
-    ) -> Option<harness::EnvironmentId> {
-        let config = self.config.as_ref().or(state.lifecycle.config.as_ref());
-        let retains_active = state
-            .environment
-            .active_environment_id
-            .as_ref()
-            .is_some_and(|id| {
-                config
-                    .and_then(|config| config.features.environments.as_ref())
-                    .is_some_and(|environments| environments.is_attached(id.as_str()))
-            });
-        if retains_active {
-            None
-        } else {
-            self.environment.clone()
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,22 +76,14 @@ pub enum SessionOperation {
         expected_revision: Option<u64>,
     },
     DiscoverExternalOptions,
-    Configure {
-        config: SessionConfig,
-        expected_revision: Option<u64>,
-    },
-    ApplyProfile {
-        profile: SessionProfileIntent,
-        expected_config_revision: Option<u64>,
-        expected_tools_revision: Option<u64>,
-    },
-    RefreshContext,
+    /// Look up the tools and the context of an idle session again. Its configuration stays.
+    Refresh,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionOperationOutcome {
     pub receipt: SessionOperationReceipt,
-    pub result: Result<api::ProfileApplySummary, api::AgentApiError>,
+    pub result: Result<(), api::AgentApiError>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,37 +161,76 @@ impl SessionOperationReceipts {
     }
 }
 
+/// The key of the instructions that a profile or configuration brings.
+pub const CONFIG_INSTRUCTIONS_CONTEXT_KEY: &str = "instructions.050.profile";
+
+/// The entry of the instructions that a profile or configuration brings.
+pub fn config_instructions_input(content_ref: harness::BlobRef) -> harness::ContextEntryInput {
+    harness::ContextEntryInput {
+        kind: harness::ContextEntryKind::Instructions,
+        content: harness::ContentRef::text(content_ref),
+        preview: Some("Instructions".to_owned()),
+        origin: None,
+        provenance_ref: None,
+        token_estimate: None,
+    }
+}
+
+/// What a session needs before its next turn, looked up in one activity: when a run has
+/// started, or to refresh an idle session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionProfilePreparationRequest {
-    pub session_id: SessionId,
-    pub instructions: Option<SessionProfileInstructions>,
-    /// Candidate to fill an empty active pointer; must be attached in the
-    /// source configuration and selectable in the registry.
-    pub environment: Option<harness::EnvironmentId>,
+pub struct RunPreparationRequest {
     pub source: SessionToolsetSource,
+    /// Absent when no run has started. Then neither a newer configuration nor facts about
+    /// a model are looked up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<StartedRun>,
+    pub context: crate::RuntimeProjectionRefreshActivityRequest,
+    /// The session identity that the context has now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<harness::ContextEntryInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionProfilePreparation {
+pub struct StartedRun {
+    /// The model the run names itself, instead of the session's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_override: Option<harness::ModelSelection>,
+    /// The effort that the run names itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// What the session's configuration was made from. Only something else is looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied: Option<harness::ConfigOrigin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPreparation {
+    /// What a newer profile or configuration of the session comes to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<ConfigChange>,
     pub toolset: SessionToolsetPreparation,
-    pub instructions: BTreeMap<harness::ContextEntryKey, harness::ContextEntryInput>,
-    /// The validated fill candidate; applied only while nothing is active.
-    pub environment_id: Option<harness::EnvironmentId>,
+    #[serde(default)]
+    pub model_facts: harness::RunModelFacts,
+    /// What changed in the context: instructions, skills and catalogs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context: Vec<harness::CoreAgentCommand>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionToolsetRequest {
-    pub source: SessionToolsetSource,
-    pub validate_configuration: bool,
-    /// The model of the run being prepared, whose facts the preparation resolves.
-    /// Only run preparation names one. Reads the field's earlier name, so an activity
-    /// an older workflow task scheduled still decodes.
-    #[serde(
-        default,
-        alias = "input_capacity_model",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub run_model: Option<harness::ModelSelection>,
+#[serde(rename_all = "snake_case")]
+pub enum ConfigChange {
+    /// The configuration from this run on. Everything else in the preparation was looked
+    /// up for it.
+    Replaced {
+        config: Box<SessionConfig>,
+        origin: harness::ConfigOrigin,
+    },
+    /// It does not fit, and the session keeps the configuration it has.
+    Refused {
+        origin: harness::ConfigOrigin,
+        message: String,
+    },
 }
 
 /// The context key of the notice naming attached MCP servers that are unavailable.
@@ -319,46 +288,6 @@ mod tests {
     use harness::BlobRef;
 
     #[test]
-    fn the_typed_walk_sees_borrowed_instructions_and_snapshot_attachments() {
-        let instructions = BlobRef::from_bytes(b"instructions");
-        let snapshot = BlobRef::from_bytes(b"snapshot");
-        let mut config = crate::default_session_config(harness::ModelSelection {
-            api_kind: harness::ProviderApiKind::OpenAiResponses,
-            provider_id: "openai".into(),
-            model: "test".into(),
-        });
-        config.features.vfs = Some(harness::VfsFeature {
-            workspaces: vec![harness::WorkspaceAttachment {
-                path: "/pinned".into(),
-                target: harness::WorkspaceAttachmentTarget::Snapshot {
-                    snapshot_ref: snapshot.clone(),
-                },
-                access: harness::WorkspaceAccess::Read,
-            }],
-            ..Default::default()
-        });
-        let request = SessionOperationRequest {
-            operation_id: "prepare_1".into(),
-            submitted_at_ms: 1,
-            operation: SessionOperation::ApplyProfile {
-                profile: SessionProfileIntent {
-                    config: Some(config),
-                    instructions: Some(SessionProfileInstructions::TextRef {
-                        blob_ref: instructions.clone(),
-                    }),
-                    environment: None,
-                },
-                expected_config_revision: None,
-                expected_tools_revision: None,
-            },
-        };
-        assert_eq!(
-            harness::storage::typed_blob_refs(&request).unwrap(),
-            BTreeSet::from([instructions, snapshot])
-        );
-    }
-
-    #[test]
     fn digests_a_caller_chose_as_text_are_not_blobs_to_refresh() {
         let digest = BlobRef::from_bytes(b"an OCI image digest").to_string();
         let admission = crate::AgentAdmission {
@@ -369,6 +298,7 @@ mod tests {
                 source: harness::RunRequestSource::Input { input: Vec::new() },
                 run_config: Default::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             correlation_token: Some(digest),
         };
@@ -379,133 +309,52 @@ mod tests {
     }
 
     #[test]
-    fn profile_preparation_omits_unused_defaults_and_prepares_replacements() {
-        let mut config = crate::default_session_config(harness::ModelSelection {
+    fn a_configuration_names_its_machine_or_each_workspace_once() {
+        let model = harness::ModelSelection {
             api_kind: harness::ProviderApiKind::OpenAiResponses,
             provider_id: "openai".into(),
             model: "test".into(),
-        });
-        config.features.environments = Some(harness::EnvironmentsFeature {
-            environments: ["active", "default"]
-                .into_iter()
-                .map(|id| harness::EnvironmentAttachment {
-                    environment_id: id.into(),
-                    default: id == "default",
-                    access: harness::EnvironmentAccess::Read,
-                    working_directory: None,
-                })
-                .collect(),
-            ..Default::default()
-        });
-        let mut state = CoreAgentState::new();
-        state.lifecycle.config = Some(config.clone());
-        state.environment.active_environment_id = Some(harness::EnvironmentId::new("active"));
-        let mut profile = SessionProfileIntent {
-            config: Some(config),
-            instructions: Some(SessionProfileInstructions::Text {
-                text: "updated instructions".into(),
-            }),
-            environment: Some(harness::EnvironmentId::new("default")),
         };
-        // The preparation activity receives no candidate, so it cannot try
-        // to select a closed or missing default when the active item survives.
-        assert_eq!(profile.environment_to_prepare(&state), None);
-        let mut empty = state.clone();
-        empty.environment.active_environment_id = None;
-        assert_eq!(profile.environment_to_prepare(&empty), profile.environment);
-        profile
-            .config
-            .as_mut()
-            .unwrap()
-            .features
-            .environments
-            .as_mut()
-            .unwrap()
-            .environments
-            .retain(|attachment| attachment.default);
-        assert_eq!(profile.environment_to_prepare(&state), profile.environment);
-
-        profile.config = None;
-        assert_eq!(profile.environment_to_prepare(&state), None);
-        profile.environment = None;
-        assert_eq!(profile.environment_to_prepare(&empty), None);
-    }
-
-    #[test]
-    fn attached_resources_name_each_workspace_and_environment_once() {
-        let features = harness::FeaturesConfig {
-            vfs: Some(harness::VfsFeature {
-                workspaces: vec![
-                    harness::WorkspaceAttachment {
-                        path: "/repo".into(),
-                        target: harness::WorkspaceAttachmentTarget::Workspace {
-                            workspace_id: "repo".into(),
-                        },
-                        access: harness::WorkspaceAccess::Edit,
-                    },
-                    harness::WorkspaceAttachment {
-                        path: "/pinned".into(),
-                        target: harness::WorkspaceAttachmentTarget::Snapshot {
-                            snapshot_ref: harness::BlobRef::from_bytes(b"pinned"),
-                        },
-                        access: harness::WorkspaceAccess::Read,
-                    },
-                    harness::WorkspaceAttachment {
-                        path: "/repo-again".into(),
-                        target: harness::WorkspaceAttachmentTarget::Workspace {
-                            workspace_id: "repo".into(),
-                        },
-                        access: harness::WorkspaceAccess::Read,
-                    },
-                ],
-                ..Default::default()
-            }),
-            environments: Some(harness::EnvironmentsFeature {
-                environments: vec![harness::EnvironmentAttachment {
-                    environment_id: "prod-1".into(),
-                    default: true,
-                    access: harness::EnvironmentAccess::Read,
-                    working_directory: None,
-                }],
-                ..Default::default()
-            }),
-            subagents: Some(harness::SubagentsFeature {
-                allow_environment_agents: true,
-                ..Default::default()
-            }),
-            mcp: Some(harness::McpFeature {
-                servers: vec![harness::McpServerAttachment {
-                    server_id: "crm".into(),
-                    tools: None,
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        // Snapshots are content, not resources; a workspace mounted twice
-        // is one resource.
+        let mut config = SessionConfig::new(model);
+        assert!(attached_resources(&config).is_empty());
+        config.environment = Some(harness::SessionEnvironment {
+            environment_id: "prod-1".into(),
+            directory: None,
+        });
+        config.mcp_servers = vec!["crm".into()];
         assert_eq!(
-            attached_resources(&features),
-            vec![
-                api::ResourceRef::Workspace("repo".into()),
-                api::ResourceRef::Environment("prod-1".into()),
-            ]
+            attached_resources(&config),
+            [api::ResourceRef::Environment("prod-1".into())]
         );
-        assert!(attached_resources(&harness::FeaturesConfig::default()).is_empty());
+        config.environment = None;
+        config.workspaces = Some(harness::WorkspacesConfig {
+            attached: ["/repo", "/repo-again"]
+                .map(|path| harness::WorkspaceAttachment {
+                    path: path.into(),
+                    workspace_id: "repo".into(),
+                    access: harness::WorkspaceAccess::Read,
+                })
+                .into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            attached_resources(&config),
+            [api::ResourceRef::Workspace("repo".into())]
+        );
     }
 
     fn operation(id: usize, submitted_at_ms: u64) -> SessionOperationRequest {
         SessionOperationRequest {
             operation_id: format!("operation_{id}"),
             submitted_at_ms,
-            operation: SessionOperation::RefreshContext,
+            operation: SessionOperation::Refresh,
         }
     }
 
     fn completed(request: &SessionOperationRequest) -> SessionOperationOutcome {
         SessionOperationOutcome {
             receipt: request.receipt().unwrap(),
-            result: Ok(api::ProfileApplySummary::default()),
+            result: Ok(()),
         }
     }
 
@@ -519,15 +368,7 @@ mod tests {
         assert_eq!(receipts.lookup(&outcome.receipt), Ok(Some(outcome.clone())));
 
         let mut changed = request.clone();
-        changed.operation = SessionOperation::ApplyProfile {
-            profile: SessionProfileIntent {
-                config: None,
-                instructions: None,
-                environment: None,
-            },
-            expected_config_revision: None,
-            expected_tools_revision: None,
-        };
+        changed.operation = SessionOperation::DiscoverExternalOptions;
         assert_eq!(
             receipts
                 .lookup(&changed.receipt().unwrap())
@@ -558,6 +399,7 @@ mod tests {
             operation_outcomes: receipts,
             admission_failures: Vec::new(),
             pending_execution_cancels: Default::default(),
+            pending_command_stops: Default::default(),
         };
         let restored: crate::AgentSessionContinuationState =
             serde_json::from_slice(&serde_json::to_vec(&continuation).unwrap()).unwrap();
@@ -601,24 +443,20 @@ mod tests {
     }
 
     #[test]
-    fn receipts_do_not_retain_profile_payloads() {
+    fn receipts_do_not_retain_payloads() {
         let mut request = operation(1, 1);
-        request.operation = SessionOperation::ApplyProfile {
-            profile: SessionProfileIntent {
-                config: None,
-                instructions: Some(SessionProfileInstructions::Text {
-                    text: "large profile content".repeat(10_000),
-                }),
-                environment: None,
-            },
-            expected_config_revision: None,
-            expected_tools_revision: None,
+        request.operation = SessionOperation::ConfigureExternal {
+            options: BTreeMap::from([(
+                "prompt".into(),
+                harness::external::ExternalConfigValue::String("large option".repeat(10_000)),
+            )]),
+            expected_revision: None,
         };
         let mut receipts = SessionOperationReceipts::default();
         receipts.insert(completed(&request));
         let encoded = serde_json::to_string(&receipts).unwrap();
         assert!(encoded.len() < 1024);
-        assert!(!encoded.contains("large profile content"));
+        assert!(!encoded.contains("large option"));
         assert_eq!(
             request.receipt().unwrap(),
             request.clone().receipt().unwrap()

@@ -15,8 +15,8 @@ pub enum Role {
     /// their direct peer addresses and route to the process holding each
     /// live connection.
     EnvironmentGateway,
-    /// Session, sub-agent, and environment-job workflows with their
-    /// activities and the promise reaper.
+    /// Session and sub-agent workflows with their activities, the requests that
+    /// wait for running commands, and the promise reaper.
     Sessions,
     /// Bot controller and trigger-fire workflows with their activities and
     /// the schedule reconciler.

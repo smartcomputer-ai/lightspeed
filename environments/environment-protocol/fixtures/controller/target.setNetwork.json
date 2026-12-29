@@ -1,0 +1,65 @@
+{
+  "params": {
+    "target": {
+      "owner": {
+        "universeId": "u1",
+        "environmentId": "env_1"
+      },
+      "targetId": "ls-3f2a"
+    },
+    "network": {
+      "revision": 3,
+      "access": "restricted",
+      "destinations": [
+        {
+          "name": "ledger",
+          "host": "10.20.0.0/16",
+          "ports": [
+            1521
+          ]
+        },
+        {
+          "name": "github",
+          "host": "*.github.com",
+          "ports": [
+            22,
+            443
+          ]
+        }
+      ]
+    }
+  },
+  "response": {
+    "target": {
+      "targetId": "ls-3f2a",
+      "owner": {
+        "universeId": "u1",
+        "environmentId": "env_1"
+      },
+      "phase": "active",
+      "power": "running",
+      "network": {
+        "revision": 3,
+        "access": "restricted",
+        "destinations": [
+          {
+            "name": "ledger",
+            "state": "active"
+          },
+          {
+            "name": "github",
+            "state": "pending"
+          }
+        ]
+      }
+    }
+  },
+  "error": {
+    "code": -32006,
+    "message": "this template has no network rules",
+    "data": {
+      "kind": "capabilityUnavailable",
+      "capability": "network"
+    }
+  }
+}

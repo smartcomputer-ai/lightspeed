@@ -33,9 +33,10 @@ export class EntryRenderer {
       case "tool-group": return [...entry.calls.flatMap(call => toolLines(call, width, options)), ""];
       case "question": return [...questionLines(entry, width), ""];
       case "agent-note": return [...hanging(dim("∙ "), `Note from ${oneLine(entry.senderSessionId)}: ${clean(entry.text)}`, width, dim), ""];
+      case "runtime-note": return [...hanging(dim("∙ "), `Note to the agent: ${clean(entry.text)}`, width, dim), ""];
       case "marker": return [...hanging(dim("∙ "), oneLine(entry.text), width, entry.tone === "error" ? red : dim), ""];
       case "run-summary": return summaryLines(entry, width, options.stats);
-      // Instructions and catalogs are the agent's setup, not conversation.
+      // Instructions and catalogs are the agent's configuration, not conversation.
       case "system": return [];
     }
   }

@@ -4,13 +4,14 @@ mod support;
 
 use std::{sync::Arc, time::Duration};
 
+use environments::EnvironmentStore as _;
 use serde::{Deserialize, Serialize};
 use temporal_runtime::{
     DeploymentStores, UniverseRuntime,
     worker::{WorkerActivities, worker_runtime},
 };
 use temporal_workflow::{
-    EnvironmentJobCancelActivityRequest, SubagentLivenessActivityRequest, TemporalConnectionConfig,
+    StopCommandActivityRequest, SubagentLivenessActivityRequest, TemporalConnectionConfig,
     WorkflowActivities, connect_temporal,
 };
 use temporalio_client::WorkflowStartOptions;
@@ -56,6 +57,9 @@ fn refusal(error: ActivityExecutionError) -> Refusal {
     }
 }
 
+/// An environment of another universe, which nobody answers for.
+const FOREIGN_ENVIRONMENT: &str = "foreign-environment";
+
 fn options() -> LocalActivityOptions {
     LocalActivityOptions::builder()
         .schedule_to_close_timeout(Duration::from_secs(10))
@@ -78,13 +82,11 @@ impl ActivityUniverseProbe {
     ) -> WorkflowResult<ProbeResult> {
         let environment = ctx
             .execute_local_activity(
-                WorkflowActivities::environment_job_cancel,
-                EnvironmentJobCancelActivityRequest {
-                    universe_id: args.universe,
-                    environment_id: "unused-environment".into(),
-                    jobs: Vec::new(),
-                    scope: Default::default(),
-                    force: false,
+                WorkflowActivities::stop_command,
+                StopCommandActivityRequest {
+                    environment_id: FOREIGN_ENVIRONMENT.into(),
+                    process_id: "cmd-unused".into(),
+                    reason: temporal_workflow::CommandStop::Cancelled,
                 },
                 options(),
             )
@@ -130,6 +132,19 @@ async fn activity_payloads_cannot_change_the_originating_universe() -> anyhow::R
     for universe in [origin, foreign] {
         store_pg::create_universe(universes.stores().pool(), universe).await?;
     }
+    universes
+        .state_for(foreign)
+        .await?
+        .store
+        .create_external_environment(environments::CreateExternalEnvironment {
+            request_id: environments::EnvironmentProvisionRequestId::new(FOREIGN_ENVIRONMENT),
+            environment_id: environments::EnvironmentId::new(FOREIGN_ENVIRONMENT),
+            endpoint: "ws://127.0.0.1:9".parse()?,
+            display_name: None,
+            metadata: Default::default(),
+            created_at_ms: 1,
+        })
+        .await?;
     let mut worker = Worker::new(
         &runtime,
         client.clone(),
@@ -143,11 +158,6 @@ async fn activity_payloads_cannot_change_the_originating_universe() -> anyhow::R
     tokio::pin!(worker_future);
 
     let client_future = async {
-        let long_id = temporal_workflow::compose_environment_job_workflow_id(
-            origin,
-            &"e".repeat(128),
-            "job-012345678901234567890123",
-        );
         let cases = [
             (
                 format!("{origin}/foreign-payload"),
@@ -171,7 +181,11 @@ async fn activity_payloads_cannot_change_the_originating_universe() -> anyhow::R
                 foreign,
                 Some("ActivityWorkflowIdentityInvalid"),
             ),
-            (long_id, origin, None),
+            (
+                format!("{origin}/session-{}", Uuid::new_v4().simple()),
+                origin,
+                None,
+            ),
         ];
         for (workflow_id, requested, expected) in cases {
             let handle = client
@@ -186,18 +200,25 @@ async fn activity_payloads_cannot_change_the_originating_universe() -> anyhow::R
                 )
                 .await?;
             let result = handle.get_result(Default::default()).await?;
-            for (adapter, failure) in [
-                ("environment job", result.environment),
-                ("subagent", result.subagent),
-            ] {
-                match expected {
-                    Some(kind) => {
-                        let failure = failure.expect("foreign/malformed origin must fail");
-                        assert_eq!(failure.kind, kind, "{adapter}");
-                        assert!(failure.non_retryable, "{adapter}");
-                    }
-                    None => assert!(failure.is_none(), "{adapter}: {failure:?}"),
+            match expected {
+                Some(kind) => {
+                    let failure = result.subagent.expect("foreign/malformed origin must fail");
+                    assert_eq!(failure.kind, kind);
+                    assert!(failure.non_retryable);
                 }
+                None => assert!(result.subagent.is_none(), "{:?}", result.subagent),
+            }
+            // This request names no universe. Its environment is looked up in the one
+            // of the workflow, where it does not exist, so there is nothing to stop.
+            // Finding it in the other universe would end in a failed connection.
+            match expected {
+                Some("ActivityWorkflowIdentityInvalid") => assert!(
+                    result
+                        .environment
+                        .expect("a malformed origin has no universe")
+                        .non_retryable
+                ),
+                _ => assert!(result.environment.is_none(), "{:?}", result.environment),
             }
         }
         anyhow::Ok(())

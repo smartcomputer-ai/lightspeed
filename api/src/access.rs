@@ -89,7 +89,7 @@ pub enum MethodGroup {
     Models,
     #[serde(rename = "mcp")]
     Mcp,
-    /// `environments/*`, including jobs and registration keys.
+    /// `environments/*`, including commands and registration keys.
     #[serde(rename = "environments")]
     Environments,
     #[serde(rename = "bots")]
@@ -578,7 +578,10 @@ mod tests {
             ("profiles/put", Some(MethodGroup::Profiles)),
             ("models/list", Some(MethodGroup::Models)),
             ("mcp/servers/put", Some(MethodGroup::Mcp)),
-            ("environments/jobs/create", Some(MethodGroup::Environments)),
+            (
+                "environments/commands/start",
+                Some(MethodGroup::Environments),
+            ),
             ("bots/create", Some(MethodGroup::Bots)),
             ("credentials/create", Some(MethodGroup::Credentials)),
             ("credentials/lease", Some(MethodGroup::CredentialsLease)),
@@ -630,14 +633,13 @@ mod tests {
     }
 
     #[test]
-    fn session_setup_requires_an_operator_but_ordinary_creation_and_runs_do_not() {
+    fn session_config_requires_an_operator_but_ordinary_creation_and_runs_do_not() {
         for method in [
-            "session/config/options",
+            "session/external/read",
+            "session/external/put",
             "session/config/put",
-            "session/profiles/apply",
+            "session/environment/put",
             "session/metadata/put",
-            "session/environments/activate",
-            "session/environments/deactivate",
         ] {
             assert_eq!(
                 method_access(method).unwrap().recommended_role(),

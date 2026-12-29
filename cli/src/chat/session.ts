@@ -1,12 +1,12 @@
 import {
   generateSubmissionId, LightspeedApiError, LightspeedTransportError, sameSessionDraft,
-  type InteractionAction, type InteractionView, type LightspeedClient, type ModelConfig, type ProfileSource, type SessionConfig,
-  type SessionDraftItemView, type SessionEngineInput, type SessionEventsReadResponse, type SessionEventView, type SessionFollowState, type SessionStartParams, type SessionView, type WorkspaceAccess,
+  type ActiveConfig, type AgentConfig, type ExternalSessionStartParams, type InteractionAction, type InteractionView, type LightspeedClient, type ModelConfig,
+  type SessionDraftItemView, type SessionEventsReadResponse, type SessionEventView, type SessionFollowState, type SessionProfile, type SessionStartParams, type SessionView, type WorkspaceAccess,
 } from "@lightspeed-ai/sdk";
 import { consumeFollow, foldQuestions, isFollowDraft, runInProgress, TranscriptWindow, withFollowDrafts, type TranscriptEntry, type TranscriptState } from "@lightspeed-ai/transcript";
-import { CliError } from "../output.js";
+import { CliError, UsageError } from "../output.js";
 import { answerValues } from "./answers.js";
-import { profileOverrides, runConfig, sessionConfig, type ChatSettings } from "./settings.js";
+import { defaultConfig, runConfig, type ChatSettings } from "./settings.js";
 import { skillMessage } from "./skills.js";
 
 const HISTORY_PAGE = 500;
@@ -29,19 +29,23 @@ export interface PendingMessage {
   missed?: true;
 }
 
-export interface OpenOptions {
+/** What a new session starts with. */
+export interface ChatStart extends Pick<SessionStartParams, "profile" | "config" | "environment"> {
+  /** An installed agent, instead of Lightspeed's own with the settings above. */
+  external?: Pick<ExternalSessionStartParams, "agentId" | "environmentId" | "directory">;
+}
+
+export interface OpenOptions extends ChatStart {
   settings: ChatSettings;
   sessionId?: string;
   /** Open an existing session only; never create one under this ID. */
   existing?: boolean;
-  profile?: ProfileSource;
-  engine?: SessionEngineInput;
 }
 
 let sessions = 0;
 /** Time-ordered and unique within this process, so a retried start finds the same session. */
-export function newSessionId(engine?: SessionEngineInput): string {
-  return `${engine?.type === "external" ? "session_ext_" : "session_"}${Date.now()}_${process.pid}_${++sessions}`;
+export function newSessionId(external = false): string {
+  return `${external ? "session_ext_" : "session_"}${Date.now()}_${process.pid}_${++sessions}`;
 }
 
 export function checkSessionId(value: string): string {
@@ -80,10 +84,13 @@ export class ChatSession {
   }
 
   static async open(client: LightspeedClient, options: OpenOptions): Promise<ChatSession> {
-    const id = options.sessionId === undefined ? newSessionId(options.engine) : checkSessionId(options.sessionId);
+    const id = options.sessionId === undefined ? newSessionId(options.external !== undefined) : checkSessionId(options.sessionId);
     // An installed agent is asked for only when the session is created, so its start has to fail if the session exists.
-    const found = options.existing || options.sessionId !== undefined && !options.engine && await exists(client, id);
+    const found = options.existing || options.sessionId !== undefined && !options.external && await exists(client, id);
     if (!found) await start(client, id, options);
+    else if (options.profile || options.config || options.environment) {
+      throw new UsageError(`Session ${id} exists already, and these options are for a new one. Change it with \`lightspeed session config put\` or \`lightspeed session environment set\`.`);
+    }
     const page = await client.readEvents(id, { direction: "backward", limit: HISTORY_PAGE });
     // In this order, whatever changes after the session was read also arrives through the stream.
     const { session } = await client.readSession(id, { runLimit: 20 });
@@ -102,15 +109,23 @@ export class ChatSession {
   get busy(): boolean { return runInProgress(this.window.state) || this.waiting.some(message => !message.steers); }
   get closed(): boolean { return this.window.state.closed || this.session.lifecycleStatus === "closed"; }
   get displayName(): string | undefined { return this.session.displayName ?? undefined; }
-  get external(): boolean { return this.session.engine === "external"; }
+  get external(): boolean { return this.session.external != null; }
 
   /** The model of the next run. Its provider and API kind are fixed for the life of the session. */
   get model(): ModelConfig | undefined { return this.settings.model ?? this.sessionModel; }
 
   private get sessionModel(): ModelConfig | undefined {
-    const config = this.session.config;
-    return config && "model" in config && !this.external ? (config as SessionConfig).model ?? undefined : undefined;
+    const active = this.session.activeConfig;
+    if (!active) return undefined;
+    const { providerId, apiKind, model } = active.model;
+    return { providerId, apiKind, model };
   }
+
+  get profile(): SessionView["profile"] { return this.session.profile; }
+  /** Whether a change waits or was refused. Undefined for an installed agent. */
+  get configStatus(): SessionView["configStatus"] { return this.session.configStatus; }
+  /** Where the session works. */
+  get environment(): ActiveConfig["environment"] { return this.session.external ?? this.session.activeConfig?.environment; }
 
   private current(): { state: TranscriptState; entries: TranscriptEntry[] } {
     if (!this.view) {
@@ -224,7 +239,7 @@ export class ChatSession {
       ...this.unfinished.filter(old => !before.some(draft => sameSessionDraft(old, draft))),
       ...before.filter(draft => draft.kind !== "tool" && draft.text.trim()),
     ];
-    // An external agent's entry keeps the ID of its draft. The Lightspeed engine names the turn instead.
+    // An external agent's entry keeps the ID of its draft. Lightspeed's own names the turn instead.
     const committed = (draft: SessionDraftItemView) => entries.some(entry => draft.turnId
       ? (entry.kind === "message" && entry.role === "assistant" || entry.kind === "reasoning" && draft.kind === "reasoning")
         && entry.runId === draft.runId && entry.turnId === draft.turnId
@@ -235,8 +250,9 @@ export class ChatSession {
   /** Start a run with this message. While another run is active, the session queues it. */
   async send(text: string): Promise<{ runId: string; submissionId: string }> {
     const submissionId = generateSubmissionId();
+    const config = this.external ? undefined : runConfig(this.settings);
     return this.submit({ submissionId, text }, async () => {
-      const { run } = await this.client.startRun(this.id, text, { submissionId, ...(this.external ? {} : { config: runConfig(this.settings) }) });
+      const { run } = await this.client.startRun(this.id, text, { submissionId, ...(config ? { config } : {}) });
       return { runId: run.id, submissionId };
     });
   }
@@ -323,18 +339,15 @@ export class ChatSession {
     if (this.external) throw new CliError(`This session's agent manages its own ${what}.`);
   }
 
-  /** Attach a workspace to the session's files, replacing whatever has the same path. */
+  /** Attach a workspace to the session's own configuration, replacing whatever has the same path. The next run sees it. */
   async attachWorkspace(workspaceId: string, path: string, access: WorkspaceAccess): Promise<void> {
-    if (this.external) throw new CliError("Only sessions that use the Lightspeed engine can attach a workspace.");
-    if (this.busy) throw new CliError("Wait for the current run before attaching a workspace.");
-    const { session } = await this.client.readSession(this.id);
-    const config = (session.config ?? {}) as SessionConfig;
-    const vfs = config.features?.vfs ?? {};
-    const workspaces = [...(vfs.workspaces ?? []).filter(workspace => workspace.path !== path), { workspaceId, path, access }];
-    await this.client.putSessionConfig(this.id, {
-      expectedConfigRevision: session.configRevision,
-      config: { ...config, features: { ...config.features, vfs: { ...vfs, workspaces } } },
-    });
+    if (this.external) throw new CliError("Only sessions with an agent of Lightspeed can attach a workspace.");
+    const { session: { profile, config, configRevision } } = await this.client.readSession(this.id, { runLimit: 1 });
+    if (profile) throw new CliError(`This session uses the profile ${profile.profileId}. Attach the workspace there, or start a chat without a profile.`);
+    const own: AgentConfig = config ?? {};
+    if (own.environmentUse) throw new CliError("This session works on an environment. Connect the workspace to that instead, with `lightspeed environment workspace connect`.");
+    const attached = [...(own.workspaces?.attached ?? []).filter(workspace => workspace.path !== path), { workspaceId, path, access }];
+    await this.client.putSessionConfig(this.id, { expectedConfigRevision: configRevision, config: { ...own, workspaces: { ...own.workspaces, attached } } });
   }
 }
 
@@ -361,16 +374,35 @@ async function exists(client: LightspeedClient, sessionId: string): Promise<bool
   }
 }
 
-async function start(client: LightspeedClient, sessionId: string, { settings, profile, engine }: OpenOptions): Promise<void> {
-  const config = profile ? profileOverrides(settings) : sessionConfig(settings);
-  const params: SessionStartParams = { sessionId, ...(engine ? { engine } : config ? { config } : {}), ...(profile ? { profile } : {}) };
+async function start(client: LightspeedClient, sessionId: string, { settings, profile, config, environment, external }: OpenOptions): Promise<void> {
+  if (external) {
+    await client.startExternalSession({ sessionId, ...external });
+    return;
+  }
+  if (profile && settings.model) await checkProfileModel(client, profile, settings.model);
+  const source = profile ? { profile } : { config: config ? withModel(config, settings.model) : defaultConfig(settings, environment !== undefined) };
+  const params: SessionStartParams = { sessionId, ...source, ...(environment ? { environment } : {}) };
   try {
     await client.startSession(params);
   } catch (error) {
     // Someone else has just created the session: a chat opens it as it is.
-    if (error instanceof LightspeedApiError && error.kind === "conflict" && !engine) return;
+    if (error instanceof LightspeedApiError && error.kind === "conflict") return;
     throw error;
   }
+}
+
+/** The model of a profile, or the default that stands in for it, fixes the route of the session. Saying so first leaves no useless session behind. */
+async function checkProfileModel(client: LightspeedClient, { profileId, revision }: SessionProfile, model: ModelConfig): Promise<void> {
+  const { profile } = await client.readProfile(profileId, { revision });
+  const used = profile.model ?? (await client.readModelDefaults()).defaults.agentRun;
+  if (used && (used.providerId !== model.providerId || used.apiKind !== model.apiKind)) {
+    throw new CliError(`The profile ${profileId} uses ${profile.model ? "" : "the universe's default model, from "}${used.providerId} (${used.apiKind}), so a session with it can only use other models from there.`);
+  }
+}
+
+/** The model that was chosen beside a configuration without one fixes the route of the session, so it has to be part of it. */
+function withModel(config: AgentConfig, model: ModelConfig | undefined): AgentConfig {
+  return model ? { ...config, model } : config;
 }
 
 function requireRoute(pinned: ModelConfig, model: ModelConfig): void {

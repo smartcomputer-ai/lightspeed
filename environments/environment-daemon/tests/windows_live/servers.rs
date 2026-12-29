@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use environment_protocol::{
     data::{
         platform::{ProcessTree, TerminationMode},
+        secret::SecretVariable,
         server::*,
     },
     ids::{ServerInstanceId, ServerKey, ServerOperationId},
@@ -60,9 +61,10 @@ pub(super) async fn round_trip(daemon: &mut Daemon) {
         agent_id.clone(),
         Some(daemon.path("")),
     );
-    agent_start
-        .secret_env
-        .insert("LS_TEST_TOKEN".into(), "fixture-token".into());
+    agent_start.secret_env.insert(
+        "LS_TEST_TOKEN".into(),
+        SecretVariable::value("fixture-token"),
+    );
     let mcp_start = StartServerParams {
         driver: mcp.driver.clone(),
         name: mcp.name.clone(),
@@ -74,7 +76,9 @@ pub(super) async fn round_trip(daemon: &mut Daemon) {
         },
         release: JournalRelease::Timed,
         cwd: None,
+        env: Default::default(),
         secret_env: Default::default(),
+        secret_files: None,
     };
     let started = daemon.client.start_server(&agent_start).await.unwrap();
     assert_eq!(started.state, ServerInstanceState::Running {});

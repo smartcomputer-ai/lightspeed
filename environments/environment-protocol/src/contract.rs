@@ -6,6 +6,10 @@
 //!   by-name params, the manifest facts as `x-lightspeed-*` members, and the
 //!   error kinds.
 //!
+//! Both name the plane's version and revision as `x-lightspeed-protocol-version`
+//! and `x-lightspeed-protocol-revision`. An enum whose definition has
+//! `x-lightspeed-unknown-value` reads any value it does not list as that one.
+//!
 //! The controller plane also names two types no method carries as a whole:
 //! `x-lightspeed-data-route` (the data route refusal body and its bounds)
 //! and `x-lightspeed-idle-policy` (the policy providers run).
@@ -20,7 +24,8 @@ use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
 
 use crate::{
-    CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION,
+    ENVD_PROTOCOL_VERSION,
     bootstrap::{BuildFacts, DiscoveryDocument},
     error::{ProtocolError, ProtocolErrorKind},
     handshake::Plane,
@@ -122,16 +127,14 @@ fn export_plane(plane: Plane) -> PlaneContract {
         })
         .collect();
 
-    let (title, version) = match plane {
-        Plane::Data => ("Lightspeed environment data plane", ENVD_PROTOCOL_VERSION),
-        Plane::Controller => (
-            "Lightspeed environment controller plane",
-            CONTROLLER_PROTOCOL_VERSION,
-        ),
-        Plane::Registration => (
-            "Lightspeed environment registration channel",
-            ENVD_PROTOCOL_VERSION,
-        ),
+    let title = match plane {
+        Plane::Data => "Lightspeed environment data plane",
+        Plane::Controller => "Lightspeed environment controller plane",
+        Plane::Registration => "Lightspeed environment registration channel",
+    };
+    let (version, revision) = match plane {
+        Plane::Data | Plane::Registration => (ENVD_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION),
+        Plane::Controller => (CONTROLLER_PROTOCOL_VERSION, CONTROLLER_PROTOCOL_REVISION),
     };
     let error_kinds: Vec<Value> = ProtocolErrorKind::ALL
         .into_iter()
@@ -147,7 +150,9 @@ fn export_plane(plane: Plane) -> PlaneContract {
     let mut schema_bundle = json!({
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": title,
-        "description": format!("Every wire type of the {plane} plane, protocol version {version}."),
+        "description": format!("Every wire type of the {plane} plane, protocol version {version}.{revision}."),
+        "x-lightspeed-protocol-version": version,
+        "x-lightspeed-protocol-revision": revision,
         "definitions": definitions,
     });
     if let Some(bootstrap) = &bootstrap {
@@ -162,7 +167,7 @@ fn export_plane(plane: Plane) -> PlaneContract {
         "openrpc": "1.3.2",
         "info": {
             "title": title,
-            "version": version.to_string(),
+            "version": format!("{version}.{revision}"),
             "description": format!(
                 "JSON-RPC 2.0 over WebSocket text frames of at most {MAX_MESSAGE_BYTES} bytes. \
                  Exact-match protocolVersion {version}. Errors carry code, message and \
@@ -174,6 +179,8 @@ fn export_plane(plane: Plane) -> PlaneContract {
             "schemas": schema_bundle["definitions"].clone(),
         },
         "x-lightspeed-plane": plane.as_str(),
+        "x-lightspeed-protocol-version": version,
+        "x-lightspeed-protocol-revision": revision,
         "x-lightspeed-error": error_schema,
         "x-lightspeed-error-kinds": error_kinds,
     });

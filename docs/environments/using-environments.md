@@ -1,7 +1,7 @@
 # Using environments
 
-Attach a machine to a session or a profile, choose what the agent may do on it,
-and decide which machine is active. This guide starts with an environment that
+Say in a profile what an agent may do on a machine, and choose the machine and the
+directory that a session works in. This guide starts with an environment that
 already exists: [your own machine](bring-your-own-compute.md) or one from a
 [provider](incus-vms.md).
 
@@ -18,30 +18,16 @@ machines what the provider last reported.
 the values. Profiles and sessions refer to the environment by its ID. The display
 name is only for people, and `lightspeed environment update` changes it.
 
-## Attach a machine through a profile
+## Give an agent a machine
 
-Attachments are part of the session configuration, under
-`features.environments`. Save them in a profile to use them in new sessions:
+A session works on one machine at a time. Two sections of a profile belong to it.
+`environment` says where the agent works, and `environmentUse` how:
 
 ```json
 {
   "profileId": "release-builder",
-  "config": {
-    "features": {
-      "environments": {
-        "environments": [
-          {
-            "environmentId": "build-machine",
-            "access": "exec",
-            "default": true,
-            "workingDirectory": "/workspace/acorn"
-          },
-          { "environmentId": "staging", "access": "read" }
-        ],
-        "selection": true
-      }
-    }
-  }
+  "environment": { "environmentId": "build-machine", "directory": "acorn" },
+  "environmentUse": { "access": "exec", "instructions": true, "skills": true }
 }
 ```
 
@@ -50,20 +36,23 @@ lightspeed profile import release-builder.json
 lightspeed chat --profile release-builder "Run the tests and summarize the failures."
 ```
 
-| Field | Meaning |
+| Field of `environmentUse` | Meaning |
 | --- | --- |
-| `access` | What the agent may do on this machine. See [Choose the access level](#choose-the-access-level). |
-| `default` | Makes this machine active when a session starts from the profile. At most one attachment can be the default. |
-| `workingDirectory` | Absolute directory for file tools, commands, jobs, prompt files and skills. Without it, the daemon's own working directory applies. |
-| `selection` | Lets the agent switch between the attached machines. See [Choose the active machine](#choose-the-active-machine). |
+| `access` | What the agent may do on the machine. Required. See [Choose the access level](#choose-the-access-level). |
+| `instructions`, `skills` | Load the instructions and skills that the machine has. See [Use instructions and skills on a machine](../using-lightspeed/workspaces-and-skills.md#use-instructions-and-skills-on-a-machine). |
+| `mcpServers` | Offer the [MCP servers that are installed there](../using-lightspeed/tools-and-mcp.md#use-mcp-servers-installed-on-a-machine). Needs `exec`. |
+| `agents` | Offer the [agents that are installed there](../using-lightspeed/subagents-and-federation.md#delegate-to-an-installed-agent) as sub-agents. Needs `exec`. |
 
-A session can use only the machines that its configuration attaches.
+Except for `access`, all of these are off unless they are `true`. **Nothing in
+`environmentUse` belongs to a certain machine**, so it also holds when a session chooses
+another one. A profile with `exec` gives `exec` there too.
 
-The feature does not load instructions or skills from the machine by itself. Add
-`"prompts": {}` or `"skills": {}` for that. See
-[Discover skills installed on a machine](../using-lightspeed/workspaces-and-skills.md#discover-skills-installed-on-a-machine).
+**`environment` is optional.** Without it, each session names its machine. A session
+whose profile has `environmentUse` but that has no machine runs without the tools for one.
+Without `environmentUse`, a session cannot have a machine. If a later revision of the
+profile removes the section, the session keeps its choice, but it has no effect.
 
-You can attach a machine that is still being created, sleeps, or has not
+You can name a machine that is still being created, sleeps, or has not
 connected yet. Tools then wait until it is ready. For a registered machine, they
 wait up to two minutes. An environment that is closed, closing or failed cannot be
 used.
@@ -72,22 +61,71 @@ Prefer a persistent registration key for a machine that a profile names. An
 environment with an ephemeral key closes when its daemon goes away, and its ID
 cannot return.
 
+## Choose where a session works
+
+A session can work somewhere else than its profile says. Choose the machine, the
+directory, or both, at the start or later:
+
+```bash
+lightspeed chat --profile release-builder --environment staging
+lightspeed session start --profile release-builder --directory worktrees/release-4.2
+lightspeed session environment set SESSION_ID staging --directory acorn
+lightspeed session environment set SESSION_ID --directory worktrees/release-4.3
+lightspeed session environment clear SESSION_ID
+```
+
+Each `set` replaces the earlier choice completely. `clear` removes it, so that the profile
+counts again. Programs use `session/environment/put`, with `null` to clear.
+
+| | What counts |
+| --- | --- |
+| **Machine** | The session's, else the profile's, else none. |
+| **Directory** | The session's, else the profile's. The one of the profile counts only on the profile's own machine. Else the root directory of the machine. |
+
+- **A session that sets only a directory stays on the machine of its profile.** Many
+  sessions can so work side by side on one machine, each in a directory of its own, such as
+  a Git worktree. Create the directories yourself.
+- **A relative directory starts at the root directory of the machine**, which is the
+  working directory of its daemon. An absolute one is possible too.
+- **The directory has to exist.** Otherwise the tools fail with an error that names it.
+  Lightspeed does not fall back to another.
+
+File tools, commands, instructions and skills start in this directory. It is not a
+boundary: with its access level, the agent can reach other directories too.
+[Connected workspaces](connected-workspaces.md) stay where they are, whatever directory a
+session has.
+
+**The choice takes effect in the next run that starts.** Then the agent is told that it
+works on another machine now, and that earlier paths meant the old one. Files do not move
+with it. A command that still runs on the former machine goes on there. The agent gets its
+result and can stop it, but cannot read its output or type into it meanwhile.
+
+**A profile that names another machine moves every session that
+[follows](../using-lightspeed/profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own)
+it** and has not chosen a machine itself. This helps when a machine was replaced.
+
+**Lightspeed never chooses another machine by itself.** If the one of a session is closed or
+away, its tools fail and say so. The conversation can go on.
+
+`lightspeed session read SESSION_ID` shows the machine and the directory. The agent looks at
+its machine with its `environment_read` tool, which also knows [what is saved in connected
+workspaces](connected-workspaces.md#what-the-agent-knows).
+It cannot switch to another machine itself.
+
 ## Choose the access level
 
-Each attachment has its own access level. Choose the lowest one that the task
-needs. Each level includes those before it:
+Choose the lowest level that the task needs. Each level includes those before it:
 
 | `access` | Adds |
 | --- | --- |
 | `read` | Read and list files, and search in them. |
 | `edit` | Write, edit and patch files. |
-| `exec` | Start commands and continue them. |
-| `jobs` | Durable [jobs](processes-and-jobs.md#submit-jobs-with-dependencies). |
+| `exec` | Run [commands](commands.md), and let them go on for as long as they are needed. |
 
 `exec` always includes editing, because a command can write files with the
 permissions of the daemon's user.
 
-**`read` reaches more than the working directory.** It covers every file under
+**`read` reaches more than the session's directory.** It covers every file under
 the daemon's filesystem root that the daemon's user can read. The root is the
 whole machine unless you started the daemon with a narrower one
 (`--fs-root`). That includes other projects, home directories, and files with
@@ -101,73 +139,17 @@ credentials. File tools refuse only three places, at every level:
 
 Commands can read all three, because they run as the daemon's user.
 
-The agent gets the tools for the highest access among its attachments. Each call
-is then checked against the machine that is active. On a machine attached with
-`read`, the agent can therefore see a command tool, but its calls are refused.
-
 ### How file tools behave
 
 - Search and glob skip hidden entries, paths that `.gitignore` or `.ignore`
   exclude, and version-control folders such as `.git`. In patterns, `*` matches
   within one path segment and `**` across segments.
 - One read returns at most 8 MiB. The agent can page through a larger file, but
-  cannot edit it. Use [transfer tools](vfs-transfer.md) for large files.
+  cannot edit it. It can still [refer to it, or write a large file from a
+  reference](files.md).
 - A write replaces the file in one step. An edit or patch fails if the file
   changed after the agent read it.
 - A symbolic link is followed only if its target is inside the filesystem root.
-
-## Choose the active machine
-
-File and process tools work on the active machine. There are three ways to choose
-it:
-
-- **The default attachment** becomes active when a session starts from a profile.
-  It also does when you apply a profile to a session without an active machine.
-- **You** choose it for an idle session through the API:
-
-  ```bash
-  echo '{"sessionId":"SESSION_ID","environmentId":"staging"}' > activate.json
-  lightspeed api session/environments/activate --params activate.json
-  ```
-
-  `session/environments/deactivate` takes only the `sessionId`, and leaves the
-  session without an active machine.
-- **The agent** chooses it, if the configuration has `"selection": true`. It then
-  has tools to list, activate and deactivate the attached machines. It cannot
-  create machines or use others.
-
-`lightspeed session read SESSION_ID` shows the active environment. The agent can
-always look at it with its `environment_read` tool.
-
-Switching does not move files, and does not stop running work on the machine
-used before. A job handle keeps pointing to the machine where the job runs. An
-agent cannot switch and use the machine in the same step: it must switch first.
-
-To the model, long environment IDs appear as short `env:` references. They work
-only for the machines of that session. The API and profiles always use the full
-ID.
-
-## Change the machines of an open session
-
-The session must be idle. Read its configuration, change it, and put it back:
-
-```bash
-lightspeed session config read SESSION_ID --json > session-config.json
-lightspeed session config put SESSION_ID --file session-config.json
-```
-
-`put` replaces the whole configuration, so keep the features that you do not want
-to lose. Its effect on the active machine:
-
-- If the active machine is no longer attached, the session has none.
-- If the session has none, and the new configuration names another default than
-  before, that default becomes active. If it cannot be used, for example because it
-  is closed, the request is refused.
-- Otherwise, the active machine stays.
-
-To apply a saved profile instead, use `lightspeed session profile apply
-SESSION_ID --profile PROFILE_ID`. It keeps an active machine that is still
-attached, and otherwise activates the profile's default.
 
 ## Create a machine from a template
 
@@ -180,7 +162,16 @@ lightspeed environment create --id build-machine --provider incus-local \
 If you are not sure whether the request arrived, repeat it with the same
 `--request-id`. You get the same environment, not a second one.
 
-You can attach the environment at once. Its tools wait until the machine is
+What the machine should have from the start, you can add to the request:
+
+| Option | Effect |
+| --- | --- |
+| `--variable NAME=VALUE` | A plain [variable](variables.md) for its commands. Secrets follow with `lightspeed environment variable set`. |
+| `--workspace ID`, `--edit-workspace ID` | A [workspace](connected-workspaces.md) that is a folder on it, with `read` or with `edit`. |
+| `--restrict-network` | Its programs reach only the listed destinations. Not every template can do this. See [Limit what a machine can reach](network-access.md). |
+| `--allow NAME=HOST:PORT` | A destination. |
+
+You can use the environment at once. Its tools wait until the machine is
 ready. `lightspeed environment read` shows the progress, or why it failed.
 
 The machine stays until you close it or its idle policy does. To choose an idle
@@ -190,28 +181,26 @@ policy of your own, see
 ## Share a machine
 
 Several sessions and bots can use the same machine. This suits a shared checkout
-or a long-running service. They also share its files, processes, installed tools
-and [credentials](credentials.md), and Lightspeed does not coordinate their
-changes. Use separate directories for independent tasks, and separate machines
-when they must not see each other's files or credentials.
+or a long-running service. They also share its files, [connected
+workspaces](connected-workspaces.md), processes, installed tools,
+[variables](variables.md) and [network](network-access.md), and Lightspeed does not
+coordinate their changes. Use separate directories for independent tasks, and separate
+machines when they must not see each other's files or secrets.
 
-**Bots.** Mark a default environment in the bot's profile, and all its
-conversations use that machine. An execution poll that names no environment also
-runs on the profile's default. If the agent of a conversation switched to another
-machine, name the environment on the poll. See
+**Bots.** Name the environment in the bot's profile, and all its conversations use that
+machine. An execution poll that names no environment also runs there. See
 [Bots and triggers](../using-lightspeed/bots-and-triggers.md).
 
-**Sub-agents.** A child's profile can use the machine of its parent, with an
-access level of its own:
+**Sub-agents.** A child works on the machine that its own profile names. If the profile has
+`environmentUse` but names no machine, the child gets the machine and the directory of its
+parent, with the access of its own profile:
 
 ```json
-{"features": {"environments": {"environments": [{"inherit": true, "access": "read"}]}}}
+{ "profileId": "release-checker", "environmentUse": { "access": "read" } }
 ```
 
-The child gets the machine that is active in the parent when the child starts. If
-the parent has none, the child gets none. The child does not close the machine
-when it ends. `inherit` works only in profiles for sub-agents. A child can also
-attach other machines by ID. See
+If the parent has no machine, the child has none. The child does not close the machine
+when it ends. See
 [Sub-agents and federation](../using-lightspeed/subagents-and-federation.md).
 
 ## If the machine cannot be used
@@ -220,7 +209,8 @@ attach other machines by ID. See
 | --- | --- |
 | The first tool call waits | The machine is being created or wakes up. Look at `lightspeed environment read`. |
 | Tools fail because the machine is `away` | Start its daemon again with the same state directory. Lightspeed cannot power on your machine. |
-| The session refuses an environment | It must be attached in the session's configuration, and open. |
-| A file, command or job call is refused | The `access` of the active machine does not allow it. Raise it, or switch to another attached machine. |
-| A profile names a closed environment | Put another one into the profile. Lightspeed never replaces it by itself. |
-| A workspace file is missing on the machine | Workspaces and machines have separate files. [Transfer it](vfs-transfer.md). |
+| The session refuses an environment | It must be open, and the profile or configuration needs `environmentUse`. |
+| An error names a directory that does not exist | Create it on the machine, or choose another with `lightspeed session environment set`. |
+| The agent has no tool to edit files or run commands | `access` in the profile does not allow it. Raise it, and make sure that the session [uses the changed profile](../using-lightspeed/profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own). |
+| A profile names a closed environment | Put another one into the profile. Sessions that follow it move there. |
+| A workspace file is missing on the machine | Workspaces and machines have separate files, unless you [connect the workspace](connected-workspaces.md) to the machine. |

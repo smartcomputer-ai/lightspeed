@@ -29,7 +29,6 @@ fn every_execution_composer_uses_the_universe_prefix() {
     };
     let ids = [
         compose_workflow_id(universe, &harness::SessionId::new("session")),
-        compose_environment_job_workflow_id(universe, "environment", "group"),
         compose_workflow_tool_execution_id(universe, "wtx:sha256:execution"),
         ::bots::bot_controller_workflow_id(universe, &api::BotId::new("bot")),
         ::bots::bot_trigger_fire_workflow_id(

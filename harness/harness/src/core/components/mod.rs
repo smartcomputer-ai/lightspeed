@@ -19,6 +19,7 @@ pub mod log;
 pub mod model_facts;
 pub mod promise;
 pub mod run;
+pub mod running_command;
 pub mod state;
 pub mod tooling;
 pub mod turn;
@@ -42,10 +43,7 @@ pub use context::{
     current_context_entry, effective_compaction_policy, is_supersedable_catalog_kind,
     is_superseded_context_entry, validate_external_context_key,
 };
-pub use environment::{
-    ENVIRONMENT_ACTIVATE_EFFECT_KIND, ENVIRONMENT_DEACTIVATE_EFFECT_KIND, EnvironmentEvent,
-    EnvironmentState, environment_activate_effect, environment_deactivate_effect,
-};
+pub use environment::EnvironmentEvent;
 pub use error::*;
 pub use event::*;
 pub use ids::*;
@@ -53,14 +51,16 @@ pub use interaction::*;
 pub use lifecycle::{CoreAgentLifecycleEvent, CoreAgentStatus, LifecycleState};
 pub use llm::*;
 pub use log::*;
-pub use model_facts::{ModelInputType, ModelSettingDefaults, RunModelFacts};
+pub use model_facts::{
+    ModelInputType, ModelSettingDefaults, RunModelFacts, unreadable_input_message,
+};
 pub use promise::AwaitOutcome;
 pub use promise::{
     MAX_RETAINED_TERMINAL_PROMISES, PROMISE_CANCEL_EFFECT_KIND, PROMISE_CREATE_EFFECT_KIND,
-    PROMISE_DETACH_EFFECT_KIND, PROMISE_ID_PREFIX, Promise, PromiseComponentState, PromiseEvent,
-    PromiseId, PromiseIdAllocator, PromiseIdError, PromiseOwnership, PromiseResolution,
-    PromiseScope, PromiseSource, PromiseStatus, promise_cancel_effect, promise_create_effect,
-    promise_detach_effect,
+    PROMISE_DETACH_EFFECT_KIND, PROMISE_ID_PREFIX, PROMISE_SETTLE_EFFECT_KIND, Promise,
+    PromiseComponentState, PromiseEvent, PromiseId, PromiseIdAllocator, PromiseIdError,
+    PromiseOwnership, PromiseResolution, PromiseScope, PromiseSource, PromiseStatus,
+    promise_cancel_effect, promise_create_effect, promise_detach_effect, promise_settle_effect,
 };
 pub use run::{
     AcceptedRun, AcceptedRunEvent, ActiveRun, AwaitMode, AwaitSpec,
@@ -76,6 +76,10 @@ pub use run::{
     provider_cancelled_failure_ref, request_run_submission_digest, run_internal_failure_ref,
     run_record_from_entries, turn_limit_failure_ref,
 };
+pub use running_command::{
+    RUNNING_COMMAND_NOTE_ORIGIN, RUNNING_COMMAND_NOTE_SOURCE, RunningCommandsQuestion,
+    harness_written_texts, is_running_command_note,
+};
 pub use state::*;
 pub use tooling::{
     AWAIT_BATCH_CONFLICT_CONTENT, AWAIT_REJECTED_CONTENT, ActiveToolBatch, BuiltinToolSpec,
@@ -83,15 +87,15 @@ pub use tooling::{
     ENVIRONMENT_MCP_SERVER_ID, ENVIRONMENT_MCP_TOOL_SEPARATOR, FAILED_WITHOUT_DETAIL_CONTENT,
     FunctionToolSpec, ObservedToolCall, PROMISE_DEADLINE_EXCEEDED_CONTENT,
     ProviderNativeToolExecution, ProviderNativeToolSpec, RECEIVER_CANCELLED_CONTENT,
-    RemoteMcpActiveEnvironment, RemoteMcpApprovalPolicy, RemoteMcpEnvironment, RemoteMcpExecution,
-    RemoteMcpExposure, RemoteMcpToolSpec, ResolvedToolTarget,
-    TOOL_RUNTIME_BOUNDARY_FAILURE_CONTENT, ToolCallResult, ToolCallState, ToolCallStatus,
-    ToolChoice, ToolConfigEvent, ToolEvent, ToolExecutionClass, ToolExecutionSpec, ToolKind,
-    ToolParallelism, ToolPatch, ToolSpec, ToolingState, UNAVAILABLE_TOOL_RESULT_CONTENT,
-    await_batch_conflict_ref, await_rejected_ref, cancelled_tool_result_ref, empty_success_ref,
-    failed_without_detail_ref, promise_deadline_exceeded_ref, receiver_cancelled_ref,
-    remote_mcp_call_runtime, tool_runtime_boundary_failure_ref, tools_frozen,
-    unavailable_tool_result_ref, validate_tool_map,
+    RemoteMcpApprovalPolicy, RemoteMcpEnvironment, RemoteMcpExecution, RemoteMcpExposure,
+    RemoteMcpToolSpec, ResolvedToolTarget, TOOL_RUNTIME_BOUNDARY_FAILURE_CONTENT, ToolCallResult,
+    ToolCallState, ToolCallStatus, ToolChoice, ToolConfigEvent, ToolEvent, ToolExecutionClass,
+    ToolExecutionSpec, ToolKind, ToolParallelism, ToolPatch, ToolSpec, ToolingState,
+    UNAVAILABLE_TOOL_RESULT_CONTENT, await_batch_conflict_ref, await_rejected_ref,
+    cancelled_tool_result_ref, empty_success_ref, failed_without_detail_ref,
+    promise_deadline_exceeded_ref, receiver_cancelled_ref, remote_mcp_call_runtime,
+    tool_runtime_boundary_failure_ref, tools_frozen, unavailable_tool_result_ref,
+    validate_tool_map,
 };
 pub use turn::{
     LlmFinish, LlmGenerationFacts, LlmGenerationStatus, LlmUsage, PlannedRequestState, TurnEvent,

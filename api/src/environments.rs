@@ -2,36 +2,11 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionEnvironmentActivateParams {
-    pub session_id: SessionId,
-    pub environment_id: EnvironmentId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionEnvironmentActivateResponse {
-    pub session: SessionView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionEnvironmentDeactivateParams {
-    pub session_id: SessionId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionEnvironmentDeactivateResponse {
-    pub session: SessionView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct EnvironmentCreateParams {
     /// Stable caller-generated retry identity, unique inside the universe.
     /// Retrying with identical inputs returns the same environment.
     pub request_id: EnvironmentProvisionRequestId,
-    /// The id profiles and bindings use for the environment. Omit it to have
+    /// The id profiles use for the environment. Omit it to have
     /// one allocated. An id already in use is a conflict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<EnvironmentId>,
@@ -48,6 +23,19 @@ pub struct EnvironmentCreateParams {
     /// The provider runs the idle clock; it cannot be changed after create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<EnvironmentIdlePolicyView>,
+    /// Variables the environment starts with, by name. Like `network`, they
+    /// are set when the environment is created; a retry changes neither.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, EnvironmentVariableInput>,
+    /// Where its programs may connect to, from their start. If the template
+    /// cannot enforce a `restricted` network, the environment becomes
+    /// `failed` and nothing runs in it. Omit it for an open one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<EnvironmentNetworkInput>,
+    /// Workspaces that are folders on the machine, by workspace id. Commands
+    /// wait until each has been complete once.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workspaces: BTreeMap<String, EnvironmentWorkspaceInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -218,7 +206,7 @@ pub enum EnvironmentPowerStateView {
 }
 
 /// Staged idle policy the provider applies. Thresholds are milliseconds of
-/// envd-reported idle time (running processes, jobs and leftover process
+/// envd-reported idle time (running processes and leftover process
 /// groups hold it at zero) and must be non-decreasing in the order pause,
 /// suspend, stop, close. Stages whose power state the template does not
 /// support are skipped.
@@ -255,7 +243,7 @@ pub struct EnvironmentPowerPutResponse {
 pub struct EnvironmentExternalCreateParams {
     /// Stable caller-generated retry identity, unique inside the universe.
     pub request_id: EnvironmentProvisionRequestId,
-    /// The id profiles and bindings use for the environment. Omit it to have
+    /// The id profiles use for the environment. Omit it to have
     /// one allocated. An id already in use is a conflict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<EnvironmentId>,
@@ -280,7 +268,7 @@ pub struct EnvironmentExternalCreateResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentRegisteredPutParams {
-    /// The id profiles and bindings use for the environment.
+    /// The id profiles use for the environment.
     pub environment_id: EnvironmentId,
     /// The persistent registration key whose daemons may fill it. It cannot
     /// be changed afterwards.
@@ -404,6 +392,9 @@ pub struct EnvironmentObservedTargetView {
     pub power: Option<EnvironmentPowerStateView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Folders of the host that the machine sees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<EnvironmentMountView>,
     pub observed_at_ms: i64,
 }
 
@@ -416,7 +407,11 @@ pub struct EnvironmentDaemonView {
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git_sha: Option<String>,
+    /// Must equal the runtime's.
     pub protocol_version: u32,
+    /// Counts additions to that version. It may differ from the runtime's.
+    #[serde(default)]
+    pub protocol_revision: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -741,6 +736,10 @@ pub struct EnvironmentView {
     /// The envd build serving the environment; absent until known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon: Option<EnvironmentDaemonView>,
+    /// The operating system of the machine, as its daemon reports it; absent
+    /// until known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<EnvironmentOsView>,
     /// Caller metadata.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
@@ -808,6 +807,10 @@ pub struct EnvironmentTemplateView {
     /// `environments/ingress/put` can enable public ingress on targets of
     /// this template.
     pub public_ingress: bool,
+    /// What the network rules of this template's machines can express;
+    /// absent if its provider cannot enforce a restricted network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<EnvironmentNetworkSupportView>,
     pub deprecated: bool,
     /// Compute targets of this template get; absent when the provider does
     /// not fix it.
@@ -866,278 +869,790 @@ pub struct EnvironmentTemplateReadResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialView {
+pub struct EnvironmentVariableView {
     pub environment_id: EnvironmentId,
-    pub env_name: String,
-    pub source: EnvironmentCredentialSourceView,
+    pub name: String,
+    pub source: EnvironmentVariableSourceView,
+    /// How a program gets the value.
+    #[serde(rename = "as", default, skip_serializing_if = "is_default_delivery")]
+    pub delivery: EnvironmentVariableDeliveryView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    /// Why commands start without this variable at the moment, such as an
+    /// expired credential. Absent if nothing stands in the way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
+/// Where the content of a variable comes from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum EnvironmentCredentialSourceView {
-    /// A credential. It must be retrievable: a bound value is handed to
-    /// the commands of the machine in plain form, which is exactly what a
-    /// brokered credential promises never to do.
+pub enum EnvironmentVariableSourceView {
+    /// A plain setting. Everyone who can read the environment can read it,
+    /// so it is no place for a secret.
+    Value { value: String },
+    /// A credential. It must be retrievable: its value is handed to the
+    /// commands of the machine, which is exactly what a brokered credential
+    /// promises never to do.
     Credential {
         credential_id: String,
         /// The vault that holds the credential: a shared vault's id or
         /// handle, or the universe's id for its own vault. Omit it to have
-        /// the credential looked up through the universe's vaults when it is
-        /// bound. Reads return the vault id.
+        /// the credential looked up through the universe's vaults when the
+        /// variable is set. Reads return the vault id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault: Option<String>,
     },
     /// The stored API key of a model API key provider. No other provider
-    /// kind can be bound; this is the one source whose plain value reaches
-    /// a machine without a retrievable credential. The provider must allow
-    /// it (`bindable`).
+    /// kind can be used; this is the one source whose plain value reaches a
+    /// machine without a retrievable credential. The provider must allow it
+    /// (`bindable`).
     ProviderKey {
         provider_id: String,
         /// The vault that holds the provider: a shared vault's id or
         /// handle, or the universe's id for its own vault. Omit it to have
-        /// the provider looked up through the universe's vaults when it is
-        /// bound. Reads return the vault id.
+        /// the provider looked up through the universe's vaults when the
+        /// variable is set. Reads return the vault id.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         vault: Option<String>,
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialBindParams {
-    pub environment_id: EnvironmentId,
-    pub env_name: String,
-    pub source: EnvironmentCredentialSourceView,
+pub enum EnvironmentVariableDeliveryView {
+    /// The variable holds the value.
+    #[default]
+    Value,
+    /// The variable holds the path of a private file with the value, for
+    /// programs that want a file, such as a certificate or an SSH key. The
+    /// path stays the same when the value changes. The environment's daemon
+    /// must support it.
+    File,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialBindResponse {
-    pub credential: EnvironmentCredentialView,
+fn is_default_delivery(delivery: &EnvironmentVariableDeliveryView) -> bool {
+    *delivery == EnvironmentVariableDeliveryView::Value
 }
 
+/// One variable to set. It replaces the variable of that name as a whole.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialListParams {
-    pub environment_id: EnvironmentId,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialListResponse {
-    #[serde(default)]
-    pub credentials: Vec<EnvironmentCredentialView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialUnbindParams {
-    pub environment_id: EnvironmentId,
-    pub env_name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentCredentialUnbindResponse {
-    pub credential: EnvironmentCredentialView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobHandleView {
-    pub environment_id: EnvironmentId,
-    pub job_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobHandleInput {
-    pub environment_id: EnvironmentId,
-    pub job_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobStartSpecInput {
+pub struct EnvironmentVariableInput {
+    pub source: EnvironmentVariableSourceView,
+    /// How a program gets the value; omit it for the value itself.
+    #[serde(rename = "as", default, skip_serializing_if = "is_default_delivery")]
+    pub delivery: EnvironmentVariableDeliveryView,
+    /// What the variable is for, in at most 1,000 bytes. People see it, and
+    /// so does an agent that may run commands on the machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    pub argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
+    pub description: Option<String>,
+    /// Caller metadata, for whoever wrote the variable.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stdin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub depends_on: Vec<SessionJobDependencyInput>,
-    #[serde(default)]
-    pub dependency_policy: SessionJobDependencyPolicyView,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_key: Option<String>,
+    pub metadata: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionJobDependencyInput {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub job_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum SessionJobDependencyPolicyView {
-    #[default]
-    AllSucceeded,
-    AllTerminal,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobStartedView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub job_id: String,
-    pub handle: SessionJobHandleView,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub promise_id: Option<String>,
-    pub status: SessionJobStatusView,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dependencies: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_key: Option<String>,
-}
-
-/// One job's summary and output page, or why it could not be read: an
-/// entry with `error` and no summary names a job the environment does not
-/// know (never created, or garbage-collected).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobReadEntryView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<SessionJobHandleView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<SessionJobSummaryView>,
-    /// Output in offset order.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub output_chunks: Vec<SessionJobOutputChunkView>,
-    /// Byte offset to continue reading from: pass it as `after`.
-    pub output_next: u64,
-    /// Output bytes the job produced so far; final once it is terminal.
-    pub output_end: u64,
-    /// Output ranges between the requested start and `outputNext` that
-    /// cannot be returned.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub output_gaps: Vec<SessionJobOutputGapView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobCancelEntryView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<SessionJobHandleView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<SessionJobSummaryView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum SessionJobCancelScopeView {
-    #[default]
-    Job,
-    Dependents,
-}
-
-/// What a job is and how it ended. Instants are the environment's wall
-/// clock.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionJobSummaryView {
-    pub job_id: String,
-    /// The start request that created the job; part of its identity.
-    pub request_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub status: SessionJobStatusView,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dependencies: Vec<String>,
-    pub created_at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queued_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_at_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at_ms: Option<i64>,
-    /// When a cancel reached the job while it ran.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancel_requested_at_ms: Option<i64>,
-    /// Run time from start to finish, immune to clock jumps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    /// How the job's root process ended, once it ran and exited.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit: Option<SessionJobExitView>,
-    /// Set when Lightspeed stopped the running job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stopped_by: Option<SessionJobStoppedByView>,
-    /// True when the job's root process exited while descendants it spawned
-    /// were still running; the host terminated them best-effort at job
-    /// completion.
+pub struct EnvironmentVariablePutParams {
+    pub environment_id: EnvironmentId,
+    /// The variables to set, by name. Either all of them are set or none.
+    /// Variables that are not named stay as they are.
+    pub variables: BTreeMap<String, EnvironmentVariableInput>,
+    /// Refuse the request as a conflict if one of the names exists already.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub orphaned_descendants: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub failure: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub queue_key: Option<String>,
+    pub create_only: bool,
 }
 
-/// Job lifecycle. `queued` and `running` are live; the rest are terminal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentVariablePutResponse {
+    /// The variables as stored, in name order.
+    pub variables: Vec<EnvironmentVariableView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentVariableListParams {
+    pub environment_id: EnvironmentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentVariableListResponse {
+    /// In name order.
+    pub variables: Vec<EnvironmentVariableView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentVariableDeleteParams {
+    pub environment_id: EnvironmentId,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentVariableDeleteResponse {
+    pub variable: EnvironmentVariableView,
+}
+
+/// Which changes a connected workspace takes over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum SessionJobStatusView {
-    /// Waiting for dependencies or its queue.
-    Queued,
-    Running,
-    /// Exited with code 0.
-    Succeeded,
-    /// Exited otherwise, or could not start.
-    Failed,
-    /// Its timeout expired and it was stopped.
-    TimedOut,
-    /// Stopped or never started because of a cancel.
-    Cancelled,
-    /// A dependency did not finish as the dependency policy requires.
-    DependencyFailed,
-    /// The environment daemon stopped while the job was queued or running.
-    Interrupted,
+pub enum EnvironmentWorkspaceAccess {
+    /// Changes of the workspace go to the machine. A file that is changed there
+    /// gets its content back, and files that exist only there are left alone.
+    Read,
+    /// Changes on the machine also go to the workspace, and from there to every
+    /// other machine that has it.
+    Edit,
 }
 
-/// How a job's root process ended.
+/// From which size on new files on the machine are held back, until somebody
+/// excludes them with a pattern or lets them through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceLimitsInput {
+    /// New files below one folder, 5,000 unless given and at most 100,000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_new_files: Option<u32>,
+    /// New bytes below one folder, 2 GiB unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_new_bytes: Option<u64>,
+    /// Size of one file, 1 GiB unless given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
+}
+
+/// One workspace to connect. For one that is connected already, it replaces the
+/// settings as a whole, and only the path cannot change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceInput {
+    /// Changing it from `edit` to `read` syncs a last time first. If that is not
+    /// possible, for example because the machine is asleep, the call fails and
+    /// nothing is changed. What a program writes on the machine in that very moment
+    /// can be undone.
+    pub access: EnvironmentWorkspaceAccess,
+    /// Where the folder is: an absolute path, or one below the directory that
+    /// commands start in. It has to be empty or new. Omit it for a folder with the
+    /// name of the workspace, or to keep the one it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// What the folder is for, in at most 1,000 bytes. People see it, and so does
+    /// an agent that may use the machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// What stays on the machine, in the syntax of a `.gitignore`. `!pattern`
+    /// brings something back that would stay. Only files that the workspace does
+    /// not have yet can stay behind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<EnvironmentWorkspaceLimitsInput>,
+    /// Caller metadata, for whoever connected the workspace.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspacePutParams {
+    pub environment_id: EnvironmentId,
+    /// The workspaces to connect, by workspace id. Either all of them are written
+    /// or none. Connections that are not named stay as they are.
+    pub workspaces: BTreeMap<String, EnvironmentWorkspaceInput>,
+    /// Refuse the request as a conflict if one of them is connected already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_only: bool,
+    /// Switch from `edit` to `read` without a last sync, also while the machine is
+    /// away, cannot save everything, or is being disconnected. From then on, nothing that was changed on the
+    /// machine gets into the workspace. When the machine is back, its versions of the
+    /// workspace's files are replaced and kept as an earlier revision, and its other
+    /// files stay in the folder.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspacePutResponse {
+    /// The connections as stored, in the order of the workspace ids.
+    pub workspaces: Vec<EnvironmentWorkspaceView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceListParams {
+    pub environment_id: EnvironmentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceListResponse {
+    /// In the order of the workspace ids.
+    pub workspaces: Vec<EnvironmentWorkspaceView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VfsWorkspaceEnvironmentListParams {
+    pub workspace_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VfsWorkspaceEnvironmentListResponse {
+    /// In the order of the environment ids.
+    pub connections: Vec<EnvironmentWorkspaceView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceDeleteParams {
+    pub environment_id: EnvironmentId,
+    pub workspace_id: String,
+    /// Disconnect at once, without a last sync. What was changed on the machine
+    /// and has not been synced stays only there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceDeleteResponse {
+    /// The connection as it was at its end.
+    pub workspace: EnvironmentWorkspaceView,
+}
+
+/// A workspace that is a folder on the machine.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceView {
+    pub environment_id: EnvironmentId,
+    pub workspace_id: String,
+    pub access: EnvironmentWorkspaceAccess,
+    /// As it was asked for: absolute, or below the directory that commands
+    /// start in.
+    pub path: String,
+    /// Where the folder is on the machine, once the machine has said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patterns: Vec<String>,
+    pub limits: EnvironmentWorkspaceLimitsView,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    pub sync: EnvironmentWorkspaceSyncView,
+    /// It is being disconnected, after a last sync.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disconnecting: bool,
+    /// The machine may have changes from before `edit` became `read`. They are in no
+    /// revision until the first complete sync since, which keeps those that it replaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaits_earlier_changes: bool,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceLimitsView {
+    pub max_new_files: u32,
+    pub max_new_bytes: u64,
+    pub max_file_bytes: u64,
+}
+
+/// How far the two sides are the same.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceSyncView {
+    pub status: EnvironmentWorkspaceSyncStatus,
+    /// Why it waits or has stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Since when it has this status.
+    pub since_ms: i64,
+    /// The revision of the workspace that the folder has. Absent until the folder
+    /// was complete once, and while a new disk is filled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// When the last sync finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_at_ms: Option<i64>,
+    /// What stays on the machine only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_behind: Vec<EnvironmentWorkspaceLeftBehindView>,
+    /// Files of the workspace that the machine could not take. Lightspeed tries
+    /// them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<EnvironmentWorkspaceRefusedView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentWorkspaceSyncStatus {
+    /// A sync is under way, or starts as soon as the machine is there.
+    Syncing,
+    UpToDate,
+    /// The machine sleeps or is away, or something failed that may work later.
+    /// Nobody has to do anything.
+    Waiting,
+    /// It cannot go on until somebody changes something; `message` says what.
+    Stopped,
+}
+
+/// A file or a whole folder that stays on the machine only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceLeftBehindView {
+    /// Relative to the folder.
+    pub path: String,
+    pub reason: EnvironmentWorkspaceLeftBehindReason,
+    /// Files below it, or 1.
+    pub files: u32,
+    /// There are more files than were counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_truncated: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentWorkspaceLeftBehindReason {
+    /// Generated by a program: `.git`, `node_modules`, `__pycache__`, Python
+    /// environments, and folders that are marked as a cache.
+    Generated,
+    /// Excluded by `.gitignore`, `.lightspeedignore` or the patterns of the
+    /// connection.
+    Ignored,
+    /// More new files or bytes than the limits allow.
+    TooManyNew,
+    /// Larger than the limit for one file.
+    TooLarge,
+    /// Rewritten again and again. It is sent less often.
+    ChangesTooOften,
+    /// A link, a device or the like.
+    NotAFile,
+    /// It has a name that a workspace cannot hold.
+    UnsupportedName,
+    /// The daemon may not read it, or a program holds it.
+    Unreadable,
+    /// A file of the workspace that this machine cannot store, such as two names
+    /// that differ only in upper and lower case.
+    NotStorable,
+    /// A reason that this version of Lightspeed does not know.
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentWorkspaceRefusedView {
+    /// Relative to the folder.
+    pub path: String,
+    pub message: String,
+}
+
+/// Where the programs of an environment may connect to. Outgoing connections
+/// only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkView {
+    pub environment_id: EnvironmentId,
+    pub access: EnvironmentNetworkAccessView,
+    /// In name order.
+    pub destinations: Vec<EnvironmentDestinationView>,
+    /// Goes up with every change.
+    pub revision: u64,
+    /// Whether the restriction is in place. Present exactly while `access`
+    /// is `restricted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<EnvironmentNetworkEnforcementView>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentNetworkAccessView {
+    /// Lightspeed blocks nothing. The destinations then only say what the
+    /// machine is meant to reach.
+    #[default]
+    Open,
+    /// The machine may reach its destinations and nothing else. Without
+    /// destinations, it reaches nothing.
+    Restricted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum EnvironmentNetworkEnforcementView {
+    /// Nothing enforces the restriction: the machine was connected by
+    /// someone, or its provider cannot do it.
+    NotEnforced { message: String },
+    /// The provider has not applied the latest change yet. Lightspeed keeps
+    /// trying. Until then, the rules from before it are in place.
+    Pending {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    /// The provider reports the latest change as applied. A destination can
+    /// still be `blocked`.
+    Enforced {},
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDestinationView {
+    pub name: String,
+    pub host: String,
+    pub ports: Vec<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+    /// What the provider last reported about this destination; absent when
+    /// nothing enforces the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<EnvironmentDestinationStateView>,
+    /// Why it is blocked, or what is worth knowing if it is not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentDestinationStateView {
+    /// The rule is in place. Not a proof that the address answers.
+    Active,
+    /// Not applied yet, and blocked until then.
+    Pending,
+    /// Could not be applied, and blocked; `message` says why.
+    Blocked,
+}
+
+/// One destination to set. It replaces the destination of that name as a
+/// whole.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentDestinationInput {
+    /// A DNS name, `*.` and a name for everything below it, an IP address,
+    /// or a range such as `10.20.0.0/16`. Lowercase, without scheme, port or
+    /// path.
+    pub host: String,
+    /// TCP ports; omit them for 443.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(inner(range(min = 1)))]
+    pub ports: Vec<u16>,
+    /// What the destination is for, in at most 1,000 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Caller metadata, for whoever wrote the destination.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, String>,
+}
+
+/// The network a new environment starts with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkInput {
+    /// Required, so that destinations alone are never mistaken for a
+    /// restriction.
+    pub access: EnvironmentNetworkAccessView,
+    /// The destinations, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, EnvironmentDestinationInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkReadParams {
+    pub environment_id: EnvironmentId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkReadResponse {
+    pub network: EnvironmentNetworkView,
+}
+
+/// Changes to an environment's network. All of them are applied or none, as
+/// one revision. Whatever is not named stays as it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkUpdateParams {
+    pub environment_id: EnvironmentId,
+    /// Omit it to keep the current access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<EnvironmentNetworkAccessView>,
+    /// Destinations to set, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, EnvironmentDestinationInput>,
+    /// Names of destinations to remove. Each must exist.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remove_destinations: Vec<String>,
+    /// Refuse the request as a conflict if one of the destinations to set
+    /// exists already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentNetworkUpdateResponse {
+    pub network: EnvironmentNetworkView,
+}
+
+/// What the network rules of a template's machines can express.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentNetworkSupportView {
+    /// Addresses and ranges. A destination given by name stays blocked.
+    Addresses,
+    /// Addresses, ranges and names.
+    Names,
+}
+
+/// A folder of the host that a machine sees.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentMountView {
+    pub guest_path: String,
+    pub access: EnvironmentMountAccessView,
+    /// The provider's name for the shared folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<String>,
+    /// Where the folder is on the host, if the provider tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentMountAccessView {
+    ReadOnly,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentOsView {
+    Linux,
+    Macos,
+    Windows,
+    Other,
+}
+
+/// Longest `waitMs` of a start or read of a command.
+pub const MAX_COMMAND_WAIT_MS: u64 = 30_000;
+
+fn wakes() -> bool {
+    true
+}
+
+/// Run one command on an environment, without a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentCommandStartParams {
+    pub environment_id: EnvironmentId,
+    /// Chosen by the caller, for this command alone: 1 to 120 letters, digits,
+    /// `_`, `-`, `.` or `:`, with a letter or digit first. Whoever repeats a
+    /// start with the same ID and command gets the command that is already
+    /// there. Another command under the ID is a conflict.
+    #[schemars(length(min = 1, max = 120))]
+    pub command_id: String,
+    /// The program and its arguments. No shell reads them.
+    #[schemars(length(min = 1))]
+    pub argv: Vec<String>,
+    /// Absolute directory on the machine; absent uses the daemon's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Counts before a variable of the environment with the same name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Everything the command can read from its standard input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin: Option<String>,
+    /// Stop the command after this time. Absent means no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Which secrets of the environment the command gets: `all`, `none`, or
+    /// their names. Absent means `all`. Plain variables are always there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<EnvironmentCommandSecrets>,
+    /// Whether to wake a machine that is asleep. With false, nothing is started
+    /// there, and the answer says `unavailable`.
+    #[serde(default = "wakes")]
+    pub wake: bool,
+    /// Wait this long for the end of the command, at most 30 seconds.
+    #[serde(default)]
+    pub wait_ms: u64,
+    /// Most output bytes to return; 65536 by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum EnvironmentCommandSecrets {
+    Set(EnvironmentCommandSecretSet),
+    /// Only these. One that cannot be delivered is in `missingVariables`.
+    Names(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentCommandSecretSet {
+    All,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentCommandReadParams {
+    pub environment_id: EnvironmentId,
+    pub command_id: String,
+    /// Byte offset to read the output from, such as `output.next` of the page
+    /// before. Without it and `tailBytes`, the output is read from its beginning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// Read the last bytes of the output instead; excludes `after`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_bytes: Option<u64>,
+    /// Most output bytes to return; 65536 by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
+    /// Wait this long for the end of the command, at most 30 seconds.
+    #[serde(default)]
+    pub wait_ms: u64,
+    /// Whether to wake a machine that is asleep.
+    #[serde(default = "wakes")]
+    pub wake: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentCommandCancelParams {
+    pub environment_id: EnvironmentId,
+    pub command_id: String,
+    /// End it at once, without a grace period.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCommandStartResponse {
+    pub command: EnvironmentCommandView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCommandReadResponse {
+    pub command: EnvironmentCommandView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCommandCancelResponse {
+    pub command: EnvironmentCommandView,
+}
+
+/// A command as its machine knows it now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCommandView {
+    pub environment_id: EnvironmentId,
+    pub command_id: String,
+    pub status: EnvironmentCommandStatusView,
+    /// How the command ended. Present exactly while `status` is `exited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<EnvironmentCommandExitView>,
+    /// Set when the command did not end by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<EnvironmentCommandStoppedByView>,
+    /// Why there is no result, with `notStarted`, `lost` and `unavailable`;
+    /// absent for a reason that has no name here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<EnvironmentCommandReasonView>,
+    /// The reason for people.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Present while `status` is `running` or `exited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<EnvironmentCommandOutputView>,
+    /// The command has ended, and processes that it started go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub left_running: bool,
+    /// Variables of the environment that this start could not deliver, with the
+    /// reason. The command runs without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_variables: Vec<EnvironmentMissingVariableView>,
+    /// What is worth knowing about the folders of connected workspaces, one
+    /// sentence each, such as one that was not up to date at the start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_notices: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentCommandStatusView {
+    Running,
+    /// It has ended, and its changes in connected folders are in their
+    /// workspaces, unless `workspaceNotices` says otherwise.
+    Exited,
+    /// It never ran.
+    NotStarted,
+    /// It was started, and nobody can say how it ended. Never a success.
+    Lost,
+    /// The machine cannot be asked now. A start has started nothing.
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentCommandReasonView {
+    /// `notStarted`: there is no such program on the machine.
+    CommandNotFound,
+    /// `notStarted`: the system refuses to run the program.
+    NotExecutable,
+    /// `notStarted`: `cwd` does not exist or is not a directory.
+    WorkingDirectory,
+    /// `lost`: the machine did not keep the result any longer.
+    Expired,
+    /// `lost`: the daemon was restarted since the start.
+    DaemonRestarted,
+    /// `unavailable`: the machine is asleep, and `wake` was false.
+    Asleep,
+    /// `unavailable`: the machine is not connected.
+    Away,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum SessionJobExitView {
-    /// Normal exit with this status code.
-    Code { code: i32 },
-    /// Killed by this signal, named like `SIGSEGV`.
+pub enum EnvironmentCommandExitView {
+    Code {
+        code: i32,
+    },
+    /// Ended by this signal, named like `SIGSEGV`.
     Signal {
         signal: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1145,107 +1660,61 @@ pub enum SessionJobExitView {
     },
 }
 
-/// Why Lightspeed stopped a running job.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub enum SessionJobStoppedByView {
-    /// Its timeout expired: terminate, a grace period, then kill.
+pub enum EnvironmentCommandStoppedByView {
+    /// `timeoutMs` was over.
     Timeout,
-    /// A cancel without `force`: terminate, a grace period, then kill.
-    Terminate,
-    /// A cancel with `force`: killed at once.
-    Kill,
+    /// A cancel.
+    Cancel,
+    /// A cancel with `force`.
+    ForcedCancel,
+}
+
+/// A page of what the command has written so far.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentCommandOutputView {
+    /// In the order of their offsets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunks: Vec<EnvironmentCommandOutputChunkView>,
+    /// Where to read on: pass it as `after`.
+    pub next: u64,
+    /// Bytes written so far. The page has everything if it equals `next`.
+    pub end: u64,
+    /// Output between the start of the page and `next` that the machine did
+    /// not keep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<EnvironmentCommandOutputGapView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionJobOutputChunkView {
-    /// Byte offset of the chunk's first byte in the job's combined output.
+pub struct EnvironmentCommandOutputChunkView {
+    /// Offset of the first byte in the whole output, both streams together.
     pub offset: u64,
-    pub stream: SessionJobOutputStreamView,
+    pub stream: EnvironmentCommandOutputStreamView,
     pub data_base64: String,
 }
 
-/// Output bytes in `[offset, offset + omittedBytes)` that cannot be
-/// returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionJobOutputGapView {
-    pub offset: u64,
-    pub omitted_bytes: u64,
-    pub reason: SessionJobOutputGapReasonView,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum SessionJobOutputGapReasonView {
-    /// Dropped from the middle because the job's retained output exceeded
-    /// its cap; the head and the newest bytes are kept.
-    Overflow,
-    /// Released after it was delivered.
-    Expired,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub enum SessionJobOutputStreamView {
+pub enum EnvironmentCommandOutputStreamView {
     Stdout,
     Stderr,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobCreateParams {
-    pub environment_id: EnvironmentId,
-    pub request_id: String,
-    pub jobs: Vec<SessionJobStartSpecInput>,
+pub struct EnvironmentCommandOutputGapView {
+    pub offset: u64,
+    pub omitted_bytes: u64,
 }
 
+/// A variable that a command was started without, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobCreateResponse {
-    pub environment_id: EnvironmentId,
-    pub job_group_id: EnvironmentJobGroupId,
-    #[serde(default)]
-    pub jobs: Vec<SessionJobStartedView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobReadParams {
-    pub jobs: Vec<SessionJobHandleInput>,
-    /// Most output bytes per job; omit for the server's default page.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_bytes: Option<u64>,
-    /// Byte offset to read each job's output from: a previous entry's
-    /// `outputNext`. Omitted with `tailBytes` omitted reads from the start.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub after: Option<u64>,
-    /// Read each job's last `tailBytes` of output instead; excludes `after`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tail_bytes: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobReadResponse {
-    #[serde(default)]
-    pub jobs: Vec<SessionJobReadEntryView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobCancelParams {
-    pub jobs: Vec<SessionJobHandleInput>,
-    #[serde(default)]
-    pub scope: SessionJobCancelScopeView,
-    #[serde(default)]
-    pub force: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentJobCancelResponse {
-    #[serde(default)]
-    pub jobs: Vec<SessionJobCancelEntryView>,
+pub struct EnvironmentMissingVariableView {
+    pub name: String,
+    pub reason: String,
 }

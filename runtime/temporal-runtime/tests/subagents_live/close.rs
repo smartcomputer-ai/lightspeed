@@ -155,11 +155,8 @@ async fn agent_close_closes_an_awaited_child_and_its_descendants() -> anyhow::Re
         let grandchild_profile = create_child_profile(api.as_ref()).await?;
         let child_profile = create_child_profile_with_config(
             api.as_ref(),
-            SessionConfig {
-                // The tree's limit counts the child's own assignment.
-                features: Some(subagents_features(&grandchild_profile, 4)),
-                ..SessionConfig::default()
-            },
+            // The tree's limit counts the child's own assignment.
+            subagents_config(&grandchild_profile, 4),
         )
         .await?;
         let scenario = close_flow(

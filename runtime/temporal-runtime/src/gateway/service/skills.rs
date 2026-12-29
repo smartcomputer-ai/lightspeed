@@ -9,7 +9,7 @@ impl GatewayAgentApi {
         if loaded.state.lifecycle.status == CoreAgentStatus::Open {
             self.prepare_session_operation(
                 session_id,
-                temporal_workflow::SessionOperation::RefreshContext,
+                temporal_workflow::SessionOperation::Refresh,
             )
             .await?;
             return self.load_session_state(session_id).await;
@@ -22,25 +22,6 @@ impl GatewayAgentApi {
         loaded: &LoadedSession,
     ) -> Result<SkillListResponse, AgentApiError> {
         skill_list_from_context(self.store.as_ref(), &loaded.state).await
-    }
-
-    pub(super) fn require_open_idle_session(
-        &self,
-        session_id: &SessionId,
-        loaded: &LoadedSession,
-        operation: &str,
-    ) -> Result<(), AgentApiError> {
-        if loaded.state.lifecycle.status != CoreAgentStatus::Open {
-            return Err(AgentApiError::rejected(format!(
-                "session is not open: {session_id}"
-            )));
-        }
-        if loaded.state.runs.active.is_some() || !loaded.state.runs.queued.is_empty() {
-            return Err(AgentApiError::rejected(format!(
-                "{operation} can only change while no run is active or queued"
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -125,9 +106,8 @@ async fn vfs_skill_list_from_context(
             .lifecycle
             .config
             .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .and_then(|vfs| vfs.skills.as_ref())
-            .is_some()
+            .and_then(|config| config.workspaces.as_ref())
+            .is_some_and(|workspaces| workspaces.skills)
     {
         return Ok(SkillListResponse {
             catalogs: Vec::new(),
@@ -200,14 +180,10 @@ pub(super) async fn skill_list_from_context(
         let catalog: tools::skills::environment::EnvironmentSkillCatalog =
             serde_json::from_slice(&bytes)
                 .map_err(|error| AgentApiError::internal(error.to_string()))?;
-        // Selection can race an API read; never reinterpret a former machine's paths.
-        if state
-            .environment
-            .active_environment_id
-            .as_ref()
-            .map(|id| id.as_str())
-            == Some(catalog.environment_id.as_str())
-        {
+        // Never show the paths of a former machine.
+        if state.environment().is_some_and(|(environment, _)| {
+            environment.environment_id == catalog.environment_id.as_str()
+        }) {
             response
                 .catalogs
                 .push(environment_skill_list_view(reference, catalog));

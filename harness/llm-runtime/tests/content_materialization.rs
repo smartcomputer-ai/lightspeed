@@ -231,17 +231,12 @@ async fn repeated_catalog_refreshes_preserve_the_provider_history_prefix() {
         admit(
             &mut state,
             CoreAgentCommand::OpenSession {
-                config: harness::SessionConfig {
-                    model: ModelSelection {
-                        api_kind: api_kind.clone(),
-                        provider_id: "test".into(),
-                        model: "test".into(),
-                    },
-                    generation: Default::default(),
-                    limits: Default::default(),
-                    context: Default::default(),
-                    features: Default::default(),
-                },
+                origin: Default::default(),
+                config: harness::SessionConfig::new(ModelSelection {
+                    api_kind: api_kind.clone(),
+                    provider_id: "test".into(),
+                    model: "test".into(),
+                }),
             },
         );
         let mut previous = Vec::new();

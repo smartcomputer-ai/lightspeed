@@ -1,28 +1,27 @@
 //! Catalog text rendered once by the publisher.
 
-use crate::environment::projection::{FsRoute, FsRouteAccess, FsRouteSource, VfsCatalog};
+use crate::environment::projection::{FsRoute, FsRouteAccess, VfsCatalog};
 
 pub(crate) fn vfs_catalog_text(catalog: &VfsCatalog) -> String {
     let mut text = String::new();
     if catalog.routes.is_empty() {
-        text.push_str("  No VFS routes are currently mounted.\n");
-    } else {
-        for route in &catalog.routes {
-            text.push_str(&format!("  {}\n", route_line(route)));
-        }
+        text.push_str("  No workspaces are attached to this session.\n");
+        return text;
+    }
+    for route in &catalog.routes {
+        text.push_str(&format!("  {}\n", route_line(route)));
     }
     text.push_str(
-        "\nUse vfs_* tools for these paths. VFS files are not visible to environment file tools or commands. Ordinary file and command tools operate only on the active environment.",
+        "\nThe file tools work on these paths. The files are not on a machine, so commands cannot be run on them.",
     );
     text
 }
 
 fn route_line(route: &FsRoute) -> String {
     format!(
-        "{:<12} {} - {}",
+        "{:<12} {} - workspace",
         route.path,
-        route_access(route.access),
-        route_source(&route.source)
+        route_access(route.access)
     )
 }
 
@@ -33,18 +32,9 @@ fn route_access(access: FsRouteAccess) -> &'static str {
     }
 }
 
-fn route_source(source: &FsRouteSource) -> String {
-    match source {
-        FsRouteSource::VfsSnapshot { .. } => "VFS snapshot".to_owned(),
-        FsRouteSource::VfsWorkspace { .. } => "VFS workspace".to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::environment::projection::{
-        FsRoute, FsRouteAccess, FsRouteAvailability, FsRouteSource, VfsCatalog,
-    };
+    use crate::environment::projection::{FsRoute, FsRouteAccess, FsRouteAvailability, VfsCatalog};
 
     use super::*;
 
@@ -56,9 +46,7 @@ mod tests {
                 path: crate::fs::FsPath::new("/workspace").unwrap(),
                 source_path: None,
                 access: FsRouteAccess::ReadWrite,
-                source: FsRouteSource::VfsWorkspace {
-                    workspace_id: "workspace_1".to_owned(),
-                },
+                workspace_id: "workspace_1".to_owned(),
                 availability: FsRouteAvailability::Available,
             }],
         );
@@ -66,17 +54,10 @@ mod tests {
         let text = vfs_catalog_text(&catalog);
 
         assert!(text.contains("/workspace"));
-        assert!(text.contains("Use vfs_* tools"));
-        assert!(text.contains("not visible to environment file tools"));
+        assert!(text.contains("The file tools work on these paths"));
+        assert!(text.contains("commands cannot be run"));
+        let none = vfs_catalog_text(&VfsCatalog::new(0, Vec::new()));
+        assert!(!none.contains("file tools"), "there may be a machine");
         assert!(!text.contains("workspace_1"));
-        let mut first = catalog.clone();
-        first.routes[0].source = FsRouteSource::VfsSnapshot {
-            snapshot_ref: harness::BlobRef::from_bytes(b"first snapshot"),
-        };
-        let mut second = first.clone();
-        second.routes[0].source = FsRouteSource::VfsSnapshot {
-            snapshot_ref: harness::BlobRef::from_bytes(b"second snapshot"),
-        };
-        assert_eq!(vfs_catalog_text(&first), vfs_catalog_text(&second));
     }
 }

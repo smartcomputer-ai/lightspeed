@@ -131,6 +131,55 @@ fn steering_receipt(
 }
 
 impl GatewayAgentApi {
+    pub(super) async fn steer_run_once(
+        &self,
+        params: RunSteerParams,
+    ) -> Result<RunSteerResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_SESSION_RUNS_STEER,
+            Some(ResourceRef::Session(params.session_id.clone())),
+        )
+        .await?;
+        let session_id = SessionId::try_new(params.session_id.clone()).map_err(|error| {
+            AgentApiError::invalid_request(format!("invalid session id: {error}"))
+        })?;
+        let requested_run_id = parse_api_run_id(&params.run_id)?;
+        let queued_run_id = queued_source(&params, requested_run_id)?;
+        let submission_id = if let Some(queued_run_id) = queued_run_id {
+            self.authorize_method(
+                METHOD_SESSION_RUNS_CANCEL,
+                Some(ResourceRef::Session(params.session_id.clone())),
+            )
+            .await?;
+            harness::queued_steering_submission_id(queued_run_id)
+        } else {
+            match params.submission_id.clone() {
+                Some(submission_id) => caller_submission_id(submission_id)?,
+                None => self.allocate_submission_id(),
+            }
+        };
+        let record = self.load_session_record(&session_id).await?;
+        if record.engine == harness::storage::SessionEngine::External {
+            return self
+                .steer_external_run(
+                    &record,
+                    requested_run_id,
+                    &params,
+                    submission_id,
+                    queued_run_id,
+                )
+                .await;
+        }
+        self.steer_native_run(
+            record,
+            requested_run_id,
+            params,
+            submission_id,
+            queued_run_id,
+        )
+        .await
+    }
+
     pub(super) async fn steer_native_run(
         &self,
         record: harness::storage::SessionRecord,
@@ -276,8 +325,24 @@ impl GatewayAgentApi {
                     }
                 }
                 if let Some(config) = &loaded.state.lifecycle.config {
-                    self.refuse_input_that_cannot_fit(config, &active.run_config, entries)
-                        .await?;
+                    let unprepared = active.needs_preparation();
+                    let checked = async {
+                        self.refuse_input_that_cannot_fit(config, &active.run_config, entries)
+                            .await?;
+                        // Once the run is prepared, the session knows what its model reads.
+                        if unprepared {
+                            self.refuse_unreadable_input(config, &active.run_config, entries)
+                                .await?;
+                        }
+                        Ok::<_, AgentApiError>(())
+                    };
+                    if let Err(refusal) = checked.await {
+                        if !unprepared {
+                            return Err(refusal);
+                        }
+                        self.refuse_unless_config_is_newer(&loaded, &active.run_config, refusal)
+                            .await?;
+                    }
                 }
                 let command = input.command(target, &submission_id, self.requested_by()?);
                 let token = self.submit_core_command(&session_id, command).await?;
@@ -349,6 +414,7 @@ mod tests {
             source: RunSource::Input { input: input(text) },
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             config_revision: 0,
             first_seq: harness::EventSeq::new(n),
             accepted_at_ms: 0,
@@ -432,6 +498,7 @@ mod tests {
                     ..Default::default()
                 },
                 model_facts: Default::default(),
+                prepare_at_start: false,
                 config_revision: 0,
                 notify_on_terminal: vec![],
                 requested_by: None,

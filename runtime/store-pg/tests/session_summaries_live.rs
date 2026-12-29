@@ -43,44 +43,47 @@ fn event(at: u64, event: CoreAgentEvent) -> UncommittedStoredEvent {
 }
 fn config() -> SessionConfig {
     SessionConfig {
-        model: ModelSelection {
+        mcp_servers: vec!["server".into()],
+        workspaces: Some(WorkspacesConfig {
+            attached: vec![WorkspaceAttachment {
+                path: "/work".into(),
+                workspace_id: "workspace".into(),
+                access: WorkspaceAccess::Read,
+            }],
+            ..Default::default()
+        }),
+        ..SessionConfig::new(ModelSelection {
             api_kind: ProviderApiKind::OpenAiResponses,
             provider_id: "test".into(),
             model: "test".into(),
-        },
-        generation: Default::default(),
-        limits: Default::default(),
-        context: Default::default(),
-        features: FeaturesConfig {
-            vfs: Some(VfsFeature {
-                workspaces: vec![WorkspaceAttachment {
-                    path: "/work".into(),
-                    target: WorkspaceAttachmentTarget::Workspace {
-                        workspace_id: "workspace".into(),
-                    },
-                    access: WorkspaceAccess::Read,
-                }],
-                ..Default::default()
-            }),
-            environments: Some(EnvironmentsFeature {
-                environments: vec![EnvironmentAttachment {
-                    environment_id: "machine".into(),
-                    access: EnvironmentAccess::Read,
-                    working_directory: None,
-                    default: false,
-                }],
-                ..Default::default()
-            }),
-            mcp: Some(McpFeature {
-                servers: vec![McpServerAttachment {
-                    server_id: "server".into(),
-                    tools: None,
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
+        })
     }
+}
+/// A profile that puts the session on a machine, instead of its workspace.
+fn moved(machine: &str) -> CoreAgentEvent {
+    CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::ConfigChanged {
+        config: SessionConfig {
+            workspaces: None,
+            environment: Some(SessionEnvironment {
+                environment_id: machine.into(),
+                directory: None,
+            }),
+            environment_use: Some(EnvironmentUse {
+                access: EnvironmentAccess::Read,
+                instructions: false,
+                skills: false,
+                mcp_servers: false,
+                agents: false,
+            }),
+            ..config()
+        },
+        revision: 2,
+        origin: ConfigOrigin {
+            config_revision: 1,
+            profile_id: Some("coder".into()),
+            profile_revision: Some(3),
+        },
+    })
 }
 fn message(
     blob: BlobRef,
@@ -156,7 +159,10 @@ async fn keyed_append_receipt_survives_context_compaction() {
         vec![
             event(
                 1,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
+                }),
             ),
             event(2, note),
             event(
@@ -206,14 +212,12 @@ async fn summaries_match_memory_and_replay_and_preserve_nonvisible_revision() {
     let events = vec![
         event(
             10,
-            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
-        ),
-        event(
-            20,
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                environment_id: EnvironmentId::new("machine"),
+            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                config: config(),
+                origin: Default::default(),
             }),
         ),
+        event(20, moved("machine")),
         event(
             30,
             CoreAgentEvent::Run(RunEvent::Started {
@@ -258,8 +262,13 @@ async fn summaries_match_memory_and_replay_and_preserve_nonvisible_revision() {
         parked.summary.last_message_preview.as_deref(),
         Some("Hello world snake_case")
     );
-    assert_eq!(parked.summary.attachments.workspaces, vec!["workspace"]);
+    assert!(parked.summary.attachments.workspaces.is_empty());
     assert_eq!(parked.summary.attachments.environments, vec!["machine"]);
+    let profile = parked.summary.profile.as_ref().unwrap();
+    assert_eq!(
+        (profile.profile_id.as_str(), profile.revision),
+        ("coder", Some(3))
+    );
     assert_eq!(parked.summary.attachments.mcp_servers, vec!["server"]);
     let summary_version: String = sqlx::query_scalar(
         "SELECT xmin::text FROM session_summary WHERE universe_id=$1 AND session_id=$2",
@@ -383,7 +392,10 @@ async fn recovery_is_a_barrier_to_stale_failure_observations() {
         vec![
             event(
                 1,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
+                }),
             ),
             event(
                 2,
@@ -521,28 +533,16 @@ async fn fork_and_clone_project_their_own_history_and_inherited_retention_invali
         vec![
             event(
                 1,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
-            ),
-            event(
-                2,
-                CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                    environment_id: EnvironmentId::new("first"),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
                 }),
             ),
+            event(2, moved("first")),
         ],
     )
     .await;
-    append(
-        &pg,
-        &id,
-        vec![event(
-            3,
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                environment_id: EnvironmentId::new("second"),
-            }),
-        )],
-    )
-    .await;
+    append(&pg, &id, vec![event(3, moved("second"))]).await;
     let fork = pg
         .create_forked_session(CreateForkedSession {
             source_session_id: id.clone(),
@@ -552,8 +552,8 @@ async fn fork_and_clone_project_their_own_history_and_inherited_retention_invali
         })
         .await
         .unwrap();
-    assert_eq!(fork.summary.active_environment_id.as_deref(), Some("first"));
-    assert_eq!(fork.summary.attachments.workspaces, vec!["workspace"]);
+    assert_eq!(fork.summary.environment_id.as_deref(), Some("first"));
+    assert_eq!(fork.summary.attachments.mcp_servers, vec!["server"]);
     let clone = pg
         .create_cloned_session(CreateClonedSession {
             source_session_id: id.clone(),
@@ -561,13 +561,16 @@ async fn fork_and_clone_project_their_own_history_and_inherited_retention_invali
             created_at_ms: 5,
             opening_events: vec![event(
                 5,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
+                }),
             )],
         })
         .await
         .unwrap();
-    assert_eq!(clone.summary.active_environment_id, None);
-    assert_eq!(clone.summary.attachments.mcp_servers, vec!["server"]);
+    assert_eq!(clone.summary.environment_id, None);
+    assert_eq!(clone.summary.attachments.workspaces, vec!["workspace"]);
     let mut wake = pg
         .changes()
         .subscribe(pg.config().universe_id, ChangeKind::Session, "fork");
@@ -583,15 +586,7 @@ async fn fork_and_clone_project_their_own_history_and_inherited_retention_invali
             > fork.revision
     );
     let mut feed = pg.changes().subscribe_all();
-    append(
-        &pg,
-        &id,
-        vec![event(
-            6,
-            CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentCleared),
-        )],
-    )
-    .await;
+    append(&pg, &id, vec![event(6, moved("third"))]).await;
     let visible = feed.recv().await.unwrap().unwrap();
     assert!(visible.rev.is_some());
     append(
@@ -727,7 +722,10 @@ async fn bot_status_and_counts_follow_persistent_idle_summaries_and_reject_old_o
         &id,
         vec![event(
             2,
-            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                config: config(),
+                origin: Default::default(),
+            }),
         )],
     )
     .await;
@@ -942,7 +940,10 @@ async fn mutations_preserve_summary_committed_while_waiting_for_catalog_lock() {
             &id,
             vec![event(
                 2,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
+                }),
             )],
         )
         .await;
@@ -970,7 +971,7 @@ async fn mutations_preserve_summary_committed_while_waiting_for_catalog_lock() {
         .unwrap();
         sqlx::query("UPDATE session_summary SET summary_json=summary_json || $3 WHERE universe_id=$1 AND session_id=$2")
             .bind(pg.config().universe_id).bind(id.as_str())
-            .bind(serde_json::json!({"execution_failure":"failed","active_environment_id":"concurrent-machine"}))
+            .bind(serde_json::json!({"execution_failure":"failed","environment_id":"concurrent-machine"}))
             .execute(&mut *tx).await.unwrap();
         let target = id.clone();
         let pending = tokio::spawn(async move {
@@ -980,14 +981,7 @@ async fn mutations_preserve_summary_committed_while_waiting_for_catalog_lock() {
                         .append(AppendSessionEvents {
                             session_id: target.clone(),
                             expected_head: opened.head,
-                            events: vec![event(
-                                3,
-                                CoreAgentEvent::Environment(
-                                    EnvironmentEvent::ActiveEnvironmentSet {
-                                        environment_id: EnvironmentId::new("new-machine"),
-                                    },
-                                ),
-                            )],
+                            events: vec![event(3, moved("new-machine"))],
                         })
                         .await?;
                 }
@@ -1031,7 +1025,7 @@ async fn mutations_preserve_summary_committed_while_waiting_for_catalog_lock() {
             (operation != "recovery").then_some(ExecutionFailure::Failed)
         );
         assert_eq!(
-            stored.summary.active_environment_id.as_deref(),
+            stored.summary.environment_id.as_deref(),
             Some(if operation == "append" {
                 "new-machine"
             } else {
@@ -1137,14 +1131,12 @@ async fn branch_validation_rejects_a_gap_inside_the_inherited_prefix() {
         vec![
             event(
                 2,
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config: config() }),
-            ),
-            event(
-                3,
-                CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentSet {
-                    environment_id: EnvironmentId::new("machine"),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                    config: config(),
+                    origin: Default::default(),
                 }),
             ),
+            event(3, moved("machine")),
             event(
                 4,
                 CoreAgentEvent::Environment(EnvironmentEvent::ActiveEnvironmentCleared),
@@ -1318,6 +1310,7 @@ async fn native_receipts_share_a_key_across_run_and_legacy_steering_only_in_the_
             source: RunSource::Input { input: Vec::new() },
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             config_revision: 0,
             notify_on_terminal: Vec::new(),
             requested_by: None,

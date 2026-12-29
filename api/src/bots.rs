@@ -357,19 +357,6 @@ pub enum PollSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
     },
-    Exec {
-        /// Universe environment the command runs in (woken on use); absent
-        /// runs in the bot's own environment (the profile's `existing`
-        /// one), resolved at fire time.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        environment_id: Option<EnvironmentId>,
-        argv: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        /// Job wall-clock budget; also bounds the fire activity's wait.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        timeout_ms: Option<u64>,
-    },
 }
 
 /// Dedupe discipline of a poll: an id set for unordered feeds, a watermark

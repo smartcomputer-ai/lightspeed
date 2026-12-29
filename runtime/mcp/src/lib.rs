@@ -601,6 +601,12 @@ pub trait McpRegistryStore: Send + Sync {
         server_id: &McpServerId,
     ) -> Result<McpServerRecord, McpRegistryError>;
 
+    /// Read several servers at once, in any order. One that does not exist is left out.
+    async fn read_servers(
+        &self,
+        server_ids: &[McpServerId],
+    ) -> Result<Vec<McpServerRecord>, McpRegistryError>;
+
     async fn list_servers(
         &self,
         request: ListMcpServers,
@@ -666,6 +672,20 @@ impl McpRegistryStore for InMemoryMcpRegistryStore {
             .ok_or_else(|| McpRegistryError::NotFound {
                 server_id: server_id.clone(),
             })
+    }
+
+    async fn read_servers(
+        &self,
+        server_ids: &[McpServerId],
+    ) -> Result<Vec<McpServerRecord>, McpRegistryError> {
+        let inner = self.inner.read().map_err(|_| McpRegistryError::Store {
+            message: "mcp registry read lock poisoned".to_owned(),
+        })?;
+        Ok(inner
+            .values()
+            .filter(|record| server_ids.contains(&record.server_id))
+            .cloned()
+            .collect())
     }
 
     async fn list_servers(

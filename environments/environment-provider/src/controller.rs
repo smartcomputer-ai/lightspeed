@@ -1,6 +1,6 @@
 //! Controller-plane handshake, bounded request pipelining and typed dispatch.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
 use axum::{
@@ -13,24 +13,28 @@ use axum::{
     routing::get,
 };
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION,
     control::{
         handshake::{
             ControllerCapabilities, ControllerInitializeParams, ControllerInitializeResponse,
         },
         ingress::{EnsureIngressParams, RemoveIngressParams},
+        network::{
+            MAX_DESTINATION_PORTS, MAX_NETWORK_DESTINATIONS, NetworkAccess, SetTargetNetworkParams,
+            TargetNetwork,
+        },
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, SetTargetPowerParams,
-            TargetResponse,
+            TargetPhase, TargetRef, TargetResponse,
         },
         template::{ListTemplatesParams, ListTemplatesResponse},
     },
-    error::{BusyReason, Capability, ProtocolError},
+    error::{BusyReason, Capability, ProtocolError, ProtocolErrorKind},
     handshake::{ImplementationInfo, Plane},
     jsonrpc::{self, Request, Response as RpcResponse},
     manifest::{
         self, ControllerInitialize, IngressEnsure, IngressRemove, MessageKind, TargetClose,
-        TargetCreate, TargetGet, TargetSetPower, TemplateList,
+        TargetCreate, TargetGet, TargetSetNetwork, TargetSetPower, TemplateList,
     },
 };
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -69,6 +73,13 @@ pub trait Controller: Send + Sync + 'static {
     ) -> Result<TargetResponse, ProtocolError> {
         Err(unavailable(Capability::Power))
     }
+    /// The network is valid. Answer with what is active so far.
+    async fn set_target_network(
+        &self,
+        _: SetTargetNetworkParams,
+    ) -> Result<TargetResponse, ProtocolError> {
+        Err(unavailable(Capability::Network))
+    }
     async fn ensure_ingress(
         &self,
         _: EnsureIngressParams,
@@ -88,6 +99,7 @@ fn unavailable(capability: Capability) -> ProtocolError {
         capability,
         match capability {
             Capability::Ingress => "this provider has no public ingress configured",
+            Capability::Network => "this provider cannot enforce the network of a target",
             _ => "this provider has no power control",
         },
     )
@@ -101,6 +113,7 @@ struct Service {
 pub fn router(auth: Auth, server_info: ImplementationInfo, handler: impl Controller) -> Router {
     let initialize = ControllerInitializeResponse {
         protocol_version: CONTROLLER_PROTOCOL_VERSION,
+        protocol_revision: CONTROLLER_PROTOCOL_REVISION,
         plane: Plane::Controller,
         server_info,
         capabilities: handler.capabilities(),
@@ -266,18 +279,104 @@ pub async fn dispatch(
         Some(Capability::Power) if !capabilities.power => {
             return Err(unavailable(Capability::Power));
         }
+        Some(Capability::Network) if !capabilities.network => {
+            return Err(unavailable(Capability::Network));
+        }
         _ => {}
     }
     match request.method.as_str() {
         TemplateList::NAME => encode(handler.list_templates(request.params()?).await?),
-        TargetCreate::NAME => encode(handler.create_target(request.params()?).await?),
+        TargetCreate::NAME => {
+            let params = request.params()?;
+            check_network(handler, capabilities, &params).await?;
+            encode(handler.create_target(params).await?)
+        }
         TargetGet::NAME => encode(handler.get_target(request.params()?).await?),
         TargetSetPower::NAME => encode(handler.set_target_power(request.params()?).await?),
+        TargetSetNetwork::NAME => {
+            let params: SetTargetNetworkParams = request.params()?;
+            validate_network(&params.network)?;
+            encode(handler.set_target_network(params).await?)
+        }
         TargetClose::NAME => encode(handler.close_target(request.params()?).await?),
         IngressEnsure::NAME => encode(handler.ensure_ingress(request.params()?).await?),
         IngressRemove::NAME => encode(handler.remove_ingress(request.params()?).await?),
         _ => Err(ProtocolError::method_not_found(&request.method)),
     }
+}
+
+/// Refuse a network that the new target could not enforce, so that a
+/// restricted one never starts open.
+async fn check_network(
+    handler: &dyn Controller,
+    capabilities: &ControllerCapabilities,
+    params: &CreateTargetParams,
+) -> Result<(), ProtocolError> {
+    let Some(network) = &params.network else {
+        return Ok(());
+    };
+    if !capabilities.network {
+        return Err(unavailable(Capability::Network));
+    }
+    validate_network(network)?;
+    if network.access != NetworkAccess::Restricted {
+        return Ok(());
+    }
+    let catalog = handler
+        .list_templates(ListTemplatesParams {
+            universe_id: params.owner.universe_id.clone(),
+        })
+        .await?;
+    // A template that does not exist is for `create_target` to refuse.
+    if catalog
+        .templates
+        .iter()
+        .find(|template| template.template_id == params.template_id)
+        .is_none_or(|template| template.network.is_some())
+    {
+        return Ok(());
+    }
+    // A retry is answered with the existing target, whatever its template
+    // says today.
+    let existing = handler
+        .get_target(GetTargetParams {
+            target: TargetRef {
+                owner: params.owner.clone(),
+                target_id: None,
+            },
+        })
+        .await;
+    match existing {
+        Ok(response) if response.target.phase != TargetPhase::Closed => Ok(()),
+        Err(error) if error.kind() != ProtocolErrorKind::NotFound => Err(error),
+        _ => Err(ProtocolError::capability_unavailable(
+            Capability::Network,
+            "targets of this template cannot enforce a restricted network",
+        )),
+    }
+}
+
+/// The rules of [`TargetNetwork`] that decoding does not check.
+fn validate_network(network: &TargetNetwork) -> Result<(), ProtocolError> {
+    let invalid = |message: String| Err(ProtocolError::invalid_field("network", message));
+    if network.destinations.len() > MAX_NETWORK_DESTINATIONS as usize {
+        return invalid(format!("more than {MAX_NETWORK_DESTINATIONS} destinations"));
+    }
+    let mut names = BTreeSet::new();
+    for destination in &network.destinations {
+        let name = destination.name.as_str();
+        if !names.insert(name) {
+            return invalid(format!("the destination {name} exists twice"));
+        }
+        if !(1..=MAX_DESTINATION_PORTS as usize).contains(&destination.ports.len())
+            || destination.ports.contains(&0)
+        {
+            return invalid(format!(
+                "the destination {name} needs 1 to {MAX_DESTINATION_PORTS} ports, each from 1"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn encode<T: Serialize>(value: T) -> Result<Value, ProtocolError> {
@@ -289,18 +388,20 @@ fn encode<T: Serialize>(value: T) -> Result<Value, ProtocolError> {
 mod tests {
     use super::*;
     use environment_protocol::{
-        error::{ErrorData, ProtocolErrorKind},
+        control::target::{TargetObservation, TargetOwner},
+        error::ErrorData,
         jsonrpc::Id,
     };
     #[test]
     fn initialize_enforces_version_and_runs_once() {
         let app = ControllerInitializeResponse {
             protocol_version: CONTROLLER_PROTOCOL_VERSION,
+            protocol_revision: CONTROLLER_PROTOCOL_REVISION,
             plane: Plane::Controller,
             server_info: ImplementationInfo::new("test").unwrap(),
             capabilities: ControllerCapabilities {
                 power: true,
-                ingress: false,
+                ..Default::default()
             },
         };
         let mut initialized = false;
@@ -337,5 +438,187 @@ mod tests {
             .result
             .unwrap_err();
         assert_eq!(repeat.kind(), ProtocolErrorKind::InvalidRequest);
+    }
+
+    /// A provider with one target of its own. The template `walled` can
+    /// enforce a network and `plain` cannot.
+    struct Fake {
+        existing: bool,
+    }
+
+    fn target(owner: TargetOwner) -> TargetResponse {
+        TargetResponse {
+            target: TargetObservation {
+                owner,
+                target_id: None,
+                phase: TargetPhase::Provisioning,
+                power: None,
+                message: None,
+                ingress: None,
+                network: None,
+                mounts: Vec::new(),
+            },
+        }
+    }
+
+    #[async_trait]
+    impl Controller for Fake {
+        fn capabilities(&self) -> ControllerCapabilities {
+            ControllerCapabilities {
+                network: true,
+                ..Default::default()
+            }
+        }
+
+        async fn list_templates(
+            &self,
+            _: ListTemplatesParams,
+        ) -> Result<ListTemplatesResponse, ProtocolError> {
+            Ok(serde_json::from_value(serde_json::json!({"templates": [
+                {"templateId": "walled", "displayName": "Walled", "network": "names"},
+                {"templateId": "plain", "displayName": "Plain"},
+            ]}))
+            .unwrap())
+        }
+
+        async fn create_target(
+            &self,
+            params: CreateTargetParams,
+        ) -> Result<TargetResponse, ProtocolError> {
+            Ok(target(params.owner))
+        }
+
+        async fn get_target(
+            &self,
+            params: GetTargetParams,
+        ) -> Result<TargetResponse, ProtocolError> {
+            if self.existing {
+                Ok(target(params.target.owner))
+            } else {
+                Err(ProtocolError::not_found("target not found"))
+            }
+        }
+
+        async fn close_target(
+            &self,
+            params: CloseTargetParams,
+        ) -> Result<TargetResponse, ProtocolError> {
+            Ok(target(params.target.owner))
+        }
+    }
+
+    async fn call(
+        fake: &Fake,
+        capabilities: &ControllerCapabilities,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ProtocolError> {
+        let request = Request::new(Id::Number(1), method, &params).unwrap();
+        dispatch(fake, capabilities, &request).await
+    }
+
+    fn create(template: &str, network: Value) -> Value {
+        serde_json::json!({
+            "owner": {"universeId": "u", "environmentId": "e"},
+            "templateId": template,
+            "network": network,
+        })
+    }
+
+    fn needs_network(result: Result<Value, ProtocolError>) -> bool {
+        matches!(
+            result.unwrap_err().data,
+            ErrorData::CapabilityUnavailable {
+                capability: Capability::Network
+            }
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_target_that_cannot_enforce_its_network_is_not_created() {
+        let fake = Fake { existing: false };
+        let offered = fake.capabilities();
+        let open = serde_json::json!({"revision": 1, "access": "open"});
+        let restricted = serde_json::json!({"revision": 1, "access": "restricted"});
+        for (template, network) in [
+            ("plain", &open),
+            ("walled", &open),
+            ("walled", &restricted),
+            // Only the provider knows what to answer.
+            ("missing", &restricted),
+        ] {
+            call(
+                &fake,
+                &offered,
+                "target/create",
+                create(template, network.clone()),
+            )
+            .await
+            .unwrap();
+        }
+        let refused = create("plain", restricted);
+        assert!(needs_network(
+            call(&fake, &offered, "target/create", refused.clone()).await
+        ));
+        // A retry finds the target that exists.
+        let retried = Fake { existing: true };
+        call(&retried, &offered, "target/create", refused)
+            .await
+            .unwrap();
+
+        let none = ControllerCapabilities::default();
+        for network in [
+            open,
+            serde_json::json!({"revision": 1, "access": "restricted"}),
+        ] {
+            assert!(needs_network(
+                call(&fake, &none, "target/create", create("walled", network)).await
+            ));
+        }
+        call(&fake, &none, "target/create", create("walled", Value::Null))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_network_is_checked_before_the_provider_gets_it() {
+        let fake = Fake { existing: true };
+        let change = |destinations: Value| {
+            serde_json::json!({
+                "target": {"owner": {"universeId": "u", "environmentId": "e"}},
+                "network": {
+                    "revision": 2, "access": "restricted", "destinations": destinations,
+                },
+            })
+        };
+        let good = change(serde_json::json!([{"name": "a", "host": "10.0.0.1", "ports": [443]}]));
+        // The default of a provider that does not implement it.
+        for capabilities in [fake.capabilities(), ControllerCapabilities::default()] {
+            assert!(needs_network(
+                call(&fake, &capabilities, "target/setNetwork", good.clone()).await
+            ));
+        }
+        for bad in [
+            serde_json::json!([{"name": "a", "host": "10.0.0.1", "ports": []}]),
+            serde_json::json!([{"name": "a", "host": "10.0.0.1", "ports": [0]}]),
+            serde_json::json!([{"name": "a", "host": "10.0.0.1", "ports": vec![1; 65]}]),
+            serde_json::json!([
+                {"name": "a", "host": "10.0.0.1", "ports": [1]},
+                {"name": "a", "host": "10.0.0.2", "ports": [1]},
+            ]),
+            (0..501)
+                .map(|n| serde_json::json!({"name": format!("d{n}"), "host": "a.b", "ports": [1]}))
+                .collect(),
+        ] {
+            let error = call(
+                &fake,
+                &fake.capabilities(),
+                "target/setNetwork",
+                change(bad),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), ProtocolErrorKind::InvalidParams);
+        }
     }
 }

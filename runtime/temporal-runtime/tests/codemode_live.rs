@@ -228,6 +228,7 @@ async fn javascript_failure_keeps_successes_and_cancels_unfinished_siblings() ->
                         error_ref: Some(
                             fixture.store.put_bytes(b"test job failed".to_vec()).await?,
                         ),
+                        summary: None,
                     },
                 )
                 .await

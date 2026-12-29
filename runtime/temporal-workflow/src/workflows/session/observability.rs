@@ -19,7 +19,7 @@ impl RolloverReason {
 pub(super) struct RolloverBlockers {
     pub awaiting_safe_checkpoint: bool,
     pub pending_admissions: usize,
-    pub pending_preparations: usize,
+    pub setup_pending: bool,
     pub pending_tool_batch_unparks: usize,
     pub pending_emissions: usize,
     pub pending_source_resolutions: usize,
@@ -34,9 +34,7 @@ impl RolloverBlockers {
         Self {
             awaiting_safe_checkpoint,
             pending_admissions: state.pending_admissions.len(),
-            pending_preparations: usize::from(state.run_preparation.is_some())
-                + state.pending_toolsets.len()
-                + usize::from(!state.ready),
+            setup_pending: !state.ready,
             pending_tool_batch_unparks: state.pending_tool_batch_unparks.len(),
             pending_emissions: state.pending_emissions.len(),
             pending_source_resolutions: state.pending_source_resolutions.len(),
@@ -50,7 +48,7 @@ impl RolloverBlockers {
     fn is_empty(self) -> bool {
         !self.awaiting_safe_checkpoint
             && self.pending_admissions == 0
-            && self.pending_preparations == 0
+            && !self.setup_pending
             && self.pending_tool_batch_unparks == 0
             && self.pending_emissions == 0
             && self.pending_source_resolutions == 0
@@ -120,7 +118,7 @@ pub(super) fn observe_rollover_delay(
         history_threshold = rollover_threshold(args),
         awaiting_safe_checkpoint = blockers.awaiting_safe_checkpoint,
         pending_admissions = blockers.pending_admissions,
-        pending_preparations = blockers.pending_preparations,
+        setup_pending = blockers.setup_pending,
         pending_tool_batch_unparks = blockers.pending_tool_batch_unparks,
         pending_emissions = blockers.pending_emissions,
         pending_source_resolutions = blockers.pending_source_resolutions,

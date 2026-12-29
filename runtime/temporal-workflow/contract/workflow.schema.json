@@ -909,6 +909,13 @@
                 "string",
                 "null"
               ]
+            },
+            "summary": {
+              "description": "How the work ended, in a few words that follow its name, such as \"finished\nwith exit code 1\".",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -927,6 +934,12 @@
             "kind": {
               "const": "failed",
               "type": "string"
+            },
+            "summary": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [

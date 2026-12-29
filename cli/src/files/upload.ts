@@ -4,7 +4,7 @@ import { readFile, stat } from "node:fs/promises";
 import type { BlobPutResult, LightspeedClient } from "@lightspeed-ai/sdk";
 import { errorText } from "../chat/session.js";
 import { CliError } from "../output.js";
-import { buildTree, encodeManifest, type FileEntry, type Manifest, manifestOf, pathParts, refOf, walk } from "./manifest.js";
+import { buildTree, type FileEntry, type Manifest, manifestOf, pathParts, refOf, snapshotRefOf, walk } from "./manifest.js";
 import type { DirectoryScan, Skipped } from "./scan.js";
 import { inParallel, meter, type TransferOptions, withFileErrors } from "./transfer.js";
 
@@ -25,7 +25,7 @@ export interface WorkspaceFile {
 }
 
 export interface SnapshotPlan {
-  /** The manifest exactly as the runtime stores it. */
+  /** What `vfs/snapshots/commit` takes. */
   manifest: unknown;
   /** The reference that committing the manifest yields. */
   snapshotRef: string;
@@ -67,7 +67,7 @@ export function planSnapshot(files: readonly WorkspaceFile[], directories: reado
     const root = buildTree(entries, directories);
     await inParallel(entries, async ({ source, entry }) => { [entry.blob_ref, entry.size_bytes] = await hashSource(source); }, 8);
     const manifest = manifestOf(root);
-    return { manifest, snapshotRef: refOf(encodeManifest(manifest)), ...manifest.totals };
+    return { manifest, snapshotRef: snapshotRefOf(root), ...manifest.totals };
   });
 }
 

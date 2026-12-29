@@ -729,6 +729,7 @@ impl GatewayAgentApi {
             }
             CoreAgentStatus::Open => {}
         }
+        let commands = running_commands(&loaded.state);
         let mut drive = harness::CoreAgentDrive::from_replayed(session_id.clone(), loaded.state);
         let action = drive
             .admit_command(
@@ -767,7 +768,78 @@ impl GatewayAgentApi {
         }
         let closed = self.load_session_state(session_id).await?;
         self.notify_run_terminals(session_id, &closed.state).await;
+        self.stop_commands(commands).await;
         Ok(())
+    }
+
+    /// The session is closed whether or not its machines can be reached, so this waits
+    /// only a little.
+    async fn stop_commands(&self, commands: Vec<(harness::EnvironmentId, String)>) {
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let stops = commands
+            .into_iter()
+            .map(|(environment_id, process_id)| async move {
+                let stop = self.stop_command(&environment_id, process_id);
+                let outcome = match tokio::time::timeout(PATIENCE, stop).await {
+                    Ok(outcome) => outcome.map_err(|error| error.message),
+                    Err(_) => Err("the machine did not answer".to_owned()),
+                };
+                if let Err(error) = outcome {
+                    tracing::warn!(
+                        environment_id = %environment_id,
+                        error,
+                        "a command of a closed session may still be running"
+                    );
+                }
+            });
+        futures::future::join_all(stops).await;
+    }
+
+    /// Tell a machine to stop a command of a session whose workflow is gone, which
+    /// would have done it.
+    async fn stop_command(
+        &self,
+        environment_id: &harness::EnvironmentId,
+        process_id: String,
+    ) -> Result<(), AgentApiError> {
+        use environment_protocol::{
+            data::process::{ProcessSignal, TerminateProcessParams},
+            error::ProtocolErrorKind,
+            ids::ProcessId,
+        };
+        let internal = |error: &dyn std::fmt::Display| AgentApiError::internal(error.to_string());
+        let environment_id = ::environments::EnvironmentId::try_new(environment_id.as_str())
+            .map_err(|error| internal(&error))?;
+        let process_id = ProcessId::new(process_id).map_err(|error| internal(&error))?;
+        let instance =
+            crate::environments::resolver::EnvironmentResolver::from_pg_store(self.store.clone())
+                .with_gateway(self.environment_gateway.clone())
+                .resolve_for_connection(&environment_id, super::now_ms()?)
+                .await
+                .map_err(super::environments::map_environment_resolve_error)?;
+        let gateway = &self.environment_gateway;
+        let (client, _) = gateway
+            .connect(
+                &gateway.route_key(self.store.config().universe_id, &instance),
+                gateway
+                    .connect_options("lightspeed-temporal-runtime")
+                    .with_request_timeout(Duration::from_secs(30)),
+            )
+            .await
+            .map_err(|error| internal(&error))?;
+        let stopped = client
+            .terminate_process(&TerminateProcessParams {
+                process_id,
+                signal: ProcessSignal::Terminate,
+            })
+            .await;
+        let _ = client.close().await;
+        match stopped {
+            Err(error) if error.protocol_kind() != Some(ProtocolErrorKind::NotFound) => {
+                Err(internal(&error))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Signal every notification on the session's retained run records, not only the
@@ -1081,7 +1153,7 @@ fn matching_current_context_entry<'a>(
 }
 
 /// A caller-supplied workflow id that the runtime will signal. Ids in the
-/// runtime's own `{universe}/…` namespace name sessions, bots and jobs, so
+/// runtime's own `{universe}/…` namespace name sessions, bots and tool calls, so
 /// one from another universe is refused; ids outside it belong to plugins.
 fn require_universe_workflow_reference(
     universe_id: uuid::Uuid,
@@ -1097,6 +1169,22 @@ fn require_universe_workflow_reference(
         ))),
         _ => Ok(()),
     }
+}
+
+/// The commands a session still owns, by machine.
+fn running_commands(state: &harness::CoreAgentState) -> Vec<(harness::EnvironmentId, String)> {
+    state
+        .promises
+        .pending()
+        .filter_map(|promise| match &promise.source {
+            harness::PromiseSource::Process {
+                environment_id,
+                process_id,
+                ..
+            } => Some((environment_id.clone(), process_id.clone())),
+            harness::PromiseSource::Timer { .. } | harness::PromiseSource::Workflow { .. } => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

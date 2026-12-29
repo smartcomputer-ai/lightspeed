@@ -2,7 +2,7 @@
 
 use crate::BlobRef;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 
@@ -128,7 +128,7 @@ fn collect_blob_refs_into(value: &serde_json::Value, refs: &mut BTreeSet<BlobRef
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BlobEdge {
     pub parent: BlobRef,
     pub child: BlobRef,
@@ -154,6 +154,12 @@ impl BlobEdge {
 #[async_trait]
 pub trait BlobSource: Send {
     async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError>;
+
+    /// Asked before the first chunk: begin after so many bytes, because the store
+    /// has them from an attempt that was interrupted. `false` begins at the start.
+    async fn skip(&mut self, _bytes: u64) -> Result<bool, BlobStoreError> {
+        Ok(false)
+    }
 }
 
 /// Largest range one [`BlobStore::read_blob_range`] call may request; stores
@@ -186,11 +192,12 @@ impl<S: BlobStore + ?Sized> BlobSource for RangedBlobSource<'_, S> {
 pub fn ranged_blob_source<S: BlobStore + ?Sized>(
     store: &S,
     blob_ref: BlobRef,
+    offset: u64,
 ) -> Box<dyn BlobSource + '_> {
     Box::new(RangedBlobSource {
         store,
         blob_ref,
-        offset: 0,
+        offset,
     })
 }
 
@@ -204,7 +211,16 @@ pub trait BlobStore: Send + Sync {
         &self,
         blob_ref: &BlobRef,
     ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
-        Ok(ranged_blob_source(self, blob_ref.clone()))
+        self.open_blob_at(blob_ref, 0).await
+    }
+
+    /// [`Self::open_blob`] that begins after `offset` bytes.
+    async fn open_blob_at(
+        &self,
+        blob_ref: &BlobRef,
+        offset: u64,
+    ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
+        Ok(ranged_blob_source(self, blob_ref.clone(), offset))
     }
 
     /// Bounded range access for transfer, at most [`MAX_BLOB_RANGE_BYTES`] per call. Ranges
@@ -296,6 +312,23 @@ pub trait BlobStore: Send + Sync {
 
     async fn read_bytes(&self, blob_ref: &BlobRef) -> Result<Vec<u8>, BlobStoreError>;
 
+    /// Contents of many small blobs, in input order. A missing blob fails the
+    /// whole call. Everything is in memory at once, so callers bound what they
+    /// ask for. Persistent stores need one statement for a batch.
+    async fn read_many(&self, blob_refs: &[BlobRef]) -> Result<Vec<Vec<u8>>, BlobStoreError> {
+        let mut contents = Vec::with_capacity(blob_refs.len());
+        for blob_ref in blob_refs {
+            contents.push(self.read_bytes(blob_ref).await?);
+        }
+        Ok(contents)
+    }
+
+    /// [`Self::read_many`] for contents that only pass through, such as those of a
+    /// whole folder. A store with a cache does not fill it with them.
+    async fn read_many_once(&self, blob_refs: &[BlobRef]) -> Result<Vec<Vec<u8>>, BlobStoreError> {
+        self.read_many(blob_refs).await
+    }
+
     async fn has_blob(&self, blob_ref: &BlobRef) -> Result<bool, BlobStoreError>;
 
     async fn stat_blob(&self, blob_ref: &BlobRef) -> Result<BlobInfo, BlobStoreError>;
@@ -320,7 +353,18 @@ pub trait BlobStore: Send + Sync {
 /// entries it appends.
 #[async_trait]
 pub trait BlobGraphStore: Send + Sync {
+    /// All of the edges are recorded, or none.
     async fn record_blob_edges(&self, edges: Vec<BlobEdge>) -> Result<(), BlobStoreError>;
+
+    /// Which of `parents` have an edge of this kind. A store that can't tell
+    /// answers with none.
+    async fn parents_with_edges(
+        &self,
+        _parents: &[BlobRef],
+        _edge_kind: &str,
+    ) -> Result<BTreeSet<BlobRef>, BlobStoreError> {
+        Ok(BTreeSet::new())
+    }
 }
 
 /// Record one `contains` edge from `parent` to every distinct child ref a
@@ -368,6 +412,14 @@ where
         self.as_ref().open_blob(blob_ref).await
     }
 
+    async fn open_blob_at(
+        &self,
+        blob_ref: &BlobRef,
+        offset: u64,
+    ) -> Result<Box<dyn BlobSource + '_>, BlobStoreError> {
+        self.as_ref().open_blob_at(blob_ref, offset).await
+    }
+
     async fn read_blob_range(
         &self,
         blob_ref: &BlobRef,
@@ -402,6 +454,14 @@ where
         self.as_ref().read_bytes(blob_ref).await
     }
 
+    async fn read_many(&self, blob_refs: &[BlobRef]) -> Result<Vec<Vec<u8>>, BlobStoreError> {
+        self.as_ref().read_many(blob_refs).await
+    }
+
+    async fn read_many_once(&self, blob_refs: &[BlobRef]) -> Result<Vec<Vec<u8>>, BlobStoreError> {
+        self.as_ref().read_many_once(blob_refs).await
+    }
+
     async fn has_blob(&self, blob_ref: &BlobRef) -> Result<bool, BlobStoreError> {
         self.as_ref().has_blob(blob_ref).await
     }
@@ -418,6 +478,14 @@ where
 {
     async fn record_blob_edges(&self, edges: Vec<BlobEdge>) -> Result<(), BlobStoreError> {
         self.as_ref().record_blob_edges(edges).await
+    }
+
+    async fn parents_with_edges(
+        &self,
+        parents: &[BlobRef],
+        edge_kind: &str,
+    ) -> Result<BTreeSet<BlobRef>, BlobStoreError> {
+        self.as_ref().parents_with_edges(parents, edge_kind).await
     }
 }
 
@@ -446,6 +514,7 @@ struct InMemoryBlobStoreInner {
     info_by_ref: BTreeMap<BlobRef, BlobInfo>,
     touched_at_ms: BTreeMap<BlobRef, u64>,
     edges: Vec<BlobEdge>,
+    known_edges: HashSet<BlobEdge>,
 }
 
 impl InMemoryBlobStore {
@@ -526,6 +595,7 @@ impl InMemoryBlobStore {
             inner.info_by_ref.remove(blob_ref);
             inner.touched_at_ms.remove(blob_ref);
             inner.edges.retain(|edge| &edge.parent != blob_ref);
+            inner.known_edges.retain(|edge| &edge.parent != blob_ref);
         }
         deleted
     }
@@ -638,7 +708,7 @@ impl BlobStore for InMemoryBlobStore {
 impl BlobGraphStore for InMemoryBlobStore {
     async fn record_blob_edges(&self, edges: Vec<BlobEdge>) -> Result<(), BlobStoreError> {
         let mut inner = self.inner.write().expect("blob store lock poisoned");
-        for edge in edges {
+        for edge in &edges {
             if edge.edge_kind.is_empty() {
                 return Err(BlobStoreError::Store {
                     message: "blob edge kind must not be empty".into(),
@@ -651,11 +721,32 @@ impl BlobGraphStore for InMemoryBlobStore {
                     });
                 }
             }
-            if !inner.edges.contains(&edge) {
+        }
+        for edge in edges {
+            if inner.known_edges.insert(edge.clone()) {
                 inner.edges.push(edge);
             }
         }
         Ok(())
+    }
+
+    async fn parents_with_edges(
+        &self,
+        parents: &[BlobRef],
+        edge_kind: &str,
+    ) -> Result<BTreeSet<BlobRef>, BlobStoreError> {
+        let inner = self.inner.read().expect("blob store lock poisoned");
+        let with_edges: BTreeSet<&BlobRef> = inner
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_kind == edge_kind)
+            .map(|edge| &edge.parent)
+            .collect();
+        Ok(parents
+            .iter()
+            .filter(|parent| with_edges.contains(parent))
+            .cloned()
+            .collect())
     }
 }
 

@@ -73,6 +73,7 @@ mod tests {
             PromiseId::new("promise_1"),
             PromiseResolution::Resolved {
                 payload_ref: Some(BlobRef::from_bytes(b"reply")),
+                summary: None,
             },
         )
     }

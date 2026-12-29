@@ -7,6 +7,7 @@ use tools::catalog::{
     SKILL_CATALOG_CONTEXT_KEY, SUBAGENT_CATALOG_CONTEXT_KEY, VFS_CATALOG_CONTEXT_KEY,
     clear_catalog_command,
 };
+use tools::environment::attachments::{EnvironmentCatalogRecord, EnvironmentCatalogSnapshot};
 use tools::subagents::{
     SubagentCatalogAgent, SubagentCatalogSnapshot, prepare_subagent_catalog_publication,
 };
@@ -15,16 +16,17 @@ use tools::{
         prepare_vfs_catalog_publication, vfs_catalog_from_workspace_attachments,
     },
     prompts::{
-        PromptAssemblyLimits, configured_vfs_prompt_root_specs,
-        prepare_prompt_instructions_publication_with_warnings, resolve_attached_vfs_prompt_roots,
+        PromptAssemblyLimits, prepare_prompt_instructions_publication_with_warnings,
+        resolve_attached_vfs_prompt_roots, workspace_prompt_root_specs,
     },
     skills::{
-        configured_vfs_skill_root_specs, prepare_skill_catalog_publication_with_warnings,
-        resolve_attached_vfs_skill_roots,
+        prepare_skill_catalog_publication_with_warnings, resolve_attached_vfs_skill_roots,
+        workspace_skill_root_specs,
     },
 };
 
 use super::{common::activity_error, state::RuntimeProjectionActivityDeps};
+use crate::environments::sources::ObservationError;
 
 use super::{common::session_store_failure, state::ActivityState};
 use harness::storage::SessionStoreError;
@@ -72,13 +74,11 @@ fn identity_update(
 
 pub(super) async fn session_identity(
     state: &ActivityState,
-    request: temporal_workflow::RefreshSessionIdentityRequest,
+    session_id: &harness::SessionId,
+    current: Option<&harness::ContextEntryInput>,
 ) -> Result<Option<CoreAgentCommand>, ActivityError> {
-    let previous = request
-        .current
-        .as_ref()
-        .map(|entry| &entry.content.content_ref);
-    let Some(text) = changed_identity(state, &request.session_id, previous).await? else {
+    let previous = current.map(|entry| &entry.content.content_ref);
+    let Some(text) = changed_identity(state, session_id, previous).await? else {
         return Ok(None);
     };
     // Identity is already a complete projection. Don't persist raw session metadata
@@ -93,7 +93,7 @@ pub(super) async fn session_identity(
     .await
     .map_err(activity_error)?;
     Ok(tools::catalog::catalog_publication_command(
-        request.current.as_ref(),
+        current,
         harness::SESSION_IDENTITY_CONTEXT_KEY,
         entry,
     ))
@@ -109,10 +109,13 @@ pub(super) async fn refresh_context(
         });
     };
 
+    let config = &request.config;
+    let machine = config.machine();
+    let workspaces = config.workspaces.as_ref();
     let attachments = vfs::resolve_workspace_attachments(
         deps.blobs.clone(),
         deps.workspace_store.clone(),
-        &request.workspace_attachments,
+        workspaces.map_or(&[], |workspaces| workspaces.attached.as_slice()),
     )
     .await
     .map_err(activity_error)?;
@@ -128,14 +131,13 @@ pub(super) async fn refresh_context(
     let current_environments = request.active_catalogs.get(&ContextEntryKey::new(
         tools::catalog::ENVIRONMENT_CATALOG_CONTEXT_KEY,
     ));
-    let subagents = request.subagents.as_ref();
-    let discover_agents = subagents.is_some_and(|grant| grant.allow_environment_agents);
+    let subagents = config.delegation();
     let mut commands = Vec::new();
     let environment_sources = crate::environments::sources::Discovery::new(
         deps.environment_resolver.as_ref(),
         deps.environment_gateway.as_ref(),
-        request.environments.as_ref(),
-        request.active_environment_id.as_ref(),
+        deps.environment_workspaces.as_deref(),
+        machine,
     )
     .refresh(
         deps.blobs.as_ref(),
@@ -143,7 +145,6 @@ pub(super) async fn refresh_context(
         request.active_catalogs.get(&ContextEntryKey::new(
             tools::skills::environment::ENVIRONMENT_SKILL_CATALOG_CONTEXT_KEY,
         )),
-        discover_agents,
     )
     .await
     .map_err(activity_error)?;
@@ -151,18 +152,14 @@ pub(super) async fn refresh_context(
         commands.push(command);
     }
 
-    if request.vfs_catalog_enabled {
+    if workspaces.is_some() {
         let catalog =
             vfs_catalog_from_workspace_attachments(&attachments).map_err(activity_error)?;
-        if let Some(command) = prepare_vfs_catalog_publication(
-            deps.blobs.as_ref(),
-            deps.blob_graph.as_deref(),
-            current_vfs,
-            catalog,
-        )
-        .await
-        .map_err(activity_error)?
-        .command
+        if let Some(command) =
+            prepare_vfs_catalog_publication(deps.blobs.as_ref(), current_vfs, catalog)
+                .await
+                .map_err(activity_error)?
+                .command
         {
             commands.push(command);
         }
@@ -173,6 +170,13 @@ pub(super) async fn refresh_context(
         });
     }
 
+    let former = tools::environment::attachments::published_environment_catalog(
+        deps.blobs.as_ref(),
+        current_environments,
+    )
+    .await
+    .map_err(activity_error)?;
+
     // Sub-agent catalog: follows the grant, refreshed like the
     // skill catalog so profile description edits land at the next run.
     let is_child = request
@@ -180,30 +184,31 @@ pub(super) async fn refresh_context(
         .as_str()
         .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX);
     let snapshot = if subagents.is_some() || is_child {
-        let environments = request.environments.as_ref();
-        let external_agents = if let Some(attachments) = environments.filter(|_| discover_agents) {
-            let observations = crate::environments::sources::attached_agent_ids(
-                deps.environment_resolver.as_ref(),
-                deps.environment_gateway.as_ref(),
-                attachments,
-                request.active_environment_id.as_ref(),
-                environment_sources.agent_ids,
-            )
-            .await;
-            external_catalog_agents(deps.blobs.as_ref(), current_subagents, observations)
-                .await
-                .map_err(activity_error)?
-        } else {
-            Vec::new()
+        let environment_agents = match (machine, environment_sources.agent_ids) {
+            (Some((_, granted)), _) if !granted.agents => Vec::new(),
+            (None, _) => Vec::new(),
+            (Some(_), Ok(agents)) => agents,
+            (Some(_), Err(ObservationError::Invalid(_))) => Vec::new(),
+            // A machine that is away keeps the agents that it had.
+            (Some((machine, _)), Err(ObservationError::Unavailable(_)))
+                if former.as_ref().is_some_and(|former| {
+                    former.environment.environment_id == machine.environment_id
+                }) =>
+            {
+                published_environment_agents(deps.blobs.as_ref(), current_subagents)
+                    .await
+                    .map_err(activity_error)?
+            }
+            (Some(_), Err(ObservationError::Unavailable(_))) => Vec::new(),
         };
         subagent_catalog_snapshot(
             deps.profiles.as_deref(),
             deps.sessions.as_ref(),
             deps.blobs.as_ref(),
             &request.session_id,
-            subagents,
-            environments,
-            external_agents,
+            subagents.as_ref(),
+            machine,
+            environment_agents,
         )
         .await
         .map_err(activity_error)?
@@ -222,19 +227,19 @@ pub(super) async fn refresh_context(
         commands.push(command);
     }
 
-    // Environment catalog: the attachment list with this session's access on
-    // each machine, joined with registry names. Built from the
-    // grant and records only; it never connects to or wakes a machine.
-    match request.environments.as_ref() {
-        Some(environments) => {
+    // Environment catalog: the session's machine with the access there, joined with its
+    // registry name, variables and folders. It never connects to or wakes a machine.
+    match machine {
+        Some((environment, granted)) => {
             let snapshot = environment_catalog_snapshot(
                 deps.environment_resolver.as_ref(),
-                environments,
-                deps.blobs.as_ref(),
-                current_environments,
+                deps.environment_variables.as_deref(),
+                deps.environment_workspaces.as_deref(),
+                environment,
+                granted.access,
+                former.as_ref(),
             )
-            .await
-            .map_err(activity_error)?;
+            .await;
             if let Some(command) =
                 tools::environment::attachments::prepare_environment_catalog_publication(
                     deps.blobs.as_ref(),
@@ -257,10 +262,8 @@ pub(super) async fn refresh_context(
         }
     }
 
-    let prompt_entries = if request.vfs_prompts_enabled {
-        let specs =
-            configured_vfs_prompt_root_specs(&attachments, request.vfs_prompt_roots.as_deref())
-                .map_err(activity_error)?;
+    let prompt_entries = if workspaces.is_some_and(|workspaces| workspaces.instructions) {
+        let specs = workspace_prompt_root_specs(&attachments);
         let resolved = resolve_attached_vfs_prompt_roots(
             deps.blobs.clone(),
             deps.workspace_store.clone(),
@@ -306,16 +309,10 @@ pub(super) async fn refresh_context(
     if current_skills.is_some_and(|entry| entry.origin.as_deref() != Some("runtime.vfs.skills")) {
         return Ok(RuntimeProjectionRefreshActivityResult { commands });
     }
-    let Some(skills_config) = request.vfs_skills.as_ref() else {
-        return Ok(RuntimeProjectionRefreshActivityResult {
-            commands: append_optional(
-                commands,
-                clear_catalog_command(current_skills, SKILL_CATALOG_CONTEXT_KEY),
-            ),
-        });
+    let specs = match workspaces {
+        Some(workspaces) if workspaces.skills => workspace_skill_root_specs(&attachments),
+        _ => Vec::new(),
     };
-    let specs = configured_vfs_skill_root_specs(&attachments, skills_config.roots.as_deref())
-        .map_err(activity_error)?;
     if specs.is_empty() {
         return Ok(RuntimeProjectionRefreshActivityResult {
             commands: append_optional(
@@ -412,89 +409,99 @@ fn append_optional(
     commands
 }
 
-/// Join stable attachment details with registry display names, without live status.
-pub async fn environment_catalog_snapshot(
+/// The machine with its registry name, variables and the folders of workspaces, without its
+/// live status. What cannot be read right now stays as `former` had it, if that is about the
+/// same machine.
+pub(crate) async fn environment_catalog_snapshot(
     resolver: Option<&crate::environments::resolver::EnvironmentResolver>,
-    environments: &harness::EnvironmentsFeature,
-    blobs: &dyn harness::storage::BlobStore,
-    current: Option<&harness::ContextEntryInput>,
-) -> Result<
-    tools::environment::attachments::EnvironmentCatalogSnapshot,
-    harness::storage::BlobStoreError,
-> {
+    variables: Option<&dyn environments::EnvironmentVariableStore>,
+    workspaces: Option<&dyn environments::EnvironmentWorkspaceStore>,
+    environment: &harness::SessionEnvironment,
+    access: harness::EnvironmentAccess,
+    former: Option<&EnvironmentCatalogSnapshot>,
+) -> EnvironmentCatalogSnapshot {
     use crate::environments::resolver::EnvironmentResolveError;
     use environments::EnvironmentRegistryError;
-    use tools::environment::attachments::{EnvironmentCatalogRecord, EnvironmentCatalogSnapshot};
 
-    let mut names = std::collections::BTreeMap::new();
-    if let Some(resolver) = resolver {
-        for attachment in &environments.environments {
-            let name = match environments::EnvironmentId::try_new(attachment.environment_id.clone())
-            {
-                Ok(id) => match resolver.read(&id).await {
-                    Ok(record) => record.display_name,
-                    Err(EnvironmentResolveError::Store(EnvironmentRegistryError::NotFound {
-                        ..
-                    })) => None,
-                    Err(_) => continue,
-                },
-                Err(_) => None,
-            };
-            names.insert(attachment.environment_id.clone(), name);
-        }
-    }
-    // A failed registry read leaves a name unobserved. A successful read without a name
-    // or a missing record is authoritative and must clear any previous name.
-    if names.len() < environments.environments.len()
-        && let Some(reference) = current.and_then(|entry| entry.provenance_ref.as_ref())
-    {
-        let bytes = blobs.read_bytes(reference).await?;
-        if let Ok(previous) = serde_json::from_slice::<EnvironmentCatalogSnapshot>(&bytes) {
-            for entry in previous.environments {
-                names
-                    .entry(entry.environment_id)
-                    .or_insert(entry.display_name);
+    let id = environment.id();
+    let known = former
+        .map(|former| &former.environment)
+        .filter(|known| known.environment_id == environment.environment_id);
+    let name = async {
+        match resolver?.read(&id).await {
+            Ok(record) => Some(record.display_name),
+            Err(EnvironmentResolveError::Store(EnvironmentRegistryError::NotFound { .. })) => {
+                Some(None)
             }
+            Err(_) => None,
         }
-    }
-    Ok(EnvironmentCatalogSnapshot::new(environments, |id| {
-        EnvironmentCatalogRecord {
-            display_name: names.get(id).cloned().flatten(),
+    };
+    let listed = async {
+        // Without commands nothing gets them, so nobody has to know.
+        if !access.allows_exec() {
+            return Some(Vec::new());
         }
-    }))
+        let variables = variables?.list_variables(&id).await.ok()?;
+        Some(variables.iter().map(catalog_variable).collect())
+    };
+    let folders = async {
+        let connected = workspaces?.list_connected_workspaces(&id).await.ok()?;
+        Some(connected.iter().map(catalog_workspace).collect())
+    };
+    let (name, listed, folders) = tokio::join!(name, listed, folders);
+    let record = EnvironmentCatalogRecord {
+        display_name: name.unwrap_or_else(|| known?.display_name.clone()),
+        variables: listed.unwrap_or_else(|| known.map_or(Vec::new(), |it| it.variables.clone())),
+        workspaces: folders.unwrap_or_else(|| known.map_or(Vec::new(), |it| it.workspaces.clone())),
+    };
+    EnvironmentCatalogSnapshot::new(environment, access, record, former)
 }
 
-/// Only an unobserved, still-executable attachment can carry a previous
-/// advertisement forward. A successful empty handshake withdraws its agents.
-async fn external_catalog_agents(
+/// Where the folder of a workspace is, and what may be done there. Whether it is up to
+/// date changes all the time, so the results of commands say it.
+fn catalog_workspace(
+    record: &environments::EnvironmentWorkspaceRecord,
+) -> tools::environment::attachments::EnvironmentCatalogWorkspace {
+    tools::environment::attachments::EnvironmentCatalogWorkspace {
+        path: record
+            .sync
+            .folder_path
+            .clone()
+            .unwrap_or_else(|| environments::folder_path_str(&record.path).to_owned()),
+        description: record.description.clone(),
+        editable: record.access == environment_protocol::data::folder::FolderAccess::Edit,
+    }
+}
+
+/// What the model learns about a variable: never its value, also not a plain
+/// one.
+fn catalog_variable(
+    record: &environments::EnvironmentVariableRecord,
+) -> tools::environment::attachments::EnvironmentCatalogVariable {
+    tools::environment::attachments::EnvironmentCatalogVariable {
+        name: record.name.clone(),
+        description: record.description.clone(),
+        secret: record.source.is_secret(),
+        file: record.delivery == environments::EnvironmentVariableDelivery::File,
+    }
+}
+
+/// The agents of the machine that the published catalog names.
+async fn published_environment_agents(
     blobs: &dyn harness::storage::BlobStore,
     current: Option<&harness::ContextEntryInput>,
-    observations: std::collections::BTreeMap<String, Option<Vec<String>>>,
-) -> Result<Vec<harness::SubagentExternalConfig>, harness::storage::BlobStoreError> {
-    let mut agents = Vec::new();
-    if observations.values().any(Option::is_none)
-        && let Some(reference) = current.and_then(|entry| entry.provenance_ref.as_ref())
-    {
-        let bytes = blobs.read_bytes(reference).await?;
-        if let Ok(previous) = serde_json::from_slice::<SubagentCatalogSnapshot>(&bytes)
-            && previous.schema_version == tools::subagents::SUBAGENT_CATALOG_SCHEMA_VERSION
-        {
-            agents.extend(previous.external_agents.into_iter().filter(|a| {
-                observations
-                    .get(&a.environment_id)
-                    .is_some_and(Option::is_none)
-            }));
-        }
-    }
-    for (environment_id, observed) in observations {
-        for agent_id in observed.into_iter().flatten() {
-            agents.push(harness::SubagentExternalConfig {
-                environment_id: environment_id.clone(),
-                agent_id,
-            });
-        }
-    }
-    Ok(agents)
+) -> Result<Vec<String>, harness::storage::BlobStoreError> {
+    let Some(reference) = current.and_then(|entry| entry.provenance_ref.as_ref()) else {
+        return Ok(Vec::new());
+    };
+    let bytes = blobs.read_bytes(reference).await?;
+    Ok(serde_json::from_slice::<SubagentCatalogSnapshot>(&bytes)
+        .ok()
+        .filter(|previous| {
+            previous.schema_version == tools::subagents::SUBAGENT_CATALOG_SCHEMA_VERSION
+        })
+        .map(|previous| previous.environment_agents)
+        .unwrap_or_default())
 }
 
 /// The menu includes each delegate binding and the relationships visible to this session.
@@ -503,34 +510,34 @@ pub async fn subagent_catalog_snapshot(
     sessions: &dyn harness::storage::SessionStore,
     blobs: &dyn harness::storage::BlobStore,
     caller: &harness::SessionId,
-    grant: Option<&harness::SubagentsFeature>,
-    environments: Option<&harness::EnvironmentsFeature>,
-    external_agents: Vec<harness::SubagentExternalConfig>,
+    grant: Option<&harness::SubagentsConfig>,
+    machine: Option<(&harness::SessionEnvironment, &harness::EnvironmentUse)>,
+    environment_agents: Vec<String>,
 ) -> anyhow::Result<Option<SubagentCatalogSnapshot>> {
     let directory = crate::worker::agent_directory::list(
         sessions,
         blobs,
         caller,
-        crate::worker::agent_directory::OwnGrant::Prepared(grant, environments),
+        crate::worker::agent_directory::OwnGrant::Prepared(grant, machine),
         None,
     )
     .await?;
     if grant.is_none() && directory.agents.is_empty() {
         return Ok(None);
     }
-    let empty = harness::SubagentsFeature::default();
+    let empty = harness::SubagentsConfig::default();
     let subagents = grant.unwrap_or(&empty);
     let mut agents = Vec::with_capacity(subagents.agents.len());
     for agent in &subagents.agents {
-        let id = api::ProfileId::try_new(agent.profile_id.clone());
+        let id = api::ProfileId::try_new(agent.clone());
         let missing = id.is_err();
         let record = match (profiles, id) {
             (Some(profiles), Ok(id)) => Some(profiles.read_agent_profile(&id).await),
             _ => None,
         };
-        agents.push(catalog_profile(agent.profile_id.clone(), record, missing)?);
+        agents.push(catalog_profile(agent.clone(), record, missing)?);
     }
-    let mut catalog = SubagentCatalogSnapshot::new(agents, external_agents, subagents.limits);
+    let mut catalog = SubagentCatalogSnapshot::new(agents, environment_agents, subagents.limits);
     catalog.sessions = directory
         .agents
         .into_iter()
@@ -548,6 +555,11 @@ fn catalog_profile(
     let (record, missing) = match result {
         Some(Ok(record)) => (Some(record), false),
         Some(Err(profiles::ProfileError::NotFound { .. })) => (None, true),
+        // One bad profile must not stop every session that lists it.
+        Some(Err(error @ profiles::ProfileError::Unreadable { .. })) => {
+            tracing::warn!(%error, "the profile of a sub-agent counts as missing");
+            (None, true)
+        }
         Some(Err(error)) => return Err(error),
         None => (None, invalid_id),
     };
@@ -564,25 +576,20 @@ fn catalog_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use harness::storage::InMemoryBlobStore;
+    use harness::storage::{BlobStore as _, InMemoryBlobStore};
+
+    fn place(id: &str) -> harness::SessionEnvironment {
+        harness::SessionEnvironment {
+            environment_id: id.to_owned(),
+            directory: None,
+        }
+    }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn only_unobserved_executable_attachments_keep_their_previous_agents() {
+    async fn the_agents_of_a_machine_are_read_from_the_published_catalog() {
         let blobs = InMemoryBlobStore::new();
-        let target = |env: &str, id: &str| harness::SubagentExternalConfig {
-            environment_id: env.into(),
-            agent_id: id.into(),
-        };
-        let prior = SubagentCatalogSnapshot::new(
-            Vec::new(),
-            vec![
-                target("offline", "codex"),
-                target("withdrawn", "codex"),
-                target("detached", "claude"),
-                target("available", "old"),
-            ],
-            Default::default(),
-        );
+        let prior =
+            SubagentCatalogSnapshot::new(Vec::new(), vec!["codex".into()], Default::default());
         let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
             prepare_subagent_catalog_publication(&blobs, None, &prior)
                 .await
@@ -590,80 +597,303 @@ mod tests {
         else {
             panic!("expected an initial catalog");
         };
-        let observed = [
-            ("offline".into(), None),
-            ("new-offline".into(), None),
-            ("withdrawn".into(), Some(Vec::new())),
-            ("available".into(), Some(vec!["codex".into()])),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(
-            external_catalog_agents(&blobs, Some(&entry), observed)
-                .await
-                .unwrap(),
-            vec![target("offline", "codex"), target("available", "codex")]
-        );
+        let published = published_environment_agents(&blobs, Some(&entry)).await;
+        assert_eq!(published.unwrap(), ["codex"]);
+        let none = published_environment_agents(&blobs, None).await;
+        assert!(none.unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn attachment_directory_retains_unobserved_names_and_applies_current_grants() {
+    async fn the_catalog_keeps_what_cannot_be_read_but_not_from_a_former_machine() {
+        use harness::EnvironmentAccess::{Exec, Read};
         use tools::environment::attachments::{
-            EnvironmentCatalogRecord, EnvironmentCatalogSnapshot,
+            EnvironmentCatalogVariable, EnvironmentCatalogWorkspace,
             prepare_environment_catalog_publication,
         };
         let blobs = InMemoryBlobStore::new();
-        let mut feature = harness::EnvironmentsFeature {
-            environments: ["first", "second"]
-                .map(|id| harness::EnvironmentAttachment {
-                    environment_id: id.into(),
-                    default: false,
-                    access: harness::EnvironmentAccess::Exec,
-                    working_directory: None,
-                })
-                .to_vec(),
-            ..Default::default()
+        let record = EnvironmentCatalogRecord {
+            display_name: Some("Build machine".into()),
+            variables: vec![EnvironmentCatalogVariable {
+                name: "TOKEN".into(),
+                description: None,
+                secret: true,
+                file: false,
+            }],
+            workspaces: vec![EnvironmentCatalogWorkspace {
+                path: "/srv/library".into(),
+                description: None,
+                editable: true,
+            }],
         };
-        let previous = EnvironmentCatalogSnapshot::new(&feature, |id| EnvironmentCatalogRecord {
-            display_name: Some(format!("Machine {id}")),
-        });
+        let first = EnvironmentCatalogSnapshot::new(&place("first"), Exec, record, None);
         let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
-            prepare_environment_catalog_publication(&blobs, None, &previous)
+            prepare_environment_catalog_publication(&blobs, None, &first)
                 .await
                 .unwrap()
         else {
-            panic!("missing initial directory")
+            panic!("missing initial catalog")
         };
-        let outage = environment_catalog_snapshot(None, &feature, &blobs, Some(&entry))
-            .await
-            .unwrap();
+        let outage =
+            environment_catalog_snapshot(None, None, None, &place("first"), Exec, Some(&first))
+                .await;
         assert!(
             prepare_environment_catalog_publication(&blobs, Some(&entry), &outage)
                 .await
                 .unwrap()
                 .is_none()
         );
-        feature.environments.pop();
-        feature.environments[0].access = harness::EnvironmentAccess::Read;
-        let limited = environment_catalog_snapshot(None, &feature, &blobs, Some(&entry))
-            .await
-            .unwrap();
-        assert_eq!(limited.environments.len(), 1);
-        assert_eq!(
-            limited.environments[0].display_name.as_deref(),
-            Some("Machine first")
-        );
-        assert_eq!(
-            limited.environments[0].access,
-            harness::EnvironmentAccess::Read
-        );
+        // Only a session that may run commands knows the variables.
+        let limited =
+            environment_catalog_snapshot(None, None, None, &place("first"), Read, Some(&first))
+                .await;
+        assert!(limited.environment.variables.is_empty());
+        assert_eq!(limited.environment.workspaces.len(), 1);
+        // A missing record is an answer.
         let resolver = crate::environments::resolver::EnvironmentResolver::new(
             std::sync::Arc::new(environments::InMemoryEnvironmentRegistryStore::new()),
         );
-        let missing = environment_catalog_snapshot(Some(&resolver), &feature, &blobs, Some(&entry))
+        let gone = environment_catalog_snapshot(
+            Some(&resolver),
+            None,
+            None,
+            &place("first"),
+            Exec,
+            Some(&first),
+        )
+        .await;
+        assert_eq!(gone.environment.display_name, None);
+
+        let moved =
+            environment_catalog_snapshot(None, None, None, &place("second"), Exec, Some(&first))
+                .await;
+        assert!(moved.environment.variables.is_empty() && moved.environment.workspaces.is_empty());
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            prepare_environment_catalog_publication(&blobs, Some(&entry), &moved)
+                .await
+                .unwrap()
+        else {
+            panic!("a move is published")
+        };
+        let text = blobs.read_text(&entry.content.content_ref).await.unwrap();
+        assert!(
+            text.contains("first") && text.contains("second") && text.contains("moved"),
+            "{text}"
+        );
+        // It is told once.
+        let later =
+            environment_catalog_snapshot(None, None, None, &place("second"), Exec, Some(&moved))
+                .await;
+        assert_eq!(later, moved);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_catalog_names_the_folders_of_connected_workspaces() {
+        use environments::{
+            CreateExternalEnvironment, EnvironmentEndpoint, EnvironmentId,
+            EnvironmentProvisionRequestId, EnvironmentStore as _, EnvironmentWorkspaceDraft,
+            EnvironmentWorkspaceStore as _, InMemoryEnvironmentRegistryStore,
+            PutEnvironmentWorkspaces, VfsWorkspaceId, parse_folder_path,
+        };
+        use vfs::VfsWorkspaceStore as _;
+
+        let workspaces = std::sync::Arc::new(vfs::InMemoryWorkspaceStore::new());
+        for id in ["library", "rules"] {
+            workspaces
+                .create_workspace(vfs::CreateVfsWorkspaceRecord {
+                    workspace_id: VfsWorkspaceId::new(id),
+                    display_name: None,
+                    base_snapshot_ref: None,
+                    head_snapshot_ref: harness::BlobRef::from_bytes(b"tree"),
+                    head_totals: vfs::VfsTotals { files: 0, bytes: 0 },
+                    author: vfs::RevisionAuthor::System,
+                    created_at_ms: 1,
+                })
+                .await
+                .unwrap();
+        }
+        let store = InMemoryEnvironmentRegistryStore::new().with_workspaces(workspaces);
+        let machine = EnvironmentId::new("machine");
+        store
+            .create_external_environment(CreateExternalEnvironment {
+                request_id: EnvironmentProvisionRequestId::new("request"),
+                environment_id: machine.clone(),
+                endpoint: EnvironmentEndpoint::parse("ws://127.0.0.1:1").unwrap(),
+                display_name: None,
+                metadata: Default::default(),
+                created_at_ms: 1,
+            })
             .await
             .unwrap();
-        assert_eq!(missing.environments[0].display_name, None);
+        let draft = |path: &str, access, description: Option<&str>| EnvironmentWorkspaceDraft {
+            path: Some(parse_folder_path(path).unwrap()),
+            access,
+            description: description.map(str::to_owned),
+            patterns: Vec::new(),
+            limits: Default::default(),
+            metadata: std::collections::BTreeMap::from([("owner".into(), "metadata-7".into())]),
+        };
+        use environment_protocol::data::folder::FolderAccess;
+        store
+            .put_connected_workspaces(PutEnvironmentWorkspaces {
+                environment_id: machine,
+                workspaces: std::collections::BTreeMap::from([
+                    (
+                        VfsWorkspaceId::new("library"),
+                        draft("skills", FolderAccess::Edit, Some("What we learned")),
+                    ),
+                    (
+                        VfsWorkspaceId::new("rules"),
+                        draft("/srv/rules", FolderAccess::Read, None),
+                    ),
+                ]),
+                create_only: true,
+                force: false,
+                at_ms: 2,
+            })
+            .await
+            .unwrap();
+        let snapshot = environment_catalog_snapshot(
+            None,
+            None,
+            Some(&store),
+            &place("machine"),
+            harness::EnvironmentAccess::Read,
+            None,
+        )
+        .await;
+        let folders: Vec<_> = snapshot
+            .environment
+            .workspaces
+            .iter()
+            .map(|folder| (folder.path.as_str(), folder.editable))
+            .collect();
+        assert_eq!(folders, [("/srv/rules", false), ("skills", true)]);
+        let stored = serde_json::to_string(&snapshot).unwrap();
+        assert!(stored.contains("What we learned") && !stored.contains("metadata-7"));
+    }
+
+    /// Lists what it holds, or fails.
+    struct Variables(Option<Vec<environments::EnvironmentVariableRecord>>);
+
+    #[async_trait::async_trait]
+    impl environments::EnvironmentVariableStore for Variables {
+        async fn put_variables(
+            &self,
+            _request: environments::PutEnvironmentVariables,
+        ) -> Result<
+            Vec<environments::EnvironmentVariableRecord>,
+            environments::EnvironmentRegistryError,
+        > {
+            panic!("the catalog only reads")
+        }
+
+        async fn list_variables(
+            &self,
+            _environment_id: &environments::EnvironmentId,
+        ) -> Result<
+            Vec<environments::EnvironmentVariableRecord>,
+            environments::EnvironmentRegistryError,
+        > {
+            self.0
+                .clone()
+                .ok_or_else(|| environments::EnvironmentRegistryError::Store {
+                    message: "temporarily offline".to_owned(),
+                })
+        }
+
+        async fn delete_variable(
+            &self,
+            _environment_id: &environments::EnvironmentId,
+            _name: &str,
+        ) -> Result<environments::EnvironmentVariableRecord, environments::EnvironmentRegistryError>
+        {
+            panic!("the catalog only reads")
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_catalog_names_variables_without_values_and_keeps_them_through_an_outage() {
+        use environments::{
+            EnvironmentVariableDelivery, EnvironmentVariableRecord, EnvironmentVariableSource,
+        };
+        use tools::environment::attachments::{
+            prepare_environment_catalog_publication, published_environment_catalog,
+        };
+
+        let variable = |name: &str, source, delivery| EnvironmentVariableRecord {
+            environment_id: environments::EnvironmentId::new("machine"),
+            name: name.to_owned(),
+            source,
+            delivery,
+            description: Some(format!("About {name}")),
+            metadata: std::collections::BTreeMap::from([("owner".into(), "metadata-7".into())]),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let records = vec![
+            variable(
+                "AWS_REGION",
+                EnvironmentVariableSource::Value {
+                    value: "value-of-the-region".into(),
+                },
+                EnvironmentVariableDelivery::Value,
+            ),
+            variable(
+                "SSH_KEY",
+                EnvironmentVariableSource::Credential {
+                    credential_id: credentials::CredentialId::new("deploy-key"),
+                    vault_id: uuid::Uuid::from_u128(1),
+                },
+                EnvironmentVariableDelivery::File,
+            ),
+        ];
+        let blobs = InMemoryBlobStore::new();
+        let publish = async |store: Option<Vec<EnvironmentVariableRecord>>, current| {
+            let former = published_environment_catalog(&blobs, current)
+                .await
+                .unwrap();
+            let snapshot = environment_catalog_snapshot(
+                None,
+                Some(&Variables(store)),
+                None,
+                &place("machine"),
+                harness::EnvironmentAccess::Exec,
+                former.as_ref(),
+            )
+            .await;
+            prepare_environment_catalog_publication(&blobs, current, &snapshot)
+                .await
+                .unwrap()
+        };
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            publish(Some(records.clone()), None).await
+        else {
+            panic!("missing initial catalog")
+        };
+        let text = blobs.read_text(&entry.content.content_ref).await.unwrap();
+        assert!(text.contains("AWS_REGION: About AWS_REGION"), "{text}");
+        assert!(
+            text.contains("SSH_KEY (path of a file with the secret): About SSH_KEY"),
+            "{text}"
+        );
+        let stored = blobs
+            .read_text(entry.provenance_ref.as_ref().unwrap())
+            .await
+            .unwrap();
+        for hidden in ["value-of-the-region", "deploy-key", "metadata-7"] {
+            assert!(!text.contains(hidden) && !stored.contains(hidden));
+        }
+
+        // What was known stays through a failed read, without a new prompt.
+        assert!(publish(None, Some(&entry)).await.is_none());
+        // An empty list is an answer.
+        let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+            publish(Some(Vec::new()), Some(&entry)).await
+        else {
+            panic!("the variables are gone")
+        };
+        let text = blobs.read_text(&entry.content.content_ref).await.unwrap();
+        assert!(!text.contains("AWS_REGION"));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -680,14 +910,10 @@ mod tests {
             };
             catalog_profile(id.into(), Some(Ok(record)), false).unwrap()
         };
-        let external = |name: &str| harness::SubagentExternalConfig {
-            environment_id: "dev".into(),
-            agent_id: name.into(),
-        };
         let blobs = InMemoryBlobStore::new();
         let first = SubagentCatalogSnapshot::new(
             vec![profile("b", 1), profile("a", 3)],
-            vec![external("y"), external("x")],
+            vec!["y".into(), "x".into()],
             Default::default(),
         );
         let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
@@ -699,7 +925,7 @@ mod tests {
         };
         let mut next = SubagentCatalogSnapshot::new(
             vec![profile("a", 4), profile("b", 2)],
-            vec![external("x"), external("y")],
+            vec!["x".into(), "y".into()],
             Default::default(),
         );
         assert!(
@@ -721,6 +947,15 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+        let unreadable = profiles::ProfileError::Unreadable {
+            profile_id: api::ProfileId::try_new("a").unwrap(),
+            revision: 4,
+            message: "unknown field `features`".into(),
+        };
+        assert_eq!(
+            catalog_profile("a".into(), Some(Err(unreadable)), false).unwrap(),
+            next.agents[0]
         );
         let outage = profiles::ProfileError::Store {
             message: "temporarily offline".into(),

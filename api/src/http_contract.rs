@@ -125,6 +125,10 @@ pub struct HttpProblem {
     /// Present for modelNotAllowed: which model was refused, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_refusal: Option<Box<ModelRefusalView>>,
+    /// Present for a conflict of vfs/workspaces/files/update with files that somebody
+    /// else changed. Absent if the workspace's revision is another one than expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_conflicts: Option<Vec<crate::VfsWorkspaceFileConflict>>,
 }
 impl HttpProblem {
     pub fn from_error(error: AgentApiError, status: u16, title: impl Into<String>) -> Self {
@@ -138,6 +142,7 @@ impl HttpProblem {
             submission_id: error.submission_id,
             deleted_universe: error.deleted_universe,
             model_refusal: error.model_refusal,
+            file_conflicts: error.file_conflicts,
         }
     }
 }

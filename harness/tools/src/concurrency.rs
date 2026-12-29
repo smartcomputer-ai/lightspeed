@@ -136,6 +136,10 @@ impl CancelArgs {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub struct DetachArgs {
     pub promises: Vec<String>,
+    /// Whether the end of the work starts a follow-up run; it does unless told
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify: Option<bool>,
 }
 
 impl DetachArgs {
@@ -270,6 +274,7 @@ pub fn detach_promises_from_runtime(
         .validated_promise_ids()
         .map_err(|error| PromiseControlError::new(error.to_string()))?;
     let controls = supplied_promise_controls(&requested_ids, runtime)?;
+    let notify = args.notify.unwrap_or(true);
     let mut promises = Vec::with_capacity(controls.len());
     let mut effects = Vec::new();
     for control in controls {
@@ -296,14 +301,18 @@ pub fn detach_promises_from_runtime(
             )));
         }
         match scope {
-            PromiseScope::Session => promises.push(DetachPromiseOutput {
-                promise_id,
-                status: "already_detached".to_owned(),
-            }),
+            // Detaching again can still change whether a follow-up run starts.
+            PromiseScope::Session => {
+                effects.push(promise_detach_effect(&control.promise_id, notify));
+                promises.push(DetachPromiseOutput {
+                    promise_id,
+                    status: "already_detached".to_owned(),
+                });
+            }
             PromiseScope::Run {
                 run_id: promise_run_id,
             } if *promise_run_id == run_id => {
-                effects.push(promise_detach_effect(&control.promise_id));
+                effects.push(promise_detach_effect(&control.promise_id, notify));
                 promises.push(DetachPromiseOutput {
                     promise_id,
                     status: "detached".to_owned(),
@@ -361,6 +370,52 @@ pub fn detach_promises_model_visible_text(output: &DetachOutput) -> String {
         .join("\n")
 }
 
+/// One awaited promise as the text of an await shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AwaitedResult {
+    pub promise_id: String,
+    /// The text of the command, for a promise that stands for one.
+    pub command: Option<String>,
+    pub status: String,
+    /// The result or the error, if there is one.
+    pub body: Option<String>,
+}
+
+/// Awaited results as text, the way the command tools show theirs.
+pub fn await_model_visible_text(
+    outcome: harness::AwaitOutcome,
+    results: &[AwaitedResult],
+) -> String {
+    let mut parts = Vec::with_capacity(results.len() + 1);
+    match outcome {
+        harness::AwaitOutcome::Terminal => {}
+        harness::AwaitOutcome::Timeout => parts.push("[The waiting time is over.]".to_owned()),
+        harness::AwaitOutcome::Cancelled => parts.push("[The wait was cancelled.]".to_owned()),
+        harness::AwaitOutcome::Interrupted => {
+            parts.push("[A new message interrupted the wait.]".to_owned());
+        }
+    }
+    for result in results {
+        let mut text = result.promise_id.clone();
+        if let Some(command) = &result.command {
+            text.push_str(&format!(" `{command}`"));
+        }
+        match (result.status.as_str(), &result.command) {
+            ("pending", _) => text.push_str(": still running"),
+            // Its own last line says how a command ended.
+            ("resolved", Some(_)) if result.body.is_some() => text.push(':'),
+            ("cancelled", Some(_)) => text.push_str(": stopped"),
+            (status, _) => text.push_str(&format!(": {status}")),
+        }
+        if let Some(body) = &result.body {
+            text.push('\n');
+            text.push_str(body);
+        }
+        parts.push(text);
+    }
+    parts.join("\n\n")
+}
+
 pub fn sleep_model_visible_text(output: &SleepOutput, ms: u64) -> String {
     format!(
         "Timer scheduled for {ms} ms (promise {}). Use await to wait or detach for a later follow-up.",
@@ -377,17 +432,17 @@ pub fn concurrency_tool_definitions(
     let mut definitions = vec![
         function_definition(
             AWAIT_TOOL_NAME,
-            "Wait for results. Timeout or steering (`interrupted`) returns a snapshot; await pending work again as needed. Call await on its own, not alongside blocking tools.",
+            "Wait for the results of commands, agents and timers that are still running. Timeout or steering (`interrupted`) returns what there is; await pending work again as needed. Call await on its own, not alongside blocking tools.",
             await_input_schema(),
         )?,
         function_definition(
             CANCEL_TOOL_NAME,
-            "Cancel pending promises. Stopping the underlying work is best-effort; completed effects are not undone.",
+            "Stop running commands, agents and timers by their promises. Completed effects are not undone.",
             promise_cancel_input_schema(),
         )?,
         function_definition(
             DETACH_TOOL_NAME,
-            "Keep pending work alive after this run. Each success or failure queues a follow-up run unless an active await covers it. If already finished, use await instead.",
+            "Keep work alive after this run. Without it, commands, agents and timers end with the run. When the work ends, a follow-up run starts, unless notify is false. Detached work ends with the session. If already finished, use await instead.",
             promise_detach_input_schema(),
         )?,
     ];
@@ -472,7 +527,7 @@ fn await_input_schema() -> Value {
                 "maxItems": MAX_AWAIT_PROMISES,
                 "items": {
                     "type": "string",
-                    "description": "Returned promise ID, e.g. promise_1, not a session or job ID."
+                    "description": "Promise ID that a tool returned, e.g. promise_1."
                 }
             },
             "mode": {
@@ -519,6 +574,11 @@ fn promise_detach_input_schema() -> Value {
                 "maxItems": MAX_DETACH_PROMISES,
                 "items": { "type": "string" },
                 "description": "Pending promise IDs from this run."
+            },
+            "notify": {
+                "type": ["boolean", "null"],
+                "default": true,
+                "description": "false if nobody needs to hear when it ends, as for a server."
             }
         },
         "required": ["promises"],
@@ -662,6 +722,7 @@ mod tests {
     fn detach_uses_supplied_scope_status_and_ownership_facts() {
         let args = DetachArgs {
             promises: vec!["promise_1".to_owned(), "promise_2".to_owned()],
+            notify: None,
         };
         let facts = runtime(vec![
             known_control(
@@ -694,8 +755,34 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(effects.len(), 1);
-        assert_eq!(effects[0].kind, harness::PROMISE_DETACH_EFFECT_KIND);
+        assert_eq!(
+            effects,
+            [
+                promise_detach_effect(&PromiseId::new("promise_1"), true),
+                promise_detach_effect(&PromiseId::new("promise_2"), true),
+            ],
+            "without `notify`, the end of the work starts a run"
+        );
+
+        // A detached server can still be told to end quietly, and the other way round.
+        for (notify, expected) in [(Some(false), false), (Some(true), true), (None, true)] {
+            let (_, effects) = detach_promises_from_runtime(
+                &DetachArgs {
+                    notify,
+                    ..args.clone()
+                },
+                RunId::new(7),
+                Some(&facts),
+            )
+            .expect("detach evaluation");
+            assert_eq!(
+                effects,
+                [
+                    promise_detach_effect(&PromiseId::new("promise_1"), expected),
+                    promise_detach_effect(&PromiseId::new("promise_2"), expected),
+                ]
+            );
+        }
 
         for (facts, expected) in [
             (
@@ -731,6 +818,7 @@ mod tests {
             let error = detach_promises_from_runtime(
                 &DetachArgs {
                     promises: vec!["promise_1".to_owned()],
+                    notify: None,
                 },
                 RunId::new(7),
                 Some(&runtime(vec![facts])),
@@ -846,6 +934,89 @@ mod tests {
             args.validated_promise_ids().expect("validated ids"),
             vec![PromiseId::new("promise_2"), PromiseId::new("promise_1")]
         );
+    }
+
+    #[test]
+    fn detach_accepts_notify_and_its_schema_offers_it() {
+        for (arguments, notify) in [
+            (json!({ "promises": ["promise_7"] }), None),
+            (json!({ "promises": ["promise_7"], "notify": null }), None),
+            (
+                json!({ "promises": ["promise_7"], "notify": false }),
+                Some(false),
+            ),
+        ] {
+            let args: DetachArgs = serde_json::from_value(arguments.clone()).expect("decode");
+            assert_eq!(args.notify, notify);
+            assert!(
+                jsonschema::validator_for(&promise_detach_input_schema())
+                    .unwrap()
+                    .is_valid(&arguments)
+            );
+        }
+    }
+
+    #[test]
+    fn awaited_results_read_like_those_of_the_command_tools() {
+        let result = |promise: &str, command: Option<&str>, status: &str, body: Option<&str>| {
+            AwaitedResult {
+                promise_id: promise.to_owned(),
+                command: command.map(str::to_owned),
+                status: status.to_owned(),
+                body: body.map(str::to_owned),
+            }
+        };
+        let results = [
+            result(
+                "promise_1",
+                Some("npm test"),
+                "resolved",
+                Some("3 passed\n[exited with code 0]"),
+            ),
+            result("promise_2", Some("npm run dev"), "pending", None),
+            result("promise_3", Some("sleep 60"), "cancelled", None),
+            result(
+                "promise_4",
+                Some("make"),
+                "failed",
+                Some("the environment restarted"),
+            ),
+            result(
+                "promise_5",
+                None,
+                "resolved",
+                Some("{\"agent\":\"reviewer\"}"),
+            ),
+            result("promise_6", None, "resolved", None),
+            result("promise_9", None, "unknown", None),
+        ];
+        let text = "promise_1 `npm test`:\n3 passed\n[exited with code 0]\n\n\
+                    promise_2 `npm run dev`: still running\n\n\
+                    promise_3 `sleep 60`: stopped\n\n\
+                    promise_4 `make`: failed\nthe environment restarted\n\n\
+                    promise_5: resolved\n{\"agent\":\"reviewer\"}\n\n\
+                    promise_6: resolved\n\n\
+                    promise_9: unknown";
+        for (outcome, first_line) in [
+            (harness::AwaitOutcome::Terminal, ""),
+            (
+                harness::AwaitOutcome::Timeout,
+                "[The waiting time is over.]\n\n",
+            ),
+            (
+                harness::AwaitOutcome::Cancelled,
+                "[The wait was cancelled.]\n\n",
+            ),
+            (
+                harness::AwaitOutcome::Interrupted,
+                "[A new message interrupted the wait.]\n\n",
+            ),
+        ] {
+            assert_eq!(
+                await_model_visible_text(outcome, &results),
+                format!("{first_line}{text}")
+            );
+        }
     }
 
     #[test]

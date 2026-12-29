@@ -8,7 +8,7 @@ use crate::{
 
 pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String {
     let mut text = String::new();
-    let can_delegate = !catalog.agents.is_empty() || !catalog.external_agents.is_empty();
+    let can_delegate = !catalog.agents.is_empty() || !catalog.environment_agents.is_empty();
     if can_delegate {
         text.push_str(&format!(
             "{AGENT_RUN_TOOL_NAME} waits for the result. {AGENT_DELEGATE_TOOL_NAME} lets you continue: await its promise or detach it before finishing. Choose one target: `agent` or `environment_agent` creates a child; `child_session_id` reuses its conversation. Children stay open for follow-ups until you use {AGENT_CLOSE_TOOL_NAME} or this session closes.\n\n",
@@ -40,7 +40,7 @@ pub(crate) fn subagent_catalog_text(catalog: &SubagentCatalogSnapshot) -> String
             );
         }
     }
-    for target in &catalog.external_agents {
+    for target in &catalog.environment_agents {
         text.push_str(&format!(
             "- environment_agent: {}\n",
             serde_json::json!(target)
@@ -101,17 +101,9 @@ mod tests {
     fn external_only_catalog_identifies_environment_targets_and_their_existing_children() {
         let mut catalog = SubagentCatalogSnapshot::new(
             Vec::new(),
-            Vec::new(),
+            vec!["codex".into(), "claude".into()],
             harness::SubagentLimits::default(),
         );
-        for environment_id in ["dev", "remote"] {
-            catalog
-                .external_agents
-                .push(harness::SubagentExternalConfig {
-                    environment_id: environment_id.into(),
-                    agent_id: "codex".into(),
-                });
-        }
         catalog
             .sessions
             .push(crate::agent_list::AgentDirectoryEntry {
@@ -124,9 +116,7 @@ mod tests {
                 engine: harness::storage::SessionEngine::External,
             });
         let text = subagent_catalog_text(&catalog);
-        for target in &catalog.external_agents {
-            assert!(text.contains(&format!("environment_agent: {}", serde_json::json!(target))));
-        }
+        assert!(text.contains("- environment_agent: \"claude\"\n- environment_agent: \"codex\"\n"));
         assert!(text.contains("agent_message"));
         assert!(text.contains(r#"child-review: child (external) codex on dev label="review the API" label_source=user"#));
 

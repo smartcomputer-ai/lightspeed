@@ -76,6 +76,31 @@ impl McpRegistryStore for PgStore {
             })
     }
 
+    async fn read_servers(
+        &self,
+        server_ids: &[McpServerId],
+    ) -> Result<Vec<McpServerRecord>, McpRegistryError> {
+        if server_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query = format!(
+            r#"
+            SELECT {SERVER_COLUMNS}
+            FROM mcp_servers AS s
+            WHERE s.universe_id = $1 AND s.server_id = ANY($2)
+            "#
+        );
+        let ids = server_ids.iter().map(McpServerId::as_str);
+        let rows = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(self.config.universe_id)
+            .bind(ids.collect::<Vec<_>>())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| mcp_sql_error("read mcp servers", error))?;
+
+        rows.iter().map(server_record_from_row).collect()
+    }
+
     async fn list_servers(
         &self,
         request: ListMcpServers,

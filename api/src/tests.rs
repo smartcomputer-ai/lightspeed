@@ -3,6 +3,40 @@ use serde_json::{Value, json};
 use super::*;
 
 #[test]
+fn a_command_wakes_its_machine_unless_told_otherwise() {
+    let start = |more: Value| {
+        let mut params = json!({"environmentId": "e", "commandId": "check-1", "argv": ["true"]});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        serde_json::from_value::<EnvironmentCommandStartParams>(params)
+    };
+    let plain = start(json!({})).unwrap();
+    assert_eq!(plain.secrets, None);
+    assert!(plain.wake);
+    assert_eq!(plain.wait_ms, 0);
+    let none = start(json!({"secrets": "none", "wake": false})).unwrap();
+    assert_eq!(
+        none.secrets,
+        Some(EnvironmentCommandSecrets::Set(
+            EnvironmentCommandSecretSet::None
+        ))
+    );
+    assert!(!none.wake);
+    let named = start(json!({"secrets": ["LEDGER_PASSWORD"]})).unwrap();
+    assert_eq!(
+        named.secrets,
+        Some(EnvironmentCommandSecrets::Names(vec![
+            "LEDGER_PASSWORD".to_owned()
+        ]))
+    );
+    for refused in [json!({"secrets": "some"}), json!({"secret": []})] {
+        assert!(start(refused.clone()).is_err(), "{refused}");
+    }
+}
+
+#[test]
 fn removed_channels_have_no_api_or_bot_trigger() {
     for operation in crate::schema_export::full_method_manifest() {
         assert!(!operation.method.starts_with("channels/"));
@@ -15,15 +49,6 @@ fn removed_channels_have_no_api_or_bot_trigger() {
         }))
         .is_err()
     );
-}
-
-#[test]
-fn mcp_feature_preserves_an_empty_server_list() {
-    for value in [json!({}), json!({ "servers": [] })] {
-        let feature: McpFeature = serde_json::from_value(value).expect("empty MCP feature");
-        assert!(feature.servers.is_empty());
-        assert_eq!(serde_json::to_value(feature).unwrap()["servers"], json!([]));
-    }
 }
 
 #[test]
@@ -72,25 +97,6 @@ fn environment_agent_discovery_requires_resource_use_and_returns_public_descript
     let without: EnvironmentAgentListResponse =
         serde_json::from_value(json!({"agents": []})).unwrap();
     assert!(without.mcp_servers.is_empty());
-}
-
-#[test]
-fn external_start_selects_an_advertised_agent_and_keeps_launch_commands_local() {
-    let selection =
-        json!({"type":"external","environmentId":"devbox","agentId":"codex","cwd":"/work"});
-    let params: SessionStartParams = serde_json::from_value(json!({"engine":selection})).unwrap();
-    assert_eq!(
-        serde_json::to_value(params.engine.unwrap()).unwrap(),
-        selection
-    );
-    let old: SessionStartParams = serde_json::from_value(json!({})).unwrap();
-    assert!(old.engine.is_none());
-    assert!(serde_json::to_value(old).unwrap().get("engine").is_none());
-    for key in ["argv", "env", "driver"] {
-        let mut requested = selection.clone();
-        requested[key] = json!("override");
-        assert!(serde_json::from_value::<SessionStartParams>(json!({"engine":requested})).is_err());
-    }
 }
 
 #[test]
@@ -356,24 +362,6 @@ fn environment_provider_put_params_redact_credential_in_debug_output() {
 }
 
 #[test]
-fn public_session_config_rejects_integration_workflow_tool_bindings() {
-    let config = serde_json::from_value::<SessionConfig>(json!({
-        "integration": {
-            "lifecycleController": {
-                "workflowId": "work/other",
-                "workflowKind": "agent_work"
-            },
-            "bindings": []
-        }
-    }));
-
-    assert!(
-        config.is_err(),
-        "workflow-tool bindings must not enter through public session config"
-    );
-}
-
-#[test]
 fn public_workflow_tool_input_rejects_runtime_builtin_definitions() {
     let input = json!({
         "name": "subagent.run",
@@ -581,27 +569,6 @@ fn integrated_session_creation_decodes_joined_completion_with_or_without_a_deadl
 }
 
 #[test]
-fn session_start_rejects_creation_environment_overrides() {
-    for environment in [
-        json!({"type": "existing", "environmentId": "workstation"}),
-        json!({"type": "none"}),
-        json!(null),
-    ] {
-        let mut request = json!({
-            "profile": {"kind": "named", "profileId": "developer"},
-            "environment": environment,
-        });
-        let error = serde_json::from_value::<SessionStartParams>(request.clone())
-            .expect_err("ordinary start rejects the removed environment field");
-        assert!(error.to_string().contains("unknown field `environment`"));
-        request["integration"] = json!({"version": 1, "tools": []});
-        let error = serde_json::from_value::<SessionStartParams>(request)
-            .expect_err("an integration does not admit the removed environment field");
-        assert!(error.to_string().contains("unknown field `environment`"));
-    }
-}
-
-#[test]
 fn run_terminal_notification_uses_token_only_wire_shape() {
     let params: RunStartParams = serde_json::from_value(json!({
         "sessionId": "session_1",
@@ -623,34 +590,6 @@ fn run_terminal_notification_uses_token_only_wire_shape() {
             }
         }))
         .is_err()
-    );
-}
-
-#[test]
-fn session_processing_tier_uses_lightspeed_owned_wire_vocabulary() {
-    let config: SessionConfig = serde_json::from_value(json!({
-        "generation": {"processingTier": "fast"}
-    }))
-    .expect("session processing tier");
-    assert_eq!(
-        config.generation.expect("generation").processing_tier,
-        Some(ModelProcessingTier::Fast)
-    );
-
-    assert!(
-        serde_json::from_value::<SessionConfig>(json!({
-            "generation": {"processingTier": "priority"}
-        }))
-        .is_err()
-    );
-
-    let run: RunStartConfig = serde_json::from_value(json!({
-        "generation": {"processingTier": "flex"}
-    }))
-    .expect("run processing tier override");
-    assert_eq!(
-        run.generation.expect("generation").processing_tier,
-        Some(ModelProcessingTier::Flex)
     );
 }
 
@@ -753,25 +692,6 @@ fn mcp_server_put_rejects_internal_transport_field() {
     .expect_err("MCP transport is not public configuration");
 
     assert!(error.to_string().contains("unknown field `transport`"));
-}
-
-#[test]
-fn mcp_session_attachments_reject_removed_connection_and_policy_fields() {
-    for (field, value) in [
-        ("credentialId", json!("cred_1")),
-        ("allowedTools", json!(["search"])),
-        ("approval", json!("never")),
-        ("deferLoading", json!(true)),
-    ] {
-        let mut attachment = serde_json::Map::from_iter([("serverId".to_owned(), json!("echo"))]);
-        attachment.insert(field.to_owned(), value);
-        let error = serde_json::from_value::<McpServerAttachment>(Value::Object(attachment))
-            .expect_err("session MCP attachments must reject removed fields");
-        assert!(
-            error.to_string().contains("unknown field"),
-            "{field}: {error}"
-        );
-    }
 }
 
 #[test]
@@ -1147,22 +1067,23 @@ fn session_name_source_is_optional_and_read_only() {
 fn session_view_exposes_the_external_launch_when_known() {
     let session = test_session("session_1".to_owned(), SessionLifecycleStatus::Open);
     let core = serde_json::to_value(&session).unwrap();
-    assert!(core.get("externalAgentId").is_none());
-    assert!(core.get("externalCwd").is_none());
     assert_eq!(
         serde_json::from_value::<SessionView>(core).unwrap(),
         session
     );
 
     let external = SessionView {
-        engine: SessionEngine::External,
-        external_agent_id: Some("codex".to_owned()),
-        external_cwd: Some("/work".to_owned()),
+        external: Some(ExternalSessionView {
+            agent_id: "codex".to_owned(),
+            environment_id: "environment_1".to_owned(),
+            directory: Some("/work".to_owned()),
+            options: Default::default(),
+        }),
         ..session
     };
     let value = serde_json::to_value(&external).unwrap();
-    assert_eq!(value["externalAgentId"], "codex");
-    assert_eq!(value["externalCwd"], "/work");
+    assert_eq!(value["external"]["agentId"], "codex");
+    assert_eq!(value["external"]["directory"], "/work");
     assert_eq!(
         serde_json::from_value::<SessionView>(value).unwrap(),
         external
@@ -1223,9 +1144,7 @@ fn session_id_reserves_slash_as_the_workflow_id_separator() {
 fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> SessionView {
     let retention = test_session_retention(&id);
     SessionView {
-        engine: SessionEngine::Core,
-        external_agent_id: None,
-        external_cwd: None,
+        external: None,
         supports_steering: true,
         execution_failure: None,
         access: test_access_summary(),
@@ -1241,8 +1160,12 @@ fn test_session(id: SessionId, lifecycle_status: SessionLifecycleStatus) -> Sess
         pending_interactions: Vec::new(),
         lifecycle_controlled: false,
         config_revision: 0,
+        profile: None,
         config: None,
-        active_environment_id: None,
+        environment: None,
+        start_model: None,
+        config_status: None,
+        active_config: None,
         created_at_ms: 1,
         updated_at_ms: 2,
         runs: Vec::new(),
@@ -1338,74 +1261,58 @@ fn test_access_summary() -> ResourceAccessSummary {
 }
 
 #[test]
-fn code_mode_feature_defaults_and_public_field_names_are_stable() {
-    let defaults: CodeModeFeature = serde_json::from_value(json!({})).unwrap();
-    assert_eq!(defaults.timeout_ms, 60_000);
-    let feature: CodeModeFeature =
-        serde_json::from_value(json!({"timeoutMs":1000,"allowedTools":[]})).unwrap();
-    assert_eq!(feature.timeout_ms, 1000);
-    assert_eq!(feature.max_tool_calls, 128);
-    assert_eq!(feature.allowed_tools, Some(vec![]));
-    let value = serde_json::to_value(feature).unwrap();
-    assert_eq!(value["version"], 1);
-    assert_eq!(value["maxOutstandingToolCalls"], 16);
-    assert!(serde_json::from_value::<CodeModeFeature>(json!({"maxToolCallz":4})).is_err());
-}
-
-#[test]
-fn an_environment_credential_source_is_a_credential_or_a_provider_key() {
-    let bind = |source: Value| {
-        serde_json::from_value::<EnvironmentCredentialBindParams>(json!({
-            "environmentId": "build-box",
-            "envName": "TOKEN",
-            "source": source,
-        }))
+fn an_environment_variable_is_a_value_a_credential_or_a_provider_key() {
+    let input = |source: Value| {
+        serde_json::from_value::<EnvironmentVariableInput>(json!({ "source": source }))
     };
     for (wire, source) in [
         (
+            json!({ "type": "value", "value": "eu-west-1" }),
+            EnvironmentVariableSourceView::Value {
+                value: "eu-west-1".to_owned(),
+            },
+        ),
+        (
             json!({ "type": "credential", "credentialId": "cred_repo" }),
-            EnvironmentCredentialSourceView::Credential {
+            EnvironmentVariableSourceView::Credential {
                 credential_id: "cred_repo".to_owned(),
                 vault: None,
             },
         ),
         (
             json!({ "type": "providerKey", "providerId": "model:openai" }),
-            EnvironmentCredentialSourceView::ProviderKey {
+            EnvironmentVariableSourceView::ProviderKey {
                 provider_id: "model:openai".to_owned(),
                 vault: None,
             },
         ),
         (
             json!({ "type": "credential", "credentialId": "cred_repo", "vault": "research-shared" }),
-            EnvironmentCredentialSourceView::Credential {
+            EnvironmentVariableSourceView::Credential {
                 credential_id: "cred_repo".to_owned(),
                 vault: Some("research-shared".to_owned()),
             },
         ),
         (
             json!({ "type": "providerKey", "providerId": "model:openai", "vault": "research-shared" }),
-            EnvironmentCredentialSourceView::ProviderKey {
+            EnvironmentVariableSourceView::ProviderKey {
                 provider_id: "model:openai".to_owned(),
                 vault: Some("research-shared".to_owned()),
             },
         ),
     ] {
-        assert_eq!(
-            bind(wire.clone()).expect("a bindable source").source,
-            source
-        );
+        assert_eq!(input(wire.clone()).expect("a source").source, source);
         assert_eq!(serde_json::to_value(&source).unwrap(), wire);
     }
 
     // A stored secret cannot be named: a bare secret id has no exposure to
-    // check, so a request that carries one is not a binding request.
-    assert!(bind(json!({ "type": "directSecret", "secretId": "authsec_1" })).is_err());
+    // check, so a request that carries one is refused.
+    assert!(input(json!({ "type": "directSecret", "secretId": "authsec_1" })).is_err());
 
-    // The published schema offers exactly the two sources.
+    // The published schema offers exactly the three sources.
     let mut generator = schemars::generate::SchemaSettings::draft07().into_generator();
     let schema = generator
-        .root_schema_for::<EnvironmentCredentialSourceView>()
+        .root_schema_for::<EnvironmentVariableSourceView>()
         .to_value();
     let mut types: Vec<&str> = schema["oneOf"]
         .as_array()
@@ -1414,7 +1321,7 @@ fn an_environment_credential_source_is_a_credential_or_a_provider_key() {
         .filter_map(|variant| variant["properties"]["type"]["const"].as_str())
         .collect();
     types.sort_unstable();
-    assert_eq!(types, ["credential", "providerKey"]);
+    assert_eq!(types, ["credential", "providerKey", "value"]);
 }
 
 #[test]
@@ -1545,4 +1452,136 @@ fn a_new_universe_may_start_with_shared_vaults() {
     .unwrap();
     assert!(bare.vaults.is_empty());
     assert!(serde_json::to_value(&bare).unwrap().get("vaults").is_none());
+}
+
+/// The complete example of the manual: every setting once.
+fn full_profile() -> Value {
+    json!({
+        "profileId": "coder",
+        "displayName": "Coder",
+        "description": "Writes and tests code in the shop repository.",
+        "instructions": "Write and test code. Keep changes small.",
+        "model": {
+            "providerId": "openai",
+            "apiKind": "openai:responses",
+            "model": "gpt-6-astra",
+            "options": {
+                "reasoningEffort": "high",
+                "maxOutputTokens": 32000,
+                "processingTier": "fast",
+                "parallelToolUse": true,
+                "inputLimitTokens": 400000,
+                "compaction": {
+                    "mode": "providerStandalone",
+                    "compactThresholdTokens": 300000,
+                    "targetTokens": 60000
+                }
+            }
+        },
+        "environmentUse": {
+            "access": "exec",
+            "instructions": true,
+            "skills": true,
+            "mcpServers": true,
+            "agents": true
+        },
+        "mcpServers": ["github", "wiki-read"],
+        "subagents": {
+            "agents": ["reviewer"],
+            "maxDepth": 2,
+            "maxConcurrent": 4,
+            "runTimeoutMs": 1800000
+        },
+        "tools": {
+            "webFetch": true,
+            "webSearch": { "allowedDomains": ["docs.example.com"] },
+            "timers": true,
+            "codeMode": { "timeoutMs": 60000, "maxToolCalls": 128 }
+        },
+        "environment": { "environmentId": "build", "directory": "shop" },
+        "metadata": { "team": "shop" },
+        "lifecycle": { "deleteAfterCloseMs": 2592000000_u64 }
+    })
+}
+
+#[test]
+fn a_profile_keeps_exactly_what_was_written() {
+    let profile: AgentProfileInput = serde_json::from_value(full_profile()).unwrap();
+    assert_eq!(serde_json::to_value(profile).unwrap(), full_profile());
+
+    let small = json!({
+        "profileId": "notes",
+        "workspaces": {
+            "attached": [{ "path": "/notes", "workspaceId": "notes", "access": "edit" }],
+            "skills": true
+        }
+    });
+    let profile: AgentProfileInput = serde_json::from_value(small.clone()).unwrap();
+    assert_eq!(serde_json::to_value(profile).unwrap(), small);
+}
+
+#[test]
+fn a_profile_refuses_settings_that_it_does_not_know() {
+    for (path, value) in [
+        ("", json!({ "config": { "features": {} } })),
+        ("", json!({ "vfs": {} })),
+        ("", json!({ "retention": { "deleteAfterCloseMs": 1 } })),
+        (
+            "/model/options",
+            json!({ "toolChoice": { "type": "auto" } }),
+        ),
+        ("/environmentUse", json!({ "roots": [] })),
+        ("/environment", json!({ "access": "exec" })),
+        ("/tools", json!({ "shell": true })),
+        ("/tools/codeMode", json!({ "allowedTools": [] })),
+        ("/lifecycle", json!({ "closeAfterIdleMs": 1 })),
+    ] {
+        let mut profile = full_profile();
+        let target = profile.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        let (name, value) = value.as_object().unwrap().iter().next().unwrap();
+        target.insert(name.clone(), value.clone());
+        let error = serde_json::from_value::<AgentProfileInput>(profile).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("unknown field `{name}`")),
+            "{path}/{name}: {error}"
+        );
+    }
+}
+
+#[test]
+fn choosing_an_environment_needs_an_answer_and_null_removes_the_choice() {
+    let parse = |value: Value| serde_json::from_value::<SessionEnvironmentPutParams>(value);
+    assert!(parse(json!({ "sessionId": "session_1" })).is_err());
+    let cleared = parse(json!({ "sessionId": "session_1", "environment": null })).unwrap();
+    assert_eq!(cleared.environment, None);
+    let chosen = json!({ "sessionId": "session_1", "environment": { "directory": "work" } });
+    assert_eq!(
+        parse(chosen)
+            .unwrap()
+            .environment
+            .unwrap()
+            .directory
+            .as_deref(),
+        Some("work")
+    );
+}
+
+#[test]
+fn a_new_configuration_can_keep_remove_or_replace_the_environment() {
+    let parse = |mut value: Value| {
+        value["sessionId"] = json!("session_1");
+        value["config"] = json!({});
+        serde_json::from_value::<SessionConfigPutParams>(value)
+            .unwrap()
+            .environment
+    };
+    assert_eq!(parse(json!({})), None);
+    assert_eq!(parse(json!({ "environment": null })), Some(None));
+    let chosen = parse(json!({ "environment": { "environmentId": "staging" } }));
+    assert_eq!(
+        chosen.flatten().unwrap().environment_id.as_deref(),
+        Some("staging")
+    );
 }

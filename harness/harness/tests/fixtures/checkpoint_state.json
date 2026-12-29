@@ -1,5 +1,5 @@
 {
-  "format_version": 3,
+  "format_version": 5,
   "state": {
     "code_tools": {
       "scopes": {
@@ -393,9 +393,6 @@
         "tokens": 90000
       }
     },
-    "environment": {
-      "active_environment_id": "env"
-    },
     "id_cursors": {
       "last_context_entry_id": 8,
       "last_interaction_id": 5,
@@ -475,125 +472,32 @@
     },
     "lifecycle": {
       "config": {
-        "context": {
+        "environment": {
+          "directory": "/home",
+          "environment_id": "env"
+        },
+        "environment_use": {
+          "access": "exec",
+          "agents": true,
+          "instructions": true,
+          "mcp_servers": true,
+          "skills": true
+        },
+        "mcp_servers": [
+          "server"
+        ],
+        "model": {
+          "api_kind": "open_ai_responses",
+          "model": "gpt-test",
+          "provider_id": "openai"
+        },
+        "options": {
           "compaction": {
             "compact_threshold_tokens": 150000,
             "mode": "provider_standalone",
             "target_tokens": 60000
           },
-          "input_limit_tokens": 200000
-        },
-        "features": {
-          "code_mode": {
-            "allowed_tools": [
-              "read_file"
-            ],
-            "max_catalog_bytes": 5,
-            "max_memory_bytes": 2,
-            "max_output_bytes": 8,
-            "max_outstanding_tool_calls": 10,
-            "max_request_bytes": 6,
-            "max_result_bytes": 7,
-            "max_source_bytes": 4,
-            "max_stack_bytes": 3,
-            "max_tool_calls": 9,
-            "timeout_ms": 1,
-            "version": 1
-          },
-          "environments": {
-            "environments": [
-              {
-                "access": "exec",
-                "default": true,
-                "environment_id": "env",
-                "working_directory": "/home"
-              }
-            ],
-            "prompts": {
-              "roots": [
-                "/prompts"
-              ]
-            },
-            "selection": true,
-            "skills": {
-              "roots": [
-                "/skills"
-              ]
-            },
-            "version": 1
-          },
-          "mcp": {
-            "servers": [
-              {
-                "server_id": "server",
-                "tools": [
-                  "search"
-                ]
-              }
-            ],
-            "version": 1
-          },
-          "subagents": {
-            "agents": [
-              {
-                "profile_id": "researcher"
-              }
-            ],
-            "allow_environment_agents": true,
-            "max_concurrent": 3,
-            "max_depth": 2,
-            "run_timeout_ms": 60000,
-            "version": 1
-          },
-          "timers": {
-            "version": 1
-          },
-          "vfs": {
-            "prompts": {
-              "roots": [
-                "/prompts"
-              ]
-            },
-            "skills": {
-              "roots": [
-                "/skills"
-              ]
-            },
-            "version": 1,
-            "working_directory": "/work",
-            "workspaces": [
-              {
-                "access": "edit",
-                "path": "/work",
-                "target": {
-                  "type": "workspace",
-                  "workspace_id": "workspace"
-                }
-              },
-              {
-                "access": "read",
-                "path": "/snapshot",
-                "target": {
-                  "snapshot_ref": "sha256:16a0eeb0791b6c92451fd284dd9f599e0a7dbe7f6ebea6e2d2d06c7f74aec112",
-                  "type": "snapshot"
-                }
-              }
-            ]
-          },
-          "web": {
-            "fetch": {},
-            "search": {
-              "allowed_domains": [
-                "example.com"
-              ],
-              "blocked_domains": [
-                "example.org"
-              ]
-            },
-            "version": 1
-          }
-        },
-        "generation": {
+          "input_limit_tokens": 200000,
           "max_output_tokens": 4096,
           "parallel_tool_use": true,
           "processing_tier": "fast",
@@ -604,16 +508,56 @@
             }
           }
         },
-        "limits": {
-          "max_turns": 500
+        "subagents": {
+          "agents": [
+            "researcher"
+          ],
+          "max_concurrent": 3,
+          "max_depth": 2,
+          "run_timeout_ms": 60000
         },
-        "model": {
-          "api_kind": "open_ai_responses",
-          "model": "gpt-test",
-          "provider_id": "openai"
+        "tools": {
+          "code_mode": {
+            "max_tool_calls": 9,
+            "timeout_ms": 1
+          },
+          "timers": true,
+          "web_fetch": true,
+          "web_search": {
+            "allowed_domains": [
+              "example.com"
+            ],
+            "blocked_domains": [
+              "example.org"
+            ]
+          }
+        },
+        "workspaces": {
+          "attached": [
+            {
+              "access": "edit",
+              "path": "/work",
+              "workspace_id": "workspace"
+            }
+          ],
+          "instructions": true,
+          "skills": true
         }
       },
       "config_revision": 3,
+      "origin": {
+        "profile_id": "coder",
+        "profile_revision": 7,
+        "config_revision": 2
+      },
+      "refused": {
+        "message": "refused",
+        "origin": {
+          "profile_id": "coder",
+          "profile_revision": 8,
+          "config_revision": 2
+        }
+      },
       "status": "open"
     },
     "promises": {
@@ -665,6 +609,7 @@
         "accepted_at_ms": 1000,
         "active_tool_batch_id": 7,
         "active_turn_id": 16,
+        "awaiting_preparation": true,
         "completed_tool_batches": {
           "6": {
             "batch_id": 6,
@@ -1608,6 +1553,7 @@
               "token": "token"
             }
           ],
+          "prepare_at_start": true,
           "run_config": {},
           "run_id": 10,
           "source": {

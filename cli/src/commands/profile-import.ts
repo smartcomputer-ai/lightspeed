@@ -4,7 +4,7 @@ import { dirname, resolve } from "node:path";
 import { text } from "node:stream/consumers";
 import { isDeepStrictEqual } from "node:util";
 import {
-  LightspeedApiError, type AgentProfile, type AgentProfileInput, type EnvironmentView, type InlineAgentProfile, type LightspeedClient, type WorkspaceAttachment,
+  LightspeedApiError, type AgentProfile, type AgentProfileInput, type EnvironmentView, type LightspeedClient, type WorkspaceAttachment,
 } from "@lightspeed-ai/sdk";
 import { errorText } from "../chat/session.js";
 import { scanDirectory, uploadDirectory } from "../files/index.js";
@@ -13,9 +13,9 @@ import { loadApiSchema, type Schema } from "./api-schema.js";
 import { checkProfileId } from "./profile.js";
 import { readTextFile } from "./shared.js";
 
-/** A local folder that becomes a workspace, or a read-only snapshot, of the profile. */
-interface LocalFolder { path: string; linkPath: string; mode?: "workspace" | "snapshot"; workspaceId?: string | null }
-interface Provision { vfs?: LocalFolder[]; validate?: { workspaces?: boolean | null; mcp?: boolean | null; environments?: boolean | null } }
+/** A local folder that becomes a workspace, attached to the profile at `linkPath`. */
+interface LocalFolder { path: string; linkPath: string; workspaceId?: string | null }
+interface Provision { workspaces?: LocalFolder[]; validate?: { workspaces?: boolean | null; mcpServers?: boolean | null; environment?: boolean | null } }
 interface ImportDocument { profile: AgentProfileInput; folders: LocalFolder[]; validate: NonNullable<Provision["validate"]> }
 export interface ImportBatch { documents: ImportDocument[]; /** The source was a list, so the results are one as well. */ list: boolean }
 export interface Report { notes: string[]; warnings: string[]; errors: string[] }
@@ -24,27 +24,22 @@ const flag: Schema = { type: ["boolean", "null"] };
 const PROVISION: Schema = {
   type: ["object", "null"],
   properties: {
-    vfs: { type: "array", items: {
-      type: "object", required: ["path", "linkPath"],
-      properties: { path: { type: "string" }, linkPath: { type: "string" }, mode: { enum: ["workspace", "snapshot"] }, workspaceId: { type: ["string", "null"] } },
+    workspaces: { type: "array", items: {
+      type: "object", required: ["path", "linkPath"], additionalProperties: false,
+      properties: { path: { type: "string" }, linkPath: { type: "string" }, workspaceId: { type: ["string", "null"] } },
     } },
-    validate: { type: "object", properties: { workspaces: flag, mcp: flag, environments: flag } },
+    validate: { type: "object", additionalProperties: false, properties: { workspaces: flag, mcpServers: flag, environment: flag } },
   },
+  additionalProperties: false,
 };
 
 /** JSON from a file, from standard input for `-`, or given as the argument itself. Its relative paths start at `directory`. */
-async function readJson(source: string, host: Host): Promise<{ value: unknown; directory: string }> {
+export async function readJson(source: string, host: Pick<Host, "cwd" | "stdin">): Promise<{ value: unknown; directory: string }> {
   const file = source === "-" ? undefined : resolve(host.cwd(), source);
   const isFile = file !== undefined && existsSync(file);
   const contents = isFile ? await readTextFile(file, host) : source === "-" ? await text(host.stdin) : source;
   try { return { value: JSON.parse(contents), directory: isFile ? dirname(file) : host.cwd() }; }
   catch (error) { throw new CliError(`${isFile ? file : source === "-" ? "Standard input" : "The argument names no file and"} is not valid JSON: ${errorText(error)}`); }
-}
-
-export async function readInlineProfile(source: string, host: Host): Promise<InlineAgentProfile> {
-  const { value } = await readJson(source, host);
-  (await loadApiSchema()).check(value, { $ref: "InlineAgentProfile" }, "The profile");
-  return value as InlineAgentProfile;
 }
 
 /** Read and check the whole document, so that a mistake in the last profile stops the import before the first one. */
@@ -57,12 +52,12 @@ export async function readImport(source: string, host: Host): Promise<ImportBatc
   const documents = items.map((item, index): ImportDocument => {
     const what = list ? `Profile ${index + 1}` : "The profile";
     schema.check(item, { type: "object" }, what);
-    const { provision, ...profile } = item as AgentProfileInput & { provision?: Provision | null };
+    const { provision, $schema: _schema, ...profile } = item as AgentProfileInput & { provision?: Provision | null; $schema?: string };
     schema.check(provision ?? null, PROVISION, `${what}'s provision`);
-    if (provision?.vfs?.some(({ path }) => !path)) throw new CliError(`${what}'s provision has a folder with an empty path.`);
+    if (provision?.workspaces?.some(({ path }) => !path)) throw new CliError(`${what}'s provision has a folder with an empty path.`);
     schema.check(profile, { $ref: "AgentProfileInput" }, what);
     checkProfileId(profile.profileId);
-    return { profile, folders: (provision?.vfs ?? []).map(folder => ({ ...folder, path: resolve(directory, folder.path) })), validate: provision?.validate ?? {} };
+    return { profile, folders: (provision?.workspaces ?? []).map(folder => ({ ...folder, path: resolve(directory, folder.path) })), validate: provision?.validate ?? {} };
   });
   const ids = documents.map(({ profile }) => profile.profileId);
   const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
@@ -95,19 +90,18 @@ export async function importProfiles(client: LightspeedClient, batch: ImportBatc
 export function validateProfiles(client: LightspeedClient, batch: ImportBatch, provisioned: boolean): Promise<Report> {
   refuseSharedWorkspaces(batch);
   return eachProfile(batch, async (document, report) => {
-    const { profile: { config }, folders, validate } = document;
+    const { profile: { workspaces, mcpServers = [], environment }, folders, validate } = document;
     if (!provisioned) await checkFolders(document, report);
-    const { vfs, mcp, environments } = config?.features ?? {};
     const local = new Set(provisioned ? [] : folders.map(({ linkPath }) => linkPath));
-    if (validate.workspaces ?? true) for (const attachment of vfs?.workspaces ?? []) if (!local.has(attachment.path)) await checkAttachment(client, attachment, report);
-    if (validate.mcp ?? true) {
-      for (const { serverId } of mcp?.servers ?? []) {
+    if (validate.workspaces ?? true) for (const { path, workspaceId } of workspaces?.attached ?? []) {
+      if (!local.has(path)) await client.readWorkspace(workspaceId).catch(error => report.errors.push(`workspace ${workspaceId}, attached at ${path}, cannot be read: ${errorText(error)}`));
+    }
+    if (validate.mcpServers ?? true) {
+      for (const serverId of mcpServers) {
         await client.readMcpServer(serverId).catch(error => report.errors.push(`MCP server ${serverId} is not registered: ${errorText(error)}`));
       }
     }
-    // An inherited environment comes from the session that delegates, so there is nothing to look up.
-    const environmentIds = (environments?.environments ?? []).flatMap(({ inherit, environmentId }) => inherit || !environmentId ? [] : [environmentId]);
-    if ((validate.environments ?? true) && environmentIds.length) await checkEnvironments(client, environmentIds, report);
+    if ((validate.environment ?? true) && environment?.environmentId) await checkEnvironment(client, environment.environmentId, report);
   });
 }
 
@@ -122,22 +116,22 @@ async function eachProfile({ documents, list }: ImportBatch, check: (document: I
 }
 
 async function checkFolders({ profile, folders }: ImportDocument, { errors }: Report): Promise<void> {
-  if (folders.length && !profile.config?.features?.vfs) errors.push("provision.vfs needs config.features.vfs, which gives the profile its files");
+  if (folders.length && profile.environmentUse) errors.push("provision.workspaces does not go together with environmentUse: connect the workspaces to the environment instead");
   const linkPaths = folders.map(({ linkPath }) => linkPath);
   for (const [index, { path, linkPath }] of folders.entries()) {
-    if (linkPaths.indexOf(linkPath) !== index) errors.push(`provision.vfs has linkPath ${linkPath} twice`);
+    if (linkPaths.indexOf(linkPath) !== index) errors.push(`provision.workspaces has linkPath ${linkPath} twice`);
     try {
       const found = await lstat(path);
-      if (found.isSymbolicLink()) errors.push(`provision.vfs path ${path} must not be a symbolic link`);
-      else if (!found.isDirectory()) errors.push(`provision.vfs path ${path} must be a folder`);
+      if (found.isSymbolicLink()) errors.push(`provision.workspaces path ${path} must not be a symbolic link`);
+      else if (!found.isDirectory()) errors.push(`provision.workspaces path ${path} must be a folder`);
       else await readdir(path);
-    } catch (error) { errors.push(`provision.vfs path ${path} cannot be read: ${errorText(error)}`); }
+    } catch (error) { errors.push(`provision.workspaces path ${path} cannot be read: ${errorText(error)}`); }
   }
 }
 
 /** The workspace that a folder becomes. */
 function workspaceOf(profile: AgentProfileInput, { linkPath, workspaceId }: LocalFolder): string {
-  const existing = profile.config?.features?.vfs?.workspaces?.find(({ path }) => path === linkPath);
+  const existing = profile.workspaces?.attached?.find(({ path }) => path === linkPath);
   return workspaceId ?? existing?.workspaceId ?? `profile_${profile.profileId}_${linkPath.replace(/[^A-Za-z0-9_.:-]/g, "_").replace(/^_+|_+$/g, "") || "link"}`;
 }
 
@@ -145,7 +139,6 @@ function workspaceOf(profile: AgentProfileInput, { linkPath, workspaceId }: Loca
 function refuseSharedWorkspaces({ documents }: ImportBatch): void {
   const seen = new Map<string, string>();
   for (const { profile, folders } of documents) for (const folder of folders) {
-    if (folder.mode === "snapshot") continue;
     const id = workspaceOf(profile, folder);
     const other = seen.get(id);
     if (other !== undefined && other !== folder.path) throw new CliError(`${other} and ${folder.path} would both become the workspace ${id}. Give one of them another workspaceId.`);
@@ -153,20 +146,15 @@ function refuseSharedWorkspaces({ documents }: ImportBatch): void {
   }
 }
 
-/** Point the profile at a folder's snapshot, through a workspace unless it asks for the snapshot itself. */
+/** Put a folder's snapshot into its workspace, and attach that to the profile. */
 async function provision(client: LightspeedClient, profile: AgentProfileInput, folder: LocalFolder, snapshotRef: string): Promise<void> {
-  const { linkPath, mode = "workspace" } = folder;
-  const vfs = profile.config!.features!.vfs!;
-  const existing = vfs.workspaces?.find(({ path }) => path === linkPath);
-  let target: Pick<WorkspaceAttachment, "workspaceId" | "snapshotRef"> = { snapshotRef };
-  if (mode === "workspace") {
-    const id = workspaceOf(profile, folder);
-    await putWorkspace(client, id, snapshotRef);
-    target = { workspaceId: id };
-  }
-  const access = mode === "workspace" ? existing?.access ?? "edit" : existing && existing.access !== "edit" ? existing.access : "read";
-  const attachment: WorkspaceAttachment = { path: linkPath, access, ...target };
-  vfs.workspaces = existing ? vfs.workspaces!.map(item => item === existing ? attachment : item) : [...vfs.workspaces ?? [], attachment];
+  const { linkPath: path } = folder;
+  const workspaceId = workspaceOf(profile, folder);
+  await putWorkspace(client, workspaceId, snapshotRef);
+  const { attached = [], ...workspaces } = profile.workspaces ?? {};
+  const existing = attached.find(attachment => attachment.path === path);
+  const attachment: WorkspaceAttachment = { path, workspaceId, access: existing?.access ?? "edit" };
+  profile.workspaces = { ...workspaces, attached: existing ? attached.map(item => item === existing ? attachment : item) : [...attached, attachment] };
 }
 
 async function putWorkspace(client: LightspeedClient, workspaceId: string, snapshotRef: string): Promise<void> {
@@ -175,7 +163,7 @@ async function putWorkspace(client: LightspeedClient, workspaceId: string, snaps
   else if (current.workspace.headSnapshotRef !== snapshotRef) await client.updateWorkspace(workspaceId, { expectedRevision: current.workspace.revision, snapshotRef });
 }
 
-/** Leaves a profile that already has this content alone, because each write makes a revision that bots apply again. */
+/** Leaves a profile that already has this content alone, so that nobody has to compare revisions that say the same. */
 async function putProfile(client: LightspeedClient, profile: AgentProfileInput): Promise<AgentProfile> {
   const current = (await unlessMissing(client.readProfile(profile.profileId)))?.profile;
   if (current) {
@@ -186,24 +174,12 @@ async function putProfile(client: LightspeedClient, profile: AgentProfileInput):
   return (await client.putProfile({ profile, expectedRevision: current?.revision })).profile;
 }
 
-async function checkAttachment(client: LightspeedClient, { path, workspaceId, snapshotRef }: WorkspaceAttachment, { errors }: Report): Promise<void> {
-  try {
-    if (workspaceId) await client.readWorkspace(workspaceId);
-    else if (snapshotRef) await client.readSnapshot(snapshotRef);
-    else errors.push(`workspace attachment ${path} names neither a workspaceId nor a snapshotRef`);
-  } catch (error) {
-    errors.push(`workspace attachment ${path} refers to ${workspaceId ? `workspace ${workspaceId}` : `snapshot ${snapshotRef}`}, which cannot be read: ${errorText(error)}`);
-  }
-}
-
-async function checkEnvironments(client: LightspeedClient, environmentIds: string[], report: Report): Promise<void> {
+async function checkEnvironment(client: LightspeedClient, environmentId: string, report: Report): Promise<void> {
   let providers: Set<string>;
   try { providers = new Set((await client.listAvailableEnvironmentProviders()).providers.map(({ providerId }) => providerId)); }
   catch (error) { report.errors.push(`cannot list the environment providers: ${errorText(error)}`); return; }
-  for (const environmentId of environmentIds) {
-    try { describeEnvironment((await client.readEnvironment(environmentId)).environment, providers, report); }
-    catch (error) { report.errors.push(`environment ${environmentId} cannot be read: ${errorText(error)}`); }
-  }
+  try { describeEnvironment((await client.readEnvironment(environmentId)).environment, providers, report); }
+  catch (error) { report.errors.push(`environment ${environmentId} cannot be read: ${errorText(error)}`); }
 }
 
 export function describeEnvironment({ environmentId, state, status, source }: EnvironmentView, providers: ReadonlySet<string>, { notes, warnings, errors }: Report): void {

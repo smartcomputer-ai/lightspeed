@@ -24,7 +24,7 @@ pub(crate) use servers::ServerLaunch;
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:19091";
 
 /// Every daemon configuration variable shares this prefix; all of them are
-/// removed from the environment of every child process and job.
+/// removed from the environment of every child process.
 pub const ENV_PREFIX: &str = "LIGHTSPEED_ENVD_";
 /// Internal one-exec handoff for a registration key that configuration has
 /// already read and scrubbed. Never documented as operator configuration.
@@ -136,7 +136,7 @@ pub struct DaemonArgs {
     #[arg(long, env = "LIGHTSPEED_ENVD_FS_ROOT")]
     pub fs_root: Option<PathBuf>,
 
-    /// Daemon key, job records and transfer journal. Defaults to
+    /// Daemon key, records and files that arrive in parts. Defaults to
     /// `$XDG_STATE_HOME/lightspeed-envd`, else
     /// `$HOME/.local/state/lightspeed-envd` on Unix; the execution account's
     /// LocalAppData/lightspeed-envd on Windows. The data plane never addresses
@@ -228,7 +228,7 @@ pub struct DaemonConfig {
     pub read_only_fs: bool,
     /// Outbound registration, when a gateway URL is configured.
     pub registration: Option<RegistrationConfig>,
-    /// Environment variable names removed from every child process and job.
+    /// Environment variable names removed from every child process.
     pub scrubbed_env: Vec<String>,
 }
 

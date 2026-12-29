@@ -15,6 +15,10 @@ pub const AWAIT_TOOL_ID: &str = "concurrency.await";
 pub const CANCEL_TOOL_ID: &str = "concurrency.cancel";
 pub const DETACH_TOOL_ID: &str = "concurrency.detach";
 pub const SLEEP_TOOL_ID: &str = "concurrency.sleep";
+/// The tool that starts a command.
+pub const RUN_PROCESS_TOOL_ID: &str = "env.run_process";
+/// The tool that reads, types into and stops a command which is still running.
+pub const CONTINUE_PROCESS_TOOL_ID: &str = "env.continue_process";
 pub const MCP_FIND_TOOLS_TOOL_ID: &str = "mcp.find_tools";
 pub const MCP_CALL_TOOL_ID: &str = "mcp.call";
 
@@ -59,6 +63,9 @@ pub struct CoreAgentDrive {
     session_id: SessionId,
     state: CoreAgentState,
     steps_taken: usize,
+    /// Events `state` already has and the store does not. [`Self::follow_up`] hands
+    /// them out as one append, and [`Self::resume_appended`] takes them back.
+    unstored: Vec<UncommittedStoredEvent>,
 }
 
 impl CoreAgentDrive {
@@ -67,6 +74,7 @@ impl CoreAgentDrive {
             session_id,
             state,
             steps_taken: 0,
+            unstored: Vec::new(),
         }
     }
 
@@ -146,6 +154,57 @@ impl CoreAgentDrive {
         Ok(classify_core_agent_action(&self.state))
     }
 
+    /// Extend an append with everything that follows from it, up to the next thing
+    /// somebody else has to do: a model call, a tool call or a wait. The result is one
+    /// append, so a host stores a whole stretch of progress in one go.
+    ///
+    /// `hold` sees the state so far and the next events. It ends the stretch before
+    /// them when the host has something to do first.
+    ///
+    /// The drive runs ahead of the store until [`Self::resume_appended`] confirms the
+    /// append. If storing fails, the drive is of no use any more: start again from what
+    /// the store holds.
+    pub fn follow_up(
+        &mut self,
+        action: CoreAgentAction,
+        observed_at_ms: u64,
+        hold: impl Fn(&CoreAgentState, &[UncommittedStoredEvent]) -> bool,
+    ) -> Result<CoreAgentAction, CoreAgentDriveError> {
+        let CoreAgentAction::AppendEvents {
+            expected_head,
+            events,
+        } = action
+        else {
+            return Ok(action);
+        };
+        self.run_ahead(events)?;
+        // A step the harness refuses comes up again at the next plan. What led to it
+        // is stored all the same.
+        while let Ok(CoreAgentAction::AppendEvents { events, .. }) =
+            self.next_action_unbounded(observed_at_ms)
+        {
+            if hold(&self.state, &events) {
+                break;
+            }
+            self.run_ahead(events)?;
+        }
+        Ok(CoreAgentAction::AppendEvents {
+            expected_head,
+            events: self.unstored.clone(),
+        })
+    }
+
+    fn run_ahead(
+        &mut self,
+        events: Vec<UncommittedStoredEvent>,
+    ) -> Result<(), CoreAgentDriveError> {
+        for event in &events {
+            reduce_uncommitted(&mut self.state, event)?;
+        }
+        self.unstored.extend(events);
+        Ok(())
+    }
+
     pub fn resume_appended(
         &mut self,
         entries: Vec<StoredSessionEntry>,
@@ -154,6 +213,19 @@ impl CoreAgentDrive {
             .iter()
             .map(|entry| CoreAgentCodec.decode_entry(entry))
             .collect::<Result<Vec<_>, _>>()?;
+        let ahead = std::mem::take(&mut self.unstored);
+        if !ahead.is_empty() {
+            // The state has these events at the positions they were to get.
+            if decoded.len() != ahead.len()
+                || decoded.last().map(|entry| &entry.position) != self.state.reduced_to.as_ref()
+            {
+                return Err(DomainError::InvariantViolation(
+                    "the store placed events elsewhere than the drive that ran ahead of it".into(),
+                )
+                .into());
+            }
+            return Ok(decoded);
+        }
         for entry in &decoded {
             crate::core::apply::apply_event(&mut self.state, entry)?;
         }
@@ -378,13 +450,30 @@ impl CoreAgentDrive {
         if proposals.is_empty() {
             return Ok(classify_core_agent_action(&self.state));
         }
-        let proposals = with_run_terminal_side_effects(&self.state, proposals);
-        let events = proposals
+        let RunTerminalSideEffects {
+            proposals,
+            stopped_commands,
+        } = with_run_terminal_side_effects(&self.state, proposals);
+        let encode = |proposal: CoreAgentEventProposal| {
+            CoreAgentCodec.encode_uncommitted(&proposal.into_uncommitted(observed_at_ms))
+        };
+        let mut events = proposals
             .into_iter()
-            .map(|proposal| proposal.into_uncommitted(observed_at_ms))
-            .map(|event| CoreAgentCodec.encode_uncommitted(&event))
+            .map(encode)
             .collect::<Result<Vec<_>, _>>()?;
-        self.dry_run_append(&events)?;
+        let mut after = self.dry_run_append(&events)?;
+        // What the run stopped is written down for the next one. A closed session has
+        // no next one, and a pending compaction is frozen at its context revision.
+        if let Some((run_id, stopped)) = stopped_commands
+            && after.lifecycle.status == CoreAgentStatus::Open
+            && !after.context.compaction.is_pending()
+        {
+            let note = encode(crate::core::components::running_command::stopped_proposal(
+                &after, run_id, &stopped,
+            )?)?;
+            reduce_uncommitted(&mut after, &note)?;
+            events.push(note);
+        }
         Ok(CoreAgentAction::AppendEvents {
             expected_head: self.state.reduced_to.clone(),
             events,
@@ -395,25 +484,15 @@ impl CoreAgentDrive {
     /// it is durable. The store does not reduce, and every later read of the
     /// session does, so an event the reducer refuses must never get that far:
     /// one committed refusal leaves a log that can no longer be loaded.
-    fn dry_run_append(&self, events: &[UncommittedStoredEvent]) -> Result<(), CoreAgentDriveError> {
+    fn dry_run_append(
+        &self,
+        events: &[UncommittedStoredEvent],
+    ) -> Result<CoreAgentState, CoreAgentDriveError> {
         let mut state = self.state.clone();
         for event in events {
-            let entry = CoreAgentEntry {
-                position: SessionPosition {
-                    seq: EventSeq::new(
-                        state
-                            .reduced_to
-                            .as_ref()
-                            .map_or(1, |position| position.seq.as_u64().saturating_add(1)),
-                    ),
-                },
-                observed_at_ms: event.observed_at_ms,
-                joins: CoreAgentCodec.decode_joins(&event.joins)?,
-                event: CoreAgentCodec.decode_event(&event.event)?,
-            };
-            crate::core::apply::apply_event(&mut state, &entry)?;
+            reduce_uncommitted(&mut state, event)?;
         }
-        Ok(())
+        Ok(state)
     }
 
     fn increment_steps(&mut self, max_steps: Option<usize>) -> bool {
@@ -425,10 +504,39 @@ impl CoreAgentDrive {
     }
 }
 
+/// Apply an event the store does not hold yet, at the position it will get.
+fn reduce_uncommitted(
+    state: &mut CoreAgentState,
+    event: &UncommittedStoredEvent,
+) -> Result<(), CoreAgentDriveError> {
+    let entry = CoreAgentEntry {
+        position: SessionPosition {
+            seq: EventSeq::new(
+                state
+                    .reduced_to
+                    .as_ref()
+                    .map_or(1, |position| position.seq.as_u64().saturating_add(1)),
+            ),
+        },
+        observed_at_ms: event.observed_at_ms,
+        joins: CoreAgentCodec.decode_joins(&event.joins)?,
+        event: CoreAgentCodec.decode_event(&event.event)?,
+    };
+    crate::core::apply::apply_event(state, &entry)?;
+    Ok(())
+}
+
+struct RunTerminalSideEffects {
+    proposals: Vec<CoreAgentEventProposal>,
+    /// The run that ended and the running commands it stopped by ending.
+    stopped_commands: Option<(crate::RunId, Vec<crate::Promise>)>,
+}
+
 fn with_run_terminal_side_effects(
     state: &CoreAgentState,
     proposals: Vec<CoreAgentEventProposal>,
-) -> Vec<CoreAgentEventProposal> {
+) -> RunTerminalSideEffects {
+    let mut stopped_commands = None;
     let mut output = Vec::with_capacity(proposals.len());
     let mut cancelled = BTreeSet::<PromiseId>::new();
     for proposal in proposals {
@@ -452,9 +560,18 @@ fn with_run_terminal_side_effects(
                     promise_id: promise.promise_id.clone(),
                 }),
             ));
+            if promise.source.is_process() {
+                stopped_commands
+                    .get_or_insert_with(|| (run_id, Vec::new()))
+                    .1
+                    .push(promise.clone());
+            }
         }
     }
-    output
+    RunTerminalSideEffects {
+        proposals: output,
+        stopped_commands,
+    }
 }
 
 fn terminal_run_id_for_proposal(proposal: &CoreAgentEventProposal) -> Option<crate::RunId> {
@@ -1018,44 +1135,32 @@ pub(crate) fn tool_invocation_request(
                 workflow_tool,
                 promise_control: None,
                 remote_mcp,
+                commands: if call
+                    .tool_id()
+                    .is_some_and(|id| id.as_str() == CONTINUE_PROCESS_TOOL_ID)
+                {
+                    crate::core::components::running_command::session_commands(state)
+                } else {
+                    Vec::new()
+                },
             }
         })
         .collect::<Vec<_>>();
+    let config = state.lifecycle.config.as_ref();
     Ok(ToolInvocationBatchRequest {
         session_id: session_id.clone(),
         run_id,
         turn_id,
         batch_id,
         promise_id_base,
-        vfs_working_directory: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .and_then(|vfs| vfs.working_directory.clone()),
-        workspace_attachments: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .map(|vfs| vfs.workspaces.clone())
+        workspace_attachments: config
+            .and_then(|config| config.workspaces.as_ref())
+            .map(|workspaces| workspaces.attached.clone())
             .unwrap_or_default(),
-        active_environment_id: state.environment.active_environment_id.clone(),
-        environment_policy: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.environments.clone()),
-        subagents_policy: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.subagents.clone()),
-        code_mode_policy: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.code_mode.clone()),
+        environment: config.and_then(|config| config.environment.clone()),
+        environment_use: config.and_then(|config| config.environment_use.clone()),
+        subagents_policy: config.and_then(|config| config.delegation()),
+        code_mode_policy: config.and_then(|config| config.tools.code_mode),
         calls,
     })
 }
@@ -1396,15 +1501,27 @@ pub fn unpark_tool_batch_proposals(
     if parked.batch_id != command.batch_id {
         return Ok(Vec::new());
     }
+    let mut delivered = Vec::new();
     let result = match (&parked.suspension, command.output) {
         (
             ToolBatchSuspension::AwaitTool { .. },
             ToolBatchUnparkOutput::AwaitTool {
                 result_ref,
+                visible_ref,
                 additional_context,
                 attachments,
+                delivered: shown,
             },
-        ) => await_unpark_result(state, result_ref, additional_context, attachments)?,
+        ) => {
+            delivered = crate::core::components::running_command::newly_delivered(state, &shown);
+            await_unpark_result(
+                state,
+                result_ref,
+                visible_ref,
+                additional_context,
+                attachments,
+            )?
+        }
         (
             ToolBatchSuspension::JoinedWorkflowCalls { .. },
             ToolBatchUnparkOutput::JoinedWorkflowCalls { additional_context },
@@ -1456,6 +1573,10 @@ pub fn unpark_tool_batch_proposals(
         }),
     ));
     proposals.extend(tool_call_completed_proposals(state, None, result)?);
+    if !delivered.is_empty() {
+        proposals
+            .push(crate::core::components::running_command::delivered_proposal(joins, delivered));
+    }
     Ok(proposals)
 }
 
@@ -1561,6 +1682,7 @@ fn validate_supplemental_entries(
 fn await_unpark_result(
     state: &CoreAgentState,
     result_ref: BlobRef,
+    visible_ref: Option<BlobRef>,
     additional_context: Vec<ContextEntryInput>,
     attachments: Vec<crate::Attachment>,
 ) -> Result<ToolInvocationBatchResult, DomainError> {
@@ -1589,7 +1711,7 @@ fn await_unpark_result(
     let mut model_visible_context_entries = vec![ToolInvocationResult::tool_result_context_entry(
         call_id,
         ToolCallStatus::Succeeded,
-        result_ref.clone(),
+        visible_ref.unwrap_or_else(|| result_ref.clone()),
     )];
     model_visible_context_entries.extend(additional_context);
     Ok(ToolInvocationBatchResult {
@@ -1879,13 +2001,13 @@ fn tool_call_completed_proposals_inner(
 ) -> Result<Vec<CoreAgentEventProposal>, DomainError> {
     let mut proposals = Vec::new();
     let mut cancelled_in_result = BTreeSet::new();
+    let mut settled_in_result = BTreeSet::new();
     let mut minted_promises = BTreeSet::new();
     let mut pending_workflow_tool_invocations = BTreeMap::<crate::WorkflowToolId, u32>::new();
     let mut joined_calls = Vec::new();
     let mut joined_promise_proposals = Vec::new();
     let mut joined_tool_proposals = Vec::new();
     let mut raised_interactions = 0_u64;
-    let mut saw_environment_selection_effect = false;
     for mut result_item in result.results {
         let call_id = result_item.call_id.clone();
         let joins = CoreAgentJoins {
@@ -1907,46 +2029,8 @@ fn tool_call_completed_proposals_inner(
         // state is rebuilt from the log like everything else.
         let mut promise_proposals = Vec::new();
         let mut tool_proposals = Vec::new();
-        let mut environment_proposals = Vec::new();
         let mut saw_workflow_tool_effect = false;
         for effect in &result_item.effects {
-            if let Some(event) =
-                crate::core::components::environment::environment_event_from_effect(effect)?
-            {
-                // A sibling call completed earlier (per-call resumes) may
-                // already have selected an environment; the exclusivity
-                // invariant spans the whole batch, not one result set.
-                if saw_environment_selection_effect
-                    || (origin.is_none()
-                        && batch_has_terminal_environment_selection(state, result.batch_id))
-                {
-                    return Err(DomainError::InvariantViolation(
-                        "tool batch produced more than one environment selection effect".to_owned(),
-                    ));
-                }
-                if result_item.status != ToolCallStatus::Succeeded {
-                    return Err(DomainError::InvariantViolation(format!(
-                        "failed tool call {} produced an environment selection effect",
-                        call_id
-                    )));
-                }
-                if state
-                    .lifecycle
-                    .config
-                    .as_ref()
-                    .and_then(|config| config.features.environments.as_ref())
-                    .is_none()
-                {
-                    return Err(DomainError::InvariantViolation(
-                        "environment selection effect requires the environments feature".to_owned(),
-                    ));
-                }
-                saw_environment_selection_effect = true;
-                environment_proposals.push(CoreAgentEventProposal::new(
-                    joins.clone(),
-                    CoreAgentEvent::Environment(event),
-                ));
-            }
             if let Some(promise) =
                 crate::core::components::promise::promise_from_create_effect(effect, result.run_id)?
             {
@@ -1989,8 +2073,55 @@ fn tool_call_completed_proposals_inner(
                     CoreAgentEvent::Promise(PromiseEvent::Cancelled { promise_id }),
                 ));
             }
-            if let Some(promise_id) =
-                crate::core::components::promise::promise_id_from_detach_effect(effect)?
+            if let Some(settlement) =
+                crate::core::components::promise::settlement_from_effect(effect)?
+            {
+                let crate::core::components::promise::ObservedSettlement {
+                    promise_id,
+                    payload_ref,
+                    summary,
+                } = settlement;
+                let Some(promise) = state.promises.promises.get(&promise_id) else {
+                    if crate::core::components::promise::promise_was_pruned(state, &promise_id) {
+                        continue;
+                    }
+                    return Err(DomainError::InvariantViolation(format!(
+                        "promise settle effect references unknown promise {promise_id}"
+                    )));
+                };
+                if !promise.source.is_process() {
+                    return Err(DomainError::InvariantViolation(format!(
+                        "promise {promise_id} is not a command and settles through its producer"
+                    )));
+                }
+                if cancelled_in_result.contains(&promise_id)
+                    || !settled_in_result.insert(promise_id.clone())
+                {
+                    continue;
+                }
+                // Whoever watches the command may have settled it first. Then the
+                // first result stays, and this call only delivered it.
+                if !promise.status.is_terminal() {
+                    promise_proposals.push(CoreAgentEventProposal::new(
+                        joins.clone(),
+                        CoreAgentEvent::Promise(PromiseEvent::Resolved {
+                            promise_id: promise_id.clone(),
+                            payload_ref: Some(payload_ref),
+                            summary,
+                        }),
+                    ));
+                }
+                if !promise.delivered {
+                    promise_proposals.push(
+                        crate::core::components::running_command::delivered_proposal(
+                            joins.clone(),
+                            vec![promise_id],
+                        ),
+                    );
+                }
+            }
+            if let Some((promise_id, notify)) =
+                crate::core::components::promise::detach_from_effect(effect)?
             {
                 let Some(promise) = state.promises.promises.get(&promise_id) else {
                     if crate::core::components::promise::promise_was_pruned(state, &promise_id) {
@@ -2013,7 +2144,9 @@ fn tool_call_completed_proposals_inner(
                     continue;
                 }
                 match promise.scope {
-                    crate::PromiseScope::Session => continue,
+                    // Detaching again only decides about the follow-up run.
+                    crate::PromiseScope::Session if promise.notify == notify => continue,
+                    crate::PromiseScope::Session => {}
                     crate::PromiseScope::Run { run_id } if run_id == result.run_id => {}
                     crate::PromiseScope::Run { run_id } => {
                         return Err(DomainError::InvariantViolation(format!(
@@ -2024,7 +2157,7 @@ fn tool_call_completed_proposals_inner(
                 }
                 promise_proposals.push(CoreAgentEventProposal::new(
                     joins.clone(),
-                    CoreAgentEvent::Promise(PromiseEvent::Detached { promise_id }),
+                    CoreAgentEvent::Promise(PromiseEvent::Detached { promise_id, notify }),
                 ));
             }
             if let Some(invocation) =
@@ -2134,6 +2267,9 @@ fn tool_call_completed_proposals_inner(
                                     payload_ref: None,
                                     error_ref: None,
                                     deadline_at_ms,
+                                    notify: true,
+                                    summary: None,
+                                    delivered: false,
                                 },
                             }),
                         ));
@@ -2200,11 +2336,9 @@ fn tool_call_completed_proposals_inner(
             ));
             proposals.extend(promise_proposals);
             proposals.extend(tool_proposals);
-            proposals.extend(environment_proposals);
             proposals.extend(interaction_proposals);
         } else if !promise_proposals.is_empty()
             || !tool_proposals.is_empty()
-            || !environment_proposals.is_empty()
             || !interaction_proposals.is_empty()
         {
             return Err(DomainError::InvariantViolation(
@@ -2252,24 +2386,6 @@ fn tool_call_completed_proposals_inner(
         proposals.extend(joined_tool_proposals);
     }
     Ok(proposals)
-}
-
-fn batch_has_terminal_environment_selection(state: &CoreAgentState, batch_id: ToolBatchId) -> bool {
-    state
-        .runs
-        .active
-        .as_ref()
-        .and_then(|active_run| active_run.tool_batches.get(&batch_id))
-        .is_some_and(|batch| {
-            batch.calls.iter().any(|call_state| {
-                call_state.result.as_ref().is_some_and(|result| {
-                    result
-                        .effects
-                        .iter()
-                        .any(crate::core::components::environment::is_environment_selection_effect)
-                })
-            })
-        })
 }
 
 fn validate_tool_batch_result(result: &ToolInvocationBatchResult) -> Result<(), DomainError> {
@@ -2379,8 +2495,8 @@ mod tests {
     use super::*;
     use crate::{
         BlobRef, CommandRejectionDetails, CommandRejectionKind, CompactionPolicy,
-        ContextCompactionStatus, ContextCompactionTrigger, ContextConfig, ContextEntry,
-        ContextEntryId, ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextRemovalReason,
+        ContextCompactionStatus, ContextCompactionTrigger, ContextEntry, ContextEntryId,
+        ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextRemovalReason,
         CoreAgentCommand, FunctionToolSpec, LlmGenerationFacts, LlmRequest, ModelSelection,
         OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND, ObservedToolCall, ProviderApiKind, RunConfig,
         RunFailureKind, RunId, RunRequestCommand, RunRequestSource, RunStatus, SessionConfig,
@@ -2390,20 +2506,11 @@ mod tests {
     };
 
     fn config() -> SessionConfig {
-        SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "gpt-test".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: Default::default(),
-        }
+        SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+        })
     }
 
     fn run_config() -> RunConfig {
@@ -2415,7 +2522,7 @@ mod tests {
         target_tokens: Option<u32>,
     ) -> SessionConfig {
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::ProviderStandalone {
+        config.options.compaction = Some(CompactionPolicy::ProviderStandalone {
             compact_threshold_tokens,
             target_tokens,
         });
@@ -2677,7 +2784,13 @@ mod tests {
 
     fn open_session_with_config(drive: &mut CoreAgentDrive, config: SessionConfig) {
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config,
+                },
+                10,
+            )
             .expect("open");
         commit_action(drive, open);
     }
@@ -2704,6 +2817,7 @@ mod tests {
             source: RunRequestSource::Input { input },
             run_config,
             model_facts: Default::default(),
+            prepare_at_start: false,
         })
     }
 
@@ -2902,47 +3016,29 @@ mod tests {
     }
 
     #[test]
-    fn tool_batch_carries_admitted_runtime_policies_and_active_environment() {
+    fn a_tool_batch_carries_the_machine_and_the_grants() {
         let session_id = SessionId::new("session-environment-runtime");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let mut session_config = config();
-        let environments = crate::EnvironmentsFeature {
-            selection: true,
-            environments: vec![crate::EnvironmentAttachment {
-                environment_id: "environment-a".to_owned(),
-                default: false,
-                access: crate::EnvironmentAccess::Exec,
-                working_directory: Some("/srv".to_owned()),
-            }],
-            ..crate::EnvironmentsFeature::default()
-        };
-        session_config.features.environments = Some(environments.clone());
-        session_config.features.subagents = Some(test_subagents_feature());
-        session_config.features.code_mode = Some(crate::CodeModeFeature::default());
+        let access = environment_use(crate::EnvironmentAccess::Exec);
+        session_config.environment = Some(machine("environment-a"));
+        session_config.environment_use = Some(access.clone());
+        session_config.subagents = Some(test_subagents());
+        session_config.tools.code_mode = Some(crate::CodeModeConfig::default());
         open_session_with_config(&mut drive, session_config);
-        let set_active = drive
-            .admit_command(
-                CoreAgentCommand::SetActiveEnvironment {
-                    environment_id: crate::EnvironmentId::new("environment-a"),
-                },
-                11,
-            )
-            .expect("set active environment");
-        commit_action(&mut drive, set_active);
         install_test_tool(&mut drive, "environment_read");
         request_run(&mut drive, BlobRef::from_bytes(b"input"));
         let generation = drive_until_generate(&mut drive);
         let request = drive_until_tool_batch_request(&mut drive, generation, "environment_read");
 
         assert_eq!(
-            request.active_environment_id,
-            Some(crate::EnvironmentId::new("environment-a"))
+            request.machine(),
+            Some((&machine("environment-a"), &access))
         );
-        assert_eq!(request.environment_policy, Some(environments));
-        assert_eq!(request.subagents_policy, Some(test_subagents_feature()));
+        assert_eq!(request.subagents_policy, Some(test_subagents()));
         assert_eq!(
             request.code_mode_policy,
-            Some(crate::CodeModeFeature::default())
+            Some(crate::CodeModeConfig::default())
         );
     }
 
@@ -2954,21 +3050,18 @@ mod tests {
         let checkpoint = drive.state().clone();
         let mut entries = Vec::new();
         for feature in [
-            Some(crate::CodeModeFeature {
-                allowed_tools: Some(vec!["concurrency.sleep".into()]),
-                limits: crate::CodeModeLimits {
-                    timeout_ms: 500,
-                    ..Default::default()
-                },
+            Some(crate::CodeModeConfig {
+                timeout_ms: 500,
                 ..Default::default()
             }),
             None,
         ] {
             let mut config = drive.state().lifecycle.config.clone().unwrap();
-            config.features.code_mode = feature.clone();
+            config.tools.code_mode = feature;
             let action = drive
                 .admit_command(
                     CoreAgentCommand::ReplaceSessionConfig {
+                        origin: Default::default(),
                         expected_revision: Some(drive.state().lifecycle.config_revision),
                         config,
                     },
@@ -2983,7 +3076,7 @@ mod tests {
                     .config
                     .as_ref()
                     .unwrap()
-                    .features
+                    .tools
                     .code_mode,
                 feature
             );
@@ -3005,10 +3098,7 @@ mod tests {
         let session_id = SessionId::new("code-presentation");
         let mut drive = CoreAgentDrive::from_replayed(session_id.clone(), CoreAgentState::new());
         let mut session_config = config();
-        session_config.features.code_mode = Some(crate::CodeModeFeature {
-            allowed_tools: Some(vec!["concurrency.await".into()]),
-            ..Default::default()
-        });
+        session_config.tools.code_mode = Some(Default::default());
         open_session_with_config(&mut drive, session_config);
         install_test_tool(&mut drive, "await");
         request_run(&mut drive, BlobRef::from_bytes(b"input"));
@@ -3025,10 +3115,7 @@ mod tests {
             }
         }
         let original = original.expect("generation");
-        assert_eq!(
-            original.request.code_mode.as_ref().unwrap().allowed_tools,
-            [ToolId::new("concurrency.await")].into_iter().collect()
-        );
+        assert!(original.request.code_mode.is_some());
         let mut replayed = checkpoint;
         for entry in entries {
             let stored = CoreAgentCodec.encode_entry(&entry).unwrap();
@@ -3046,288 +3133,108 @@ mod tests {
     }
 
     #[test]
-    fn configuring_a_new_default_activates_an_unselected_session_and_replays() {
-        for initially_attached in [false, true] {
-            let mut drive = CoreAgentDrive::from_replayed(
-                SessionId::new("session-default"),
-                CoreAgentState::new(),
-            );
-            let attachment = |id: &str, default| crate::EnvironmentAttachment {
-                environment_id: id.to_owned(),
-                default,
-                access: crate::EnvironmentAccess::Read,
-                working_directory: None,
-            };
-            let mut initial = config();
-            if initially_attached {
-                initial.features.environments = Some(crate::EnvironmentsFeature {
-                    environments: vec![attachment("environment-a", false)],
-                    ..Default::default()
-                });
-            }
-            open_session_with_config(&mut drive, initial);
-            let checkpoint = drive.state().clone();
-            let mut log = Vec::new();
-            let mut updated = drive.state().lifecycle.config.clone().unwrap();
-            updated.features.environments = Some(crate::EnvironmentsFeature {
-                environments: vec![attachment("environment-a", true)],
-                ..Default::default()
-            });
-            let action = drive
-                .admit_command(
-                    CoreAgentCommand::ReplaceSessionConfig {
-                        expected_revision: Some(drive.state().lifecycle.config_revision),
-                        config: updated.clone(),
-                    },
-                    20,
-                )
-                .unwrap();
-            log.extend(commit_action(&mut drive, action));
-            assert_eq!(
-                drive
-                    .state()
-                    .environment
-                    .active_environment_id
-                    .as_ref()
-                    .map(|id| id.as_str()),
-                Some("environment-a")
-            );
-
-            // Clearing is intentional: an unchanged default must not reactivate
-            // during retries or unrelated attachment changes.
-            let clear = drive
-                .admit_command(CoreAgentCommand::ClearActiveEnvironment, 21)
-                .unwrap();
-            log.extend(commit_action(&mut drive, clear));
-            let retry = drive
-                .admit_command(
-                    CoreAgentCommand::ReplaceSessionConfig {
-                        expected_revision: None,
-                        config: updated.clone(),
-                    },
-                    22,
-                )
-                .unwrap();
-            assert!(matches!(retry, CoreAgentAction::Idle));
-            updated
-                .features
-                .environments
-                .as_mut()
-                .unwrap()
-                .environments
-                .push(attachment("environment-b", false));
-            let unrelated = drive
-                .admit_command(
-                    CoreAgentCommand::ReplaceSessionConfig {
-                        expected_revision: None,
-                        config: updated.clone(),
-                    },
-                    23,
-                )
-                .unwrap();
-            log.extend(commit_action(&mut drive, unrelated));
-            assert_eq!(drive.state().environment.active_environment_id, None);
-
-            let attachments = &mut updated.features.environments.as_mut().unwrap().environments;
-            attachments[0].default = false;
-            attachments[1].default = true;
-            let changed_default = drive
-                .admit_command(
-                    CoreAgentCommand::ReplaceSessionConfig {
-                        expected_revision: None,
-                        config: updated,
-                    },
-                    24,
-                )
-                .unwrap();
-            log.extend(commit_action(&mut drive, changed_default));
-            assert_eq!(
-                drive
-                    .state()
-                    .environment
-                    .active_environment_id
-                    .as_ref()
-                    .map(|id| id.as_str()),
-                Some("environment-b")
-            );
-
-            let mut replayed = checkpoint;
-            for entry in log {
-                let stored = CoreAgentCodec.encode_entry(&entry).unwrap();
-                crate::apply_event(
-                    &mut replayed,
-                    &CoreAgentCodec.decode_entry(&stored).unwrap(),
-                )
-                .unwrap();
-            }
-            assert_eq!(&replayed, drive.state());
-        }
-    }
-
-    #[test]
-    fn config_replace_clears_an_active_environment_that_is_no_longer_attached() {
-        let session_id = SessionId::new("session-environment-detach");
-        let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
-        let attachment = |id: &str| crate::EnvironmentAttachment {
-            environment_id: id.to_owned(),
-            default: false,
-            access: crate::EnvironmentAccess::Read,
-            working_directory: None,
+    fn a_replaced_configuration_moves_the_session_and_records_its_origin() {
+        let origin = |config_revision, profile_revision| crate::ConfigOrigin {
+            config_revision,
+            profile_id: Some("coder".to_owned()),
+            profile_revision: Some(profile_revision),
         };
-        let mut session_config = config();
-        session_config.features.environments = Some(crate::EnvironmentsFeature {
-            environments: vec![attachment("environment-a"), attachment("environment-b")],
-            ..crate::EnvironmentsFeature::default()
-        });
-        open_session_with_config(&mut drive, session_config.clone());
-
-        let unlisted = drive.admit_command(
-            CoreAgentCommand::SetActiveEnvironment {
-                environment_id: crate::EnvironmentId::new("environment-c"),
-            },
-            10,
-        );
-        assert!(
-            unlisted.is_err(),
-            "an unattached environment cannot be activated"
-        );
-        let set_active = drive
-            .admit_command(
-                CoreAgentCommand::SetActiveEnvironment {
-                    environment_id: crate::EnvironmentId::new("environment-a"),
-                },
-                11,
-            )
-            .expect("set active environment");
-        commit_action(&mut drive, set_active);
-
-        // Dropping the default only: the live selection is untouched.
-        let mut narrowed = session_config.clone();
-        narrowed
-            .features
-            .environments
-            .as_mut()
-            .unwrap()
-            .environments[1]
-            .default = true;
-        let replace = drive
-            .admit_command(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config: narrowed.clone(),
-                },
-                12,
-            )
-            .expect("replace config keeping the active attachment");
-        commit_action(&mut drive, replace);
+        let on = |environment_id: &str| {
+            let mut config = config();
+            config.environment = Some(machine(environment_id));
+            config.environment_use = Some(environment_use(crate::EnvironmentAccess::Read));
+            config
+        };
+        let put = |config, origin| CoreAgentCommand::ReplaceSessionConfig {
+            expected_revision: None,
+            config,
+            origin,
+        };
+        let mut logged = LoggedDrive::open(on("environment-a"), &[]);
         assert_eq!(
-            drive.state().environment.active_environment_id,
-            Some(crate::EnvironmentId::new("environment-a"))
+            logged.drive.state().lifecycle.origin,
+            Some(Default::default())
         );
+        let refuse = CoreAgentCommand::RefuseSessionConfig {
+            origin: origin(1, 7),
+            message: "the profile has another provider".to_owned(),
+        };
+        logged.admit(refuse.clone());
+        let state = logged.drive.state();
+        assert_eq!(state.lifecycle.config_revision, 0);
+        assert_eq!(
+            state.lifecycle.refused.as_ref().unwrap().origin,
+            origin(1, 7)
+        );
+        assert_eq!(state.lifecycle.origin, Some(Default::default()));
+        assert!(crate::admit_command(state, refuse, 1).unwrap().is_empty());
 
-        // Removing the active attachment clears the pointer in the same batch.
-        narrowed
-            .features
-            .environments
-            .as_mut()
-            .unwrap()
-            .environments
-            .remove(0);
-        let replace = drive
-            .admit_command(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config: narrowed,
-                },
-                13,
-            )
-            .expect("replace config dropping the active attachment");
-        commit_action(&mut drive, replace);
-        assert_eq!(drive.state().environment.active_environment_id, None);
+        logged.admit(put(on("environment-b"), origin(1, 8)));
+        let state = logged.drive.state();
+        assert_eq!(
+            state.environment().unwrap().0.environment_id,
+            "environment-b"
+        );
+        assert_eq!(state.lifecycle.origin, Some(origin(1, 8)));
+        assert_eq!(state.lifecycle.refused, None);
+        assert_eq!(state.lifecycle.config_revision, 1);
+
+        // Nothing new is nothing to record, but another origin is.
+        let same = put(on("environment-b"), origin(1, 8));
+        assert!(crate::admit_command(state, same, 1).unwrap().is_empty());
+        logged.admit(put(on("environment-b"), origin(1, 9)));
+        assert_eq!(logged.drive.state().lifecycle.origin, Some(origin(1, 9)));
+        logged.assert_replays(|_| {});
     }
 
     #[test]
-    fn a_put_fills_the_pointer_it_leaves_empty_only_with_a_new_default() {
-        fn attachment(id: &str, default: bool) -> crate::EnvironmentAttachment {
-            crate::EnvironmentAttachment {
-                environment_id: id.to_owned(),
-                default,
-                access: crate::EnvironmentAccess::Read,
-                working_directory: None,
-            }
+    fn the_former_events_of_an_active_machine_change_nothing() {
+        let mut state = CoreAgentState::new();
+        for (seq, event) in [
+            crate::EnvironmentEvent::ActiveEnvironmentSet {
+                environment_id: crate::EnvironmentId::new("environment-a"),
+            },
+            crate::EnvironmentEvent::ActiveEnvironmentCleared,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = CoreAgentEntry {
+                position: SessionPosition {
+                    seq: crate::EventSeq::new(seq as u64 + 1),
+                },
+                observed_at_ms: 1,
+                joins: Default::default(),
+                event: CoreAgentEvent::Environment(event),
+            };
+            let stored = CoreAgentCodec.encode_entry(&entry).unwrap();
+            crate::apply_event(&mut state, &CoreAgentCodec.decode_entry(&stored).unwrap()).unwrap();
         }
-        fn attaching(attachments: Vec<crate::EnvironmentAttachment>) -> SessionConfig {
-            let mut document = config();
-            document.features.environments = Some(crate::EnvironmentsFeature {
-                environments: attachments,
-                ..Default::default()
-            });
-            document
-        }
-        fn put(logged: &mut LoggedDrive, config: SessionConfig) {
-            logged.admit(CoreAgentCommand::ReplaceSessionConfig {
-                expected_revision: None,
-                config,
-            });
-        }
-        let active = |logged: &LoggedDrive| {
-            logged
-                .drive
-                .state()
-                .environment
-                .active_environment_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned())
-        };
-        let session_on_a = || {
-            let mut logged = LoggedDrive::open(attaching(vec![attachment("a", false)]), &[]);
-            logged.admit(CoreAgentCommand::SetActiveEnvironment {
-                environment_id: crate::EnvironmentId::new("a"),
-            });
-            logged
-        };
-
-        // A swap clears the old machine and lands on the new default.
-        let mut logged = session_on_a();
-        put(&mut logged, attaching(vec![attachment("b", true)]));
-        assert_eq!(active(&logged).as_deref(), Some("b"));
-        logged.assert_replays(|_| {});
-
-        // Removing the machine with no new default leaves nothing active.
-        let mut logged = session_on_a();
-        put(&mut logged, attaching(vec![attachment("b", false)]));
-        assert_eq!(active(&logged), None);
-
-        // A live selection the document keeps is never overridden.
-        let mut logged = session_on_a();
-        put(
-            &mut logged,
-            attaching(vec![attachment("a", false), attachment("b", true)]),
-        );
-        assert_eq!(active(&logged).as_deref(), Some("a"));
-
-        // Nothing active plus a new default ends active.
-        let mut logged = LoggedDrive::open(config(), &[]);
-        put(&mut logged, attaching(vec![attachment("b", true)]));
-        assert_eq!(active(&logged).as_deref(), Some("b"));
-
-        // An unchanged default never reactivates after an explicit deactivation,
-        // even when the same put edits the attachments around it.
-        logged.admit(CoreAgentCommand::ClearActiveEnvironment);
-        put(
-            &mut logged,
-            attaching(vec![attachment("b", true), attachment("c", false)]),
-        );
-        assert_eq!(active(&logged), None);
-        logged.assert_replays(|_| {});
+        state.reduced_to = None;
+        assert_eq!(state, CoreAgentState::new());
     }
 
-    fn test_subagents_feature() -> crate::SubagentsFeature {
-        crate::SubagentsFeature {
-            agents: vec![crate::SubagentAgentConfig {
-                profile_id: "reviewer".to_owned(),
-            }],
-            ..crate::SubagentsFeature::default()
+    fn machine(environment_id: &str) -> crate::SessionEnvironment {
+        crate::SessionEnvironment {
+            environment_id: environment_id.to_owned(),
+            directory: Some("/srv".to_owned()),
+        }
+    }
+
+    fn environment_use(access: crate::EnvironmentAccess) -> crate::EnvironmentUse {
+        crate::EnvironmentUse {
+            access,
+            instructions: false,
+            skills: false,
+            mcp_servers: false,
+            agents: false,
+        }
+    }
+
+    fn test_subagents() -> crate::SubagentsConfig {
+        crate::SubagentsConfig {
+            agents: vec!["reviewer".to_owned()],
+            ..Default::default()
         }
     }
 
@@ -3388,6 +3295,9 @@ mod tests {
                 payload_ref: None,
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
     }
@@ -3434,6 +3344,8 @@ mod tests {
                 result_ref: BlobRef::from_bytes(b"await output"),
                 additional_context: Vec::new(),
                 attachments: Vec::new(),
+                delivered: Vec::new(),
+                visible_ref: None,
             },
         })
     }
@@ -3540,7 +3452,13 @@ mod tests {
         let mut entries = Vec::new();
 
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         entries.extend(commit_action(&mut drive, open));
         let request_run = drive
@@ -4840,7 +4758,7 @@ mod tests {
                     model: "claude-opus-5".to_owned(),
                 };
             }
-            session_config.context.compaction = Some(crate::CompactionPolicy::ProviderTriggered {
+            session_config.options.compaction = Some(crate::CompactionPolicy::ProviderTriggered {
                 compact_threshold_tokens: None,
             });
             open_session_with_config(&mut drive, session_config);
@@ -5057,7 +4975,7 @@ mod tests {
             vec![ObservedToolCall {
                 call_id: crate::ToolCallId::new("read-skill"),
                 target: Some(ToolId::new("vfs.read_file").into()),
-                tool_name: ToolName::new("vfs_read_file"),
+                tool_name: ToolName::new("read_file"),
                 provider_kind: None,
                 arguments_ref: BlobRef::from_bytes(br#"{"path":"/skills/review/SKILL.md"}"#),
                 native_call_ref: None,
@@ -5320,7 +5238,7 @@ mod tests {
         let mut drive =
             CoreAgentDrive::from_replayed(SessionId::new("capacity"), CoreAgentState::new());
         let mut config = config();
-        config.context.input_limit_tokens = Some(100_000);
+        config.options.input_limit_tokens = Some(100_000);
         open_session_with_config(&mut drive, config);
         assert_eq!(
             crate::compaction_input_limit_tokens(drive.state()),
@@ -5370,6 +5288,7 @@ mod tests {
                 input_limit_tokens,
                 ..Default::default()
             },
+            prepare_at_start: false,
         })
     }
 
@@ -5381,8 +5300,9 @@ mod tests {
         let open_config = standalone_compaction_config(None, None);
         let mut logged = LoggedDrive::open(open_config.clone(), &["search"]);
         let mut replaced = open_config;
-        replaced.limits.max_turns = Some(50);
+        replaced.options.max_output_tokens = Some(50);
         logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            origin: Default::default(),
             expected_revision: None,
             config: replaced,
         });
@@ -5429,6 +5349,7 @@ mod tests {
             source: RunRequestSource::Input { input },
             run_config: run_config(),
             model_facts,
+            prepare_at_start: false,
         })
     }
 
@@ -5477,7 +5398,7 @@ mod tests {
             let mut logged = LoggedDrive::open(config, &["search"]);
             let state = logged.drive.state();
             assert_eq!(
-                state.lifecycle.config.as_ref().unwrap().context.compaction,
+                state.lifecycle.config.as_ref().unwrap().options.compaction,
                 None
             );
             assert_eq!(
@@ -5505,48 +5426,6 @@ mod tests {
             until_compaction(&mut logged);
             logged.assert_replays(|_| {});
         }
-    }
-
-    /// A session opened when an omitted policy was written in as standalone keeps it:
-    /// a document that still omits it changes nothing, so replaying that replacement
-    /// stays a no-op.
-    #[test]
-    fn a_session_with_written_standalone_compaction_keeps_it_when_a_document_omits_it() {
-        let mut logged = LoggedDrive::open(standalone_compaction_config(None, None), &[]);
-        let revision = logged.drive.state().lifecycle.config_revision;
-        let unchanged = logged
-            .drive
-            .admit_command(
-                CoreAgentCommand::ReplaceSessionConfig {
-                    expected_revision: None,
-                    config: config(),
-                },
-                50,
-            )
-            .expect("admit");
-        assert!(
-            !matches!(unchanged, CoreAgentAction::AppendEvents { .. }),
-            "the same document as written"
-        );
-        assert_eq!(logged.drive.state().lifecycle.config_revision, revision);
-
-        let mut changed = config();
-        changed.limits.max_turns = Some(5);
-        logged.admit(CoreAgentCommand::ReplaceSessionConfig {
-            expected_revision: None,
-            config: changed,
-        });
-        let state = logged.drive.state();
-        assert_eq!(state.lifecycle.config_revision, revision + 1);
-        assert_eq!(
-            state.lifecycle.config.as_ref().unwrap().context.compaction,
-            Some(standalone(None, None))
-        );
-        assert_eq!(
-            compaction_source(&logged.drive),
-            crate::CompactionModeSource::Session
-        );
-        logged.assert_replays(|_| {});
     }
 
     #[test]
@@ -5589,7 +5468,7 @@ mod tests {
     #[test]
     fn a_session_compaction_wins_over_the_model_default() {
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         let mut logged = LoggedDrive::open(config, &["search"]);
         logged.admit(run_with_facts(
             user_input(BlobRef::from_bytes(b"input")),
@@ -5833,65 +5712,36 @@ mod tests {
         }
     }
 
-    /// A run an answer starts is admitted in the harness, without run preparation. It
-    /// takes the facts the last generation recorded for the same model, and its limit
-    /// only when the session declares none.
+    /// The host prepares a run that an answer starts, like every other.
     #[test]
-    fn an_interaction_started_run_takes_the_last_generations_facts() {
-        let facts = crate::RunModelFacts {
-            input_limit_tokens: Some(90_000),
-            input_types: input_types(&[crate::ModelInputType::Text, crate::ModelInputType::Image]),
-            model_defaults: crate::ModelSettingDefaults {
-                reasoning_effort: Some("low".to_owned()),
-                ..Default::default()
-            },
-        };
-        let mut declared = config();
-        declared.context.input_limit_tokens = Some(50_000);
-        let without_limit = crate::RunModelFacts {
-            input_limit_tokens: None,
-            ..facts.clone()
-        };
-        for (config, recorded, inherited) in [
-            (config(), facts.clone(), facts.clone()),
-            (declared, without_limit.clone(), without_limit),
-        ] {
-            let mut logged = LoggedDrive::open(config, &["fn_a"]);
-            logged.admit(run_with_facts(
-                user_input(BlobRef::from_bytes(b"input")),
-                recorded,
-            ));
-            let request = logged.until_generate();
-            logged.resume(tool_call_turn(
-                &request,
-                LlmFinish::ToolCalls,
-                vec![observed_call("call_q", "fn_a")],
-            ));
-            let batch = logged.until_tools();
-            logged_call_result(
-                &mut logged,
-                batch.batch_id,
-                per_call_result(
-                    &batch.calls[0].call_id,
-                    ToolCallStatus::Succeeded,
-                    vec![question_effect()],
-                ),
-            );
-            let request = logged.until_generate();
-            logged.resume(final_turn(&request));
-            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+    fn an_interaction_started_run_waits_for_its_preparation() {
+        let mut logged = LoggedDrive::open(config(), &["fn_a"]);
+        logged.request_run(b"input");
+        let request = logged.until_generate();
+        logged.resume(tool_call_turn(
+            &request,
+            LlmFinish::ToolCalls,
+            vec![observed_call("call_q", "fn_a")],
+        ));
+        let batch = logged.until_tools();
+        logged_call_result(
+            &mut logged,
+            batch.batch_id,
+            per_call_result(
+                &batch.calls[0].call_id,
+                ToolCallStatus::Succeeded,
+                vec![question_effect()],
+            ),
+        );
+        let request = logged.until_generate();
+        logged.resume(final_turn(&request));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
 
-            let entries = logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
-            let accepted = entries
-                .iter()
-                .find_map(|entry| match &entry.event {
-                    CoreAgentEvent::Run(RunEvent::Accepted(run)) => Some(run),
-                    _ => None,
-                })
-                .expect("the answer starts a run");
-            assert_eq!(accepted.model_facts, inherited);
-            logged.assert_replays(|_| {});
-        }
+        logged.admit(answer(crate::InteractionAction::Accept, "answer-1"));
+        assert!(matches!(logged.pump(), CoreAgentAction::Idle));
+        let run = logged.drive.state().runs.active.as_ref().expect("active");
+        assert!(run.needs_preparation());
+        logged.assert_replays(|_| {});
     }
 
     /// Discovery failed: the run has no limit, and the provider's overflow does the work.
@@ -5987,7 +5837,7 @@ mod tests {
         let session_id = SessionId::new("generation-observation");
         let mut drive = CoreAgentDrive::from_replayed(session_id.clone(), CoreAgentState::new());
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         open_session_with_config(&mut drive, config);
         let mut overrides = run_config();
         overrides.model_override = Some(ModelSelection {
@@ -6015,6 +5865,7 @@ mod tests {
                         input_limit_tokens: Some(64_000),
                         ..Default::default()
                     },
+                    prepare_at_start: false,
                 }),
                 20,
             )
@@ -6117,7 +5968,7 @@ mod tests {
         let mut drive =
             CoreAgentDrive::from_replayed(SessionId::new("disabled"), CoreAgentState::new());
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         open_session_with_config(&mut drive, config);
         upsert(
             &mut drive,
@@ -6160,7 +6011,7 @@ mod tests {
                 .config
                 .as_ref()
                 .unwrap()
-                .context
+                .options
                 .compaction,
             Some(CompactionPolicy::Disabled)
         );
@@ -7092,6 +6943,7 @@ mod tests {
                 promise_id: id.clone(),
                 resolution: crate::PromiseResolution::Resolved {
                     payload_ref: Some(payload.clone()),
+                    summary: None,
                 },
             };
             if before_park {
@@ -7135,6 +6987,7 @@ mod tests {
                 promise_id: id.clone(),
                 resolution: crate::PromiseResolution::Resolved {
                     payload_ref: Some(payload.clone()),
+                    summary: None,
                 },
             });
             if completion_first {
@@ -7448,7 +7301,10 @@ mod tests {
         admit_logged(
             &mut drive,
             &mut log,
-            CoreAgentCommand::OpenSession { config: config() },
+            CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config: config(),
+            },
         );
         let spec = test_tool_spec("fn_a");
         admit_logged(
@@ -7819,7 +7675,10 @@ mod tests {
         admit_logged(
             &mut drive,
             &mut log,
-            CoreAgentCommand::OpenSession { config: config() },
+            CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config: config(),
+            },
         );
         let spec = test_tool_spec("fn_a");
         admit_logged(
@@ -8049,7 +7908,13 @@ mod tests {
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
 
         let action = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("admit command");
 
         assert!(matches!(action, CoreAgentAction::AppendEvents { .. }));
@@ -8061,7 +7926,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let action = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("admit command");
 
         assert_eq!(drive.state().lifecycle.status, CoreAgentStatus::New);
@@ -8076,15 +7947,22 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
 
         let mut next = config();
-        next.generation.max_output_tokens = Some(2048);
+        next.options.max_output_tokens = Some(2048);
         let action = drive
             .admit_command(
                 CoreAgentCommand::ReplaceSessionConfig {
+                    origin: Default::default(),
                     expected_revision: Some(0),
                     config: next,
                 },
@@ -8100,7 +7978,7 @@ mod tests {
             .as_ref()
             .expect("session config");
         assert_eq!(drive.state().lifecycle.config_revision, 1);
-        assert_eq!(config.generation.max_output_tokens, Some(2048));
+        assert_eq!(config.options.max_output_tokens, Some(2048));
     }
 
     #[test]
@@ -8114,6 +7992,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: uuid::Uuid::from_u128(7),
                     workflow_tools: crate::DeclaredSessionWorkflowTools::v1(
@@ -8140,10 +8019,11 @@ mod tests {
         let declared_bindings = drive.state().workflow_tools.clone();
 
         let mut next = config();
-        next.generation.max_output_tokens = Some(2048);
+        next.options.max_output_tokens = Some(2048);
         let replace = drive
             .admit_command(
                 CoreAgentCommand::ReplaceSessionConfig {
+                    origin: Default::default(),
                     expected_revision: Some(0),
                     config: next,
                 },
@@ -8161,13 +8041,20 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
 
         let action = drive
             .admit_command(
                 CoreAgentCommand::ReplaceSessionConfig {
+                    origin: Default::default(),
                     expected_revision: Some(0),
                     config: config(),
                 },
@@ -8184,7 +8071,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let mut run_config = run_config();
@@ -8210,7 +8103,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8228,6 +8127,7 @@ mod tests {
         let error = drive
             .admit_command(
                 CoreAgentCommand::ReplaceSessionConfig {
+                    origin: Default::default(),
                     expected_revision: Some(0),
                     config: config(),
                 },
@@ -8246,7 +8146,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id.clone(), CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8277,7 +8183,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8310,7 +8222,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8377,7 +8295,13 @@ mod tests {
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let mut log = Vec::new();
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         log.extend(commit_action(&mut drive, open));
         let request = drive
@@ -8479,7 +8403,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8562,7 +8492,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -8657,7 +8593,13 @@ mod tests {
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let mut entries = Vec::new();
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         entries.extend(commit_action(&mut drive, open));
         let request = drive
@@ -8855,7 +8797,13 @@ mod tests {
         let mut drive = CoreAgentDrive::from_replayed(session_id.clone(), CoreAgentState::new());
         let mut entries = Vec::new();
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         entries.extend(commit_action(&mut drive, open));
         let request = drive
@@ -8948,7 +8896,13 @@ mod tests {
         let session_id = SessionId::new("session-a");
         let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
         let open = drive
-            .admit_command(CoreAgentCommand::OpenSession { config: config() }, 10)
+            .admit_command(
+                CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
+                10,
+            )
             .expect("open");
         commit_action(&mut drive, open);
         let request = drive
@@ -9070,6 +9024,9 @@ mod tests {
                 payload_ref: Some(BlobRef::from_bytes(b"resolved output")),
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
 
@@ -9171,6 +9128,9 @@ mod tests {
                 payload_ref: None,
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
 
@@ -9837,6 +9797,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -9980,6 +9941,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -10108,6 +10070,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -10217,7 +10180,7 @@ mod tests {
         );
         for effect in [
             crate::promise_cancel_effect(&promise_id),
-            crate::promise_detach_effect(&promise_id),
+            crate::promise_detach_effect(&promise_id, true),
         ] {
             let forbidden = ToolInvocationBatchResult {
                 run_id: request.run_id,
@@ -10296,6 +10259,7 @@ mod tests {
                     promise_id: promise_id.clone(),
                     resolution: crate::PromiseResolution::Resolved {
                         payload_ref: Some(payload_ref.clone()),
+                        summary: None,
                     },
                 },
                 100,
@@ -10394,6 +10358,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: crate::DeclaredSessionWorkflowTools::v1(
@@ -10584,6 +10549,7 @@ mod tests {
                         promise_id: promise_id.clone(),
                         resolution: crate::PromiseResolution::Resolved {
                             payload_ref: Some(BlobRef::from_bytes(promise_id.as_str().as_bytes())),
+                            summary: None,
                         },
                     },
                     100,
@@ -10830,6 +10796,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -11008,6 +10975,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -11282,11 +11250,14 @@ mod tests {
                 payload_ref: None,
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
 
         let mut result = completed_tool_result(&request);
-        result.results[0].effects = vec![crate::promise_detach_effect(&promise_id)];
+        result.results[0].effects = vec![crate::promise_detach_effect(&promise_id, true)];
         let resumed = drive
             .resume_tool_batch_outcome(ToolBatchOutcome::completed(result), 90)
             .expect("resume tool batch");
@@ -11476,7 +11447,7 @@ mod tests {
     fn recorded_config_and_tools_replay_under_a_stricter_admission_policy() {
         let mut below_minimum = config();
         below_minimum.model.api_kind = ProviderApiKind::AnthropicMessages;
-        below_minimum.context.compaction = Some(CompactionPolicy::ProviderTriggered {
+        below_minimum.options.compaction = Some(CompactionPolicy::ProviderTriggered {
             compact_threshold_tokens: Some(40_000),
         });
         let mut drive = CoreAgentDrive::from_replayed(
@@ -11487,6 +11458,7 @@ mod tests {
             drive
                 .admit_command(
                     CoreAgentCommand::OpenSession {
+                        origin: Default::default(),
                         config: below_minimum.clone()
                     },
                     10
@@ -11497,6 +11469,7 @@ mod tests {
         recorded(
             &mut drive,
             CoreAgentEvent::Lifecycle(crate::CoreAgentLifecycleEvent::Opened {
+                origin: Default::default(),
                 config: below_minimum.clone(),
             }),
         )
@@ -11504,6 +11477,7 @@ mod tests {
         recorded(
             &mut drive,
             CoreAgentEvent::Lifecycle(crate::CoreAgentLifecycleEvent::ConfigChanged {
+                origin: Default::default(),
                 config: below_minimum.clone(),
                 revision: 1,
             }),
@@ -11515,6 +11489,7 @@ mod tests {
         recorded(
             &mut drive,
             CoreAgentEvent::Lifecycle(crate::CoreAgentLifecycleEvent::ConfigChanged {
+                origin: Default::default(),
                 config: moved_provider,
                 revision: 2,
             }),
@@ -11612,6 +11587,7 @@ mod tests {
                 config_revision: 0,
                 notify_on_terminal: Vec::new(),
                 requested_by: None,
+                prepare_at_start: false,
             }))
         };
         recorded(&mut drive, accepted(run_config, 1)).expect("a recorded run is a fact");
@@ -11718,7 +11694,7 @@ mod tests {
             &request,
             [
                 crate::promise_cancel_effect(&promise_id),
-                crate::promise_detach_effect(&promise_id),
+                crate::promise_detach_effect(&promise_id, true),
             ],
         );
 
@@ -11749,7 +11725,7 @@ mod tests {
         let outcome = promise_control_outcome(
             &request,
             [
-                crate::promise_detach_effect(&promise_id),
+                crate::promise_detach_effect(&promise_id, true),
                 crate::promise_cancel_effect(&promise_id),
             ],
         );
@@ -11763,7 +11739,8 @@ mod tests {
             promise_terminal_events(&entries),
             vec![
                 &crate::PromiseEvent::Detached {
-                    promise_id: promise_id.clone()
+                    promise_id: promise_id.clone(),
+                    notify: true
                 },
                 &crate::PromiseEvent::Cancelled {
                     promise_id: promise_id.clone()
@@ -11796,6 +11773,7 @@ mod tests {
                 CoreAgentJoins::default(),
                 CoreAgentEvent::Promise(crate::PromiseEvent::Detached {
                     promise_id: promise_id.clone(),
+                    notify: true,
                 }),
             ),
         ];
@@ -11830,6 +11808,9 @@ mod tests {
                 payload_ref: None,
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
         let proposals = with_run_terminal_side_effects(
@@ -11844,7 +11825,8 @@ mod tests {
                     output: None,
                 }),
             )],
-        );
+        )
+        .proposals;
 
         assert_eq!(proposals.len(), 1);
     }
@@ -11865,18 +11847,20 @@ mod tests {
                 payload_ref: None,
                 error_ref: None,
                 deadline_at_ms: None,
+                delivered: false,
+                notify: true,
+                summary: None,
             },
         );
         let request = ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-a"),
             run_id: RunId::new(4),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             calls: vec![
@@ -11889,6 +11873,7 @@ mod tests {
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 },
                 ToolInvocationRequest {
                     builtin: None,
@@ -11899,6 +11884,7 @@ mod tests {
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 },
             ],
         };
@@ -11964,6 +11950,7 @@ mod tests {
                     promise_id: crate::PromiseId::new("promise_1"),
                     resolution: crate::PromiseResolution::Resolved {
                         payload_ref: Some(payload_ref.clone()),
+                        summary: None,
                     },
                 },
                 91,
@@ -11984,7 +11971,10 @@ mod tests {
             .admit_command(
                 CoreAgentCommand::ResolvePromise {
                     promise_id: crate::PromiseId::new("promise_1"),
-                    resolution: crate::PromiseResolution::Failed { error_ref: None },
+                    resolution: crate::PromiseResolution::Failed {
+                        error_ref: None,
+                        summary: None,
+                    },
                 },
                 92,
             )
@@ -12250,51 +12240,6 @@ mod tests {
             .expect("completed batch");
         assert_eq!(completed_batch.results[0].duration_ms, Some(400));
         assert_eq!(completed_batch.results[1].duration_ms, Some(600));
-    }
-
-    #[test]
-    fn per_call_environment_selection_stays_exclusive_across_resumes() {
-        let session_id = SessionId::new("session-per-call-environment");
-        let mut drive = CoreAgentDrive::from_replayed(session_id, CoreAgentState::new());
-        let mut session_config = config();
-        session_config.features.environments = Some(crate::EnvironmentsFeature {
-            selection: true,
-            ..crate::EnvironmentsFeature::default()
-        });
-        let request = two_call_tool_batch(&mut drive, session_config);
-        let activate_effect =
-            crate::environment_activate_effect(&crate::EnvironmentId::new("environment-a"));
-
-        let first = drive
-            .resume_tool_call(
-                request.batch_id,
-                per_call_result(
-                    &request.calls[0].call_id,
-                    ToolCallStatus::Succeeded,
-                    vec![activate_effect.clone()],
-                ),
-                121,
-            )
-            .expect("first selection effect is admitted");
-        commit_action(&mut drive, first);
-
-        // The exclusivity invariant spans the whole batch: a second selection
-        // effect arriving through a later per-call resume must be rejected.
-        let error = drive
-            .resume_tool_call(
-                request.batch_id,
-                per_call_result(
-                    &request.calls[1].call_id,
-                    ToolCallStatus::Succeeded,
-                    vec![activate_effect],
-                ),
-                122,
-            )
-            .expect_err("second selection effect in the same batch is rejected");
-        assert!(matches!(
-            error,
-            CoreAgentDriveError::Domain(DomainError::InvariantViolation(_))
-        ));
     }
 
     fn runtime_inject_mcp_tool(name: &str, approval: crate::RemoteMcpApprovalPolicy) -> ToolSpec {
@@ -12779,6 +12724,7 @@ mod tests {
         let action = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: config(),
                     session_universe_id: uuid::Uuid::from_u128(7),
                     workflow_tools: crate::DeclaredSessionWorkflowTools::v1(None, declarations),
@@ -13265,6 +13211,7 @@ mod tests {
                     promise_id: promise_id.clone(),
                     resolution: crate::PromiseResolution::Resolved {
                         payload_ref: Some(BlobRef::from_bytes(promise_id.as_str().as_bytes())),
+                        summary: None,
                     },
                 },
             ));
@@ -13278,7 +13225,8 @@ mod tests {
                     CoreAgentCommand::ResumeCodeToolCall {
                         origin: joined.origin.clone(),
                         result: wrong,
-                        claim_observed_at_ms: 100
+                        claim_observed_at_ms: 100,
+                        delivered: Vec::new(),
                     },
                     100
                 )
@@ -13290,6 +13238,7 @@ mod tests {
                 origin: joined.origin.clone(),
                 result: result.clone(),
                 claim_observed_at_ms: 100,
+                delivered: Vec::new(),
             },
         ));
         assert!(matches!(
@@ -13298,6 +13247,7 @@ mod tests {
                     origin: joined.origin,
                     result,
                     claim_observed_at_ms: 100,
+                    delivered: Vec::new(),
                 },
                 100,
             ),
@@ -13325,6 +13275,7 @@ mod tests {
                 origin: waiter.origin,
                 result,
                 claim_observed_at_ms: 100,
+                delivered: Vec::new(),
             },
         ));
         assert_eq!(drive.state().runs.active, outer);
@@ -13403,6 +13354,7 @@ mod tests {
                 origin: joined.origin,
                 result,
                 claim_observed_at_ms: 100,
+                delivered: Vec::new(),
             },
         );
         assert_eq!(
@@ -13754,7 +13706,10 @@ mod tests {
             &mut drive,
             CoreAgentCommand::ResolvePromise {
                 promise_id: first_promise.unwrap(),
-                resolution: crate::PromiseResolution::Resolved { payload_ref: None },
+                resolution: crate::PromiseResolution::Resolved {
+                    payload_ref: None,
+                    summary: None,
+                },
             },
         );
         code_tool_commit(&mut drive, refused);
@@ -13854,6 +13809,7 @@ mod tests {
                 origin: joined.origin,
                 result,
                 claim_observed_at_ms: 100,
+                delivered: Vec::new(),
             },
         ));
         assert!(
@@ -14067,6 +14023,7 @@ mod tests {
                         promise_id: reply_id.clone(),
                         resolution: crate::PromiseResolution::Resolved {
                             payload_ref: Some(BlobRef::from_bytes(b"already committed")),
+                            summary: None,
                         },
                     },
                 ));
@@ -14087,6 +14044,7 @@ mod tests {
                     origin: joined.origin,
                     result,
                     claim_observed_at_ms: 100,
+                    delivered: Vec::new(),
                 },
             );
             assert_eq!(resumed.iter().filter(|entry| matches!(&entry.event, CoreAgentEvent::Promise(PromiseEvent::Cancelled { promise_id }) if promise_id == &reply_id)).count(), usize::from(!resolve_before_resume));
@@ -14157,6 +14115,7 @@ mod tests {
         open_session(&mut drive);
         for command in [
             CoreAgentCommand::ReplaceSessionConfig {
+                origin: Default::default(),
                 expected_revision: Some(99),
                 config: config(),
             },
@@ -14204,6 +14163,8 @@ mod tests {
     struct LoggedDrive {
         drive: CoreAgentDrive,
         log: Vec<CoreAgentEntry>,
+        /// Of every run that `request_run` starts.
+        max_turns: Option<u32>,
     }
 
     impl LoggedDrive {
@@ -14214,8 +14175,12 @@ mod tests {
                     CoreAgentState::new(),
                 ),
                 log: Vec::new(),
+                max_turns: None,
             };
-            logged.admit(CoreAgentCommand::OpenSession { config });
+            logged.admit(CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config,
+            });
             if !tools.is_empty() {
                 let tools = tools
                     .iter()
@@ -14247,8 +14212,16 @@ mod tests {
             self.admit(request_run_command(
                 None,
                 user_input(BlobRef::from_bytes(text)),
-                run_config(),
+                RunConfig {
+                    max_turns: self.max_turns,
+                    ..run_config()
+                },
             ));
+        }
+
+        fn with_turn_limit(mut self, max_turns: u32) -> Self {
+            self.max_turns = Some(max_turns);
+            self
         }
 
         /// Commit planned appends until the drive asks for something else.
@@ -14321,7 +14294,9 @@ mod tests {
     }
 
     mod detached;
+    mod preparation;
     mod queued_steering;
+    mod running_commands;
 
     fn tool_call_input(call: &ObservedToolCall) -> ContextEntryInput {
         ContextEntryInput {
@@ -15198,13 +15173,15 @@ mod tests {
         assert!(matches!(logged.pump(), CoreAgentAction::Idle));
 
         let mut edited = logged.drive.state().lifecycle.config.clone().unwrap();
-        edited.limits.max_turns = Some(5);
+        edited.options.max_output_tokens = Some(5);
         logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            origin: Default::default(),
             expected_revision: None,
             config: edited.clone(),
         });
         edited.model = other_model.clone();
         logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            origin: Default::default(),
             expected_revision: None,
             config: edited,
         });
@@ -15546,8 +15523,10 @@ mod tests {
                 CoreAgentState::new(),
             ),
             log: Vec::new(),
+            max_turns: None,
         };
         logged.admit(CoreAgentCommand::OpenDeclaredSession {
+            origin: Default::default(),
             config: config(),
             session_universe_id: uuid::Uuid::from_u128(7),
             workflow_tools: crate::DeclaredSessionWorkflowTools::v1(
@@ -15813,18 +15792,25 @@ mod tests {
         let deadline = crate::promise_deadline_exceeded_ref();
         for (resolution, status, content_ref) in [
             (
-                crate::PromiseResolution::Resolved { payload_ref: None },
+                crate::PromiseResolution::Resolved {
+                    payload_ref: None,
+                    summary: None,
+                },
                 ToolCallStatus::Succeeded,
                 crate::empty_success_ref(),
             ),
             (
-                crate::PromiseResolution::Failed { error_ref: None },
+                crate::PromiseResolution::Failed {
+                    error_ref: None,
+                    summary: None,
+                },
                 ToolCallStatus::Failed,
                 crate::failed_without_detail_ref(),
             ),
             (
                 crate::PromiseResolution::Failed {
                     error_ref: Some(deadline.clone()),
+                    summary: None,
                 },
                 ToolCallStatus::Failed,
                 deadline.clone(),
@@ -16218,6 +16204,7 @@ mod tests {
             },
             run_config: RunConfig::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
         }));
         let request = logged.until_generate();
         logged.resume(final_turn(&request));
@@ -16684,12 +16671,6 @@ mod tests {
         }
     }
 
-    fn limited_config(max_turns: u32) -> SessionConfig {
-        let mut config = config();
-        config.limits.max_turns = Some(max_turns);
-        config
-    }
-
     /// One model turn that calls a tool, and that call's result.
     fn tool_round(logged: &mut LoggedDrive, index: usize) {
         let request = logged.until_generate();
@@ -16717,7 +16698,7 @@ mod tests {
 
     #[test]
     fn a_session_turn_limit_ends_the_run_once_its_tool_results_land() {
-        let mut logged = LoggedDrive::open(limited_config(3), &["tool_a"]);
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]).with_turn_limit(3);
         logged.request_run(b"input");
         for index in 0..3 {
             tool_round(&mut logged, index);
@@ -16740,28 +16721,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_turn_limit_wins_over_the_session_limit_in_both_directions() {
-        for (session, run, expected) in [(2, 4, 4), (4, 2, 2)] {
-            let mut logged = LoggedDrive::open(limited_config(session), &["tool_a"]);
-            logged.admit(request_run_command(
-                None,
-                user_input(BlobRef::from_bytes(b"input")),
-                RunConfig {
-                    max_turns: Some(run),
-                    ..run_config()
-                },
-            ));
-            for index in 0..expected {
-                tool_round(&mut logged, index);
-            }
-            assert!(matches!(logged.pump(), CoreAgentAction::Idle));
-            assert_stopped_at_turn_limit(&logged);
-            assert_eq!(turns_started(&logged.log), expected);
-        }
-    }
-
-    #[test]
-    fn a_session_with_no_turn_limit_keeps_running() {
+    fn a_run_with_no_turn_limit_keeps_running() {
         let mut logged = LoggedDrive::open(config(), &["tool_a"]);
         logged.request_run(b"input");
         for index in 0..40 {
@@ -16775,7 +16735,7 @@ mod tests {
 
     #[test]
     fn a_final_answer_on_the_last_allowed_turn_completes() {
-        let mut logged = LoggedDrive::open(limited_config(2), &["tool_a"]);
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]).with_turn_limit(2);
         logged.request_run(b"input");
         tool_round(&mut logged, 0);
         let request = logged.until_generate();
@@ -16790,7 +16750,7 @@ mod tests {
     /// be read off them.
     #[test]
     fn a_turn_limit_counts_turns_whose_records_are_gone() {
-        let mut logged = LoggedDrive::open(limited_config(3), &["tool_a"]);
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]).with_turn_limit(3);
         logged.request_run(b"input");
         tool_round(&mut logged, 0);
         tool_round(&mut logged, 1);
@@ -16831,44 +16791,23 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_limit_of_zero_is_refused_on_session_and_run() {
-        let mut drive =
-            CoreAgentDrive::from_replayed(SessionId::new("session"), CoreAgentState::new());
+    fn a_turn_limit_of_zero_is_refused() {
+        let mut logged = LoggedDrive::open(config(), &[]);
+        let command = request_run_command(
+            None,
+            user_input(BlobRef::from_bytes(b"input")),
+            RunConfig {
+                max_turns: Some(0),
+                ..run_config()
+            },
+        );
         let rejection = rejection_of(
-            drive
-                .admit_command(
-                    CoreAgentCommand::OpenSession {
-                        config: limited_config(0),
-                    },
-                    10,
-                )
-                .expect_err("zero refused at open"),
+            logged
+                .drive
+                .admit_command(command, 20)
+                .expect_err("zero refused"),
         );
         assert_eq!(rejection.kind, CommandRejectionKind::Invalid);
-
-        let mut logged = LoggedDrive::open(config(), &[]);
-        for command in [
-            CoreAgentCommand::ReplaceSessionConfig {
-                expected_revision: None,
-                config: limited_config(0),
-            },
-            request_run_command(
-                None,
-                user_input(BlobRef::from_bytes(b"input")),
-                RunConfig {
-                    max_turns: Some(0),
-                    ..run_config()
-                },
-            ),
-        ] {
-            let rejection = rejection_of(
-                logged
-                    .drive
-                    .admit_command(command, 20)
-                    .expect_err("zero refused"),
-            );
-            assert_eq!(rejection.kind, CommandRejectionKind::Invalid);
-        }
     }
 
     /// Accepted steering outlives the limit: it is in context, no turn
@@ -16890,7 +16829,7 @@ mod tests {
 
     #[test]
     fn a_turn_limit_writes_steering_down_first_on_a_tool_turn() {
-        let mut logged = LoggedDrive::open(limited_config(1), &["tool_a"]);
+        let mut logged = LoggedDrive::open(config(), &["tool_a"]).with_turn_limit(1);
         logged.request_run(b"input");
         let request = logged.until_generate();
         logged.steer(request.run_id, b"a correction");
@@ -16912,7 +16851,7 @@ mod tests {
     /// says so instead of completing as if the steering had been heard.
     #[test]
     fn steering_on_a_final_answer_with_no_turn_left_fails_at_the_limit() {
-        let mut logged = LoggedDrive::open(limited_config(1), &[]);
+        let mut logged = LoggedDrive::open(config(), &[]).with_turn_limit(1);
         logged.request_run(b"input");
         let request = logged.until_generate();
         logged.steer(request.run_id, b"a correction");
@@ -16922,9 +16861,7 @@ mod tests {
 
     #[test]
     fn an_overflow_with_no_turn_left_fails_at_the_limit_without_compacting() {
-        let mut config = compaction_config();
-        config.limits.max_turns = Some(1);
-        let mut logged = LoggedDrive::open(config, &[]);
+        let mut logged = LoggedDrive::open(compaction_config(), &[]).with_turn_limit(1);
         logged.request_run(b"input");
         let request = logged.until_generate();
         logged.steer(request.run_id, b"a correction");
@@ -16955,7 +16892,7 @@ mod tests {
     /// request carries it to the provider.
     #[test]
     fn a_turn_limit_waits_for_an_approval_decision() {
-        let mut logged = LoggedDrive::open(limited_config(1), &[]);
+        let mut logged = LoggedDrive::open(config(), &[]).with_turn_limit(1);
         logged.request_run(b"input");
         let request = logged.until_generate();
         let mut result = generation_result(
@@ -17005,7 +16942,7 @@ mod tests {
     /// still runs and gets its result before the limit ends the run.
     #[test]
     fn a_turn_limit_lets_an_approved_runtime_call_finish() {
-        let mut logged = LoggedDrive::open(limited_config(1), &[]);
+        let mut logged = LoggedDrive::open(config(), &[]).with_turn_limit(1);
         let mcp = runtime_inject_mcp_tool("mcp_echo", crate::RemoteMcpApprovalPolicy::Always);
         logged.admit(CoreAgentCommand::ReplaceTools {
             expected_revision: None,
@@ -17287,7 +17224,7 @@ mod tests {
     #[test]
     fn an_overflow_with_no_message_and_compaction_off_says_what_happened() {
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         let mut logged = LoggedDrive::open(config, &[]);
         logged.request_run(b"input");
         let request = logged.until_generate();
@@ -17384,6 +17321,7 @@ mod tests {
         CoreAgentCommand::FailRun {
             run_id,
             message_ref: BlobRef::from_bytes(b"the real reason"),
+            kind: crate::RunFailureKind::Internal,
         }
     }
 
@@ -17853,6 +17791,7 @@ mod tests {
         logged.admit(CoreAgentCommand::FailRun {
             run_id,
             message_ref: message_ref.clone(),
+            kind: crate::RunFailureKind::Internal,
         });
         assert_eq!(
             logged.last_run().failure.as_ref().unwrap().message_ref,
@@ -18017,7 +17956,7 @@ mod tests {
     #[test]
     fn a_session_choice_left_dangling_fails_each_run_and_keeps_the_session() {
         let mut chosen = config();
-        chosen.generation.tool_choice = Some(ToolChoice::Specific {
+        chosen.options.tool_choice = Some(ToolChoice::Specific {
             tool_id: ToolId::new("mcp_crm"),
         });
         let mut logged = LoggedDrive::open(chosen.clone(), &["mcp_crm"]);
@@ -18030,8 +17969,9 @@ mod tests {
         });
         // A document carrying the choice still goes in: a profile cannot be refused
         // over a server that went away, and the runs are what report it.
-        chosen.limits.max_turns = Some(9);
+        chosen.options.max_output_tokens = Some(9);
         logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            origin: Default::default(),
             expected_revision: None,
             config: chosen.clone(),
         });
@@ -18061,8 +18001,9 @@ mod tests {
         logged.assert_replays(|_| {});
 
         // Dropping the choice heals the session.
-        chosen.generation.tool_choice = None;
+        chosen.options.tool_choice = None;
         logged.admit(CoreAgentCommand::ReplaceSessionConfig {
+            origin: Default::default(),
             expected_revision: None,
             config: chosen,
         });
@@ -18589,7 +18530,7 @@ mod tests {
             },
         ] {
             let mut config = config();
-            config.context.compaction = Some(policy);
+            config.options.compaction = Some(policy);
             let mut logged = LoggedDrive::open(config, &[]);
             fill_context_to(&mut logged, crate::ENTRY_COUNT_COMPACTION_TRIGGER);
             assert!(
@@ -18626,7 +18567,7 @@ mod tests {
         assert_eq!(compaction_requests(&below), 0);
 
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         let mut disabled = LoggedDrive::open(config, &[]);
         fill_context_to(&mut disabled, crate::ENTRY_COUNT_COMPACTION_TRIGGER);
         disabled.request_run(b"input");
@@ -18765,7 +18706,7 @@ mod tests {
     #[test]
     fn a_disabled_session_fails_at_the_entry_guard_until_someone_compacts() {
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::Disabled);
+        config.options.compaction = Some(CompactionPolicy::Disabled);
         let mut logged = LoggedDrive::open(config, &[]);
         fill_context_to(&mut logged, crate::ENTRY_GUARD_LIMIT);
 

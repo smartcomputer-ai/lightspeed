@@ -212,4 +212,25 @@ mod tests {
             assert_eq!(authorize_controller(&helper, action, None), expected);
         }
     }
+
+    #[test]
+    fn internal_work_reads_what_a_machine_has_and_may_reach_and_sets_neither() {
+        let environment = ResourceAccess::shared(ResourceRef::Environment("prod".into()), None);
+        for (method, allowed) in [
+            (api::METHOD_ENVIRONMENTS_VARIABLES_LIST, true),
+            (api::METHOD_ENVIRONMENTS_VARIABLES_PUT, false),
+            (api::METHOD_ENVIRONMENTS_VARIABLES_DELETE, false),
+            (api::METHOD_ENVIRONMENTS_NETWORK_READ, true),
+            (api::METHOD_ENVIRONMENTS_NETWORK_UPDATE, false),
+        ] {
+            let Some(api::MethodAccess::Universe(action)) = api::method_access(method) else {
+                panic!("{method} is a method of a universe");
+            };
+            assert_eq!(
+                authorize_controller(&bot("helper"), action, Some(&environment)),
+                allowed,
+                "{method}"
+            );
+        }
+    }
 }

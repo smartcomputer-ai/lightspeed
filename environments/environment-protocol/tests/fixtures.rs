@@ -1,5 +1,6 @@
 //! One fixture per method: params, response and an error, round-tripped
-//! through the manifest's wire types under the strict decoding policy.
+//! through the manifest's wire types under the decoding rules: requests are
+//! strict, answers and first messages are tolerant.
 
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
@@ -7,9 +8,12 @@ use environment_protocol::{
     bootstrap::{BuildFacts, DiscoveryDocument},
     error::ProtocolError,
     handshake::Plane,
-    manifest::{MessageKind, MethodSpec, RegistrationChallenge, methods},
+    manifest::{
+        ControllerInitialize, DataInitialize, MessageKind, MethodSpec, Normalize,
+        RegistrationChallenge, RegistrationRegister, methods,
+    },
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize as _, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 fn fixtures_dir() -> PathBuf {
@@ -98,20 +102,19 @@ fn every_fixture_belongs_to_a_method() {
     }
 }
 
-/// Members whose values are free-form string maps rather than wire
-/// structs.
-const FREE_FORM_MAPS: &[&str] = &["metadata", "env", "secretEnv"];
-
-/// The path of every JSON object inside `value` that is a wire struct,
-/// `value` itself included.
+/// The path of every JSON object inside `value`, `value` itself included.
+/// The free-form maps `metadata`, `env` and `secretEnv` take any name, so they
+/// are left out, but not the values in `secretEnv`.
 fn object_paths(value: &Value, path: &mut Vec<String>, paths: &mut Vec<Vec<String>>) {
     match value {
         Value::Object(map) => {
-            paths.push(path.clone());
+            let free_form = path
+                .last()
+                .is_some_and(|key| ["metadata", "env", "secretEnv"].contains(&key.as_str()));
+            if !free_form {
+                paths.push(path.clone());
+            }
             for (key, child) in map {
-                if FREE_FORM_MAPS.contains(&key.as_str()) {
-                    continue;
-                }
                 path.push(key.clone());
                 object_paths(child, path, paths);
                 path.pop();
@@ -138,53 +141,75 @@ fn with_unknown_member(value: &Value, path: &[String]) -> Value {
             other => &mut other[segment.as_str()],
         };
     }
-    target["unexpectedMember"] = json!(true);
+    target["unexpectedMember"] = json!({"any": "shape"});
     value
 }
 
-/// Every nested object of `value` refuses an unknown member under `decode`.
-fn assert_strict(name: &str, part: &str, value: &Value, decode: impl Fn(&Value) -> bool) {
+/// `decode` on `value` with an unknown member in one of its objects, for
+/// each of them in turn.
+fn with_each_unknown_member(
+    value: &Value,
+    decode: Normalize,
+) -> impl Iterator<Item = (String, Result<Value, serde_json::Error>)> {
     let mut paths = Vec::new();
     object_paths(value, &mut Vec::new(), &mut paths);
-    assert!(!paths.is_empty(), "{name} {part} has no object");
-    for path in paths {
-        assert!(
-            !decode(&with_unknown_member(value, &path)),
-            "{name} {part} accepts an unknown member at /{}",
-            path.join("/")
-        );
+    assert!(!paths.is_empty(), "no object in {value}");
+    paths.into_iter().map(move |path| {
+        let decoded = decode(&with_unknown_member(value, &path));
+        (format!("/{}", path.join("/")), decoded)
+    })
+}
+
+fn is_first_message(spec: &MethodSpec) -> bool {
+    [
+        DataInitialize::NAME,
+        ControllerInitialize::NAME,
+        RegistrationChallenge::NAME,
+        RegistrationRegister::NAME,
+    ]
+    .contains(&spec.name)
+}
+
+#[test]
+fn requests_refuse_unknown_members_at_every_depth() {
+    for spec in methods().filter(|spec| !is_first_message(spec)) {
+        let params = load(&fixture_file(spec))["params"].clone();
+        for (path, decoded) in with_each_unknown_member(&params, spec.normalize_params) {
+            assert!(
+                decoded.is_err(),
+                "{} accepts an unknown member at {path}",
+                spec.name
+            );
+        }
     }
 }
 
 #[test]
-fn versioned_messages_reject_unknown_members_at_every_depth() {
+fn answers_and_first_messages_skip_unknown_members_at_every_depth() {
+    let normalize_error: Normalize =
+        |value| serde_json::to_value(ProtocolError::deserialize(value)?);
     for spec in methods() {
-        if spec.name == RegistrationChallenge::NAME {
-            continue;
-        }
         let fixture = load(&fixture_file(spec));
-        assert_strict(spec.name, "params", &fixture["params"], |value| {
-            (spec.normalize_params)(value).is_ok()
-        });
-        if let Some(normalize) = spec.normalize_response {
-            assert_strict(spec.name, "response", &fixture["response"], |value| {
-                normalize(value).is_ok()
-            });
-            assert_strict(spec.name, "error", &fixture["error"], |value| {
-                serde_json::from_value::<ProtocolError>(value.clone()).is_ok()
-            });
+        let mut tolerant = Vec::new();
+        if is_first_message(spec) {
+            tolerant.push(("params", spec.normalize_params));
+        }
+        if let Some(normalize_response) = spec.normalize_response {
+            tolerant.push(("response", normalize_response));
+            tolerant.push(("error", normalize_error));
+        }
+        for (part, normalize) in tolerant {
+            for (path, decoded) in with_each_unknown_member(&fixture[part], normalize) {
+                let decoded = decoded.unwrap_or_else(|error| {
+                    panic!(
+                        "{} {part} with an unknown member at {path}: {error}",
+                        spec.name
+                    )
+                });
+                assert_eq!(decoded, fixture[part], "{} {part} at {path}", spec.name);
+            }
         }
     }
-}
-
-#[test]
-fn the_frozen_challenge_tolerates_additions() {
-    let spec = methods()
-        .find(|spec| spec.name == RegistrationChallenge::NAME)
-        .expect("challenge");
-    let mut params = load(&fixture_file(spec))["params"].clone();
-    params["addedInALaterVersion"] = json!({"any": "shape"});
-    assert!((spec.normalize_params)(&params).is_ok());
 }
 
 #[test]

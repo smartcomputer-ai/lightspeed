@@ -2,13 +2,14 @@ pub mod config;
 pub mod dispatch;
 mod exec;
 pub mod filesystem;
+mod folders;
 pub mod identity;
-pub mod jobs;
 mod platform;
 pub mod process;
 mod process_group;
 mod redaction;
 pub mod registration;
+mod secrets;
 pub mod server;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod servers;
@@ -27,14 +28,14 @@ use std::{
 
 use anyhow::Context as _;
 use environment_protocol::{
-    ENVD_PROTOCOL_VERSION,
+    ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     bootstrap::BuildFacts,
     bytes::encode_hex,
     data::{
         handshake::{
-            DataCapabilities, DataLimits, FilesystemCapabilities, FilesystemLimits, GlobCeilings,
-            InitializeResponse, JobCapabilities, JobLimits, ProcessCapabilities, ProcessLimits,
-            ScanCeilings, SearchCeilings, TransferCeilings,
+            DataCapabilities, DataLimits, FilesystemCapabilities, FilesystemLimits,
+            FolderCapabilities, FolderCeilings, GlobCeilings, InitializeResponse,
+            ProcessCapabilities, ProcessLimits, ScanCeilings, SearchCeilings, SecretCapabilities,
         },
         idle::GetIdleResponse,
         platform::{InterruptCapabilities, PlatformFacts},
@@ -49,8 +50,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::DaemonConfig,
     filesystem::{Confinement, FilesystemConfig, LocalFileSystem, Protected},
-    jobs::{JobConfig, JobManager},
+    folders::{FolderConfig, FolderGate, FolderManager},
     process::{ProcessConfig, ProcessManager},
+    secrets::SecretFiles,
 };
 
 /// Product name in `serverInfo`, the registration `implementation` and
@@ -75,8 +77,8 @@ struct RuntimeInner {
     home_directory: Option<EnvironmentPath>,
     confinement: Arc<Confinement>,
     filesystem: LocalFileSystem,
+    folders: FolderGate,
     processes: ProcessManager,
-    jobs: JobManager,
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     servers: Option<servers::ServerManager>,
     next_connection_id: AtomicU64,
@@ -87,38 +89,72 @@ struct RuntimeInner {
     _state_owner: state_db::StateOwner,
 }
 
-/// Monotonic record of the last data-plane activity. Deliberately not a
+/// Monotonic record of the data-plane activity. Deliberately not a
 /// wall-clock timestamp: after a freeze or snapshot restore the guest clock
 /// is stale, while `Instant` differences stay meaningful.
+///
+/// Only requests count. A connection that nobody uses, however long it stays
+/// open, leaves the clock alone.
 pub struct ActivityClock {
-    last: Mutex<Instant>,
+    state: Mutex<Activity>,
+}
+
+struct Activity {
+    last: Instant,
+    /// Requests that use the environment and are still being answered.
+    uses: usize,
 }
 
 impl ActivityClock {
     pub fn new() -> Self {
         Self {
-            last: Mutex::new(Instant::now()),
+            state: Mutex::new(Activity {
+                last: Instant::now(),
+                uses: 0,
+            }),
         }
     }
 
     pub fn touch(&self) {
-        *self
-            .last
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Instant::now();
+        self.state().last = Instant::now();
+    }
+
+    /// Hold the clock at zero until the returned value is dropped.
+    pub fn begin_use(self: &Arc<Self>) -> UseHold {
+        self.state().uses += 1;
+        UseHold(self.clone())
     }
 
     pub fn idle_for(&self) -> std::time::Duration {
-        self.last
+        let state = self.state();
+        if state.uses > 0 {
+            std::time::Duration::ZERO
+        } else {
+            state.last.elapsed()
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Activity> {
+        self.state
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .elapsed()
     }
 }
 
 impl Default for ActivityClock {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One request that uses the environment; see [`ActivityClock::begin_use`].
+pub struct UseHold(Arc<ActivityClock>);
+
+impl Drop for UseHold {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.uses -= 1;
+        state.last = Instant::now();
     }
 }
 
@@ -143,7 +179,10 @@ impl DaemonRuntime {
         let instance_id = mint_instance_id()?;
         let activity = Arc::new(ActivityClock::new());
         let capabilities = data_capabilities(&config);
-        let limits = data_limits();
+        let mut limits = data_limits();
+        if capabilities.folder.is_none() {
+            limits.folder = None;
+        }
         // File operations reach whatever the filesystem root holds, and
         // the root is `/` unless configured: the kernel filesystems and the
         // registration key are refused under any root.
@@ -158,6 +197,7 @@ impl DaemonRuntime {
             Confinement::protecting(config.fs_root.clone(), config.state_dir.clone(), protected)
                 .map_err(|error| anyhow::anyhow!("filesystem confinement: {error}"))?,
         );
+        let secrets = Arc::new(SecretFiles::new(&config.state_dir));
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let (servers, capabilities, limits) = {
             let mut capabilities = capabilities;
@@ -169,6 +209,7 @@ impl DaemonRuntime {
                         cwd: config.cwd.clone(),
                         state_dir: config.state_dir.clone(),
                         confinement: confinement.clone(),
+                        secrets: secrets.clone(),
                         scrubbed_env: config.scrubbed_env.clone(),
                         #[cfg(not(windows))]
                         instance_id: instance_id.clone(),
@@ -200,27 +241,34 @@ impl DaemonRuntime {
             limits: limits.filesystem.clone(),
         })
         .map_err(|error| anyhow::anyhow!("filesystem: {error}"))?;
+        let folders = limits
+            .folder
+            .filter(|_| capabilities.folder.is_some())
+            .map(|ceilings| {
+                FolderManager::new(FolderConfig {
+                    confinement: confinement.clone(),
+                    cwd: default_cwd.clone(),
+                    state_dir: config.state_dir.clone(),
+                    limits: ceilings,
+                    max_wait_ms: limits.max_wait_ms,
+                })
+            })
+            .transpose()
+            .context("folder manager")?;
+        let folders = FolderGate::new(folders);
         let processes = ProcessManager::new(ProcessConfig {
             cwd: config.cwd.clone(),
             confinement: confinement.clone(),
             state_dir: config.state_dir.clone(),
+            secrets: secrets.clone(),
             scrubbed_env: config.scrubbed_env.clone(),
             instance_id: instance_id.clone(),
             limits: limits.process.clone(),
             max_wait_ms: limits.max_wait_ms,
             pty_supported: PTY_SUPPORTED,
+            folders: folders.clone(),
         })
         .context("process manager")?;
-        let jobs = JobManager::new(JobConfig {
-            cwd: config.cwd.clone(),
-            confinement: confinement.clone(),
-            state_dir: config.state_dir.clone(),
-            scrubbed_env: config.scrubbed_env.clone(),
-            instance_id: instance_id.clone(),
-            limits: limits.job.clone(),
-            max_wait_ms: limits.max_wait_ms,
-        })
-        .context("job manager")?;
         Ok(Self {
             inner: Arc::new(RuntimeInner {
                 platform: platform::facts(&config.scrubbed_env),
@@ -233,8 +281,8 @@ impl DaemonRuntime {
                 home_directory,
                 confinement,
                 filesystem,
+                folders,
                 processes,
-                jobs,
                 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 servers,
                 next_connection_id: AtomicU64::new(1),
@@ -245,21 +293,21 @@ impl DaemonRuntime {
         })
     }
 
-    /// Record one unit of data-plane activity.
-    pub fn touch_activity(&self) {
-        self.inner.activity.touch();
+    /// Hold the idle clock while a request that uses the environment is
+    /// answered.
+    pub fn begin_use(&self) -> UseHold {
+        self.inner.activity.begin_use()
     }
 
-    /// `env/getIdle`: zero idle time while any process or job is still
+    /// `env/getIdle`: zero idle time while any process is still
     /// executing or any leftover process group has live members, otherwise
-    /// the time since the last `use` request. Live work keeps the clock
-    /// fresh so a long-running job that finishes starts the idle countdown
+    /// the time since the last `use` request was answered. Live work keeps the clock
+    /// fresh so a long-running command that finishes starts the idle countdown
     /// from its end, not its start. A leftover group is a service a command
     /// started and left running, such as a dev server, so it holds the
     /// environment awake like running work.
     pub async fn idle_report(&self) -> GetIdleResponse {
         let running_process_count = self.inner.processes.running_count().await;
-        let running_job_count = self.inner.jobs.running_count().await;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         let running_server_count = self
             .inner
@@ -270,7 +318,6 @@ impl DaemonRuntime {
         let running_server_count = 0;
         let leftover_process_group_count = self.inner.processes.leftover_group_count();
         let working = running_process_count > 0
-            || running_job_count > 0
             || running_server_count > 0
             || leftover_process_group_count > 0;
         if working {
@@ -284,7 +331,6 @@ impl DaemonRuntime {
         GetIdleResponse {
             idle_for_ms,
             running_process_count,
-            running_job_count,
             running_server_count,
             leftover_process_group_count,
         }
@@ -295,6 +341,7 @@ impl DaemonRuntime {
     pub fn initialize_response(&self) -> InitializeResponse {
         InitializeResponse {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION,
             plane: Plane::Data,
             daemon_instance_id: self.inner.instance_id.clone(),
             server_info: self.inner.server_info.clone(),
@@ -359,12 +406,12 @@ impl DaemonRuntime {
         &self.inner.filesystem
     }
 
-    pub fn processes(&self) -> &ProcessManager {
-        &self.inner.processes
+    pub(crate) fn folders(&self) -> &FolderGate {
+        &self.inner.folders
     }
 
-    pub fn jobs(&self) -> &JobManager {
-        &self.inner.jobs
+    pub fn processes(&self) -> &ProcessManager {
+        &self.inner.processes
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -398,7 +445,6 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
     DataCapabilities {
         filesystem: Some(FilesystemCapabilities {
             write: !config.read_only_fs,
-            transfer: true,
         }),
         process: Some(ProcessCapabilities {
             pty: PTY_SUPPORTED,
@@ -409,8 +455,14 @@ fn data_capabilities(config: &DaemonConfig) -> DataCapabilities {
             },
             termination,
         }),
-        job: Some(JobCapabilities { tree, termination }),
         server: None,
+        // Every sync writes to the folder, whatever its direction.
+        folder: (!config.read_only_fs).then_some(FolderCapabilities { edit: true }),
+        // The files go to the state directory, which every daemon has.
+        secrets: Some(SecretCapabilities {
+            file: true,
+            hidden: false,
+        }),
     }
 }
 
@@ -426,6 +478,16 @@ pub fn data_limits() -> DataLimits {
         max_concurrent_requests: 32,
         max_wait_ms: 1_800_000,
         server: None,
+        folder: Some(FolderCeilings {
+            max_folders: 64,
+            // Files of a workspace, and as many directories.
+            max_entries: 200_000,
+            max_file_bytes: TIB,
+            max_page_entries: 10_000,
+            max_content_bytes: 8 * MIB,
+            max_left_behind: 1_000,
+            max_counted_files: 100_000,
+        }),
         process: ProcessLimits {
             max_read_bytes: 4 * MIB,
             max_retained_output_bytes: MIB,
@@ -434,13 +496,6 @@ pub fn data_limits() -> DataLimits {
             max_exited_retained_bytes: 64 * MIB,
             terminate_grace_ms: if cfg!(windows) { 0 } else { 5_000 },
             max_input_queue_bytes: MIB,
-        },
-        job: JobLimits {
-            max_read_bytes: 4 * MIB,
-            max_request_jobs: 64,
-            max_retained_output_bytes: 2 * MIB,
-            record_retention_ms: 604_800_000,
-            cancel_grace_ms: if cfg!(windows) { 0 } else { 5_000 },
         },
         filesystem: FilesystemLimits {
             max_read_file_bytes: 8 * MIB,
@@ -466,18 +521,6 @@ pub fn data_limits() -> DataLimits {
                 max_total_bytes: 4 * MIB,
                 max_duration_ms: 30_000,
             },
-            transfer: TransferCeilings {
-                max_active_operations: 8,
-                max_content_chunk_bytes: 4 * MIB,
-                max_inventory_page_entries: 1_000,
-                receipt_retention_ms: 86_400_000,
-                max_entries: 100_000,
-                max_depth: 64,
-                max_file_bytes: TIB,
-                max_total_bytes: TIB,
-                max_manifest_bytes: 32 * MIB,
-                max_duration_ms: 86_400_000,
-            },
         },
     }
 }
@@ -486,12 +529,17 @@ fn capability_name(capability: Capability) -> &'static str {
     match capability {
         Capability::Filesystem => "the filesystem family",
         Capability::FilesystemWrite => "filesystem writes",
+        Capability::Folder => "connected folders",
+        Capability::FolderEdit => "connected folders that can be edited",
         Capability::Process => "the process family",
         Capability::ProcessPty => "process PTYs",
-        Capability::Job => "the job family",
         Capability::Server => "the server family",
         Capability::Power => "power control",
         Capability::Ingress => "ingress",
+        Capability::Network => "network rules",
+        Capability::SecretFile => "secrets as files",
+        Capability::SecretHidden => "hidden secrets",
+        Capability::Unknown => "this capability",
     }
 }
 
@@ -568,6 +616,7 @@ pub fn build_facts() -> BuildFacts {
         git_sha: release_info::GIT_SHA.to_owned(),
         target: release_info::TARGET.to_owned(),
         protocol_version: ENVD_PROTOCOL_VERSION,
+        protocol_revision: ENVD_PROTOCOL_REVISION,
     }
 }
 
@@ -671,11 +720,10 @@ mod tests {
             ("fs.readFile", limits.filesystem.max_read_file_bytes),
             ("fs.writeFile", limits.filesystem.max_write_file_bytes),
             (
-                "transfer.chunk",
-                limits.filesystem.transfer.max_content_chunk_bytes,
+                "folder.readContent",
+                limits.folder.expect("folders").max_content_bytes,
             ),
             ("process.read", limits.process.max_read_bytes),
-            ("job.read", limits.job.max_read_bytes),
         ] {
             assert!(base64(bytes) < MAX_MESSAGE_BYTES * 3 / 4, "{name}");
         }
@@ -699,8 +747,6 @@ mod tests {
         let filesystem = response.capabilities.filesystem.expect("filesystem");
         assert!(filesystem.write);
         assert!(response.capabilities.process.is_some());
-        assert!(response.capabilities.job.is_some());
-        assert_eq!(response.limits.job.max_request_jobs, 64);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -873,6 +919,20 @@ mod tests {
             (30..5_000).contains(&idle),
             "the clock restarts when the last leftover ends: idle_for_ms={idle}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_that_uses_the_environment_holds_the_idle_clock_until_it_is_answered() {
+        let (_temp, runtime) = runtime();
+        let requests = [runtime.begin_use(), runtime.begin_use()];
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        for request in requests {
+            assert_eq!(runtime.idle_report().await.idle_for_ms, 0);
+            drop(request);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let idle = runtime.idle_report().await.idle_for_ms;
+        assert!((40..5_000).contains(&idle), "idle_for_ms={idle}");
     }
 
     #[tokio::test(flavor = "current_thread")]

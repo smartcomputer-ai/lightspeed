@@ -286,30 +286,32 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | initialize | `initialize` |
 | Sessions | `startSession`, `readSession`, `listSessions`, `renameSession`, `shareSession`, `unshareSession`, `restartSession`, `closeSession`, `deleteSession` |
 | session/metadata | `putSessionMetadata` |
-| session/config | `getSessionConfigOptions`, `putSessionConfig` |
+| session/config | `putSessionConfig` |
+| session/environment | `putSessionEnvironment` |
+| session/external | `startExternalSession`, `readExternalSession`, `putExternalSession` |
 | session/interactions | `respondInteractions` |
 | session/runs | `listRuns`, `readRun`, `cancelRun`, `startRun`, `steerRun` |
 | session/context | `appendContext`, `compactContext`, `removeContext`, `replaceContext` |
-| session/profiles | `applyProfile` |
 | session/skills | `listSessionSkills` |
-| session/environments | `activateEnvironment`, `deactivateEnvironment` |
-| profiles | `createProfile`, `readProfile`, `listProfiles`, `putProfile`, `deleteProfile` |
+| profiles | `createProfile`, `readProfile`, `listProfiles`, `putProfile`, `deleteProfile`, `listProfileRevisions` |
 | models | `listModels`, `readModelDefaults`, `putModelDefaults` |
 | Environments | `createEnvironment`, `readEnvironment`, `listEnvironments`, `closeEnvironment`, `updateEnvironment` |
 | environments/templates | `listEnvironmentTemplates`, `readEnvironmentTemplate` |
 | environments/agents | `listEnvironmentAgents` |
-| vfs | `createWorkspace`, `readWorkspace`, `listWorkspaces`, `deleteWorkspace`, `readWorkspaceFile`, `commitSnapshot`, `readSnapshot`, `updateWorkspace` |
+| vfs | `createWorkspace`, `readWorkspace`, `listWorkspaces`, `deleteWorkspace`, `readWorkspaceFile`, `commitSnapshot`, `readSnapshot`, `updateWorkspace`, `updateWorkspaceFiles`, `listWorkspaceRevisions`, `restoreWorkspaceRevision`, `listWorkspaceEnvironments` |
 | mcp | `readMcpServer`, `listMcpServers`, `putMcpServer`, `discoverMcpServerTools`, `deleteMcpServer` |
 | Bots | `readBot`, `listBots`, `createBot`, `putBot`, `closeBot`, `deleteBot` |
 | bots/events | `listBotEvents`, `admitBotEvent`, `replayBotEvent`, `readBotEvent` |
 | session/retention | `putSessionRetention` |
-| environments/credentials | `bindEnvironmentCredential`, `listEnvironmentCredentials`, `unbindEnvironmentCredential` |
+| environments/variables | `putEnvironmentVariables`, `listEnvironmentVariables`, `deleteEnvironmentVariable` |
+| environments/workspaces | `putEnvironmentWorkspaces`, `listEnvironmentWorkspaces`, `deleteEnvironmentWorkspace` |
+| environments/network | `readEnvironmentNetwork`, `updateEnvironmentNetwork` |
+| environments/commands | `startEnvironmentCommand`, `readEnvironmentCommand`, `cancelEnvironmentCommand` |
 | environments/external | `createExternalEnvironment` |
 | environments/registered | `putRegisteredEnvironment`, `releaseRegisteredEnvironment` |
 | environments/ingress | `putEnvironmentIngress` |
 | environments/power | `putEnvironmentPower` |
 | environments/providers | `listAvailableEnvironmentProviders`, `readAvailableEnvironmentProvider` |
-| environments/jobs | `createEnvironmentJobs`, `readEnvironmentJobs`, `cancelEnvironmentJobs` |
 | environments/registration-keys | `createEnvironmentRegistrationKey`, `putEnvironmentRegistrationKey`, `readEnvironmentRegistrationKey`, `listEnvironmentRegistrationKeys`, `updateEnvironmentRegistrationKey`, `rotateEnvironmentRegistrationKey`, `revokeEnvironmentRegistrationKey` |
 | transcriptions | `startTranscription`, `readTranscription`, `cancelTranscription` |
 | blobs | `putBlobs`, `hasBlobs`, `composeBlob`, `readBlobBytes`, `uploadBlob` |

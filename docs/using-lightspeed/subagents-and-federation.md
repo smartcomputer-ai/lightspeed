@@ -29,12 +29,12 @@ to check its work. Import both profiles first. Then export the editor's profile:
 lightspeed profile export release-editor -o release-editor.json
 ```
 
-Add the reviewer to `config.features` in that file, and import it again with
+Add the reviewer to that file, and import it again with
 `lightspeed profile import release-editor.json`:
 
 ```json
 "subagents": {
-  "agents": [{ "profileId": "release-reviewer" }],
+  "agents": ["release-reviewer"],
   "maxDepth": 1,
   "maxConcurrent": 2,
   "runTimeoutMs": 300000
@@ -79,12 +79,12 @@ an agent may delegate to a profile that writes to a database, it can cause such
 writes. Consider this before you add a profile to the list.
 
 - **Files.** Attach the same workspace to both profiles. Give a reviewer `read`
-  access, or attach a snapshot when it must check a fixed version.
-- **Machine.** Attach an environment to the child's profile, or use
-  `{ "inherit": true, "access": "exec" }` instead of an environment ID. The child
-  then works on the machine that is active in the parent when it is created. If the
-  parent has none, the child has none. Both share the machine's files and
-  credentials. See [Environments](../environments/overview.md).
+  access.
+- **Machine.** The child works on the machine that its own profile names. If the profile
+  has `environmentUse` but names none, the child gets the machine and the directory of its
+  parent, with the access of its own profile. If the parent has none, the child has none.
+  Both share the machine's files and its [variables](../environments/variables.md),
+  secrets included.
 - **People.** Nobody answers a sub-agent. A tool call that needs approval is
   rejected automatically in a child with a Lightspeed profile.
 
@@ -92,22 +92,21 @@ writes. Consider this before you add a profile to the list.
 
 A parent can also delegate to an agent that is
 [installed on an environment](sessions-and-runs.md#run-an-installed-agent-on-an-environment),
-such as Codex. Attach the environment to the parent with `exec` or `jobs` access,
-and allow its agents:
+such as Codex. The parent's profile needs `exec` access and `agents`:
 
 ```json
-"features": {
-  "environments": {
-    "environments": [{ "environmentId": "devbox", "access": "exec", "default": true }]
-  },
-  "subagents": { "allowEnvironmentAgents": true }
+{
+  "environment": { "environmentId": "devbox" },
+  "environmentUse": { "access": "exec", "agents": true }
 }
 ```
 
-The parent finds the agents of every environment that it may use in this way, not
-only of the active one. Such an agent works with the credentials that it has on that
-machine. An environment can offer the same agent several times with different
-settings, for example `codex-fast` and `codex-review`. See
+The parent finds the agents of the machine that it works on. The limits in `subagents`
+hold for them too. Such an agent works with the credentials that it has on that
+machine and with the [variables](../environments/variables.md) of the environment. An
+environment can offer the same agent several times with different settings, for example
+`codex-fast` and `codex-review`, or with [different
+accounts](../environments/variables.md#use-two-accounts-on-one-machine). See
 [Configured servers](../reference/environment-protocol.md#configured-servers).
 
 ## Join a result or use a promise
@@ -140,9 +139,9 @@ For an installed agent, `environment_agent` replaces `agent`:
 
 | The parent wants to | It uses |
 | --- | --- |
-| Wait for promises | `await` with their IDs. `mode` `any` continues at the first result, `all` waits for every one. A `timeout_ms` ends only the wait. |
+| Wait for promises | `await` with their IDs. `mode` `any` continues at the first result, `all` waits for every one. A `timeout_ms` ends only the wait. The promises of [running commands](../environments/commands.md#continue-with-a-running-command) can be in the same call. |
 | Stop an assignment | `cancel` with its promise. The child stays available. |
-| Let work continue after the run ends | `detach`. The result starts a new run later. Without it, open assignments are cancelled with the run. |
+| Let work continue after the run ends | `detach`. The result starts a new run later, unless `notify` is `false`. Without `detach`, open assignments are cancelled with the run. |
 | Give the same child more work | `child_session_id` instead of `agent`. The child still knows the earlier conversation. |
 | Close a child | `agent_close`, after its assignments have ended. Its transcript stays readable. |
 | See related sessions and their state | `agent_list` |
@@ -168,16 +167,16 @@ output or error.
 ## Return file attachments
 
 A child can return a file even if the parent cannot read the child's workspace. Ask
-it to save the file, call `vfs_reference`, and cite the returned `file:` link in its
-final answer. The parent then gets the attachment with the result. Images and PDF
+it to save the file, call `file_reference`, and cite the returned `file:` link in its final
+answer. The parent then gets the attachment with the result. Images and PDF
 files work the same way with their `media:` links.
 
 - Only what the final answer cites is returned. Other files stay with the child.
-- The attachment is a fixed copy. Later changes to the workspace do not affect it.
+- The attachment is a fixed copy. Later changes to the file do not affect it.
 - A path or a digest in plain text is not an attachment.
 
-See [Workspaces and skills](workspaces-and-skills.md) for how an agent creates such
-references.
+See [Workspaces and skills](workspaces-and-skills.md) and [Move single
+files](../environments/files.md) for how an agent creates such references.
 
 ## Bound the delegation tree
 
@@ -192,7 +191,7 @@ These limits in `subagents` hold for a session and everything below it:
 An idle child does not count as an assignment. A child that delegates further can
 only make the limits smaller.
 
-A child keeps the version of the profile that it started with. Later changes to the
+A child stays on the revision of the profile that it started with. Later changes to the
 profile do not affect it.
 
 ## Connect two independent bots

@@ -35,7 +35,7 @@ fn live_web_search_model() -> String {
 
 fn live_compaction_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_COMPACTION_MODEL")
-        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
+        .unwrap_or_else(|_| "gpt-6.2-sol".to_string())
 }
 
 async fn text_blob(blobs: &InMemoryBlobStore, text: &str) -> BlobRef {
@@ -58,7 +58,7 @@ async fn openai_responses_live_fast_mode_reports_effective_service_tier() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let input_ref = text_blob(&blobs, "Reply with exactly: fast mode ok").await;
     let model =
-        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-6.1-terra".to_owned());
+        env_or_dotenv_var("OPENAI_FAST_MODE_MODEL").unwrap_or_else(|_| "gpt-6.2-sol".to_owned());
     let adapter = OpenAiResponsesLlmAdapter::new(
         retrying_openai_responses_client(live_client()),
         blobs.clone(),
@@ -105,7 +105,7 @@ async fn openai_responses_live_fast_mode_reports_effective_service_tier() {
             tools: Vec::new(),
             tool_choice: None,
             output_limit: Some(64),
-            reasoning_effort: Some("none".to_owned()),
+            reasoning_effort: Some("low".to_owned()),
             parallel_tool_use: None,
             processing_tier: Some(harness::ModelProcessingTier::Fast),
             compaction: None,
@@ -1174,8 +1174,7 @@ async fn openai_responses_live_adapter_continues_after_an_image_edit() {
         .expect("store image");
     let question_ref = text_blob(
         &blobs,
-        "Name the dominant color of this image in one word. Then compute 13 * 17 + 29 * 31, \
-         thinking it through carefully, and reply with the color and the number.",
+        "Name the dominant color of this image in one word. What is the remainder when 7^222 + 3^111 is divided by 1000? Think it through carefully, and reply with the color and the number.",
     )
     .await;
     let image = user_message(1, image_ref, Some("image/png"));
@@ -1226,5 +1225,5 @@ async fn openai_responses_live_adapter_continues_after_an_image_edit() {
         .expect("follow-up after the image edit");
     assert_eq!(continued.result.status, LlmGenerationStatus::Succeeded);
     let answer = assistant_answer(&blobs, &continued).await;
-    assert!(answer.contains("1124"), "expected 1124, got {answer:?}");
+    assert!(answer.contains("200"), "expected 200, got {answer:?}");
 }

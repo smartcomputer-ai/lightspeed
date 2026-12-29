@@ -126,7 +126,7 @@ pub(super) async fn refuse_oversized_text(
         largest = largest.max(info.byte_len.div_ceil(TEXT_BYTES_PER_TOKEN));
     }
     let declared_limit = (*model == config.model)
-        .then_some(config.context.input_limit_tokens)
+        .then_some(config.options.input_limit_tokens)
         .flatten();
     let limit = match declared_limit {
         Some(limit) => Some(limit),

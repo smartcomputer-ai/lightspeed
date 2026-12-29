@@ -2051,10 +2051,10 @@ fn digest_fields(domain: &str, fields: &[&[u8]]) -> [u8; 32] {
 mod tests {
     use super::*;
     use crate::{
-        BlobRef, ContextConfig, ContextEntryInput, ContextEntryKind, ContextMessageRole,
-        CoreAgentAction, CoreAgentCodec, CoreAgentCommand, CoreAgentDrive, CoreAgentEntry,
-        CoreAgentEvent, CoreAgentLifecycleEvent, CoreAgentState, EventSeq, FunctionToolSpec,
-        LlmFinish, LlmGenerationFacts, LlmGenerationResult, LlmGenerationStatus, ModelSelection,
+        BlobRef, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentAction,
+        CoreAgentCodec, CoreAgentCommand, CoreAgentDrive, CoreAgentEntry, CoreAgentEvent,
+        CoreAgentLifecycleEvent, CoreAgentState, EventSeq, FunctionToolSpec, LlmFinish,
+        LlmGenerationFacts, LlmGenerationResult, LlmGenerationStatus, ModelSelection,
         ObservedToolCall, ProviderApiKind, RunConfig, RunRequestCommand, RunRequestSource,
         SessionConfig, SessionPosition, ToolCallStatus, ToolInvocationBatchRequest,
         ToolInvocationBatchResult, ToolInvocationResult, ToolName, ToolParallelism,
@@ -2632,20 +2632,11 @@ mod tests {
     }
 
     fn session_config() -> SessionConfig {
-        SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "gpt-test".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: Default::default(),
-        }
+        SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+        })
     }
 
     fn commit_action(
@@ -2734,6 +2725,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenDeclaredSession {
+                    origin: Default::default(),
                     config: session_config(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
@@ -2778,6 +2770,7 @@ mod tests {
                     },
                     run_config: RunConfig::default(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                 }),
                 20,
             )
@@ -3138,6 +3131,7 @@ mod tests {
         let proposals = crate::admit_command(
             &CoreAgentState::new(),
             CoreAgentCommand::OpenDeclaredSession {
+                origin: Default::default(),
                 config: session_config(),
                 session_universe_id: universe_id,
                 workflow_tools: declaration,
@@ -3226,6 +3220,7 @@ mod tests {
         let open = drive
             .admit_command(
                 CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
                     config: session_config(),
                 },
                 1,

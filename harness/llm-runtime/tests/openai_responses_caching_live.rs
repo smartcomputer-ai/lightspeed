@@ -15,9 +15,11 @@ use llm_runtime::{LlmGenerationAdapter, OpenAiResponsesLlmAdapter, OpenAiRespons
 
 mod support;
 
-use support::{
-    openai_responses_live_client as live_client, openai_responses_live_model as live_model,
-};
+use support::openai_responses_live_client as live_client;
+
+/// From GPT-6.2 on, OpenAI never caches top-level `instructions`, which these short
+/// conversations mostly consist of.
+const MODEL: &str = "gpt-6.1-terra";
 
 use support::{
     caching::{MIN_CACHED_SHARE, assert_cached_share, long_instructions},
@@ -125,7 +127,7 @@ fn intent_request(entries: Vec<ContextEntry>) -> LlmRequest {
         model: ModelSelection {
             api_kind: ProviderApiKind::OpenAiResponses,
             provider_id: "openai".to_string(),
-            model: live_model(),
+            model: MODEL.to_owned(),
         },
         request_fingerprint: "live-openai-responses-caching".to_string(),
         context: ContextSnapshot {

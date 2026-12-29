@@ -395,6 +395,7 @@ async fn ephemeral_scenario(
         .write_file(&WriteFileParams {
             path: written.clone(),
             data: ByteChunk::new(b"through the reverse dial".to_vec()),
+            part: None,
             create: Default::default(),
             if_match: None,
             executable: false,
@@ -426,7 +427,7 @@ async fn ephemeral_scenario(
     // Dropping the control connection marks the environment disconnected.
     // An ephemeral daemon is away at once: the gate refuses the route for
     // good instead of waiting.
-    daemon_a.exit.abort();
+    daemon_a.crash().await;
     let away = wait_for_environment(api, &environment_a.environment_id, "disconnected", |view| {
         is_connected(view) == Some(false)
     })
@@ -570,6 +571,7 @@ async fn ephemeral_scenario(
         Some(EnvironmentCloseReasonView::Departed)
     );
     assert!(departed.closed_at_ms.is_some());
+    drop(daemon_b.runtime);
     // The departed identity is spent: a restart is refused at register.
     let restarted_b = spawn_daemon(daemon_config(
         &root_b,
@@ -693,7 +695,7 @@ async fn persistent_scenario(
     // A persistent daemon that drops is waited for, within a bound: the
     // route refuses `disconnected` with a retry hint, and the gate turns
     // into `away` once the bound passes.
-    daemon_p.exit.abort();
+    daemon_p.crash().await;
     let away = wait_for_environment(api, &environment_p.environment_id, "disconnected", |view| {
         is_connected(view) == Some(false)
     })
@@ -829,7 +831,7 @@ async fn persistent_scenario(
         updated.registration_key.display_name,
         "registration live fleet (offline bound)"
     );
-    daemon_s.exit.abort();
+    daemon_s.crash().await;
     wait_for_environment(api, &environment_s.environment_id, "disconnected", |view| {
         is_connected(view) == Some(false)
     })
@@ -909,7 +911,7 @@ async fn ephemeral_grace_scenario(
         OnClosed::Exit,
     )?)?;
     let environment_d = wait_for_registered(api, &short_key_id, 1, is_connected).await?;
-    daemon_d.exit.abort();
+    daemon_d.crash().await;
     wait_for_environment(api, &environment_d.environment_id, "disconnected", |view| {
         is_connected(view) == Some(false)
     })
@@ -1043,34 +1045,16 @@ async fn declared_scenario(
         );
     }
 
-    // A profile can make it its default before any machine has shown up.
+    // A profile can name it before any machine has shown up.
     api.create_profile(api::ProfileCreateParams {
         profile: api::AgentProfileInput {
             profile_id: api::ProfileId::new("declared_live_builder"),
             display_name: None,
             description: None,
-            document: api::ProfileDocument {
-                config: Some(api::SessionConfig {
-                    features: Some(api::FeaturesConfig {
-                        environments: Some(api::EnvironmentsFeature {
-                            version: api::CURRENT_FEATURE_VERSION,
-                            selection: false,
-                            prompts: None,
-                            skills: None,
-                            environments: vec![api::EnvironmentAttachment {
-                                environment_id: Some("build-box".into()),
-                                inherit: false,
-                                default: true,
-                                access: api::EnvironmentAccess::Read,
-                                working_directory: None,
-                            }],
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
+            document: serde_json::from_value(serde_json::json!({
+                "environment": {"environmentId": "build-box"},
+                "environmentUse": {"access": "read"},
+            }))?,
         },
     })
     .await?;
@@ -1448,12 +1432,8 @@ async fn executor_scenario(client: DataClient) -> anyhow::Result<()> {
     let root_pid = i32::try_from(running.pid.expect("pid"))?;
     let killed = executor
         .continue_process(ContinueProcessRequest {
-            handle,
-            input: None,
-            close_stdin: false,
             signal: Some(ExecutorSignal::Kill),
-            wait_ms: Some(2_000),
-            max_output_bytes: None,
+            ..ContinueProcessRequest::wait(handle, Some(2_000))
         })
         .await?;
     assert_eq!(killed.status, ProcessStatus::Killed);
@@ -1482,8 +1462,10 @@ fn shell_process(process_id: &str, script: &str, pty: bool) -> anyhow::Result<St
             cwd: None,
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: None,
             input: ExecInput::None {},
             timeout_ms: Some(60_000),
+            folders: Vec::new(),
         },
         pty: pty.then_some(PtySize { rows: 24, cols: 80 }),
     })
@@ -1497,6 +1479,7 @@ fn read_until_exit(process_id: &str) -> anyhow::Result<ReadProcessParams> {
         after: None,
         tail_bytes: None,
         ack: None,
+        series_id: None,
         max_bytes: 65_536,
         wait_ms: 10_000,
         return_on: ReturnOn::Exit,
@@ -1608,6 +1591,15 @@ fn daemon_config(
 struct Daemon {
     exit: tokio::task::JoinHandle<DaemonExit>,
     runtime: DaemonRuntime,
+}
+
+impl Daemon {
+    /// Ends the daemon without a goodbye. Nothing of it may stay, because it
+    /// holds a lock on the state directory that the next one takes over.
+    async fn crash(self) {
+        self.exit.abort();
+        let _ = self.exit.await;
+    }
 }
 
 fn spawn_daemon(config: DaemonConfig) -> anyhow::Result<Daemon> {

@@ -3,20 +3,24 @@
 use std::{sync::Arc, time::Duration};
 
 use environment_protocol::{
-    ENVD_PROTOCOL_VERSION,
+    ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     data::{
+        folder::{WaitFoldersParams, WaitFoldersResponse},
         handshake::{InitializeParams, InitializeResponse},
+        process::{
+            FirstRead, ReadProcessParams, ReadProcessResponse, StartProcessParams,
+            StartProcessResponse, WaitProcessesParams, WaitProcessesResponse,
+        },
         server::{ReadServerParams, ReadServerResponse},
     },
     handshake::Plane,
     jsonrpc::{Request, Response},
     manifest::{
-        DataInitialize, EnvGetIdle, FsCreateDirectory, FsGetMetadata, FsGlobFiles, FsReadDirectory,
-        FsReadFile, FsRemove, FsRename, FsScan, FsSearchText, FsWriteFile, JobCancel, JobRead,
-        JobStart, ProcessRead, ProcessStart, ProcessTerminate, ProcessWrite, RequestMethod,
-        ServerRead, ServerSend, ServerStart, ServerStop, TransferAbort, TransferAdvance,
-        TransferAppend, TransferBegin, TransferCommit, TransferGetStatus, TransferListMissing,
-        TransferRead, TransferReadInventory, TransferWrite,
+        DataInitialize, EnvGetIdle, FolderApply, FolderConnect, FolderDisconnect, FolderList,
+        FolderListMissing, FolderReadContent, FolderScan, FolderWait, FolderWriteContent,
+        FsCreateDirectory, FsGetMetadata, FsGlobFiles, FsReadDirectory, FsReadFile, FsRemove,
+        FsRename, FsScan, FsSearchText, FsWriteFile, ProcessRead, ProcessStart, ProcessTerminate,
+        ProcessWait, ProcessWrite, RequestMethod, ServerRead, ServerSend, ServerStart, ServerStop,
     },
 };
 use futures_util::future::BoxFuture;
@@ -27,6 +31,11 @@ use crate::{
     error::ClientError,
     options::ConnectOptions,
 };
+
+/// What a call that waits on the daemon's side gets on top of its wait before
+/// it fails: time for the round trip and a large page. A daemon that stopped
+/// answering is found this way, because no ping tells.
+const WAIT_GRACE: Duration = Duration::from_secs(30);
 
 /// Typed sugar: one method per manifest entry, each a [`call`] of its
 /// marker.
@@ -96,8 +105,8 @@ impl DataClient {
     /// need no socket. `initialize` is what
     /// [`initialize_response`](Self::initialize_response) reports; the
     /// handler sees every later request, with the id this client chose.
-    /// Requests and responses pass the same size limit and strict decoding
-    /// as on a socket; calls have no default deadline. A handler `Err` fails
+    /// Requests and responses pass the same size limit and decoding as on a
+    /// socket; calls have no default deadline. A handler `Err` fails
     /// that one call with the error, a stand-in for a lost response.
     pub fn in_process(
         initialize: InitializeResponse,
@@ -121,6 +130,7 @@ impl DataClient {
     ) -> Result<(Self, InitializeResponse), ClientError> {
         let params = InitializeParams {
             protocol_version: ENVD_PROTOCOL_VERSION,
+            protocol_revision: ENVD_PROTOCOL_REVISION,
             client_info: options.client_info.clone(),
         };
         let initialized = connection
@@ -154,8 +164,8 @@ impl DataClient {
         }
     }
 
-    /// The daemon's `initialize` response: instance id, capabilities,
-    /// ceilings and default cwd.
+    /// The daemon's `initialize` response: protocol revision, instance id,
+    /// capabilities, ceilings and default cwd.
     pub fn initialize_response(&self) -> &InitializeResponse {
         &self.inner.initialize
     }
@@ -191,6 +201,12 @@ impl DataClient {
         self.inner.connection.is_closed()
     }
 
+    /// True once an answer did not arrive in time. A connection can look open long
+    /// after its server is gone, so new calls are better off on another one.
+    pub fn is_overdue(&self) -> bool {
+        self.inner.connection.is_overdue()
+    }
+
     /// `server/read`. Verifies that the page covers the requested cursor and
     /// respects the journal limits advertised at initialization.
     pub async fn read_server(
@@ -209,6 +225,87 @@ impl DataClient {
         page.validate_for(params, limits)
             .map_err(|error| ClientError::Decode(error.to_string()))?;
         Ok(page)
+    }
+
+    /// `process/start` without the first read. An id that is already in use is
+    /// `alreadyExists`.
+    pub async fn start_process(
+        &self,
+        params: &StartProcessParams,
+    ) -> Result<StartProcessResponse, ClientError> {
+        self.call::<ProcessStart>(&params.clone().into()).await
+    }
+
+    /// Start a process, wait for it and read its first page, in one message.
+    ///
+    /// The call can be repeated with the same params, also over a new
+    /// connection, when its answer was lost. The process never runs twice, and
+    /// the page starts at the beginning of the output again. `notFound` with a
+    /// reason then says that the process ran and can no longer be read:
+    /// `daemonRestarted` or `expired`. Another command under the same id is
+    /// `alreadyExists`.
+    ///
+    /// Fails with [`ClientError::DeadlineExceeded`] when the answer is 30
+    /// seconds late. Dropping the call ends the wait and not the process.
+    pub async fn start_and_read_process(
+        &self,
+        params: &StartProcessParams,
+        read: FirstRead,
+    ) -> Result<ReadProcessResponse, ClientError> {
+        let response = self
+            .call_waiting::<ProcessStart>(&params.clone().and_read(read), read.wait_ms)
+            .await?;
+        response.read.map(|read| *read).ok_or_else(|| {
+            ClientError::Decode("process/start answered without the read it was sent".into())
+        })
+    }
+
+    /// `process/read`. Repeating a read that names its `seriesId` gets the
+    /// output of a lost answer again.
+    ///
+    /// Fails with [`ClientError::DeadlineExceeded`] when the answer is 30
+    /// seconds late.
+    pub async fn read_process(
+        &self,
+        params: &ReadProcessParams,
+    ) -> Result<ReadProcessResponse, ClientError> {
+        self.call_waiting::<ProcessRead>(params, params.wait_ms)
+            .await
+    }
+
+    /// Wait until one of several processes is no longer running, without
+    /// reading them.
+    ///
+    /// Fails with [`ClientError::DeadlineExceeded`] when the answer is 30
+    /// seconds late.
+    pub async fn wait_processes(
+        &self,
+        params: &WaitProcessesParams,
+    ) -> Result<WaitProcessesResponse, ClientError> {
+        self.call_waiting::<ProcessWait>(params, params.wait_ms)
+            .await
+    }
+
+    /// `folder/wait`.
+    ///
+    /// Fails with [`ClientError::DeadlineExceeded`] when the answer is 30
+    /// seconds late. Dropping the call ends the wait.
+    pub async fn wait_folders(
+        &self,
+        params: &WaitFoldersParams,
+    ) -> Result<WaitFoldersResponse, ClientError> {
+        self.call_waiting::<FolderWait>(params, params.wait_ms)
+            .await
+    }
+
+    /// A call that the daemon answers after at most `wait_ms` and its work.
+    async fn call_waiting<M: RequestMethod>(
+        &self,
+        params: &M::Params,
+        wait_ms: u64,
+    ) -> Result<M::Response, ClientError> {
+        self.call_with_timeout::<M>(params, Duration::from_millis(wait_ms) + WAIT_GRACE)
+            .await
     }
 
     typed_calls! {
@@ -234,40 +331,26 @@ impl DataClient {
         glob_files => FsGlobFiles;
         /// `fs/scan`.
         scan => FsScan;
-        /// `transfer/begin`.
-        transfer_begin => TransferBegin;
-        /// `transfer/advance`.
-        transfer_advance => TransferAdvance;
-        /// `transfer/getStatus`.
-        transfer_get_status => TransferGetStatus;
-        /// `transfer/readInventory`.
-        transfer_read_inventory => TransferReadInventory;
-        /// `transfer/append`.
-        transfer_append => TransferAppend;
-        /// `transfer/listMissing`.
-        transfer_list_missing => TransferListMissing;
-        /// `transfer/read`.
-        transfer_read => TransferRead;
-        /// `transfer/write`.
-        transfer_write => TransferWrite;
-        /// `transfer/commit`.
-        transfer_commit => TransferCommit;
-        /// `transfer/abort`.
-        transfer_abort => TransferAbort;
-        /// `process/start`.
-        start_process => ProcessStart;
-        /// `process/read`.
-        read_process => ProcessRead;
+        /// `folder/connect`.
+        connect_folder => FolderConnect;
+        /// `folder/list`.
+        list_folders => FolderList;
+        /// `folder/disconnect`.
+        disconnect_folder => FolderDisconnect;
+        /// `folder/scan`.
+        scan_folder => FolderScan;
+        /// `folder/readContent`.
+        read_folder_content => FolderReadContent;
+        /// `folder/listMissing`.
+        list_missing_folder_content => FolderListMissing;
+        /// `folder/writeContent`.
+        write_folder_content => FolderWriteContent;
+        /// `folder/apply`.
+        apply_folder_changes => FolderApply;
         /// `process/write`.
         write_process => ProcessWrite;
         /// `process/terminate`.
         terminate_process => ProcessTerminate;
-        /// `job/start`.
-        start_jobs => JobStart;
-        /// `job/read`.
-        read_jobs => JobRead;
-        /// `job/cancel`.
-        cancel_jobs => JobCancel;
         /// `server/start`.
         start_server => ServerStart;
         /// `server/send`.

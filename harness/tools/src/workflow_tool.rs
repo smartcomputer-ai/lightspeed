@@ -603,6 +603,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
         let first = invoke_workflow_tool(
             blobs.as_ref(),
@@ -709,6 +710,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
         let output = invoke_workflow_tool(
             blobs.as_ref(),
@@ -774,6 +776,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
 
         let output = invoke_workflow_tool(
@@ -813,7 +816,7 @@ mod tests {
             blobs.as_ref(),
             4,
             harness::WorkflowToolCompletionKeySource::StringArray {
-                pointer: "/jobs".to_owned(),
+                pointer: "/tasks".to_owned(),
             },
         )
         .await;
@@ -826,10 +829,11 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
 
         let arguments_ref = blobs
-            .put_bytes(br#"{"jobs":["build","test"]}"#.to_vec())
+            .put_bytes(br#"{"tasks":["build","test"]}"#.to_vec())
             .await
             .expect("arguments");
         let output = invoke_workflow_tool(
@@ -854,7 +858,7 @@ mod tests {
 
         // Duplicate keys are an ordinary failed call, not an emission.
         let duplicate_ref = blobs
-            .put_bytes(br#"{"jobs":["build","build"]}"#.to_vec())
+            .put_bytes(br#"{"tasks":["build","build"]}"#.to_vec())
             .await
             .expect("arguments");
         let error = invoke_workflow_tool(
@@ -875,7 +879,7 @@ mod tests {
 
         // Exceeding the binding cap is an ordinary failed call.
         let over_cap_ref = blobs
-            .put_bytes(br#"{"jobs":["a","b","c","d","e"]}"#.to_vec())
+            .put_bytes(br#"{"tasks":["a","b","c","d","e"]}"#.to_vec())
             .await
             .expect("arguments");
         let error = invoke_workflow_tool(
@@ -902,13 +906,13 @@ mod tests {
             blobs.as_ref(),
             4,
             harness::WorkflowToolCompletionKeySource::ArrayIndices {
-                pointer: "/jobs".to_owned(),
-                prefix: "job-".to_owned(),
+                pointer: "/tasks".to_owned(),
+                prefix: "task-".to_owned(),
             },
         )
         .await;
         let arguments_ref = blobs
-            .put_bytes(br#"{"jobs":[{"argv":["build"]},{"argv":["test"]}]}"#.to_vec())
+            .put_bytes(br#"{"tasks":[{"argv":["build"]},{"argv":["test"]}]}"#.to_vec())
             .await
             .expect("arguments");
         let call = ToolInvocationRequest {
@@ -920,6 +924,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
 
         let output = invoke_workflow_tool(
@@ -941,8 +946,8 @@ mod tests {
             .as_object()
             .expect("promise map");
         assert_eq!(promises.len(), 2);
-        assert!(promises.contains_key("job-0"));
-        assert!(promises.contains_key("job-1"));
+        assert!(promises.contains_key("task-0"));
+        assert!(promises.contains_key("task-1"));
     }
 
     #[tokio::test]
@@ -952,8 +957,8 @@ mod tests {
             blobs.as_ref(),
             4,
             harness::WorkflowToolCompletionKeySource::ArrayItemField {
-                pointer: "/jobs".to_owned(),
-                field: "job_id".to_owned(),
+                pointer: "/tasks".to_owned(),
+                field: "task_id".to_owned(),
             },
         )
         .await;
@@ -966,6 +971,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
         let invoke = |arguments: &'static [u8]| {
             let blobs = blobs.clone();
@@ -991,9 +997,9 @@ mod tests {
             }
         };
 
-        let output = invoke(br#"{"jobs":[{"job_id":"build","argv":["make"]},{"job_id":"test","argv":["make","test"]}]}"#)
+        let output = invoke(br#"{"tasks":[{"task_id":"build","argv":["make"]},{"task_id":"test","argv":["make","test"]}]}"#)
             .await
-            .expect("invoke keyed by job id");
+            .expect("invoke keyed by task id");
         validate_acknowledgement(&binding, &output);
         assert_eq!(
             output.output_json["promises"],
@@ -1005,11 +1011,11 @@ mod tests {
         );
 
         for arguments in [
-            br#"{"jobs":[{"argv":["make"]}]}"#.as_slice(),
-            br#"{"jobs":[{"job_id":7}]}"#.as_slice(),
-            br#"{"jobs":[{"job_id":"build"},{"job_id":"build"}]}"#.as_slice(),
-            br#"{"jobs":[{"job_id":"build:1"}]}"#.as_slice(),
-            br#"{"jobs":[]}"#.as_slice(),
+            br#"{"tasks":[{"argv":["make"]}]}"#.as_slice(),
+            br#"{"tasks":[{"task_id":7}]}"#.as_slice(),
+            br#"{"tasks":[{"task_id":"build"},{"task_id":"build"}]}"#.as_slice(),
+            br#"{"tasks":[{"task_id":"build:1"}]}"#.as_slice(),
+            br#"{"tasks":[]}"#.as_slice(),
         ] {
             let error = invoke(arguments).await.expect_err("rejected item set");
             assert!(matches!(error, ToolError::InvalidRequest { .. }));
@@ -1028,9 +1034,9 @@ mod tests {
             WorkflowToolDefinition {
                 workflow_tool_id: WorkflowToolId::new("launch"),
                 schema_revision: 1,
-                semantic_type: "lightspeed.job.launch.v1".to_owned(),
+                semantic_type: "lightspeed.task.launch.v1".to_owned(),
                 tool: ToolSpec {
-                    id: ToolId::new("launch_job"),
+                    id: ToolId::new("launch_task"),
                     kind: ToolKind::Function(FunctionToolSpec {
                         description_ref: None,
                         input_schema_ref: schema_ref,
@@ -1059,18 +1065,19 @@ mod tests {
         )
         .expect("start binding");
         let arguments_ref = blobs
-            .put_bytes(br#"{"job":"build"}"#.to_vec())
+            .put_bytes(br#"{"task":"build"}"#.to_vec())
             .await
             .expect("arguments");
         let call = ToolInvocationRequest {
             builtin: None,
             call_id: ToolCallId::new("call-1"),
-            tool_id: Some(ToolId::new("launch_job")),
-            tool_name: ToolName::new("launch_job"),
+            tool_id: Some(ToolId::new("launch_task")),
+            tool_name: ToolName::new("launch_task"),
             arguments_ref,
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
         let output = invoke_workflow_tool(
             blobs.as_ref(),
@@ -1167,6 +1174,7 @@ mod tests {
                 workflow_tool: None,
                 promise_control: None,
                 remote_mcp: None,
+                commands: Vec::new(),
             },
         )
         .await

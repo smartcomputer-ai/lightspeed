@@ -31,7 +31,7 @@ pub const BOT_BRIEF_PUT_TOOL_ID: &str = "lightspeed.bots.brief.put.v1";
 pub const BOT_EMIT_TOOL_ID: &str = "lightspeed.bots.emit.v1";
 
 /// Declared-tool revision stamped on every session the controller creates.
-pub const BOT_TOOLS_REVISION: u32 = 14;
+pub const BOT_TOOLS_REVISION: u32 = 15;
 /// How long a joined `bot_*` call waits for the controller's reply.
 pub const BOT_TOOL_REPLY_DEADLINE_MS: u64 = 60_000;
 
@@ -76,7 +76,7 @@ pub static BOT_TOOL_DESCRIPTIONS: LazyLock<Value> = LazyLock::new(|| {
         "status":
             "Inspect this bot's state: enabled flag, run budget, sessions, coalescing buffers, active and recent deliveries.",
         "triggerPut":
-            "Create or update one of this bot's triggers by name. kind=schedule needs cron (5-field) or at (one-shot ISO instant) plus summary; kind=webhook is reached at an ingest URL the sender posts to; kind=poll checks a source every intervalMs and delivers only new items (cursorId for id-based dedupe, or watermarkField for ordered feeds). The poll source is url (HTTP JSON) or argv (run a command in environmentId, or in this bot's own environment when omitted; its stdout must be JSON). kind=bot is this bot's inbox for events other bots address to it (at most one; from lists the bot ids allowed, omit for any). A webhook's ingestUrl is returned once by the call that creates it, in the bot's main session. An operator can read it in the bot's trigger settings. Filters and route keys are CEL over event, data, headers.",
+            "Create or update one of this bot's triggers by name. kind=schedule needs cron (5-field) or at (one-shot ISO instant) plus summary; kind=webhook is reached at an ingest URL the sender posts to; kind=poll checks a source every intervalMs and delivers only new items (cursorId for id-based dedupe, or watermarkField for ordered feeds). The poll source is url (HTTP JSON). kind=bot is this bot's inbox for events other bots address to it (at most one; from lists the bot ids allowed, omit for any). A webhook's ingestUrl is returned once by the call that creates it, in the bot's main session. An operator can read it in the bot's trigger settings. Filters and route keys are CEL over event, data, headers.",
         "triggerDelete": "Delete one of this bot's triggers by name.",
         "triggerList": "List this bot's configured triggers with their specs, filters, and routing. Ingest URLs are never listed.",
         "filterTest":
@@ -260,7 +260,7 @@ fn trigger_put_input_schema() -> Value {
         json!({
             "url": {
                 "type": ["string", "null"],
-                "description": "Poll kind: HTTP(S) source fetched every intervalMs; exclusive with environmentId/argv"
+                "description": "Poll kind: HTTP(S) source fetched every intervalMs"
             },
             "authHeader": {
                 "type": ["string", "null"],
@@ -273,17 +273,7 @@ fn trigger_put_input_schema() -> Value {
             "authAudience": {
                 "type": ["string", "null"],
                 "description": "Optional audience passed to the core credential broker"
-            },
-            "environmentId": {
-                "type": ["string", "null"],
-                "description": "Poll kind, exec source: environment the command runs in (woken on use); omit to run in this bot's own environment"
-            },
-            "argv": {
-                "type": ["array", "null"],
-                "items": { "type": "string" },
-                "description": "Poll kind, exec source: command argv run in environmentId or, when omitted, this bot's own environment; stdout must be JSON (the item list, or use items)"
-            },
-            "cwd": { "type": ["string", "null"], "description": "Poll kind, exec source: working directory" }
+            }
         }),
         json!({
             "intervalMs": {
@@ -755,8 +745,6 @@ fn parse_webhook_spec(args: &serde_json::Map<String, Value>) -> Result<BotTrigge
 
 fn parse_poll_spec(args: &serde_json::Map<String, Value>) -> Result<BotTriggerSpec, String> {
     let url = nullable_string(args, "url");
-    let environment_id = nullable_string(args, "environmentId");
-    let argv = string_array(args, "argv")?;
     let interval_ms =
         nullable_u64(args, "intervalMs")?.ok_or("intervalMs is required for poll triggers")?;
     let cursor_id = nullable_string(args, "cursorId");
@@ -768,40 +756,23 @@ fn parse_poll_spec(args: &serde_json::Map<String, Value>) -> Result<BotTriggerSp
         },
         _ => return Err("set exactly one of cursorId or watermarkField".to_owned()),
     };
-    let source = match url {
-        Some(url) => {
-            if environment_id.is_some() || argv.is_some() {
-                return Err("set url (http) or environmentId+argv (exec), not both".to_owned());
-            }
-            let auth = nullable_string(args, "credentialId").map(|credential_id| PollHttpAuth {
-                credential_id: credential_id.to_owned(),
-                header: nullable_string(args, "authHeader").map(str::to_owned),
-                // An empty scheme is meaningful: it sends the token raw.
-                scheme: args
-                    .get("authScheme")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                audience: nullable_string(args, "authAudience").map(str::to_owned),
-            });
-            PollSource::Http {
-                url: url.to_owned(),
-                method: Default::default(),
-                headers: BTreeMap::new(),
-                auth,
-                body: None,
-            }
-        }
-        None => {
-            let argv = argv.filter(|argv| !argv.is_empty()).ok_or(
-                "a poll source needs url (http) or argv (exec; environmentId defaults to the bot's own environment)",
-            )?;
-            PollSource::Exec {
-                environment_id: environment_id.map(str::to_owned),
-                argv,
-                cwd: nullable_string(args, "cwd").map(str::to_owned),
-                timeout_ms: None,
-            }
-        }
+    let url = url.ok_or("a poll source needs url")?;
+    let auth = nullable_string(args, "credentialId").map(|credential_id| PollHttpAuth {
+        credential_id: credential_id.to_owned(),
+        header: nullable_string(args, "authHeader").map(str::to_owned),
+        // An empty scheme is meaningful: it sends the token raw.
+        scheme: args
+            .get("authScheme")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        audience: nullable_string(args, "authAudience").map(str::to_owned),
+    });
+    let source = PollSource::Http {
+        url: url.to_owned(),
+        method: Default::default(),
+        headers: BTreeMap::new(),
+        auth,
+        body: None,
     };
     Ok(BotTriggerSpec::Poll {
         source,
@@ -1510,72 +1481,15 @@ mod tests {
     }
 
     #[test]
-    fn maps_an_exec_poll_so_a_bot_can_register_its_own_poller() {
-        let request = parse_trigger_put_args(&json!({
-            "name": "orders",
-            "kind": "poll",
-            "environmentId": "environment_1",
-            "argv": ["./poll-orders.sh", "--json"],
-            "cwd": "/srv/app",
-            "intervalMs": 300_000,
-            "watermarkField": "updated_at"
-        }))
-        .unwrap();
-        assert_eq!(
-            request.spec,
-            BotTriggerSpec::Poll {
-                source: PollSource::Exec {
-                    environment_id: Some("environment_1".to_owned()),
-                    argv: vec!["./poll-orders.sh".to_owned(), "--json".to_owned()],
-                    cwd: Some("/srv/app".to_owned()),
-                    timeout_ms: None,
-                },
-                interval_ms: 300_000,
-                items: None,
-                cursor: PollCursorSpec::Watermark {
-                    field: "updated_at".to_owned(),
-                },
-            }
-        );
-        let both = parse_trigger_put_args(&json!({
+    fn a_poll_needs_a_url() {
+        let refused = parse_trigger_put_args(&json!({
             "name": "x",
             "kind": "poll",
-            "url": "https://a.example.com",
-            "environmentId": "environment_1",
-            "argv": ["./x"],
             "intervalMs": 60_000,
             "cursorId": "id"
         }))
         .unwrap_err();
-        assert!(both.contains("not both"), "{both}");
-        let neither = parse_trigger_put_args(&json!({
-            "name": "x",
-            "kind": "poll",
-            "environmentId": "environment_1",
-            "intervalMs": 60_000,
-            "cursorId": "id"
-        }))
-        .unwrap_err();
-        assert!(neither.contains("needs url"), "{neither}");
-        // No environmentId: the poll runs in the bot's own environment.
-        let scoped = parse_trigger_put_args(&json!({
-            "name": "own-box",
-            "kind": "poll",
-            "argv": ["./check.sh"],
-            "intervalMs": 60_000,
-            "cursorId": "id"
-        }))
-        .unwrap();
-        assert!(matches!(
-            scoped.spec,
-            BotTriggerSpec::Poll {
-                source: PollSource::Exec {
-                    environment_id: None,
-                    ..
-                },
-                ..
-            }
-        ));
+        assert!(refused.contains("needs url"), "{refused}");
     }
 
     #[test]

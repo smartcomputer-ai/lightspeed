@@ -86,13 +86,16 @@ mod tests {
 
     #[test]
     fn every_checkpoint_cut_reduces_to_the_same_state() {
-        let config = crate::default_session_config(ModelSelection {
+        let config = harness::SessionConfig::new(ModelSelection {
             api_kind: ProviderApiKind::OpenAiResponses,
             provider_id: "test".to_owned(),
             model: "test".to_owned(),
         });
         let events = [
-            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config }),
+            CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
+                config,
+                origin: Default::default(),
+            }),
             CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Closed),
         ];
         let entries = events

@@ -27,24 +27,15 @@ use environment_protocol::{
             SearchTextLimits, SearchTextParams, SearchTextStop, TreeFilter, WriteCondition,
             WriteFileParams,
         },
-        handshake::{FilesystemLimits, InitializeResponse, JobLimits, TransferCeilings},
-        job::{
-            CancelJobsParams, CancelJobsResponse, ReadJobsParams, ReadJobsResponse,
-            StartJobsParams, StartJobsResponse,
-        },
+        handshake::{FilesystemLimits, InitializeResponse},
         process::{
-            ReadProcessParams, ReadProcessResponse, StartProcessParams, StartProcessResponse,
+            FirstRead, ReadProcessParams, ReadProcessResponse, StartProcessParams,
             TerminateProcessParams, WriteProcessParams,
         },
-        transfer::{
-            AppendTransferInventoryParams, BeginTransferParams, ListTransferMissingParams,
-            ListTransferMissingResponse, ReadTransferContentParams, ReadTransferContentResponse,
-            ReadTransferInventoryParams, ReadTransferInventoryResponse, TransferOperationParams,
-            TransferStatus, WriteTransferContentParams, WriteTransferContentResponse,
-        },
     },
-    error::{Capability, ErrorData, PreconditionReason, ProtocolErrorKind},
+    error::{Capability, ErrorData, PreconditionReason, ProtocolErrorKind, StartFailure},
     ids::ProcessId,
+    manifest::{FsGlobFiles, FsSearchText},
     paths::EnvironmentPath,
 };
 use harness::storage::BlobStore;
@@ -53,7 +44,6 @@ use tokio::task::JoinHandle;
 use crate::{
     environment::{
         EnvironmentToolContext,
-        jobs::{JobError, JobExecResult, JobExecutor},
         output::{ShownOutput, is_stderr},
         process::{
             ContinueProcessRequest, LeftoverProcess, ProcessError, ProcessExecResult,
@@ -67,7 +57,6 @@ use crate::{
         FsTextSearchRequest, FsTextSearchResponse, FsToolContext, FsVersion, ReadDirectoryEntry,
         RemoveOptions, RenameOptions, VersionedRead, WriteOptions,
     },
-    transfer::EnvironmentTransfer,
 };
 
 /// Output a process read shows when the caller names no budget.
@@ -77,12 +66,12 @@ const DEFAULT_PTY_SIZE: PtySize = PtySize { rows: 24, cols: 80 };
 /// How long input that the process does not read yet is retried before the
 /// write gives up.
 const INPUT_RETRY_WINDOW: Duration = Duration::from_secs(10);
-/// How long stopping an abandoned command may wait for its start and terminate.
+/// What a search gets on top of the time that the daemon may take for it.
+const WALK_GRACE: Duration = Duration::from_secs(30);
+/// How long stopping an abandoned command may take, and how often it is tried while
+/// the command's start is on its way.
 const ABANDONED_PROCESS_CLEANUP_WINDOW: Duration = Duration::from_secs(30);
-/// Why a running result came back early. It tells a model with no continue tool
-/// to look before starting the command again.
-const WAIT_INTERRUPTED_NOTE: &str = "the wait was interrupted by a lost connection; the command may still be running; check before re-running it";
-
+const ABANDONED_PROCESS_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 static NEXT_PROCESS_EXECUTOR_ID: AtomicU64 = AtomicU64::new(1);
 static PROCESS_ID_NONCE: LazyLock<String> = LazyLock::new(|| {
     let started_at_nanos = SystemTime::now()
@@ -125,10 +114,12 @@ impl RemoteEnvironmentConnection {
         self.client.close().await
     }
 
-    pub fn file_system(&self) -> RemoteEnvironmentFileSystem {
+    /// The machine's files. Whole files go to and from `blobs`.
+    pub fn file_system(&self, blobs: Arc<dyn BlobStore>) -> RemoteEnvironmentFileSystem {
         let initialized = self.initialize_response();
         RemoteEnvironmentFileSystem {
             client: self.client.clone(),
+            blobs,
             writable: initialized
                 .capabilities
                 .filesystem
@@ -152,43 +143,18 @@ impl RemoteEnvironmentConnection {
         })
     }
 
-    /// Present when the daemon serves the `job` family.
-    pub fn job_executor(&self) -> Option<RemoteJobExecutor> {
-        let initialized = self.initialize_response();
-        initialized.capabilities.job.as_ref()?;
-        Some(RemoteJobExecutor {
-            client: self.client.clone(),
-            limits: initialized.limits.job.clone(),
-        })
-    }
-
     pub fn into_contexts(
         self,
         blobs: Arc<dyn BlobStore>,
     ) -> (FsToolContext, EnvironmentToolContext) {
         let has_filesystem = self.initialize_response().capabilities.filesystem.is_some();
-        let has_transfer = self
-            .initialize_response()
-            .capabilities
-            .filesystem
-            .as_ref()
-            .is_some_and(|filesystem| filesystem.transfer);
-        let fs = Arc::new(self.file_system());
+        let fs = Arc::new(self.file_system(blobs.clone()));
         let process = self
             .process_executor()
             .map(|executor| Arc::new(executor) as Arc<dyn ProcessExecutor>);
-        let jobs = self
-            .job_executor()
-            .map(|executor| Arc::new(executor) as Arc<dyn JobExecutor>);
         let mut fs_ctx = FsToolContext::new(fs, blobs.clone());
         let mut env_ctx = EnvironmentToolContext::new(process, blobs);
         env_ctx.platform = Some(self.initialize_response().platform.clone());
-        if has_transfer {
-            env_ctx.transfer = Some(Arc::new(self.client.clone()));
-        }
-        if let Some(jobs) = jobs {
-            env_ctx = env_ctx.with_jobs(jobs);
-        }
         let cwd = self.cwd.unwrap_or_else(|| {
             FsPath::from_environment(self.client.initialize_response().default_cwd.clone())
         });
@@ -204,85 +170,16 @@ impl RemoteEnvironmentConnection {
     }
 }
 
-#[async_trait]
-impl EnvironmentTransfer for DataClient {
-    fn transfer_ceilings(&self) -> TransferCeilings {
-        self.initialize_response().limits.filesystem.transfer
-    }
-
-    async fn begin(&self, params: &BeginTransferParams) -> Result<TransferStatus, ClientError> {
-        self.transfer_begin(params).await
-    }
-
-    async fn advance(
-        &self,
-        params: &TransferOperationParams,
-    ) -> Result<TransferStatus, ClientError> {
-        self.transfer_advance(params).await
-    }
-
-    async fn get_status(
-        &self,
-        params: &TransferOperationParams,
-    ) -> Result<TransferStatus, ClientError> {
-        self.transfer_get_status(params).await
-    }
-
-    async fn read_inventory(
-        &self,
-        params: &ReadTransferInventoryParams,
-    ) -> Result<ReadTransferInventoryResponse, ClientError> {
-        self.transfer_read_inventory(params).await
-    }
-
-    async fn append(
-        &self,
-        params: &AppendTransferInventoryParams,
-    ) -> Result<TransferStatus, ClientError> {
-        self.transfer_append(params).await
-    }
-
-    async fn list_missing(
-        &self,
-        params: &ListTransferMissingParams,
-    ) -> Result<ListTransferMissingResponse, ClientError> {
-        self.transfer_list_missing(params).await
-    }
-
-    async fn read(
-        &self,
-        params: &ReadTransferContentParams,
-    ) -> Result<ReadTransferContentResponse, ClientError> {
-        self.transfer_read(params).await
-    }
-
-    async fn write(
-        &self,
-        params: &WriteTransferContentParams,
-    ) -> Result<WriteTransferContentResponse, ClientError> {
-        self.transfer_write(params).await
-    }
-
-    async fn commit(
-        &self,
-        params: &TransferOperationParams,
-    ) -> Result<TransferStatus, ClientError> {
-        self.transfer_commit(params).await
-    }
-
-    async fn abort(&self, params: &TransferOperationParams) -> Result<TransferStatus, ClientError> {
-        self.transfer_abort(params).await
-    }
-}
-
 /// The environment filesystem over `fs/*`. Every bound comes from the
 /// daemon's advertised ceilings: a read longer than one `fs/readFile` is
 /// refused rather than returned short, and writes are staged and atomic.
+/// Only a whole file that goes to or from the blob store can have any size.
 #[derive(Clone)]
 pub struct RemoteEnvironmentFileSystem {
-    client: DataClient,
+    pub(super) client: DataClient,
+    pub(super) blobs: Arc<dyn BlobStore>,
     writable: bool,
-    limits: FilesystemLimits,
+    pub(super) limits: FilesystemLimits,
 }
 
 impl RemoteEnvironmentFileSystem {
@@ -316,6 +213,7 @@ impl RemoteEnvironmentFileSystem {
             .get_metadata(&GetMetadataParams {
                 path: environment_path(path)?,
                 follow_symlinks,
+                include_digest: false,
             })
             .await
             .map_err(|error| map_fs_error(error, path))?
@@ -428,6 +326,7 @@ impl FileSystem for RemoteEnvironmentFileSystem {
             .write_file(&WriteFileParams {
                 path: environment_path(path)?,
                 data: ByteChunk::from(contents),
+                part: None,
                 create: WriteCondition::Always,
                 if_match,
                 executable: false,
@@ -435,6 +334,22 @@ impl FileSystem for RemoteEnvironmentFileSystem {
             .await
             .map_err(|error| map_fs_error(error, path))?;
         Ok(())
+    }
+
+    async fn write_file_ref(
+        &self,
+        path: &FsPath,
+        content: &crate::content::ContentDescriptor,
+    ) -> FsResult<()> {
+        if !self.writable {
+            return Err(FsError::PermissionDenied { path: path.clone() });
+        }
+        self.send(path, &content.content_ref, content.byte_len)
+            .await
+    }
+
+    async fn store_file(&self, path: &FsPath) -> FsResult<::vfs::VfsFile> {
+        self.store(path).await
     }
 
     async fn create_directory(
@@ -553,7 +468,13 @@ impl FileSystem for RemoteEnvironmentFileSystem {
                 max_line_bytes: ceilings.max_line_bytes,
             },
         };
-        let response = match self.client.search_text(&params).await {
+        let timeout = walk_timeout(params.limits.max_duration_ms);
+        let search = async |params: &SearchTextParams| {
+            self.client
+                .call_with_timeout::<FsSearchText>(params, timeout)
+                .await
+        };
+        let response = match search(&params).await {
             Ok(response) => response,
             // `fs/searchText` walks directories; a file root searches that
             // one file, as the generic fallback does: its parent, limited to
@@ -570,8 +491,7 @@ impl FileSystem for RemoteEnvironmentFileSystem {
                 };
                 params.root = file_root.parent;
                 params.filter = file_root.filter;
-                self.client
-                    .search_text(&params)
+                search(&params)
                     .await
                     .map_err(|error| map_fs_error(error, &request.root))?
             }
@@ -621,7 +541,7 @@ impl FileSystem for RemoteEnvironmentFileSystem {
         };
         let response = self
             .client
-            .glob_files(&params)
+            .call_with_timeout::<FsGlobFiles>(&params, walk_timeout(params.limits.max_duration_ms))
             .await
             .map_err(|error| map_fs_error(error, &request.root))?;
         let matches = response
@@ -687,6 +607,11 @@ fn file_root_search(request: &FsTextSearchRequest) -> FsResult<Option<FileRootSe
     }))
 }
 
+/// When the answer to a walk is overdue that the daemon ends after `max_duration_ms`.
+fn walk_timeout(max_duration_ms: u64) -> Duration {
+    Duration::from_millis(max_duration_ms) + WALK_GRACE
+}
+
 fn count(requested: u64, ceiling: u32) -> u32 {
     u32::try_from(requested).unwrap_or(u32::MAX).min(ceiling)
 }
@@ -716,7 +641,18 @@ impl ProcessExecutor for RemoteProcessExecutor {
                 message: "this environment cannot run commands under a PTY (tty: true)".to_owned(),
             });
         }
-        let process_id = self.next_process_id();
+        // Only the caller knows whether it gives up a command that it named, or tries
+        // again and wants to find it.
+        let (process_id, abandoned) = match request.process_id {
+            Some(process_id) => (
+                ProcessId::new(process_id).map_err(|error| ProcessError::InvalidRequest {
+                    message: error.to_string(),
+                })?,
+                Abandoned::LeaveRunning,
+            ),
+            None => (self.next_process_id(), Abandoned::Terminate),
+        };
+        let directory = request.cwd.clone();
         let params = StartProcessParams {
             process_id: process_id.clone(),
             command: CommandSpec {
@@ -728,6 +664,7 @@ impl ProcessExecutor for RemoteProcessExecutor {
                     .transpose()?,
                 env: request.env,
                 secret_env: request.secret_env,
+                secret_files: request.secret_files,
                 input: match request.stdin {
                     Some(stdin) => ExecInput::Bytes {
                         data: ByteChunk::from(stdin),
@@ -735,36 +672,52 @@ impl ProcessExecutor for RemoteProcessExecutor {
                     None => ExecInput::None {},
                 },
                 timeout_ms: request.timeout_ms,
+                folders: request.folders,
             },
             pty: request.tty.then_some(DEFAULT_PTY_SIZE),
         };
-        // A start cannot be taken back once sent, and a terminate overtaking it
-        // finds nothing. It runs on its own so an abandoned call can wait for it.
+        let deadline = request
+            .yield_ms
+            .map(|wait| Instant::now() + Duration::from_millis(wait));
+        let budget = output_budget(request.max_output_bytes);
+        let first = FirstRead {
+            max_bytes: budget.min(self.max_read_bytes),
+            wait_ms: self.next_wait(deadline),
+            return_on: ReturnOn::Exit,
+        };
+        // A start cannot be taken back once sent. It is a task of its own, so an
+        // abandoned call can stop the command once it is there.
         let client = self.client.clone();
-        let start = tokio::spawn(async move { client.start_process(&params).await });
+        let start =
+            tokio::spawn(async move { client.start_and_read_process(&params, first).await });
         let mut guard = AbandonedProcessGuard {
             client: self.client.clone(),
             process_id: process_id.clone(),
             start: Some(start),
-            armed: true,
+            abandoned: Some(abandoned),
             runtime: tokio::runtime::Handle::current(),
         };
-        let started = match guard.started().await {
-            Ok(started) => started,
+        let handle = ProcessHandle::new(process_id.as_str());
+        let first = match guard.started().await? {
+            Ok(first) => first,
+            Err(error) if no_answer(&error) => {
+                guard.disarm();
+                return Err(ProcessError::ConnectionLost {
+                    message: error.to_string(),
+                });
+            }
             Err(error) => {
                 guard.disarm();
-                return Err(error);
+                return Err(map_start_error(error, directory.as_ref()));
             }
         };
-        let handle = ProcessHandle::new(process_id.as_str());
-        let mut pages = Vec::new();
         let read = self
             .read_output(
                 &handle,
                 &process_id,
-                request.yield_ms,
-                request.max_output_bytes,
-                &mut pages,
+                deadline,
+                budget,
+                ReadFrom::Page(first),
             )
             .await;
         match read {
@@ -772,19 +725,16 @@ impl ProcessExecutor for RemoteProcessExecutor {
                 guard.disarm();
                 Ok(output)
             }
-            // The daemon keeps running the command and a new connection can read
-            // it, so the handle goes back with what this wait already consumed.
-            Err(ClientError::Closed { .. } | ClientError::Transport(_)) => {
+            // The daemon keeps running the command. The caller repeats the start on
+            // another connection, and finds it there with its output from the beginning.
+            Err(error) if no_answer(&error) => {
                 guard.disarm();
-                Ok(interrupted_output(
-                    &handle,
-                    started.pid,
-                    output_budget(request.max_output_bytes),
-                    pages,
-                ))
+                Err(ProcessError::ConnectionLost {
+                    message: error.to_string(),
+                })
             }
-            // The caller closes the connection after this, so a spawned terminate
-            // would come too late.
+            // The caller may close the connection after this, so a spawned terminate
+            // could come too late.
             Err(error) => {
                 guard.terminate().await;
                 Err(map_handle_error(error, &handle))
@@ -801,6 +751,12 @@ impl ProcessExecutor for RemoteProcessExecutor {
             ProcessId::new(handle.as_str()).map_err(|_| ProcessError::UnknownHandle {
                 handle: handle.clone(),
             })?;
+        let acts = request.signal.is_some()
+            || request.close_stdin
+            || request
+                .input
+                .as_ref()
+                .is_some_and(|input| !input.is_empty());
         if let Some(signal) = request.signal {
             self.client
                 .terminate_process(&TerminateProcessParams {
@@ -823,51 +779,79 @@ impl ProcessExecutor for RemoteProcessExecutor {
                     .await?;
             }
         }
+        let deadline = request
+            .wait_ms
+            .map(|wait| Instant::now() + Duration::from_millis(wait));
         self.read_output(
             &handle,
             &process_id,
-            request.wait_ms,
-            request.max_output_bytes,
-            &mut Vec::new(),
+            deadline,
+            output_budget(request.max_output_bytes),
+            ReadFrom::Cursor {
+                series_id: request.series_id,
+            },
         )
         .await
-        .map_err(|error| map_handle_error(error, &handle))
+        .map_err(|error| {
+            // Only a call that did nothing but read can be repeated.
+            if no_answer(&error) && !acts {
+                ProcessError::ConnectionLost {
+                    message: error.to_string(),
+                }
+            } else {
+                map_handle_error(error, &handle)
+            }
+        })
     }
 }
 
-/// Stops a command whose handle never reached the model, since nothing else ever
-/// could: there is no way to list processes, and the daemon only stops a group on a
-/// timeout or a terminate. Armed from before the start until the call returns an
-/// exit or a handle. A command whose handle went back keeps running, as decided.
+/// Where the output of a call begins.
+enum ReadFrom {
+    /// With a page that the start already brought.
+    Page(ReadProcessResponse),
+    /// At the daemon's cursor. Under the `series_id` of an earlier attempt, that is
+    /// where the earlier attempt began.
+    Cursor { series_id: Option<String> },
+}
+
+/// What becomes of a command whose call is dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Abandoned {
+    /// Nobody else knows its id, and there is no way to list processes.
+    Terminate,
+    /// Another attempt of the call may have found it already.
+    LeaveRunning,
+}
+
+/// Looks after a command from before its start until the call returns, for a call that
+/// is dropped in between.
 struct AbandonedProcessGuard {
     client: DataClient,
     process_id: ProcessId,
     /// The start until it has answered.
-    start: Option<JoinHandle<Result<StartProcessResponse, ClientError>>>,
-    armed: bool,
+    start: Option<JoinHandle<Result<ReadProcessResponse, ClientError>>>,
+    /// `None` once the call has an answer.
+    abandoned: Option<Abandoned>,
     /// Where the terminate runs; a drop may happen outside a runtime context.
     runtime: tokio::runtime::Handle,
 }
 
 impl AbandonedProcessGuard {
-    async fn started(&mut self) -> ProcessExecResult<StartProcessResponse> {
+    async fn started(&mut self) -> ProcessExecResult<Result<ReadProcessResponse, ClientError>> {
         let start = self.start.as_mut().expect("a start is awaited once");
         let answer = start.await;
         self.start = None;
-        match answer {
-            Ok(answer) => answer.map_err(map_process_error),
-            Err(error) => Err(ProcessError::Failed {
-                message: format!("process start did not finish: {error}"),
-            }),
-        }
+        answer.map_err(|error| ProcessError::Failed {
+            message: format!("process start did not finish: {error}"),
+        })
     }
 
     fn disarm(mut self) {
-        self.armed = false;
+        self.abandoned = None;
     }
 
     async fn terminate(mut self) {
-        self.armed = false;
+        self.abandoned = None;
         terminate_abandoned(
             self.client.clone(),
             self.process_id.clone(),
@@ -879,36 +863,58 @@ impl AbandonedProcessGuard {
 
 impl Drop for AbandonedProcessGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.runtime.spawn(terminate_abandoned(
-                self.client.clone(),
-                self.process_id.clone(),
-                self.start.take(),
-            ));
+        match self.abandoned {
+            Some(Abandoned::Terminate) => {
+                self.runtime.spawn(terminate_abandoned(
+                    self.client.clone(),
+                    self.process_id.clone(),
+                    self.start.take(),
+                ));
+            }
+            // Ends the wait for the command, not the command. The wait would hold a
+            // request of the shared connection for as long as the command runs.
+            Some(Abandoned::LeaveRunning) => {
+                if let Some(start) = self.start.take() {
+                    start.abort();
+                }
+            }
+            None => {}
         }
     }
 }
 
 /// Best effort, on a connection that may be going away: a command this cannot reach
 /// runs on until it exits, as it would have without the attempt.
+///
+/// The answer to `start` can take as long as the command, so nothing here waits for
+/// it. A terminate that overtakes the start finds nothing and is repeated.
 async fn terminate_abandoned(
     client: DataClient,
     process_id: ProcessId,
-    start: Option<JoinHandle<Result<StartProcessResponse, ClientError>>>,
+    start: Option<JoinHandle<Result<ReadProcessResponse, ClientError>>>,
 ) {
     let abort_start = start.as_ref().map(JoinHandle::abort_handle);
     let stop = async {
-        if let Some(start) = start
-            && !matches!(start.await, Ok(Ok(_)))
-        {
-            return;
+        let mut start = start;
+        loop {
+            if let Some(answered) = start.take_if(|start| start.is_finished())
+                && let Ok(Err(_)) = answered.await
+            {
+                return;
+            }
+            let terminated = client
+                .terminate_process(&TerminateProcessParams {
+                    process_id: process_id.clone(),
+                    signal: environment_protocol::data::process::ProcessSignal::Terminate,
+                })
+                .await;
+            let overtook = terminated
+                .is_err_and(|error| error.protocol_kind() == Some(ProtocolErrorKind::NotFound));
+            if start.is_none() || !overtook {
+                return;
+            }
+            tokio::time::sleep(ABANDONED_PROCESS_RETRY_INTERVAL).await;
         }
-        let _ = client
-            .terminate_process(&TerminateProcessParams {
-                process_id,
-                signal: environment_protocol::data::process::ProcessSignal::Terminate,
-            })
-            .await;
     };
     if tokio::time::timeout(ABANDONED_PROCESS_CLEANUP_WINDOW, stop)
         .await
@@ -962,7 +968,7 @@ impl RemoteProcessExecutor {
             if started.elapsed() >= INPUT_RETRY_WINDOW {
                 return Err(ProcessError::Failed {
                     message: format!(
-                        "process {handle} accepted {offset} of {} input bytes; it is not reading its input",
+                        "the command accepted {offset} of {} input bytes; it is not reading its input",
                         input.len()
                     ),
                 });
@@ -971,45 +977,57 @@ impl RemoteProcessExecutor {
         }
     }
 
+    /// How long the next read may wait: until `deadline`, within what the daemon
+    /// allows in one request.
+    fn next_wait(&self, deadline: Option<Instant>) -> u64 {
+        deadline
+            .map_or(self.max_wait_ms, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64
+            })
+            .min(self.max_wait_ms)
+    }
+
     /// Read until the process exits and its output settles, or until
-    /// `wait_ms` elapses. A finished command whose output exceeds the budget
-    /// shows its head and tail with the omitted count in between; a running
-    /// one keeps the rest behind the daemon cursor for the next call. After a
-    /// failed read `pages` still holds what the cursor already moved past.
+    /// `deadline`. A finished command whose output exceeds the budget shows its head and
+    /// tail with the omitted count in between; a running one keeps the rest behind the
+    /// daemon cursor for the next call.
     async fn read_output(
         &self,
         handle: &ProcessHandle,
         process_id: &ProcessId,
-        wait_ms: Option<u64>,
-        max_output_bytes: Option<u64>,
-        pages: &mut Vec<OutputPage>,
+        deadline: Option<Instant>,
+        budget: u64,
+        from: ReadFrom,
     ) -> Result<ProcessOutput, ClientError> {
-        let budget = output_budget(max_output_bytes);
-        let deadline = wait_ms.map(|wait| Instant::now() + Duration::from_millis(wait));
+        let (mut first, mut series_id) = match from {
+            ReadFrom::Page(page) => (Some(page), None),
+            ReadFrom::Cursor { series_id } => (None, series_id),
+        };
+        let mut pages = Vec::new();
         let mut collected = 0u64;
         let mut settled = false;
         let last = loop {
-            // Once the exit has settled, further pages only drain output.
-            let wait = match deadline {
-                _ if settled => 0,
-                Some(deadline) => deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64,
-                None => self.max_wait_ms,
-            }
-            .min(self.max_wait_ms);
-            let response = self
-                .client
-                .read_process(&ReadProcessParams {
-                    process_id: process_id.clone(),
-                    after: None,
-                    tail_bytes: None,
-                    ack: None,
-                    max_bytes: (budget - collected).min(self.max_read_bytes),
-                    wait_ms: wait,
-                    return_on: ReturnOn::Exit,
-                })
-                .await?;
+            let response = match first.take() {
+                Some(first) => first,
+                None => {
+                    self.client
+                        .read_process(&ReadProcessParams {
+                            process_id: process_id.clone(),
+                            after: None,
+                            tail_bytes: None,
+                            ack: None,
+                            // Only the first read says where the series begins.
+                            series_id: series_id.take(),
+                            max_bytes: (budget - collected).min(self.max_read_bytes),
+                            // Once the exit has settled, further pages only drain output.
+                            wait_ms: if settled { 0 } else { self.next_wait(deadline) },
+                            return_on: ReturnOn::Exit,
+                        })
+                        .await?
+                }
+            };
             settled = response.state == ExecState::Exited;
             collected += page_bytes(&response.output);
             pages.push(response.output.clone());
@@ -1018,18 +1036,8 @@ impl RemoteProcessExecutor {
             match response.state {
                 ExecState::Exited if !more_output => break response,
                 ExecState::Exited if collected >= budget => {
-                    let tail_bytes = budget / 2;
                     let tail = self
-                        .client
-                        .read_process(&ReadProcessParams {
-                            process_id: process_id.clone(),
-                            after: None,
-                            tail_bytes: Some(tail_bytes),
-                            ack: None,
-                            max_bytes: tail_bytes.min(self.max_read_bytes),
-                            wait_ms: 0,
-                            return_on: ReturnOn::AnyOutput,
-                        })
+                        .read_at(process_id, None, Some(budget / 2), budget / 2)
                         .await?;
                     pages.push(tail.output.clone());
                     break tail;
@@ -1040,42 +1048,98 @@ impl RemoteProcessExecutor {
                 ExecState::Running => continue,
             }
         };
-        Ok(output_from_read(
-            handle,
-            budget,
-            std::mem::take(pages),
-            last,
-        ))
+        Ok(output_from_read(handle, budget, pages, last))
     }
+
+    /// A read that leaves the cursor where it is.
+    async fn read_at(
+        &self,
+        process_id: &ProcessId,
+        after: Option<u64>,
+        tail_bytes: Option<u64>,
+        max_bytes: u64,
+    ) -> Result<ReadProcessResponse, ClientError> {
+        self.client
+            .read_process(&ReadProcessParams {
+                process_id: process_id.clone(),
+                after,
+                tail_bytes,
+                ack: None,
+                series_id: None,
+                max_bytes: max_bytes.min(self.max_read_bytes),
+                wait_ms: 0,
+                return_on: ReturnOn::AnyOutput,
+            })
+            .await
+    }
+
+    /// The end of a command and the output nobody has read yet, without taking it
+    /// away: whoever reads the command next still gets the same. `None` while it
+    /// runs.
+    pub async fn finished_output(
+        &self,
+        process_id: &ProcessId,
+        max_output_bytes: u64,
+    ) -> Result<Option<ProcessOutput>, ClientError> {
+        let handle = ProcessHandle::new(process_id.as_str());
+        let budget = output_budget(Some(max_output_bytes));
+        // A read of nothing says where the cursor is.
+        let state = self
+            .client
+            .read_process(&ReadProcessParams {
+                process_id: process_id.clone(),
+                after: None,
+                tail_bytes: None,
+                ack: None,
+                series_id: None,
+                max_bytes: 0,
+                wait_ms: 0,
+                return_on: ReturnOn::Exit,
+            })
+            .await?;
+        if state.state == ExecState::Running {
+            return Ok(None);
+        }
+        let mut pages = Vec::new();
+        let mut position = state.output.next;
+        let mut collected = 0u64;
+        let last = loop {
+            let page = self
+                .read_at(process_id, Some(position), None, budget - collected)
+                .await?;
+            collected += page_bytes(&page.output);
+            pages.push(page.output.clone());
+            let progressed = page.output.next > position;
+            position = page.output.next;
+            if position >= page.output.end || !progressed {
+                break page;
+            }
+            if collected >= budget {
+                let tail = self
+                    .read_at(process_id, None, Some(budget / 2), budget / 2)
+                    .await?;
+                pages.push(tail.output.clone());
+                break tail;
+            }
+        };
+        Ok(Some(output_from_read(&handle, budget, pages, last)))
+    }
+
+    pub fn client(&self) -> &DataClient {
+        &self.client
+    }
+}
+
+/// The machine is gone for this connection: it broke, or an answer is so late that
+/// nobody can expect it any more.
+fn no_answer(error: &ClientError) -> bool {
+    error.is_connection_lost() || matches!(error, ClientError::DeadlineExceeded { .. })
 }
 
 fn output_budget(max_output_bytes: Option<u64>) -> u64 {
     max_output_bytes
         .unwrap_or(DEFAULT_PROCESS_OUTPUT_BYTES)
         .max(1)
-}
-
-/// A first wait cut short by the connection. The command has not been seen to end,
-/// and the pages are all that will ever show the output the cursor moved past.
-fn interrupted_output(
-    handle: &ProcessHandle,
-    pid: u32,
-    budget: u64,
-    pages: Vec<OutputPage>,
-) -> ProcessOutput {
-    let shown = ShownOutput::from_pages(merge_pages(pages), None).trim_to(budget);
-    let (stdout, stderr) = split_output(&shown);
-    ProcessOutput {
-        status: ProcessStatus::Running,
-        handle: Some(handle.clone()),
-        pid: Some(pid),
-        exit_code: None,
-        failure: Some(WAIT_INTERRUPTED_NOTE.to_owned()),
-        stdout,
-        stderr,
-        omitted_bytes: shown.omitted_bytes(),
-        leftover_processes: Vec::new(),
-    }
 }
 
 fn page_bytes(page: &OutputPage) -> u64 {
@@ -1164,6 +1228,8 @@ fn output_from_read(
                     .collect()
             })
             .unwrap_or_default(),
+        missing_variables: Vec::new(),
+        workspace_notices: Vec::new(),
     }
 }
 
@@ -1219,38 +1285,7 @@ fn split_output(shown: &ShownOutput) -> (StreamOutput, StreamOutput) {
     (stdout, stderr)
 }
 
-#[derive(Clone)]
-pub struct RemoteJobExecutor {
-    client: DataClient,
-    limits: JobLimits,
-}
-
-#[async_trait]
-impl JobExecutor for RemoteJobExecutor {
-    fn limits(&self) -> Option<JobLimits> {
-        Some(self.limits.clone())
-    }
-
-    async fn start_jobs(&self, request: StartJobsParams) -> JobExecResult<StartJobsResponse> {
-        self.client
-            .start_jobs(&request)
-            .await
-            .map_err(map_job_error)
-    }
-
-    async fn read_jobs(&self, request: ReadJobsParams) -> JobExecResult<ReadJobsResponse> {
-        self.client.read_jobs(&request).await.map_err(map_job_error)
-    }
-
-    async fn cancel_jobs(&self, request: CancelJobsParams) -> JobExecResult<CancelJobsResponse> {
-        self.client
-            .cancel_jobs(&request)
-            .await
-            .map_err(map_job_error)
-    }
-}
-
-fn environment_path(path: &FsPath) -> Result<EnvironmentPath, FsError> {
+pub(super) fn environment_path(path: &FsPath) -> Result<EnvironmentPath, FsError> {
     EnvironmentPath::new(path.as_str()).map_err(|error| FsError::InvalidInput {
         message: error.to_string(),
     })
@@ -1262,7 +1297,12 @@ fn process_environment_path(path: &FsPath) -> Result<EnvironmentPath, ProcessErr
     })
 }
 
-fn map_fs_error(error: ClientError, path: &FsPath) -> FsError {
+pub(super) fn map_fs_error(error: ClientError, path: &FsPath) -> FsError {
+    if no_answer(&error) {
+        return FsError::ConnectionLost {
+            message: error.to_string(),
+        };
+    }
     let Some(protocol) = error.protocol_error() else {
         return FsError::Failed {
             message: error.to_string(),
@@ -1312,6 +1352,53 @@ fn map_process_error(error: ClientError) -> ProcessError {
     }
 }
 
+/// Errors of a start. A repeated one can find that the command ran and is gone, which
+/// has a reason. Without one, something that the start names is missing, such as its
+/// working directory.
+fn map_start_error(error: ClientError, directory: Option<&FsPath>) -> ProcessError {
+    match error.protocol_error() {
+        Some(protocol) if matches!(protocol.data, ErrorData::NotFound { reason: Some(_) }) => {
+            ProcessError::Failed {
+                message: format!(
+                    "the command was started, but its result is lost: {}",
+                    protocol.message
+                ),
+            }
+        }
+        Some(protocol)
+            if matches!(
+                protocol.data,
+                ErrorData::FailedPrecondition {
+                    reason: PreconditionReason::FolderNotReady
+                }
+            ) =>
+        {
+            ProcessError::FoldersNotReady {
+                message: protocol.message.clone(),
+            }
+        }
+        // The model has named the directory and can name another one.
+        Some(protocol)
+            if matches!(
+                protocol.data,
+                ErrorData::ProcessFailed {
+                    reason: Some(StartFailure::WorkingDirectory)
+                }
+            ) =>
+        {
+            ProcessError::InvalidRequest {
+                message: match directory {
+                    Some(directory) => format!(
+                        "the directory {directory} does not exist or is not a directory, so nothing was run"
+                    ),
+                    None => protocol.message.clone(),
+                },
+            }
+        }
+        _ => map_process_error(error),
+    }
+}
+
 /// Errors of calls on an existing handle: an unknown, expired or earlier
 /// daemon's handle is `notFound`, closed input `inputClosed`.
 fn map_handle_error(error: ClientError, handle: &ProcessHandle) -> ProcessError {
@@ -1328,36 +1415,9 @@ fn map_handle_error(error: ClientError, handle: &ProcessHandle) -> ProcessError 
     }
 }
 
-fn map_job_error(error: ClientError) -> JobError {
-    let Some(protocol) = error.protocol_error() else {
-        return JobError::Failed {
-            message: error.to_string(),
-        };
-    };
-    let message = protocol.message.clone();
-    match &protocol.data {
-        ErrorData::FailedPrecondition {
-            reason: PreconditionReason::JobIdInUse,
-        } => JobError::JobIdInUse {
-            message: format!("{message}; choose a new job_id for a new run"),
-        },
-        ErrorData::CapabilityUnavailable { .. } => JobError::Unsupported { message },
-        ErrorData::InvalidParams { .. }
-        | ErrorData::InvalidRequest {}
-        | ErrorData::FailedPrecondition { .. }
-        | ErrorData::NotFound { .. } => JobError::InvalidRequest { message },
-        _ => JobError::Failed {
-            message: protocol.to_string(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, VecDeque},
-        sync::Mutex,
-    };
+    use std::{collections::VecDeque, sync::Mutex};
 
     use environment_protocol::{
         data::exec::{OutputChunk, OutputStream},
@@ -1368,6 +1428,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::environment_protocol::contents::WHOLE_FILE_TIMEOUT;
     use crate::fs::tools::{ReadFileArgs, WriteFileArgs, invoke_read_file, invoke_write_file};
 
     /// Answers each request with the next scripted result and records it.
@@ -1383,14 +1444,13 @@ mod tests {
         .unwrap();
         let mut response = fixture["response"].clone();
         let mut capabilities = capabilities;
-        for family in ["process", "job"] {
-            if let Some(fields) = capabilities.get_mut(family).and_then(Value::as_object_mut) {
-                fields.insert("tree".into(), json!("posixProcessGroup"));
-                fields.insert("termination".into(), json!("gracefulThenKill"));
-                if family == "process" {
-                    fields.insert("interrupt".into(), json!({"pipe": true, "pty": true}));
-                }
-            }
+        if let Some(process) = capabilities
+            .get_mut("process")
+            .and_then(Value::as_object_mut)
+        {
+            process.insert("tree".into(), json!("posixProcessGroup"));
+            process.insert("termination".into(), json!("gracefulThenKill"));
+            process.insert("interrupt".into(), json!({"pipe": true, "pty": true}));
         }
         if capabilities.get("agent").is_none() {
             response["limits"].as_object_mut().unwrap().remove("agent");
@@ -1430,7 +1490,21 @@ mod tests {
     }
 
     fn all() -> Value {
-        json!({"filesystem": {"write": true, "transfer": true}, "process": {"pty": true}, "job": {}})
+        json!({
+            "filesystem": {"write": true},
+            "process": {"pty": true}
+        })
+    }
+
+    /// The answer to a start whose first page is `page`.
+    fn started<E>(page: Value) -> Result<Value, E> {
+        Ok(json!({"pid": page["pid"], "read": page}))
+    }
+
+    fn executor(client: DataClient) -> RemoteProcessExecutor {
+        RemoteEnvironmentConnection::new(client)
+            .process_executor()
+            .unwrap()
     }
 
     fn sent(script: &Script) -> Vec<(String, Value)> {
@@ -1467,7 +1541,8 @@ mod tests {
                 ),
             ],
         );
-        let fs = RemoteEnvironmentConnection::new(client).file_system();
+        let fs = RemoteEnvironmentConnection::new(client)
+            .file_system(Arc::new(InMemoryBlobStore::new()));
         let path = FsPath::new("/workspace/file.txt").unwrap();
 
         let read = fs.read_file_versioned(&path).await.unwrap();
@@ -1507,7 +1582,8 @@ mod tests {
                 Err(ProtocolError::already_exists("exists")),
             ],
         );
-        let fs = RemoteEnvironmentConnection::new(client).file_system();
+        let fs = RemoteEnvironmentConnection::new(client)
+            .file_system(Arc::new(InMemoryBlobStore::new()));
         let path = FsPath::new("/workspace/file.txt").unwrap();
         let moved = FsPath::new("/workspace/moved.txt").unwrap();
 
@@ -1536,67 +1612,53 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn process_runs_and_continues_through_the_daemon_cursor() {
-        let (client, script) = scripted(
-            all(),
-            [
-                Ok(json!({"pid": 4242})),
-                Ok(read_response(
-                    json!([
-                        {"offset": 0, "stream": "stdout", "data": "b2sK"},
-                        {"offset": 3, "stream": "stderr", "data": "d2Fybgo="}
-                    ]),
-                    "running",
-                    8,
-                    8,
-                )),
-                Ok(json!({"acceptedBytes": 6})),
-                Ok({
-                    let mut response = read_response(
-                        json!([{"offset": 8, "stream": "stdout", "data": "ZG9uZQo="}]),
-                        "exited",
-                        13,
-                        13,
-                    );
-                    response["leftovers"] = json!({
-                        "disposition": "kept",
-                        "processes": [{"pid": 4243, "command": "sleep 100"}]
-                    });
-                    response
-                }),
-            ],
+        let mut finished = read_response(
+            json!([{"offset": 8, "stream": "stdout", "data": "ZG9uZQo="}]),
+            "exited",
+            13,
+            13,
         );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
+        finished["leftovers"] = json!({
+            "processes": [{"pid": 4243, "command": "sleep 100"}]
+        });
+        let mut replies = vec![started(read_response(
+            json!([
+                {"offset": 0, "stream": "stdout", "data": "b2sK"},
+                {"offset": 3, "stream": "stderr", "data": "d2Fybgo="}
+            ]),
+            "running",
+            8,
+            8,
+        ))];
+        replies.extend([Ok(json!({"acceptedBytes": 6})), Ok(finished)]);
+        let (client, script) = scripted(all(), replies);
+        let process = executor(client);
 
         let output = process
             .run_process(ProcessRequest {
-                argv: vec!["sh".to_owned(), "-lc".to_owned(), "cat".to_owned()],
+                process_id: Some("cmd-1".to_owned()),
                 cwd: Some(FsPath::new("/workspace").unwrap()),
-                env: BTreeMap::new(),
-                secret_env: BTreeMap::new(),
-                stdin: None,
                 tty: true,
-                timeout_ms: None,
                 yield_ms: Some(0),
                 max_output_bytes: Some(1024),
+                ..ProcessRequest::argv(["sh", "-lc", "cat"])
             })
             .await
             .unwrap();
-        let process_id = sent(&script)[0].1["processId"].as_str().unwrap().to_owned();
         assert_eq!(output.status, ProcessStatus::Running);
-        assert_eq!(output.handle, Some(ProcessHandle::new(process_id.clone())));
+        assert_eq!(output.handle, Some(ProcessHandle::new("cmd-1")));
         assert_eq!(output.stdout.bytes, b"ok\n");
         assert_eq!(output.stderr.bytes, b"warn\n");
 
         let output = process
             .continue_process(ContinueProcessRequest {
-                handle: ProcessHandle::new(process_id.clone()),
+                handle: ProcessHandle::new("cmd-1"),
                 input: Some(b"input\n".to_vec()),
                 close_stdin: true,
                 signal: None,
                 wait_ms: Some(0),
                 max_output_bytes: Some(1024),
+                series_id: None,
             })
             .await
             .unwrap();
@@ -1612,21 +1674,201 @@ mod tests {
         );
 
         let sent = sent(&script);
+        let start = &sent[0].1;
         assert_eq!(sent[0].0, "process/start");
-        assert_eq!(sent[0].1["pty"], json!({"rows": 24, "cols": 80}));
+        assert_eq!(start["processId"], "cmd-1", "the caller's name for it");
+        assert_eq!(start["pty"], json!({"rows": 24, "cols": 80}));
         assert!(
-            sent[0].1["command"].get("input").is_none(),
+            start["command"].get("input").is_none(),
             "stdin stays /dev/null"
         );
-        assert_eq!(sent[1].0, "process/read");
+        let first_read = &start["read"];
+        assert_eq!(first_read["maxBytes"], 1024);
+        assert_eq!(first_read["waitMs"], 0);
+        assert_eq!(first_read["returnOn"], "exit");
+        let [(write, input), (read, last_read)] = &sent[sent.len() - 2..] else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(write, "process/write");
+        assert_eq!(input["closeInput"], true);
+        assert_eq!(read, "process/read");
         assert!(
-            sent[1].1.get("after").is_none(),
+            last_read.get("after").is_none(),
             "reads use the daemon cursor"
         );
-        assert_eq!(sent[1].1["returnOn"], "exit");
-        assert_eq!(sent[2].0, "process/write");
-        assert_eq!(sent[2].1["closeInput"], true);
-        assert_eq!(sent[3].0, "process/read");
+        assert_eq!(sent.len(), 3);
+    }
+
+    /// The reads after the first one go on from the cursor. If they named the series
+    /// too, each of them would begin it again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_first_read_of_a_call_names_its_series() {
+        let page = |offset: u64, state| {
+            Ok(read_response(
+                json!([{"offset": offset, "stream": "stdout", "data": "b2sK"}]),
+                state,
+                offset + 3,
+                9,
+            ))
+        };
+        let (client, script) = scripted(
+            all(),
+            [page(0, "running"), page(3, "exited"), page(6, "exited")],
+        );
+
+        let output = executor(client)
+            .continue_process(ContinueProcessRequest {
+                series_id: Some("call-1".to_owned()),
+                ..ContinueProcessRequest::wait(ProcessHandle::new("cmd-1"), None)
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(output.stdout.bytes, b"ok\nok\nok\n");
+        let names = sent(&script)
+            .into_iter()
+            .map(|(_, params)| params["seriesId"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(names, [json!("call-1"), Value::Null, Value::Null]);
+    }
+
+    /// A machine that is gone may never close its connection. What takes long on a
+    /// machine that is there gets more time than other calls.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn long_calls_have_a_deadline_of_their_own() {
+        let silent =
+            DataClient::in_process(initialize(all()), |_| Box::pin(std::future::pending()));
+        async fn overdue_after<T: std::fmt::Debug, E>(
+            client: &DataClient,
+            call: impl Future<Output = Result<T, E>>,
+        ) -> Duration {
+            let started = tokio::time::Instant::now();
+            tokio::time::timeout(WHOLE_FILE_TIMEOUT * 2, call)
+                .await
+                .expect("no call waits forever")
+                .expect_err("nobody answers");
+            assert!(client.is_overdue(), "nobody else waits for this connection");
+            started.elapsed()
+        }
+
+        let fs = RemoteEnvironmentConnection::new(silent.clone())
+            .file_system(Arc::new(InMemoryBlobStore::new()));
+        let root = FsPath::new("/workspace").unwrap();
+        let search = FsTextSearchRequest {
+            root: root.clone(),
+            pattern: "a".to_owned(),
+            case_sensitive: true,
+            include: None,
+            max_depth: None,
+            limits: crate::fs::FsSearchLimits {
+                max_matches: 1,
+                max_files: 1,
+                max_bytes: 1,
+                max_duration_ms: 40_000,
+            },
+        };
+        assert_eq!(
+            overdue_after(&silent, fs.search_text(&search)).await,
+            Duration::from_secs(70)
+        );
+        let glob = FsGlobRequest {
+            root,
+            pattern: "*".to_owned(),
+            max_depth: None,
+            limits: crate::fs::FsGlobLimits {
+                max_matches: 1,
+                max_entries: 1,
+                max_duration_ms: 50_000,
+            },
+        };
+        assert_eq!(
+            overdue_after(&silent, fs.glob_files(&glob)).await,
+            Duration::from_secs(80)
+        );
+
+        // The machine reads all of it before it answers.
+        let file = FsPath::new("/workspace/file").unwrap();
+        assert_eq!(
+            overdue_after(&silent, fs.store_file(&file)).await,
+            WHOLE_FILE_TIMEOUT
+        );
+    }
+
+    /// A wait can be longer than the daemon allows in one request.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_that_outlasts_one_request_is_read_on() {
+        let mut replies = vec![started(read_response(
+            json!([{"offset": 0, "stream": "stdout", "data": "b2sK"}]),
+            "running",
+            3,
+            3,
+        ))];
+        replies.push(Ok(read_response(
+            json!([{"offset": 3, "stream": "stdout", "data": "ZG9uZQo="}]),
+            "exited",
+            8,
+            8,
+        )));
+        let (client, script) = scripted(all(), replies);
+
+        let output = executor(client)
+            .run_process(ProcessRequest::argv(["make"]))
+            .await
+            .unwrap();
+
+        assert_eq!(output.status, ProcessStatus::Succeeded);
+        assert_eq!(output.stdout.bytes, b"ok\ndone\n");
+        let sent = sent(&script);
+        assert_eq!(sent.len(), 2);
+        let first_read = &sent[0].1["read"];
+        for read in [first_read, &sent.last().unwrap().1] {
+            assert_eq!(read["waitMs"], 1_800_000, "the daemon's longest wait");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_name_the_protocol_refuses_starts_nothing() {
+        let (client, script) = scripted(all(), []);
+        let refused = executor(client)
+            .run_process(ProcessRequest {
+                process_id: Some("no spaces".to_owned()),
+                ..ProcessRequest::argv(["true"])
+            })
+            .await;
+        assert!(matches!(refused, Err(ProcessError::InvalidRequest { .. })));
+        assert!(script.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_tells_a_lost_result_from_something_missing() {
+        use environment_protocol::error::NotFoundReason;
+        for (error, lost) in [
+            (
+                ProtocolError::not_found_because(NotFoundReason::DaemonRestarted, "restarted"),
+                true,
+            ),
+            (
+                ProtocolError::not_found_because(NotFoundReason::Expired, "expired"),
+                true,
+            ),
+            (ProtocolError::not_found("/gone does not exist"), false),
+        ] {
+            let (client, _) = scripted(all(), [Err(error)]);
+            let error = executor(client)
+                .run_process(ProcessRequest::argv(["true"]))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                matches!(error, ProcessError::Failed { .. }),
+                lost,
+                "{error}"
+            );
+            assert_eq!(
+                matches!(error, ProcessError::InvalidRequest { .. }),
+                !lost,
+                "{error}"
+            );
+        }
     }
 
     /// Every request a scripted connection has seen, as method and params.
@@ -1641,7 +1883,8 @@ mod tests {
         let replies = Arc::new(Mutex::new(replies.into_iter().collect::<VecDeque<_>>()));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
-        let client = DataClient::in_process(initialize(all()), move |request: Request| {
+        let facts = initialize(all());
+        let client = DataClient::in_process(facts, move |request: Request| {
             let replies = replies.clone();
             let seen = seen.clone();
             let release_start = release_start.clone();
@@ -1683,223 +1926,332 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_lost_connection_during_the_first_wait_returns_the_handle_and_the_pages_read() {
-        for lost in [
+    fn lost_connections() -> [ClientError; 2] {
+        [
             ClientError::Closed {
                 code: None,
                 reason: None,
             },
             ClientError::Transport("connection reset".to_owned()),
+        ]
+    }
+
+    fn refused(message: &str) -> ClientError {
+        ClientError::Protocol(ProtocolError::internal(message))
+    }
+
+    /// The daemon keeps the command and its output for whoever repeats the start.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_connection_leaves_the_command_alone_wherever_it_happens() {
+        let running = || {
+            read_response(
+                json!([{"offset": 0, "stream": "stdout", "data": "b2sK"}]),
+                "running",
+                3,
+                3,
+            )
+        };
+        for answered in [0, 1] {
+            for lost in lost_connections() {
+                let mut replies = vec![started(running())];
+                replies.truncate(answered);
+                replies.push(Err(lost));
+                let (client, requests) = over_a_failing_connection(replies, released());
+
+                let error = executor(client)
+                    .run_process(ProcessRequest::argv(["./deploy.sh"]))
+                    .await
+                    .expect_err("whoever called has to repeat the start");
+                let_spawned_work_finish().await;
+
+                assert!(
+                    matches!(error, ProcessError::ConnectionLost { .. }),
+                    "after {answered} answers: {error}"
+                );
+                let methods = methods(&requests);
+                assert_eq!(methods.len(), answered + 1, "{methods:?}");
+                assert!(!methods.contains(&"process/terminate".to_owned()));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_call_that_did_nothing_but_read_can_be_repeated() {
+        let read = || ContinueProcessRequest::wait(ProcessHandle::new("cmd-1"), Some(0));
+        for (request, acts) in [
+            (read(), None),
+            (
+                ContinueProcessRequest {
+                    input: Some(Vec::new()),
+                    ..read()
+                },
+                None,
+            ),
+            (
+                ContinueProcessRequest {
+                    input: Some(b"y\n".to_vec()),
+                    ..read()
+                },
+                Some(json!({"acceptedBytes": 2})),
+            ),
+            (
+                ContinueProcessRequest {
+                    close_stdin: true,
+                    ..read()
+                },
+                Some(json!({"acceptedBytes": 0})),
+            ),
+            (
+                ContinueProcessRequest {
+                    signal: Some(ProcessSignal::Interrupt),
+                    ..read()
+                },
+                Some(json!({"running": true})),
+            ),
         ] {
-            let (client, requests) = over_a_failing_connection(
-                [
-                    Ok(json!({"pid": 77})),
-                    Ok(read_response(
-                        json!([{"offset": 0, "stream": "stdout", "data": "b2sK"}]),
-                        "running",
-                        3,
-                        3,
-                    )),
-                    Err(lost),
-                ],
-                released(),
-            );
-            let process = RemoteEnvironmentConnection::new(client)
-                .process_executor()
-                .unwrap();
+            for lost in lost_connections() {
+                let replies = acts.clone().map(Ok).into_iter().chain([Err(lost)]);
+                let (client, requests) = over_a_failing_connection(replies, released());
+                let error = executor(client)
+                    .continue_process(request.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    matches!(error, ProcessError::ConnectionLost { .. }),
+                    acts.is_none(),
+                    "{request:?}: {error}"
+                );
+                assert_eq!(methods(&requests).last().unwrap(), "process/read");
+            }
+        }
+    }
 
-            let output = process
-                .run_process(ProcessRequest::argv(["./deploy.sh"]))
-                .await
-                .expect("a lost connection is not a failed command");
-            let_spawned_work_finish().await;
+    /// A change may have been made before the connection broke, so the model has to
+    /// look. A read is simply made again by whoever called.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_tool_that_only_reads_can_be_repeated_after_a_lost_connection() {
+        use crate::{
+            builtin::{BuiltinTool, BuiltinToolOperation},
+            runtime::{InlineToolRuntime, ToolCatalog, ToolTarget},
+        };
+        let target = ToolTarget::api_kind(harness::ProviderApiKind::OpenAiCompletions);
+        for (operation, arguments, repeatable) in [
+            (
+                BuiltinToolOperation::ReadFile,
+                json!({"path": "a.txt"}),
+                true,
+            ),
+            (BuiltinToolOperation::ListDir, json!({"path": "."}), true),
+            (BuiltinToolOperation::Grep, json!({"pattern": "a"}), true),
+            (BuiltinToolOperation::Glob, json!({"pattern": "*"}), true),
+            (
+                BuiltinToolOperation::WriteFile,
+                json!({"path": "a.txt", "content": "a"}),
+                false,
+            ),
+            (
+                BuiltinToolOperation::ApplyPatch,
+                json!({"patch": "*** Begin Patch\n*** Delete File: a.txt\n*** End Patch"}),
+                false,
+            ),
+        ] {
+            for lost in lost_connections() {
+                let blobs = Arc::new(InMemoryBlobStore::new());
+                let (client, _) =
+                    over_a_failing_connection(std::iter::repeat_n(Err(lost), 4), released());
+                let (_, environment) =
+                    RemoteEnvironmentConnection::new(client).into_contexts(blobs.clone());
+                let tool = BuiltinTool::environment_canonical(operation);
+                let call = harness::ToolInvocationRequest {
+                    builtin: Some(harness::BuiltinToolCallRuntime {
+                        spec: harness::BuiltinToolSpec {
+                            settings: json!({"presentation": "canonical"}),
+                        },
+                        model: harness::ModelSelection {
+                            api_kind: harness::ProviderApiKind::OpenAiCompletions,
+                            provider_id: "openai".to_owned(),
+                            model: "test-model".to_owned(),
+                        },
+                    }),
+                    call_id: harness::ToolCallId::new("call-1"),
+                    tool_id: Some(harness::ToolId::new(tool.logical_id())),
+                    tool_name: tool.name(&target),
+                    arguments_ref: blobs
+                        .put_bytes(serde_json::to_vec(&arguments).unwrap())
+                        .await
+                        .unwrap(),
+                    workflow_tool: None,
+                    promise_control: None,
+                    remote_mcp: None,
+                    commands: Vec::new(),
+                };
 
-            assert_eq!(output.status, ProcessStatus::Running);
-            assert_eq!(output.pid, Some(77), "from the start response");
-            assert_eq!(
-                output.stdout.bytes, b"ok\n",
-                "the daemon will not resend it"
-            );
-            assert_eq!(output.exit_code, None);
-            assert_eq!(output.failure.as_deref(), Some(WAIT_INTERRUPTED_NOTE));
-            let process_id = requests.lock().unwrap()[0].1["processId"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            assert_eq!(output.handle, Some(ProcessHandle::new(process_id)));
-            assert_eq!(
-                methods(&requests),
-                vec!["process/start", "process/read", "process/read"],
-                "a command with a handle is not terminated"
-            );
+                let result = InlineToolRuntime::with_environment(environment, ToolCatalog::new())
+                    .invoke_call(&call)
+                    .await;
+
+                match result {
+                    Err(harness::CoreAgentIoError::Retryable { .. }) if repeatable => {}
+                    Ok(result) if !repeatable => {
+                        assert_eq!(result.status, harness::ToolCallStatus::Failed);
+                        let error = blobs.read_text(&result.error_ref.unwrap()).await.unwrap();
+                        assert!(
+                            error.contains("was lost before it answered"),
+                            "{operation:?}: {error}"
+                        );
+                    }
+                    other => panic!("{operation:?}: {other:?}"),
+                }
+            }
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_read_refused_by_the_daemon_stops_the_command_before_returning() {
-        let (client, requests) = over_a_failing_connection(
-            [
-                Ok(json!({"pid": 77})),
-                Err(ClientError::Protocol(ProtocolError::internal(
-                    "read failed",
-                ))),
-                Ok(json!({"running": true})),
-            ],
-            released(),
-        );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
+        // An earlier daemon can also refuse the first read, after its start.
+        let replies = [
+            started(read_response(json!([]), "running", 0, 0)),
+            Err(refused("read failed")),
+            Ok(json!({"running": true})),
+        ];
+        let (client, requests) = over_a_failing_connection(replies, released());
 
-        let error = process
+        let error = executor(client)
             .run_process(ProcessRequest::argv(["./deploy.sh"]))
             .await
             .expect_err("a refused read is a failure");
 
         assert!(matches!(error, ProcessError::Failed { .. }));
-        // Checked with no yield: the caller closes the connection right after.
+        // Checked with no yield: the caller may close the connection right after.
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3, "{requests:?}");
-        assert_eq!(requests[2].0, "process/terminate");
-        assert_eq!(requests[2].1["signal"], "terminate");
-        assert_eq!(requests[2].1["processId"], requests[0].1["processId"]);
+        let (method, terminate) = requests.last().unwrap();
+        assert_eq!(method, "process/terminate");
+        assert_eq!(terminate["signal"], "terminate");
+        assert_eq!(terminate["processId"], requests[0].1["processId"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_start_and_a_finished_command_send_no_terminate() {
-        let (client, requests) = over_a_failing_connection(
-            [Err(ClientError::Protocol(ProtocolError::internal(
-                "spawn failed",
-            )))],
-            released(),
-        );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
-        process
+        let (client, requests) =
+            over_a_failing_connection([Err(refused("spawn failed"))], released());
+        executor(client)
             .run_process(ProcessRequest::argv(["./deploy.sh"]))
             .await
             .expect_err("the start failed");
         let_spawned_work_finish().await;
-        assert_eq!(methods(&requests), vec!["process/start"]);
+        assert_eq!(methods(&requests), ["process/start"]);
 
         let (client, requests) = over_a_failing_connection(
-            [
-                Ok(json!({"pid": 77})),
-                Ok(read_response(json!([]), "exited", 0, 0)),
-            ],
+            [started(read_response(json!([]), "exited", 0, 0))],
             released(),
         );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
-        process
+        executor(client)
             .run_process(ProcessRequest::argv(["true"]))
             .await
             .unwrap();
         let_spawned_work_finish().await;
-        assert_eq!(methods(&requests), vec!["process/start", "process/read"]);
+        assert_eq!(methods(&requests), ["process/start"]);
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_call_dropped_during_its_start_terminates_only_after_the_start_answers() {
-        let release_start = Arc::new(tokio::sync::Semaphore::new(0));
-        let (client, requests) = over_a_failing_connection(
-            [Ok(json!({"pid": 77})), Ok(json!({"running": true}))],
-            release_start.clone(),
-        );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
-        let mut call = Box::pin(process.run_process(ProcessRequest::argv(["./deploy.sh"])));
-
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), &mut call)
-                .await
-                .is_err()
-        );
-        drop(call);
-        let_spawned_work_finish().await;
-        assert_eq!(
-            methods(&requests),
-            vec!["process/start"],
-            "a terminate that overtakes the start would find nothing"
-        );
-
-        release_start.add_permits(1);
-        let_spawned_work_finish().await;
-        assert_eq!(
-            methods(&requests),
-            vec!["process/start", "process/terminate"]
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_call_dropped_after_a_failed_start_has_nothing_to_terminate() {
-        let release_start = Arc::new(tokio::sync::Semaphore::new(0));
-        let (client, requests) = over_a_failing_connection(
-            [Err(ClientError::Protocol(ProtocolError::internal(
-                "spawn failed",
-            )))],
-            release_start.clone(),
-        );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
+    /// Runs `process` until its start is on its way, and drops the call.
+    async fn abandon_during_the_start(process: &RemoteProcessExecutor) {
         let mut call = Box::pin(process.run_process(ProcessRequest::argv(["./deploy.sh"])));
         assert!(
             tokio::time::timeout(Duration::from_millis(5), &mut call)
                 .await
                 .is_err()
         );
+    }
+
+    /// The answer to a start waits for the command, so stopping it must not wait for
+    /// that answer.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_dropped_during_its_start_is_terminated_while_the_start_is_unanswered() {
+        let unanswered = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, requests) = over_a_failing_connection(
+            [
+                Err(ClientError::Protocol(ProtocolError::not_found("overtook"))),
+                Ok(json!({"running": true})),
+            ],
+            unanswered,
+        );
+        abandon_during_the_start(&executor(client)).await;
+
+        tokio::time::sleep(ABANDONED_PROCESS_RETRY_INTERVAL * 4).await;
+        assert_eq!(
+            methods(&requests),
+            ["process/start", "process/terminate", "process/terminate"],
+            "one that found nothing is repeated, one that found the command is not"
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests[2].1["processId"], requests[0].1["processId"]);
+    }
+
+    /// The dropped call can be an earlier attempt, and a later one already has the
+    /// command. Only the wait ends, because it occupies the connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dropped_call_leaves_a_command_alone_that_its_caller_named() {
+        let unanswered = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, requests) = over_a_failing_connection([], unanswered.clone());
+        let holders = Arc::strong_count(&unanswered);
+        let process = executor(client);
+        let mut call = Box::pin(process.run_process(ProcessRequest {
+            process_id: Some("cmd-1".to_owned()),
+            ..ProcessRequest::argv(["./deploy.sh"])
+        }));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), &mut call)
+                .await
+                .is_err()
+        );
+        assert_eq!(Arc::strong_count(&unanswered), holders + 1, "it waits");
+
         drop(call);
+        tokio::time::sleep(ABANDONED_PROCESS_RETRY_INTERVAL * 4).await;
+
+        assert_eq!(methods(&requests), ["process/start"]);
+        assert_eq!(Arc::strong_count(&unanswered), holders, "the wait is over");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_dropped_before_its_start_failed_has_nothing_left_to_terminate() {
+        let release_start = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, requests) = over_a_failing_connection(
+            [
+                Err(ClientError::Protocol(ProtocolError::not_found("overtook"))),
+                Err(refused("spawn failed")),
+            ],
+            release_start.clone(),
+        );
+        abandon_during_the_start(&executor(client)).await;
+        let_spawned_work_finish().await;
 
         release_start.add_permits(1);
-        let_spawned_work_finish().await;
-        assert_eq!(methods(&requests), vec!["process/start"]);
+        tokio::time::sleep(ABANDONED_PROCESS_RETRY_INTERVAL * 4).await;
+        assert_eq!(methods(&requests), ["process/start", "process/terminate"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_finished_command_shows_head_and_tail_of_large_output() {
-        let head = "h".repeat(8);
-        let tail = "t".repeat(4);
-        let encode = |text: &str| {
-            use std::io::Write;
-            let mut out = Vec::new();
-            write!(out, "{text}").unwrap();
-            serde_json::to_value(ByteChunk::from(out)).unwrap()
+        let page = |offset: u64, text: &str| {
+            let mut page = read_response(
+                json!([{
+                    "offset": offset,
+                    "stream": "stdout",
+                    "data": ByteChunk::from(text.as_bytes().to_vec())
+                }]),
+                "exited",
+                offset + text.len() as u64,
+                100,
+            );
+            page["exit"] = json!({"kind": "code", "code": 1});
+            page
         };
-        let (client, script) = scripted(
-            all(),
-            [
-                Ok(json!({"pid": 1})),
-                Ok({
-                    let mut response = read_response(
-                        json!([{"offset": 0, "stream": "stdout", "data": encode(&head)}]),
-                        "exited",
-                        8,
-                        100,
-                    );
-                    response["exit"] = json!({"kind": "code", "code": 1});
-                    response
-                }),
-                Ok({
-                    let mut response = read_response(
-                        json!([{"offset": 96, "stream": "stdout", "data": encode(&tail)}]),
-                        "exited",
-                        100,
-                        100,
-                    );
-                    response["exit"] = json!({"kind": "code", "code": 1});
-                    response
-                }),
-            ],
-        );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
-        let output = process
+        let mut replies = vec![started(page(0, "hhhhhhhh"))];
+        replies.push(Ok(page(96, "tttt")));
+        let (client, script) = scripted(all(), replies);
+        let output = executor(client)
             .run_process(ProcessRequest {
                 max_output_bytes: Some(8),
                 ..ProcessRequest::argv(["make"])
@@ -1914,7 +2266,58 @@ mod tests {
         assert_eq!(output.stdout.omitted_at, Some(4));
         assert_eq!(output.omitted_bytes, 92);
         let sent = sent(&script);
-        assert_eq!(sent[2].1["tailBytes"], 4, "the end of the output is read");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent.last().unwrap().1["tailBytes"],
+            4,
+            "the end of the output is read"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_end_of_a_command_is_read_from_the_cursor_and_leaves_it_there() {
+        let (client, script) = scripted(
+            all(),
+            [
+                Ok(read_response(json!([]), "running", 3, 9)),
+                Ok(read_response(json!([]), "exited", 3, 13)),
+                Ok(read_response(
+                    json!([{"offset": 3, "stream": "stdout", "data": "ZG9uZQo="}]),
+                    "exited",
+                    8,
+                    13,
+                )),
+                Ok(read_response(
+                    json!([{"offset": 8, "stream": "stdout", "data": "ZG9uZQo="}]),
+                    "exited",
+                    13,
+                    13,
+                )),
+            ],
+        );
+        let process = executor(client);
+        let id = ProcessId::new("cmd-1").unwrap();
+        assert_eq!(process.finished_output(&id, 1024).await.unwrap(), None);
+        let output = process
+            .finished_output(&id, 1024)
+            .await
+            .unwrap()
+            .expect("it ended");
+        assert_eq!(output.status, ProcessStatus::Succeeded);
+        assert_eq!(output.handle, None);
+        assert_eq!(output.stdout.bytes, b"done\ndone\n");
+
+        let sent = sent(&script);
+        for look in &sent[..2] {
+            assert_eq!(look.1["maxBytes"], 0, "a look that takes nothing");
+            assert!(look.1.get("after").is_none());
+        }
+        assert_eq!(
+            sent[2].1["after"], 3,
+            "what was read before is not repeated"
+        );
+        assert_eq!(sent[3].1["after"], 8);
+        assert!(sent.iter().all(|(_, params)| params.get("ack").is_none()));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1936,9 +2339,7 @@ mod tests {
                 Err(ProtocolError::not_found("unknown process")),
             ],
         );
-        let process = RemoteEnvironmentConnection::new(client)
-            .process_executor()
-            .unwrap();
+        let process = executor(client);
         let continue_with = |input: Option<&[u8]>, signal| ContinueProcessRequest {
             handle: ProcessHandle::new("proc-9"),
             input: input.map(<[u8]>::to_vec),
@@ -1946,6 +2347,7 @@ mod tests {
             signal,
             wait_ms: Some(0),
             max_output_bytes: None,
+            series_id: None,
         };
 
         let killed = process
@@ -1985,37 +2387,25 @@ mod tests {
             Err(ProcessError::Unsupported { .. })
         ));
         assert!(script.sent.lock().unwrap().is_empty(), "nothing was sent");
-        assert!(connection.job_executor().is_none());
 
         let (fs_ctx, env_ctx) = connection.into_contexts(Arc::new(InMemoryBlobStore::new()));
         assert_eq!(fs_ctx.fs.access_policy(), FileAccessPolicy::FullReadOnly);
         assert_eq!(fs_ctx.fs_cwd, Some(FsPath::new("/workspace").unwrap()));
         assert!(env_ctx.filesystem.is_some());
-        assert!(
-            env_ctx.transfer.is_none(),
-            "file access alone does not advertise transfers"
-        );
-        assert!(env_ctx.jobs.is_none());
 
         let (client, _) = scripted(json!({}), []);
         let (_, none) = RemoteEnvironmentConnection::new(client)
             .into_contexts(Arc::new(InMemoryBlobStore::new()));
-        assert!(none.filesystem.is_none() && none.process.is_none() && none.transfer.is_none());
-        let (client, _) = scripted(json!({"filesystem": {"transfer": true}}), []);
-        let (_, transfer) = RemoteEnvironmentConnection::new(client)
-            .into_contexts(Arc::new(InMemoryBlobStore::new()));
-        assert!(transfer.transfer.is_some());
+        assert!(none.filesystem.is_none() && none.process.is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn process_executors_use_distinct_process_id_prefixes() {
-        let exited = || Ok(read_response(json!([]), "exited", 0, 0));
-        let (client_a, sent_a) = scripted(all(), [Ok(json!({"pid": 1})), exited()]);
-        let (client_b, sent_b) = scripted(all(), [Ok(json!({"pid": 2})), exited()]);
+        let exited = || [started(read_response(json!([]), "exited", 0, 0))];
+        let (client_a, sent_a) = scripted(all(), exited());
+        let (client_b, sent_b) = scripted(all(), exited());
         for client in [client_a, client_b] {
-            RemoteEnvironmentConnection::new(client)
-                .process_executor()
-                .unwrap()
+            executor(client)
                 .run_process(ProcessRequest::argv(["true"]))
                 .await
                 .unwrap();
@@ -2056,6 +2446,7 @@ mod tests {
                 path: FsPath::new("nested/file.txt").unwrap().into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await

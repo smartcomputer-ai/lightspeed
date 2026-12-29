@@ -126,17 +126,6 @@ pub struct AgentProfileInput {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
-pub struct InlineAgentProfile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(flatten)]
-    pub document: ProfileDocument,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
 pub struct AgentProfile {
     pub profile_id: ProfileId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,65 +163,61 @@ pub struct AgentProfileSummary {
     pub updated_at_ms: i64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// A reusable configuration, and what a session gets from it when it starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct ProfileDocument {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfig>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<ProfileInstructions>,
-    /// Descriptive metadata defaults copied to a session when it is created
-    /// from this profile. Explicit `session/start` metadata wins key by key.
-    /// Applying the profile to an existing session does not change metadata.
+    #[serde(flatten)]
+    pub config: AgentConfig,
+    /// Where sessions with this profile work, unless they choose themselves. Needs
+    /// `environmentUse`. If the machine changes here, every session that follows the profile
+    /// and has not chosen one works there from its next run on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SessionEnvironment>,
+    /// Descriptive metadata defaults copied to a session when it starts with this profile.
+    /// Explicit `session/start` metadata wins key by key. Later changes have no effect on it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, String>,
-    /// Creation-time session retention default. Absence keeps the tree until
-    /// manual deletion. Applying a profile to an existing session does not
-    /// change retention.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention: Option<ProfileSessionRetention>,
+    /// What happens to a session over time. Copied when it starts, so that a later change
+    /// never deletes a session that exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lifecycle: Option<ProfileLifecycle>,
 }
 
-/// Root-session retention policy supplied by a profile at session creation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// Written out because a flattened structure would accept fields that it doesn't know, and a
+/// misspelled setting would be lost without a word.
+impl<'de> Deserialize<'de> for ProfileDocument {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        fn take<T: serde::de::DeserializeOwned + Default, E: Error>(
+            fields: &mut serde_json::Map<String, serde_json::Value>,
+            name: &str,
+        ) -> Result<T, E> {
+            fields.remove(name).map_or_else(
+                || Ok(T::default()),
+                |value| {
+                    serde_json::from_value(value)
+                        .map_err(|error| E::custom(format!("{name}: {error}")))
+                },
+            )
+        }
+        let mut fields = serde_json::Map::deserialize(deserializer)?;
+        Ok(Self {
+            environment: take(&mut fields, "environment")?,
+            metadata: take(&mut fields, "metadata")?,
+            lifecycle: take(&mut fields, "lifecycle")?,
+            config: serde_json::from_value(fields.into()).map_err(D::Error::custom)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProfileSessionRetention {
-    /// Positive close-relative automatic-deletion duration.
+pub struct ProfileLifecycle {
+    /// Hide a session this long after it was closed. Absent keeps it until somebody deletes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 3153600000000_u64))]
-    pub delete_after_close_ms: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "type",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum ProfileInstructions {
-    Text {
-        text: String,
-    },
-    /// Borrowed CAS content: saving a profile does not retain the blob. Use
-    /// inline text, or keep this ref retained by another durable resource.
-    TextRef {
-        blob_ref: String,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum ProfileSource {
-    Named {
-        #[serde(alias = "profile_id")]
-        profile_id: ProfileId,
-    },
-    Inline {
-        profile: Box<InlineAgentProfile>,
-    },
+    pub delete_after_close_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -251,6 +236,10 @@ pub struct ProfileCreateResponse {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileReadParams {
     pub profile_id: ProfileId,
+    /// Absent reads the current revision. With a revision, a deleted profile can be
+    /// read too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -268,6 +257,41 @@ pub struct ProfileListParams {}
 pub struct ProfileListResponse {
     #[serde(default)]
     pub profiles: Vec<AgentProfileSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRevisionListParams {
+    pub profile_id: ProfileId,
+    /// Only revisions older than this one. Pass nextBefore of the previous page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+    /// At most this many revisions, 50 unless given and never more than 200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileRevisionListResponse {
+    /// Newest first.
+    #[serde(default)]
+    pub revisions: Vec<AgentProfileRevisionSummary>,
+    /// Present when there are older revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<u64>,
+}
+
+/// One saved state of a profile, without its document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentProfileRevisionSummary {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub saved_at_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -296,31 +320,4 @@ pub struct ProfileDeleteParams {
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDeleteResponse {
     pub profile: AgentProfile,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileApplyParams {
-    pub session_id: SessionId,
-    pub profile: ProfileSource,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_config_revision: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_tools_revision: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileApplyResponse {
-    pub session: SessionView,
-    #[serde(default)]
-    pub applied: ProfileApplySummary,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ProfileApplySummary {
-    pub config_changed: bool,
-    pub instructions_changed: bool,
-    pub active_environment_changed: bool,
 }

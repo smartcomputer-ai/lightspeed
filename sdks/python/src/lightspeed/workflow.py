@@ -28,7 +28,6 @@ __all__ = [
     "WORKFLOW_TOOL_RECIPE_FORMAT_V1",
     "WORKFLOW_TOOL_RECOVERY_QUERY",
     "SessionWorkflowId",
-    "environment_job_workflow_id",
     "invocation_cancellation_emission_id",
     "parse_emission_envelope",
     "recipe_fingerprint",
@@ -169,13 +168,6 @@ def session_workflow_id(universe_id: str, session_id: str) -> str:
     """The stable Temporal workflow ID of a Lightspeed session."""
     _require_session_id(session_id)
     return f"{_normalize_universe_id(universe_id)}/{session_id}"
-
-
-def environment_job_workflow_id(universe_id: str, environment_id: str, job_group_id: str) -> str:
-    """The stable Temporal workflow ID of an environment job group."""
-    _require_non_empty(environment_id, "environment_id")
-    _require_non_empty(job_group_id, "job_group_id")
-    return f"{_normalize_universe_id(universe_id)}/envjob-{environment_id}-{job_group_id}"
 
 
 def split_workflow_id(workflow_id: str) -> SessionWorkflowId | None:

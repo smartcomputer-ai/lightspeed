@@ -215,6 +215,9 @@ async fn provision(
             display_name: None,
             metadata: Default::default(),
             idle: None,
+            variables: Default::default(),
+            workspaces: Default::default(),
+            network: None,
         }),
     )
     .await?
@@ -279,6 +282,7 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
             base_snapshot_ref: None,
             head_snapshot_ref: object_ref,
             head_totals: Default::default(),
+            author: vfs::RevisionAuthor::System,
             created_at_ms: 1,
         })
         .await?;
@@ -391,7 +395,6 @@ async fn deletion_fences_then_resumes_every_step_and_removes_all_resource_kinds(
     for (name, workflow_type) in [
         ("open", "AgentSessionWorkflow"),
         ("bot-scheduled", "BotControllerWorkflow"),
-        ("envjob-external-group", "EnvironmentJobWorkflow"),
         ("wtx:sha256:subagent", "SubagentExecutionWorkflow"),
         ("wtx:sha256:code", "CodeExecutionWorkflow"),
         ("wtx:sha256:plugin", "PluginDeclaredWorkflow"),
@@ -809,40 +812,14 @@ async fn deletion_ends_watch_and_connected_daemon_and_refuses_disconnected_daemo
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Temporal and PostgreSQL; exercises production workflow polling"]
-async fn orphaned_subagent_and_environment_job_workflows_end_without_the_deletion_pass()
--> anyhow::Result<()> {
+async fn an_orphaned_subagent_workflow_ends_without_the_deletion_pass() -> anyhow::Result<()> {
     use temporal_runtime::worker::{WorkerActivities, sessions_worker, worker_runtime};
     use temporal_workflow::{
-        EnvironmentJobId, EnvironmentJobRecord, EnvironmentJobStartActivityRequest,
-        EnvironmentJobStatus, EnvironmentJobWorkflow, EnvironmentJobWorkflowArgs,
-        EnvironmentJobWorkflowInput, SubagentChildRef, SubagentExecutionInput,
-        SubagentExecutionResume, SubagentExecutionWorkflow, SubagentWaitPolicy,
+        SubagentChildRef, SubagentExecutionInput, SubagentExecutionResume,
+        SubagentExecutionWorkflow, SubagentWaitPolicy,
     };
     let runtime = runtime().await?;
     let unknown = Uuid::new_v4();
-    let active = Uuid::new_v4();
-    create(&runtime, active, None).await?;
-    let state = runtime.state_for(active).await?;
-    state
-        .store
-        .create_external_environment(environments::CreateExternalEnvironment {
-            request_id: environments::EnvironmentProvisionRequestId::new("closed-job"),
-            environment_id: environments::EnvironmentId::new("closed-job"),
-            endpoint: "ws://127.0.0.1:9".parse()?,
-            display_name: None,
-            metadata: Default::default(),
-            created_at_ms: 1,
-        })
-        .await?;
-    calling(
-        RequestContext::local(api::AccessScope::Universe {
-            universe_id: active,
-        }),
-        state.api.close_environment(api::EnvironmentCloseParams {
-            environment_id: "closed-job".into(),
-        }),
-    )
-    .await?;
     let queue = format!("orphan-polling-{}", Uuid::new_v4().simple());
     let worker_runtime = worker_runtime()?;
     let mut worker = sessions_worker(
@@ -884,51 +861,6 @@ async fn orphaned_subagent_and_environment_job_workflows_end_without_the_deletio
                 WorkflowStartOptions::new(queue.clone(), execution).build(),
             )
             .await?;
-        let mut jobs = Vec::new();
-        for universe_id in [unknown, active] {
-            let job_id = EnvironmentJobId::new("job");
-            let args = EnvironmentJobWorkflowArgs {
-                universe_id,
-                start: EnvironmentJobStartActivityRequest {
-                    universe_id,
-                    environment_id: "closed-job".into(),
-                    job_group_id: "group".into(),
-                    request_ref: harness::BlobRef::from_bytes(b"unused start"),
-                },
-                job_ids: vec![job_id.clone()],
-                subscriptions: Vec::new(),
-                started: true,
-                jobs: vec![EnvironmentJobRecord {
-                    job_id,
-                    name: None,
-                    status: EnvironmentJobStatus::Running,
-                    depends_on: Vec::new(),
-                    queue_key: None,
-                }],
-                resolutions: Default::default(),
-                poll_ms: 10,
-                poll_attempt: 0,
-                workflow_tool: None,
-            };
-            jobs.push(
-                runtime
-                    .client()
-                    .start_workflow(
-                        EnvironmentJobWorkflow::run,
-                        EnvironmentJobWorkflowInput::Job(args),
-                        WorkflowStartOptions::new(
-                            queue.clone(),
-                            temporal_workflow::compose_environment_job_workflow_id(
-                                universe_id,
-                                "closed-job",
-                                "group",
-                            ),
-                        )
-                        .build(),
-                    )
-                    .await?,
-            );
-        }
         let result = subagent.get_result(Default::default()).await;
         assert!(
             matches!(
@@ -938,22 +870,6 @@ async fn orphaned_subagent_and_environment_job_workflows_end_without_the_deletio
             "orphan subagent did not end as failed: {result:?}"
         );
         assert!(result.unwrap_err().to_string().contains("unknown universe"));
-        for job in jobs {
-            let result = job.get_result(Default::default()).await;
-            assert!(
-                matches!(
-                    &result,
-                    Err(temporalio_client::errors::WorkflowGetResultError::Failed(_))
-                ),
-                "orphan job did not end as failed: {result:?}"
-            );
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("environment job stopped")
-            );
-        }
         anyhow::Ok(())
     };
     tokio::pin!(body);
@@ -963,8 +879,5 @@ async fn orphaned_subagent_and_environment_job_workflows_end_without_the_deletio
     };
     shutdown();
     tokio::time::timeout(Duration::from_secs(15), &mut worker_run).await??;
-    result?;
-    delete(&runtime, active).await?;
-    drain(&runtime, &[active]).await?;
-    Ok(())
+    result
 }

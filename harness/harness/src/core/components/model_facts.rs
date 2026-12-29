@@ -132,7 +132,7 @@ pub(crate) fn validate_run_model_facts(
 /// Why `model` cannot read input the request attaches, or `None` when it can or when
 /// what it reads is unknown. Names the media types refused, as the adapters word the
 /// same refusal when they meet it at request time.
-pub(crate) fn unreadable_input_message(
+pub fn unreadable_input_message(
     facts: &RunModelFacts,
     model: &str,
     input: &[ContextEntryInput],

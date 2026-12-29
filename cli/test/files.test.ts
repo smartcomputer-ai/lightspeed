@@ -9,7 +9,7 @@ import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { redactingFetch } from "../src/connection.js";
 import {
-  downloadSnapshot, encodeManifest, type Manifest, manifestOf, planSnapshot, scanDirectory, scanLinkedDirectory, SNAPSHOT_LIMITS, uploadDirectory, uploadFiles, uploadSnapshot, type WorkspaceFile,
+  downloadSnapshot, type Manifest, planSnapshot, scanDirectory, scanLinkedDirectory, SNAPSHOT_LIMITS, snapshotRefOf, uploadDirectory, uploadFiles, uploadSnapshot, type WorkspaceFile,
 } from "../src/files/index.js";
 import { CliError } from "../src/output.js";
 import { type FileRuntime, sha, startFileRuntime } from "./files-runtime.js";
@@ -41,11 +41,13 @@ async function snapshot(runtime: FileRuntime, files: WorkspaceFile[], directorie
 }
 
 describe("the manifest", () => {
-  // The references come from `encode_snapshot_manifest` in the runtime's crate `vfs`.
+  // The tests of the runtime's crate `vfs` have the same references.
   it("has the reference that the runtime gives it", async () => {
-    expect(await planSnapshot([])).toMatchObject({ snapshotRef: "sha256:16ae4c84c06975f8e881bd09b5d264f155ad80802e1233c3e334e50f4427fccb", files: 0, bytes: 0 });
-    expect(await planSnapshot([file("/README.md", "# hello\n"), file("/src/lib.rs", "pub fn ok() {}\n"), file("/scripts/build.sh", "#!/bin/sh\n", true)]))
-      .toMatchObject({ snapshotRef: "sha256:a33be8946eb1ea3623718afb6ef319f8ebc6a3e2373ce75fa3d82cd706dfcc0f", files: 3, bytes: 33 });
+    expect(await planSnapshot([])).toMatchObject({ snapshotRef: "sha256:011207481456dd15fb8fe31e33e7726a20e28dc1522bbedd20c8974ac67cfd71", files: 0, bytes: 0 });
+    const { manifest } = await planSnapshot([file("/README.md", "# hello\n"), file("/src/lib.rs", "pub fn ok() {}\n"), file("/scripts/build.sh", "#!/bin/sh\n", true)]);
+    const { entries } = (manifest as Manifest).root;
+    entries["typed.txt"] = { kind: "file", blob_ref: sha("a"), size_bytes: 1, media_type: "text/plain", executable: false };
+    expect(snapshotRefOf(entries)).toBe("sha256:1e7416b70ae98a175cbfe04258a300a83621f29f25186e4f22063161f8f74bfd");
   });
 
   it("sorts and escapes names as the runtime does", async () => {
@@ -54,15 +56,9 @@ describe("the manifest", () => {
       file("/Grüße.txt", "composed"), file("/Gru\u0308ße.txt", "decomposed"), file("/日本/語.txt", "wide"), file("/\u{1F600}.txt", "outside the basic plane"), file("/\uFF5E.txt", "sorts before it"),
       file('/quo"te\\back.txt', "escaped"), file("/tab\tline\n\x01\x7f\u2028.txt", "control"), file("/..odd", "dots"),
     ], ["/empty/inner", "/2"]);
-    expect(plan).toMatchObject({ snapshotRef: "sha256:52122544891627442253f70503d282d69daf3c19d5e182dad0304510c58f2444", files: 15, bytes: 89 });
+    expect(plan).toMatchObject({ snapshotRef: "sha256:11a1a33e3cfed2dd3b405f3e27e10a4f2189a2cd3e83aca20cdae8d937050e2f", files: 15, bytes: 89 });
     // It survives the way to the server, where the order of an object's keys means nothing.
-    expect(sha(encodeManifest(JSON.parse(JSON.stringify(plan.manifest))))).toBe(plan.snapshotRef);
-  });
-
-  it("writes every field as the runtime does", () => {
-    const manifest = manifestOf({ "a.txt": { kind: "file", blob_ref: sha("a"), size_bytes: 1, media_type: "text/plain", executable: false }, dir: { kind: "directory", entries: {} } });
-    expect(encodeManifest(manifest)).toBe('{"schema_version":"lightspeed.vfs.snapshot.v1","root":{"entries":{'
-      + `"a.txt":{"kind":"file","blob_ref":"${sha("a")}","size_bytes":1,"media_type":"text/plain","executable":false},"dir":{"kind":"directory","entries":{}}}},"totals":{"files":1,"bytes":1}}`);
+    expect(snapshotRefOf(JSON.parse(JSON.stringify(plan.manifest)).root.entries)).toBe(plan.snapshotRef);
   });
 
   it("refuses paths that a workspace cannot have", async () => {

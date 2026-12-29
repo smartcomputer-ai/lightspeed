@@ -326,6 +326,7 @@ async fn native_filesystem_reads_writes_lists_searches_and_globs() {
         WriteFileParams {
             path: path(&fixture, "x"),
             data: b"short name".as_slice().into(),
+            part: None,
             create: WriteCondition::IfAbsent,
             if_match: None,
             executable: false,
@@ -339,6 +340,7 @@ async fn native_filesystem_reads_writes_lists_searches_and_globs() {
             WriteFileParams {
                 path: target.clone(),
                 data: b"target content\n".as_slice().into(),
+                part: None,
                 create: WriteCondition::IfAbsent,
                 if_match: None,
                 executable: false,
@@ -358,7 +360,7 @@ async fn native_filesystem_reads_writes_lists_searches_and_globs() {
         .await
         .unwrap();
     assert_eq!(read.data.as_slice(), b"target content\n");
-    assert_eq!(read.version, written.version);
+    assert_eq!(Some(read.version), written.version);
     let listing = api
         .read_directory(
             &context,
@@ -417,6 +419,7 @@ async fn native_filesystem_reads_writes_lists_searches_and_globs() {
             WriteFileParams {
                 path: target,
                 data: Vec::new().into(),
+                part: None,
                 create: WriteCondition::Always,
                 if_match: None,
                 executable: true,
@@ -524,6 +527,7 @@ async fn native_atomic_write_preserves_existing_protected_acl() {
             WriteFileParams {
                 path: path(&fixture, "private"),
                 data: b"replacement".as_slice().into(),
+                part: None,
                 create: WriteCondition::IfPresent,
                 if_match: None,
                 executable: false,

@@ -14,6 +14,8 @@
           "stopped"
         ],
         "publicIngress": true,
+        "network": "addresses",
+        "hiddenSecrets": true,
         "idle": {
           "pauseAfterMs": 900000,
           "stopAfterMs": 7200000

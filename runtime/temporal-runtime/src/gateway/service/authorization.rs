@@ -290,21 +290,6 @@ impl GatewayAgentApi {
         requested
     }
 
-    /// Admission of what a configuration attaches: every workspace and
-    /// environment it names must exist in the universe. Removing a resource is
-    /// never checked, only what remains.
-    pub(super) async fn admit_attachments(
-        &self,
-        features: &harness::FeaturesConfig,
-    ) -> Result<(), AgentApiError> {
-        require_resources(
-            &self.access_store(),
-            self.universe_id(),
-            &temporal_workflow::attached_resources(features),
-        )
-        .await
-    }
-
     pub(crate) async fn authorize_method(
         &self,
         method: &str,

@@ -8,6 +8,7 @@ mod capture;
 mod launch;
 mod lease;
 mod store;
+mod variables;
 
 use std::{
     collections::BTreeMap,
@@ -41,13 +42,14 @@ use crate::{
     ActivityClock,
     config::{ServerLaunch, is_scrubbed_env_name},
     dispatch::RequestContext,
-    exec::{outcome::exit_status, same_env_name, validate_secret_env_entry},
+    exec::{outcome::exit_status, same_env_name, validate_variables},
     filesystem::Confinement,
     process_group::{Group, GroupSignal, OUTPUT_DRAIN_GRACE},
-    redaction::redactions_for_secret_env,
+    secrets::{DeliveredSecrets, SecretFiles},
 };
 use lease::ReadLease;
 use store::{Reserved, SendReservation, ServerStore, StartReservation};
+use variables::ServerVariables;
 
 /// Beyond the stop grace and the pipe drain grace, how long a shutdown waits
 /// for stopped instances to commit their final state before it kills what
@@ -58,6 +60,7 @@ pub(crate) struct ServerConfig {
     pub cwd: PathBuf,
     pub state_dir: PathBuf,
     pub confinement: Arc<Confinement>,
+    pub secrets: Arc<SecretFiles>,
     pub scrubbed_env: Vec<String>,
     #[cfg(not(windows))]
     pub instance_id: DaemonInstanceId,
@@ -187,6 +190,11 @@ impl Manager {
     }
 }
 
+/// Variables that only envd sets, or that no child gets.
+pub(crate) fn is_reserved(name: &str) -> bool {
+    is_scrubbed_env_name(name) || same_env_name(name, SERVER_KEY_ENV)
+}
+
 impl ServerManager {
     pub(crate) fn has_records(state_dir: &Path) -> anyhow::Result<bool> {
         ServerStore::has_records(state_dir)
@@ -252,8 +260,22 @@ impl ServerManager {
             .config
             .definitions
             .get(&(params.driver.clone(), params.name.clone()));
-        // Reservations and their retry identity contain launch metadata only.
+        // Reservations and their retry identity contain launch metadata only:
+        // the variables of the environment may change between two requests.
+        let env = std::mem::take(&mut params.env);
         let secret_env = std::mem::take(&mut params.secret_env);
+        let secret_files = params.secret_files.take();
+        validate_variables(&env, &secret_env, secret_files.as_deref(), "")?;
+        for (field, name) in (env.keys().map(|name| ("env", name)))
+            .chain(secret_env.keys().map(|name| ("secretEnv", name)))
+        {
+            if is_reserved(name) {
+                return Err(ProtocolError::invalid_field(
+                    field,
+                    format!("{name} is reserved by envd"),
+                ));
+            }
+        }
         let reserved = loop {
             let admission = manager.lifecycle.lock().await;
             if manager.closing.is_cancelled() {
@@ -310,38 +332,14 @@ impl ServerManager {
         } = reserved;
         let definition = definition.expect("new reservations require a configured server");
         // Errors after reservation settle the same durable start identity.
-        let redactions = redactions_for_secret_env(&secret_env);
+        let mut redactions = Vec::new();
         let started = async {
-            for (name, value) in &secret_env {
-                validate_secret_env_entry(name, value, "secretEnv")?;
-                if is_scrubbed_env_name(name) || same_env_name(name, SERVER_KEY_ENV) {
-                    return Err(ProtocolError::invalid_field(
-                        "secretEnv",
-                        format!("{name} is reserved by envd"),
-                    ));
-                }
-                if definition
-                    .env
-                    .keys()
-                    .any(|other| same_env_name(name, other))
-                {
-                    return Err(ProtocolError::invalid_field(
-                        "secretEnv",
-                        format!("{name} is also set by the server definition"),
-                    ));
-                }
-                #[cfg(windows)]
-                if secret_env
-                    .keys()
-                    .take_while(|other| *other != name)
-                    .any(|other| same_env_name(name, other))
-                {
-                    return Err(ProtocolError::invalid_field(
-                        "secretEnv",
-                        "Windows environment variable names collide ignoring case",
-                    ));
-                }
+            if let Some(names) = &secret_files {
+                manager.config.secrets.retain(names);
             }
+            let delivered: DeliveredSecrets = manager.config.secrets.deliver(secret_env)?;
+            redactions = delivered.redactions;
+            let variables = ServerVariables::new(definition, &env, &delivered.env);
             let key = match &params.instance {
                 ServerInstanceSelection::Key { key, .. } => Some(key),
                 ServerInstanceSelection::Id { .. } => None,
@@ -358,7 +356,7 @@ impl ServerManager {
                     cwd.path(),
                     &manager.config.scrubbed_env,
                     key,
-                    secret_env,
+                    variables,
                 )
                 .await
             }
@@ -373,7 +371,7 @@ impl ServerManager {
                     &cwd,
                     &manager.config,
                     key,
-                    &secret_env,
+                    &variables,
                     &id,
                     &manager.store,
                 )

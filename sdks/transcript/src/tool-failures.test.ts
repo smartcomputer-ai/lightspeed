@@ -9,18 +9,18 @@ const failed = (over: Partial<TranscriptToolCall> = {}): TranscriptToolCall => (
 describe("tool failure emphasis", () => {
   it.each([
     "env.read_file", "env.write_file", "env.edit_file", "env.apply_patch", "env.grep", "env.glob", "env.list_dir",
-    "env.reference", "env.run_process", "env.continue_process", "env.job_submit", "env.job_run", "env.job_read",
+    "env.reference", "env.run_process", "env.continue_process",
   ])("mutes %s independently of its model-facing name or display group", (toolId) => {
     expect(isEmphasizedToolFailure(failed({ toolId }))).toBe(false);
   });
 
-  it.each(["read_file", "Read", "exec_command", "Bash", "write_stdin", "BashOutput", "job_run", "job_read"])(
+  it.each(["read_file", "Read", "exec_command", "Bash", "write_stdin", "BashOutput"])(
     "recognizes historical %s calls without a recorded tool ID", (toolName) => {
       expect(isEmphasizedToolFailure(failed({ toolName }))).toBe(false);
     },
   );
 
-  it.each(["web.fetch", "mcp.read_file", "vfs.read_file", "env.vfs_capture", "unknown"])(
+  it.each(["web.fetch", "mcp.read_file", "vfs.read_file", "vfs.reference", "unknown"])(
     "keeps %s failures prominent even with an environment-like name and display", (toolId) => {
       expect(isEmphasizedToolFailure(failed({
         toolId, toolName: "read_file", display: { group: "explore", verb: "Read" },

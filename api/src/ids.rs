@@ -9,7 +9,6 @@ pub type EnvironmentProviderId = String;
 pub type EnvironmentProvisionRequestId = String;
 pub type EnvironmentTemplateId = String;
 pub type EnvironmentTargetId = String;
-pub type EnvironmentJobGroupId = String;
 pub type EnvironmentRegistrationKeyId = String;
 pub type EnvironmentDaemonId = String;
 

@@ -50,7 +50,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use thiserror::Error;
 
 use crate::{
-    bytes::{ByteChunk, SecretString},
+    bytes::ByteChunk,
+    data::secret::SecretVariable,
     data::{
         exec::ExitStatus,
         platform::{ProcessTree, TerminationMode},
@@ -66,7 +67,7 @@ use crate::{
 /// occurs at most once.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerCapabilities {
     pub servers: Vec<ServerDescriptor>,
     pub tree: ProcessTree,
@@ -76,7 +77,7 @@ pub struct ServerCapabilities {
 /// Public identity of a server launch definition local to this environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerDescriptor {
     /// Driver the runtime uses to interpret messages: `acp` for an agent
     /// server, `mcp` for an MCP server.
@@ -90,7 +91,7 @@ pub struct ServerDescriptor {
 /// message bytes plus one LF per message. Acknowledging frees capacity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerLimits {
     /// Largest message body on stdin or stdout, excluding LF.
     pub max_message_bytes: u64,
@@ -144,12 +145,21 @@ pub struct StartServerParams {
     /// A keyed start that finds a live instance does not change its directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<EnvironmentPath>,
-    /// Credentials supplied only to a newly launched process. Existing
-    /// instances keep their environment. Values are omitted from start receipts.
-    /// Literal nonempty values are masked in stderr. A stdout frame containing
-    /// one fails the instance before journaling rather than rewriting the frame.
+    /// Variables supplied only to a newly launched process, over those of its
+    /// launch definition. Existing instances keep their environment, so a
+    /// repeated request may carry other variables than the first one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secret_env: BTreeMap<String, SecretString>,
+    pub env: BTreeMap<String, String>,
+    /// Secrets and plain files, supplied like `env`. No name is in both.
+    /// Values are omitted from start receipts. Literal nonempty secrets are
+    /// masked in stderr. A stdout frame containing one fails the instance
+    /// before journaling. Plain file contents may appear in either stream.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, SecretVariable>,
+    /// The names of all variables this environment delivers as files, as in a
+    /// command's `secretFiles`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_files: Option<Vec<String>>,
 }
 
 impl StartServerParams {
@@ -166,7 +176,9 @@ impl StartServerParams {
             instance: ServerInstanceSelection::Id { instance_id },
             release: JournalRelease::Acknowledged,
             cwd,
+            env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: None,
         }
     }
 }
@@ -237,7 +249,7 @@ impl JournalRelease {
 /// when a concurrent retry observes their reservation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct StartServerResponse {
     pub state: ServerInstanceState,
     /// Present exactly for a keyed start.
@@ -248,7 +260,7 @@ pub struct StartServerResponse {
 /// The instance a keyed start resolved to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct KeyedServerInstance {
     pub instance_id: ServerInstanceId,
     /// Counts the instances started for this server and key, from one.
@@ -261,7 +273,7 @@ pub struct KeyedServerInstance {
 /// journal end, so readers can drain the tail after any termination.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServerInstanceState {
     Starting {},
     Running {},
@@ -337,7 +349,7 @@ pub struct SendServerParams {
 /// `server/send` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SendServerResponse {
     pub outcome: ServerSendOutcome,
     /// The journal end of the receipt's instance when the operation was
@@ -404,7 +416,7 @@ pub struct ReadServerParams {
 /// from `after + 1` through `next` in order. A missing range is explicit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadServerResponse {
     pub state: ServerInstanceState,
     pub entries: Vec<ServerJournalEntry>,
@@ -495,7 +507,7 @@ impl ReadServerResponse {
 /// One journal item. Message sequences start at one within each instance.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum ServerJournalEntry {
     Message {
         seq: u64,
@@ -514,6 +526,7 @@ pub enum ServerJournalEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum ServerGapReason {
     /// These acknowledged entries have been released.
@@ -523,12 +536,15 @@ pub enum ServerGapReason {
     /// These journal entries have been lost. Reaching the backlog cap
     /// applies backpressure and never causes this gap.
     Lost,
+    /// A reason this side does not know yet. The entries cannot be returned.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Bounded diagnostic bytes, independent of stdout import and acknowledgement.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ServerStderrTail {
     /// Total captured diagnostic bytes. `data` is the last
     /// `min(end, stderrTailBytes)` bytes at this position.
@@ -549,7 +565,7 @@ pub struct StopServerParams {
 /// state and journal position. Stopping preserves journal and send receipts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct StopServerResponse {
     pub state: ServerInstanceState,
 }

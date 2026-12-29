@@ -4,14 +4,16 @@
 //! (`template/list` `idle`), `target/create` may override it (`idle`), and
 //! the provider runs the clock: it reads envd `env/getIdle` over its own
 //! guest channel and applies [`IdlePolicy::due_action`] to `idleForMs`.
-//! Running processes, jobs and leftover process groups hold `idleForMs` at
-//! zero, so they keep the target awake. A provider never powers a target
-//! down while it relays a data connection to it. Lightspeed only validates
-//! a policy and passes it through.
+//! Running processes and leftover process groups hold `idleForMs` at
+//! zero, so they keep the target awake. An open data connection does not:
+//! a client may keep one without using it. Before a provider powers a target
+//! down, it closes the target's data connections, so the client dials again
+//! and wakes the target instead of waiting for one that sleeps. Lightspeed
+//! only validates a policy and passes it through.
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::control::target::PowerState;
@@ -22,7 +24,7 @@ use crate::control::target::PowerState;
 /// policy sets at least one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct IdlePolicy {
     /// Pause the target after this long idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -37,6 +39,30 @@ pub struct IdlePolicy {
     /// `closed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_after_ms: Option<u64>,
+}
+
+/// [`IdlePolicy`] as requests decode it: an unknown member is refused.
+#[derive(Deserialize)]
+#[serde(remote = "IdlePolicy", rename_all = "camelCase", deny_unknown_fields)]
+struct StrictIdlePolicy {
+    #[serde(default)]
+    pause_after_ms: Option<u64>,
+    #[serde(default)]
+    suspend_after_ms: Option<u64>,
+    #[serde(default)]
+    stop_after_ms: Option<u64>,
+    #[serde(default)]
+    close_after_ms: Option<u64>,
+}
+
+/// `deserialize_with` for an optional policy that a request or a
+/// configuration file carries: an unknown member is refused.
+pub fn strict_idle_policy<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<IdlePolicy>, D::Error> {
+    #[derive(Deserialize)]
+    struct Strict(#[serde(deserialize_with = "StrictIdlePolicy::deserialize")] IdlePolicy);
+    Ok(Option::<Strict>::deserialize(deserializer)?.map(|Strict(policy)| policy))
 }
 
 /// One stage of an idle policy, in escalation order.
@@ -225,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wire_shape_is_camel_case_and_strict() {
+    fn the_wire_shape_is_camel_case() {
         let policy = IdlePolicy {
             pause_after_ms: Some(600_000),
             close_after_ms: Some(86_400_000),
@@ -237,7 +263,6 @@ mod tests {
             json!({"pauseAfterMs": 600_000, "closeAfterMs": 86_400_000})
         );
         assert_eq!(serde_json::from_value::<IdlePolicy>(value).unwrap(), policy);
-        assert!(serde_json::from_value::<IdlePolicy>(json!({"pauseAfter": 1})).is_err());
         assert_eq!(IdleAction::Suspend.to_string(), "suspend");
         assert_eq!(IdleAction::Close.power_state(), None);
     }

@@ -9,7 +9,7 @@ export interface DirectoryEntry { kind: "directory"; entries: Entries }
 export type Entry = FileEntry | DirectoryEntry;
 export type Entries = Record<string, Entry>;
 
-/** What a snapshot holds, as the runtime stores it. */
+/** What a snapshot holds, as the API sends and takes it. */
 export interface Manifest {
   schema_version: string;
   root: { entries: Entries };
@@ -25,19 +25,32 @@ export function byteOrder(left: string, right: string): number {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
-/** The bytes that the runtime hashes. An object's own key order does not do: it puts names like `10` first. */
-export function encodeManifest({ schema_version, root, totals }: Manifest): string {
-  return `{"schema_version":${JSON.stringify(schema_version)},"root":{"entries":${encodeEntries(root.entries)}},"totals":{"files":${totals.files},"bytes":${totals.bytes}}}`;
+/**
+ * The reference that the runtime gives a snapshot. It stores one list per folder, which names the folders in it by the
+ * hash of their lists, and a snapshot has the hash of the top one.
+ */
+export function snapshotRefOf(entries: Entries): string {
+  return listOf(entries).ref;
 }
 
-function encodeEntries(entries: Entries): string {
-  return `{${Object.keys(entries).sort(byteOrder).map(name => `${JSON.stringify(name)}:${encodeEntry(entries[name]!)}`).join(",")}}`;
-}
-
-function encodeEntry(entry: Entry): string {
-  if (entry.kind === "directory") return `{"kind":"directory","entries":${encodeEntries(entry.entries)}}`;
-  const { kind, blob_ref, size_bytes, media_type, executable } = entry;
-  return JSON.stringify({ kind, blob_ref, size_bytes, media_type: media_type ?? undefined, executable });
+function listOf(entries: Entries): { ref: string; files: number; bytes: number } {
+  let files = 0;
+  let bytes = 0;
+  // Written by hand, because an object's own key order puts names like `10` first.
+  const listed = Object.keys(entries).sort(byteOrder).map(name => {
+    const entry = entries[name]!;
+    if (entry.kind === "directory") {
+      const folder = listOf(entry.entries);
+      files += folder.files;
+      bytes += folder.bytes;
+      return `${JSON.stringify(name)}:${JSON.stringify({ folder })}`;
+    }
+    const { blob_ref: ref, size_bytes: size, media_type, executable } = entry;
+    files += 1;
+    bytes += size;
+    return `${JSON.stringify(name)}:${JSON.stringify({ file: { ref, size, media_type: media_type ?? undefined, executable: executable || undefined } })}`;
+  });
+  return { ref: refOf(`{"schema_version":"lightspeed.vfs.folder.v1","entries":{${listed.join(",")}}}`), files, bytes };
 }
 
 /** Everything below the root, a directory before its contents. */

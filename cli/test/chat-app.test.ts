@@ -56,7 +56,8 @@ describe("a conversation", () => {
     const text = await terminal.text();
     expect(times(text, "What is the capital of France?")).toBe(1);
     expect(times(text, "Paris is")).toBe(1);
-    expect(called("session/runs/start")[0]).toMatchObject({ source: { items: [{ type: "text", text: "What is the capital of France?" }] }, config: { generation: {} } });
+    expect(called("session/runs/start")[0]).toMatchObject({ source: { items: [{ type: "text", text: "What is the capital of France?" }] } });
+    expect(called("session/runs/start")[0]).not.toHaveProperty("config");
   });
 
   it("keeps a message that waits for the active run below the transcript until its turn", async () => {
@@ -129,6 +130,19 @@ describe("a conversation", () => {
     await shows("✓ Read src/main.rs");
     runtime.end(id, "run_1", { type: "runFailed", kind: "requestRejected", message: "context too long" });
     await shows("✗ The request was rejected: context too long");
+  });
+
+  it("shows what the runtime told the agent about its commands, but not as a message of the person", async () => {
+    const id = await chat();
+    runtime.onRun = ({ runId, text }) => {
+      runtime.begin(id, runId, text);
+      runtime.say(id, runId, "The server is running.");
+      runtime.end(id, runId);
+      runtime.note(id, "[Stopped because the run that started it ended: promise_1 `npm run dev`]");
+    };
+    say("start the server");
+    await shows("∙ Note to the agent: Stopped because the run that started it ended:");
+    expect(times(await terminal.text(), "› ")).toBe(1);
   });
 
   it("strips terminal control sequences from what the agent writes", async () => {
@@ -252,7 +266,7 @@ describe("control", () => {
     await shows("The next run uses effort high.");
     say("hello");
     await eventually(() => expect(called("session/runs/start")).toHaveLength(1));
-    expect(called("session/runs/start")[0]).toMatchObject({ config: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-other" }, generation: { reasoningEffort: "high" } } });
+    expect(called("session/runs/start")[0]).toMatchObject({ config: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt-other" }, options: { reasoningEffort: "high" } } });
   });
 
   it("switches sessions and shows only the opened one", async () => {
@@ -498,7 +512,7 @@ describe("what the review found", () => {
   });
 
   it("does not repeat an external agent's thought once it is committed", async () => {
-    runtime.create("ext").engine = "external";
+    runtime.create("ext", { external: { agentId: "codex", environmentId: "devbox", options: {} } });
     const id = await chat({ id: "ext" });
     runtime.onRun = ({ runId, text }) => runtime.begin(id, runId, text);
     say("go");

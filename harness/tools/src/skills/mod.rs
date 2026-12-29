@@ -21,7 +21,7 @@ pub use parser::{
 };
 pub use vfs::{
     AttachedVfsSkillCatalogRoots, SkillVfsRootError, VfsSkillRootSpec,
-    configured_vfs_skill_root_specs, resolve_attached_vfs_skill_roots,
+    resolve_attached_vfs_skill_roots, workspace_skill_root_specs,
 };
 
 pub mod environment;

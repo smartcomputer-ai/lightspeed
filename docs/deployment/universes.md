@@ -204,8 +204,9 @@ requested ID and does not continue if that record is disabled or has no key. A
 universe can therefore replace a shared provider with its own record of the same
 ID.
 
-A credential for an MCP server or an environment is looked up in the same order
-when you set it. The reference then keeps the vault in which it was found.
+A credential for an MCP server or a [variable of an
+environment](../environments/variables.md) is looked up in the same order when you set
+it. The reference then keeps the vault in which it was found.
 
 To see the shared records beside the universe's own:
 
@@ -226,10 +227,11 @@ Some rules are stricter than in a universe's own vault:
 - A model provider takes an API key or no authentication. It cannot use an OAuth
   credential.
 - A credential needs an `--audience`, unless you create it with `--retrievable`.
-- A provider's key can be bound into environments only if you set `--bindable`.
+- A provider's key can be used in variables of environments only if you set
+  `--bindable`.
 
 A vault cannot be deleted while a universe uses it, and cannot be detached from
-a universe while one of its MCP servers or environment bindings refers to it.
+a universe while one of its MCP servers or a variable of its environments refers to it.
 The error names what still uses the vault.
 
 ```bash

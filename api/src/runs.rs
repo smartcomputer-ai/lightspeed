@@ -90,16 +90,33 @@ pub struct RunStartConfig {
     /// `modelNotAllowed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelConfig>,
+    /// Options of the model for this run, in place of the session's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<GenerationConfig>,
+    pub options: Option<RunModelOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<RunLimitsConfig>,
+}
+
+/// See [`ModelOptions`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunModelOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub processing_tier: Option<ModelProcessingTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_use: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RunLimitsConfig {
-    /// Model turns this run may start, at least 1, in place of the session's `maxTurns`.
+    /// Model turns this run may start, at least 1. If it needs another one, it fails with
+    /// `limitExceeded` once its tool calls have results; a final answer on the last allowed
+    /// turn completes normally. Omitted, there is no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
 }

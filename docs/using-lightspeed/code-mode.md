@@ -11,37 +11,33 @@ intermediate results stay out of the conversation.
 
 ## Enable code mode
 
-Add `codeMode` to the features of a [profile](profiles-and-instructions.md) or of an
-idle session's configuration, next to the features that supply the tools:
+Add `codeMode` to the `tools` of a [profile](profiles-and-instructions.md), next to the
+sections that supply the other tools:
 
 ```json
 {
-  "features": {
-    "codeMode": {},
-    "vfs": {
-      "workspaces": [
-        { "path": "/workspace", "workspaceId": "reports", "access": "edit" }
-      ]
-    }
+  "tools": { "codeMode": {} },
+  "workspaces": {
+    "attached": [
+      { "path": "/workspace", "workspaceId": "reports", "access": "edit" }
+    ]
   }
 }
 ```
 
-A script can call the tools that the session has. Code mode adds no others. The
+A script can call every tool that the session has. Code mode adds no others. The
 model can still call each tool directly and decides which way fits.
 
-These fields of `codeMode` limit a script:
+Two fields of `codeMode` limit a script:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `timeoutMs` | 60,000 | Total time for one script, including tool calls and waits. At most 600,000. |
 | `maxToolCalls` | 128 | Calls that one script can make. At most 1,024. |
-| `maxOutstandingToolCalls` | 16 | Calls that can wait for a result at the same time. At most 64. |
-| `allowedTools` | All tools | The only tools that scripts may call, by tool ID, such as `["vfs.read_file"]`. |
 
 The model can give a single script a shorter `timeout_ms`, but not a longer one.
-`CodeModeFeature` in [`api.schema.json`](../../api/contract/api.schema.json) also
-lists the limits for memory and data sizes.
+Memory, the size of data, and the number of calls that wait at the same time are limited
+too, with the same values for every session.
 
 The runtime must run its `code` role. It does so unless you
 [select roles yourself](../deployment/overview.md).
@@ -63,7 +59,7 @@ const paths = [
 ];
 
 const reports = await Promise.all(paths.map(async (path) => {
-  const result = await tools.vfs_read_file({ path });
+  const result = await tools.read_file({ path });
   const report = JSON.parse(result.text);
   return { path, profit: report.revenue - report.cost };
 }));
@@ -76,7 +72,7 @@ await file({ json: reports }, { name: "profit-report.json" });
 You do not write these scripts. The model writes them from the definitions of its
 tools. Names and arguments follow the
 [tool format](tools-and-mcp.md) of the model: with an Anthropic model, the tool that
-reads a workspace file is `VfsRead`.
+reads a file is `Read`.
 
 Scripts have no access to files, the network, or modules of their own. TypeScript is
 not supported.
@@ -84,8 +80,29 @@ not supported.
 - **MCP.** Scripts can call the tools of a server that Lightspeed connects to, which
   is `execution: runtime`, the default. For servers with tools on demand, they use
   `mcp_find_tools` and `mcp_call`.
-- **Jobs and sub-agents.** `job_run` and `agent_run` wait for their results. Other
-  calls return a handle that a script can pass to `tools.await(...)`.
+- **Sub-agents.** `agent_run` waits for the result. `agent_delegate` returns a
+  `promise` that a script can wait for with `tools.await`.
+
+## Wait for commands and sub-agents
+
+JavaScript's `await` waits for a tool call. `tools.await` waits for the work behind it,
+such as a [command that is still running](../environments/commands.md#continue-with-a-running-command).
+This script starts three commands and shows how each of them ended:
+
+```js
+const commands = ["npm test", "npm run lint", "npm run build"];
+const started = await Promise.all(commands.map((cmd) =>
+  tools.exec_command({ cmd, yield_time_ms: 0 })));
+
+// A command that has already ended has no promise. Its result is complete.
+const promises = started.flatMap(({ promise }) => promise ? [promise] : []);
+const { results } = promises.length ? await tools.await({ promises }) : { results: [] };
+text({ started, results });
+```
+
+Commands and sub-agents belong to the run, not to the script. If something takes longer
+than a script may run, the script returns the promise, and the agent waits for it
+afterwards.
 
 ## Select the output
 
@@ -107,13 +124,11 @@ read as a reference, never as text.
 This shows the model an image from a workspace:
 
 ```js
-const image = await tools.vfs_read_file({ path: "/workspace/chart.png" });
+const image = await tools.read_file({ path: "/workspace/chart.png" });
 await media(image.media);
 ```
 
-These helpers use ordinary tools, so they count as tool calls. If you set
-`allowedTools`, include `blob.read` for `media`, `blob.info` for `file`, and
-`blob.put` for new content.
+These helpers use ordinary tools, so they count as tool calls.
 
 Variables exist only during one script. To keep data for a later call, save it in a
 workspace.

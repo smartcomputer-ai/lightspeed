@@ -357,6 +357,7 @@ impl Kubernetes {
             }
             if status.failure.is_none() {
                 cr.spec.template.describe()?;
+                self.apply_policy(cr).await?;
                 match self.provision(cr, uid, &live, &mut status).await {
                     Ok(()) => return self.record(cr, &status).await,
                     Err(kube::Error::Api(error)) if matches!(error.code, 400 | 413 | 422) => {

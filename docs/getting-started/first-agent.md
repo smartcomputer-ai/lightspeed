@@ -33,15 +33,9 @@ files it sees. Save this as `release-editor/profile.json`:
 {
   "profileId": "release-editor",
   "displayName": "Release editor",
-  "instructions": {
-    "type": "text",
-    "text": "You write release notes from the source material in /workspace. Use only the facts in that material. Do not invent benefits or compatibility claims. Write short, clear paragraphs for people who use the product. Save the result as a file, then report its path and anything that needs a review."
-  },
-  "config": {
-    "features": { "vfs": { "workingDirectory": "/workspace" } }
-  },
+  "instructions": "You write release notes from the source material in /workspace. Use only the facts in that material. Do not invent benefits or compatibility claims. Write short, clear paragraphs for people who use the product. Save the result as a file, then report its path and anything that needs a review.",
   "provision": {
-    "vfs": [
+    "workspaces": [
       { "path": "files", "linkPath": "/workspace", "workspaceId": "release-notes" }
     ]
   }
@@ -49,11 +43,10 @@ files it sees. Save this as `release-editor/profile.json`:
 ```
 
 - `instructions` describe the work. They do not give the agent any access.
-- `config.features` gives access. `vfs` is the virtual file system, which holds
-  files without a machine. The agent starts in its `workingDirectory`. Web search
-  and other features stay off because the profile does not name them.
 - `provision` uploads the local folder `files` into the workspace
-  `release-notes`. The agent sees it at `/workspace` and may change it.
+  `release-notes`, which holds files without a machine. The agent sees it at
+  `/workspace` and may change it.
+- Web search and other tools stay off because the profile does not name them.
 
 The profile names no model, so the agent uses the default of your universe. To
 choose one, see [Models and credentials](../using-lightspeed/models-and-credentials.md).
@@ -73,9 +66,9 @@ lightspeed chat --profile release-editor --tool-details
 Send this message:
 
 ```text
-Read changes.md and write release notes to release-notes.md. Use the headings
-"New", "Fixed", and "What to expect", and at most 150 words. Read the saved file
-again to check it.
+Read /workspace/changes.md and write release notes to /workspace/release-notes.md.
+Use the headings "New", "Fixed", and "What to expect", and at most 150 words. Read
+the saved file again to check it.
 ```
 
 You see each file that the agent reads and writes, and then its answer. With
@@ -124,23 +117,20 @@ conversation. If two sessions must not share files, give each its own workspace.
 
 ## Change the agent
 
-Edit `profile.json` and import it again. New sessions use the new version.
-Existing sessions keep their setup until you apply the profile to them.
+Edit `profile.json` and import it again. New sessions use the new revision.
+Existing sessions stay on the one that they started with, unless you start them with
+`--follow`. See [Choose a profile or a configuration of its
+own](../using-lightspeed/profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own).
 
 The import also uploads the folder `files` again and replaces what is in the
 workspace, including the agent's `release-notes.md`. To change only the
 instructions, remove `provision` and name the workspace instead:
 
 ```json
-"config": {
-  "features": {
-    "vfs": {
-      "workingDirectory": "/workspace",
-      "workspaces": [
-        { "path": "/workspace", "workspaceId": "release-notes", "access": "edit" }
-      ]
-    }
-  }
+"workspaces": {
+  "attached": [
+    { "path": "/workspace", "workspaceId": "release-notes", "access": "edit" }
+  ]
 }
 ```
 
@@ -150,7 +140,7 @@ instructions, remove `provision` and name the workspace instead:
 | --- | --- |
 | The agent writes the release notes into the chat, but not into a file | Ask for a saved file, and check that the attachment has `edit` access. |
 | The agent cannot find `changes.md` | The agent sees it as `/workspace/changes.md`. Check `linkPath` in the profile. |
-| A changed profile has no effect | The session still has the old setup. Start a new one. |
+| A changed profile has no effect | The session stays on the old revision. Start a new one. |
 | The file contains claims that are not in the source | Make the instructions stricter, or ask for a correction. A successful tool call only means that a file was written. |
 
 ## Next

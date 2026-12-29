@@ -14,13 +14,13 @@ use tools::{
         prepare_vfs_catalog_publication, vfs_catalog_from_workspace_attachments,
     },
     prompts::{
-        PromptAssemblyLimits, configured_vfs_prompt_root_specs,
-        prepare_prompt_instructions_publication,
+        PromptAssemblyLimits, prepare_prompt_instructions_publication,
         prepare_prompt_instructions_publication_with_warnings, resolve_attached_vfs_prompt_roots,
+        workspace_prompt_root_specs,
     },
     skills::{
-        configured_vfs_skill_root_specs, prepare_skill_catalog_publication_with_warnings,
-        resolve_attached_vfs_skill_roots,
+        prepare_skill_catalog_publication_with_warnings, resolve_attached_vfs_skill_roots,
+        workspace_skill_root_specs,
     },
 };
 
@@ -35,6 +35,10 @@ const DEFAULT_READ_PAGE_SIZE: usize = 256;
 // same effective-context policy without making the substrate-neutral runner
 // depend on the Temporal workflow crate.
 const TEST_PRODUCT_DEFAULT_INSTRUCTIONS: &[u8] = b"You are Lightspeed, a concise personal assistant. Use available tools when useful, then answer plainly.";
+
+fn workspaces(state: &CoreAgentState) -> Option<&harness::WorkspacesConfig> {
+    state.lifecycle.config.as_ref()?.workspaces.as_ref()
+}
 
 pub struct SessionRunner {
     stores: RunnerStores,
@@ -99,13 +103,7 @@ impl SessionRunner {
                 events,
             } => {
                 let appended = self
-                    .stores
-                    .sessions
-                    .append(AppendSessionEvents {
-                        session_id: drive.session_id().clone(),
-                        expected_head,
-                        events,
-                    })
+                    .append(drive.session_id(), expected_head, events)
                     .await?;
                 let entries = drive.resume_appended(appended.entries)?;
                 emitted_entries.extend(entries);
@@ -123,24 +121,12 @@ impl SessionRunner {
         _session_id: &SessionId,
         state: &CoreAgentState,
     ) -> Result<Option<CoreAgentCommand>, RunnerError> {
-        let prompt_config = state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .and_then(|vfs| vfs.prompts.as_ref());
-        let attachments = if prompt_config.is_some() {
+        let attachments = if workspaces(state).is_some_and(|workspaces| workspaces.instructions) {
             self.resolve_workspace_attachments(state).await?
         } else {
             Vec::new()
         };
-        let specs = match prompt_config {
-            Some(config) => configured_vfs_prompt_root_specs(&attachments, config.roots.as_deref())
-                .map_err(|error| RunnerError::InvalidRequest {
-                    message: format!("configure VFS prompt roots: {error}"),
-                })?,
-            None => Vec::new(),
-        };
+        let specs = workspace_prompt_root_specs(&attachments);
         let desired_source = if specs.is_empty() {
             let publication = prepare_prompt_instructions_publication(
                 self.stores.blobs.as_ref(),
@@ -294,51 +280,25 @@ impl SessionRunner {
         _session_id: &SessionId,
         state: &CoreAgentState,
     ) -> Result<Vec<CoreAgentCommand>, RunnerError> {
-        let features = state
-            .lifecycle
-            .config
-            .as_ref()
-            .map(|config| &config.features);
-        let vfs_catalog_enabled = features.is_some_and(|features| features.vfs.is_some());
-        let attachments = if vfs_catalog_enabled {
-            self.resolve_workspace_attachments(state).await?
-        } else {
-            Vec::new()
-        };
-        if !vfs_catalog_enabled {
-            return Ok(state
-                .context
-                .entries
-                .iter()
-                .any(|entry| {
-                    entry
-                        .key
-                        .as_ref()
-                        .is_some_and(|key| key.as_str() == VFS_CATALOG_CONTEXT_KEY)
-                })
-                .then(|| CoreAgentCommand::RemoveContext {
-                    expected_revision: None,
-                    key: harness::ContextEntryKey::new(VFS_CATALOG_CONTEXT_KEY),
-                })
+        let catalogs = harness::current_catalog_inputs(state);
+        let current = catalogs.get(&harness::ContextEntryKey::new(VFS_CATALOG_CONTEXT_KEY));
+        if workspaces(state).is_none() {
+            return Ok(clear_catalog_command(current, VFS_CATALOG_CONTEXT_KEY)
                 .into_iter()
                 .collect());
         }
+        let attachments = self.resolve_workspace_attachments(state).await?;
         let catalog = vfs_catalog_from_workspace_attachments(&attachments).map_err(|error| {
             RunnerError::InvalidRequest {
                 message: format!("prepare VFS catalog: {error}"),
             }
         })?;
-        let publication = prepare_vfs_catalog_publication(
-            self.stores.blobs.as_ref(),
-            None,
-            harness::current_catalog_inputs(state)
-                .get(&harness::ContextEntryKey::new(VFS_CATALOG_CONTEXT_KEY)),
-            catalog,
-        )
-        .await
-        .map_err(|error| RunnerError::InvalidRequest {
-            message: format!("prepare VFS catalog publication: {error}"),
-        })?;
+        let publication =
+            prepare_vfs_catalog_publication(self.stores.blobs.as_ref(), current, catalog)
+                .await
+                .map_err(|error| RunnerError::InvalidRequest {
+                    message: format!("prepare VFS catalog publication: {error}"),
+                })?;
         Ok(publication.command.into_iter().collect())
     }
 
@@ -374,23 +334,14 @@ impl SessionRunner {
         if current.is_some_and(|entry| entry.origin.as_deref() != Some("runtime.vfs.skills")) {
             return Ok(None);
         }
-        let skills_config = state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .and_then(|vfs| vfs.skills.as_ref());
-        let Some(skills_config) = skills_config else {
+        if !workspaces(state).is_some_and(|workspaces| workspaces.skills) {
             return Ok(clear_catalog_command(current, SKILL_CATALOG_CONTEXT_KEY));
-        };
+        }
         let Some(workspace_store) = self.stores.vfs_workspace_store.as_ref() else {
             return Ok(clear_catalog_command(current, SKILL_CATALOG_CONTEXT_KEY));
         };
         let attachments = self.resolve_workspace_attachments(state).await?;
-        let specs = configured_vfs_skill_root_specs(&attachments, skills_config.roots.as_deref())
-            .map_err(|error| RunnerError::InvalidRequest {
-            message: format!("configure VFS skill roots: {error}"),
-        })?;
+        let specs = workspace_skill_root_specs(&attachments);
         if specs.is_empty() {
             return Ok(clear_catalog_command(current, SKILL_CATALOG_CONTEXT_KEY));
         }
@@ -433,12 +384,8 @@ impl SessionRunner {
         &self,
         state: &CoreAgentState,
     ) -> Result<Vec<vfs::ResolvedWorkspaceAttachment>, RunnerError> {
-        let declarations = state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.vfs.as_ref())
-            .map(|vfs| vfs.workspaces.as_slice())
+        let declarations = workspaces(state)
+            .map(|workspaces| workspaces.attached.as_slice())
             .unwrap_or_default();
         if declarations.is_empty() {
             return Ok(Vec::new());
@@ -513,6 +460,28 @@ impl SessionRunner {
         }
     }
 
+    /// Stores events, and first the content of the texts that the harness wrote into
+    /// them.
+    async fn append(
+        &self,
+        session_id: &SessionId,
+        expected_head: Option<harness::SessionPosition>,
+        events: Vec<harness::session::UncommittedStoredEvent>,
+    ) -> Result<harness::storage::AppendSessionEventsResult, RunnerError> {
+        for text in harness::harness_written_texts(&events) {
+            self.stores.blobs.put_bytes(text.into_bytes()).await?;
+        }
+        Ok(self
+            .stores
+            .sessions
+            .append(AppendSessionEvents {
+                session_id: session_id.clone(),
+                expected_head,
+                events,
+            })
+            .await?)
+    }
+
     async fn load_drive(&self, session_id: &SessionId) -> Result<CoreAgentDrive, RunnerError> {
         let state = self.load_state(session_id).await?;
         Ok(CoreAgentDrive::from_replayed(session_id.clone(), state))
@@ -533,13 +502,7 @@ impl SessionRunner {
                     events,
                 } => {
                     let appended = self
-                        .stores
-                        .sessions
-                        .append(AppendSessionEvents {
-                            session_id: drive.session_id().clone(),
-                            expected_head,
-                            events,
-                        })
+                        .append(drive.session_id(), expected_head, events)
                         .await?;
                     let entries = drive.resume_appended(appended.entries)?;
                     emitted_entries.extend(entries);
@@ -838,11 +801,11 @@ mod tests {
     use async_trait::async_trait;
     use harness::{
         CompactionPolicy, ContextCompactionRequest, ContextCompactionResult,
-        ContextCompactionStatus, ContextConfig, ContextEntryInput, ContextEntryKey,
-        ContextEntryKind, ContextMessageRole, CoreAgentCommand, CoreAgentEvent, FunctionToolSpec,
-        LlmFinish, ModelSelection, ObservedToolCall, ProviderApiKind, RunConfig, RunStatus,
-        SessionConfig, SessionId, ToolCallResult, ToolId, ToolKind, ToolName, ToolParallelism,
-        ToolSpec, TurnEvent, WorkspaceAccess, WorkspaceAttachment, WorkspaceAttachmentTarget,
+        ContextCompactionStatus, ContextEntryInput, ContextEntryKey, ContextEntryKind,
+        ContextMessageRole, CoreAgentCommand, CoreAgentEvent, FunctionToolSpec, LlmFinish,
+        ModelSelection, ObservedToolCall, ProviderApiKind, RunConfig, RunStatus, SessionConfig,
+        SessionId, ToolCallResult, ToolId, ToolKind, ToolName, ToolParallelism, ToolSpec,
+        TurnEvent, WorkspaceAccess, WorkspaceAttachment,
         storage::{
             BlobStore, CreateForkedSession, CreateSession, InMemoryBlobStore, InMemorySessionStore,
             SessionStore,
@@ -854,16 +817,23 @@ mod tests {
     };
     use tools::skills::{SkillCatalogSnapshot, SkillLocation};
     use tools::{
+        environment::{
+            EnvironmentToolContext,
+            process::{
+                ContinueProcessRequest, ProcessError, ProcessExecResult, ProcessExecutor,
+                ProcessHandle, ProcessOutput, ProcessRequest, ProcessStatus, StreamOutput,
+            },
+        },
         fs::tools::ReadFileResult,
         fs::{AttachedVfsFileSystem, FsPath, FsToolContext},
         runtime::InlineToolRuntime,
         toolset::{ToolsetConfig, register_toolset},
     };
     use vfs::{
-        CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-        InlineFile, ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget,
-        VfsCatalogError, VfsPath, VfsWorkspaceId, VfsWorkspaceRecord, VfsWorkspaceStore,
-        create_inline_snapshot,
+        CommitWorkspace, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
+        InMemoryWorkspaceStore, InlineFile, NewRevision, ResolvedWorkspaceAttachment,
+        ResolvedWorkspaceAttachmentTarget, RevisionAuthor, VfsPath, VfsWorkspaceId,
+        VfsWorkspaceStore, create_inline_snapshot,
     };
 
     use super::*;
@@ -953,105 +923,6 @@ mod tests {
         requests: Mutex<Vec<LlmGenerationRequest>>,
     }
 
-    #[derive(Default)]
-    struct TestVfsCatalog {
-        workspaces: Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-    }
-
-    #[async_trait]
-    impl VfsWorkspaceStore for TestVfsCatalog {
-        async fn create_workspace(
-            &self,
-            record: CreateVfsWorkspaceRecord,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let workspace = VfsWorkspaceRecord {
-                workspace_id: record.workspace_id,
-                display_name: record.display_name,
-                base_snapshot_ref: record.base_snapshot_ref,
-                head_snapshot_ref: record.head_snapshot_ref,
-                head_totals: record.head_totals,
-                revision: 0,
-                created_at_ms: record.created_at_ms,
-                updated_at_ms: record.created_at_ms,
-            };
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .insert(workspace.workspace_id.clone(), workspace.clone());
-            Ok(workspace)
-        }
-
-        async fn read_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
-        }
-
-        async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-            Ok(self
-                .workspaces
-                .lock()
-                .expect("workspace lock")
-                .values()
-                .cloned()
-                .collect())
-        }
-
-        async fn compare_and_set_head(
-            &self,
-            request: CompareAndSetVfsWorkspaceHead,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let mut workspaces = self.workspaces.lock().expect("workspace lock");
-            let workspace = workspaces.get_mut(&request.workspace_id).ok_or_else(|| {
-                VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                }
-            })?;
-            if request
-                .expected_revision
-                .is_some_and(|revision| revision != workspace.revision)
-            {
-                return Err(VfsCatalogError::RevisionConflict {
-                    workspace_id: request.workspace_id,
-                    expected_revision: request.expected_revision.unwrap_or_default(),
-                    actual_revision: workspace.revision,
-                });
-            }
-            if let Some(display_name) = request.display_name {
-                workspace.display_name = Some(display_name);
-            }
-            workspace.head_snapshot_ref = request.new_head_snapshot_ref;
-            workspace.head_totals = request.new_head_totals;
-            workspace.revision += 1;
-            workspace.updated_at_ms = request.updated_at_ms;
-            Ok(workspace.clone())
-        }
-
-        async fn delete_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .remove(workspace_id)
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
-        }
-    }
-
     #[async_trait]
     impl CoreAgentLlm for ToolThenFinalLlm {
         async fn generate(
@@ -1121,32 +992,120 @@ mod tests {
                     .map_err(|error| CoreAgentIoError::Failed {
                         message: error.to_string(),
                     })?;
-                return Ok(LlmGenerationResult {
-                    run_id: request.run_id,
-                    turn_id: request.turn_id,
-                    status: LlmGenerationStatus::Succeeded,
-                    failure_ref: None,
-                    rejected_entry_ids: Vec::new(),
-                    context_entries: Vec::new(),
-                    facts: LlmGenerationFacts {
-                        duration_ms: None,
-                        provider_response_id: Some("resp-read-skill".to_owned()),
-                        finish: LlmFinish::ToolCalls,
-                        usage: None,
-                        approval_requests: Vec::new(),
-                        tool_calls: vec![ObservedToolCall {
-                            call_id: harness::ToolCallId::new(self.call_id.clone()),
-                            target: Some(ToolId::new("vfs.read_file").into()),
-                            tool_name: ToolName::new("vfs_read_file"),
-                            provider_kind: None,
-                            arguments_ref,
-                            native_call_ref: None,
-                        }],
-                        context_token_estimate: None,
-                    },
-                });
+                return Ok(tool_call_result(
+                    &request,
+                    &self.call_id,
+                    ("vfs.read_file", "read_file"),
+                    arguments_ref,
+                ));
             }
             Ok(final_output_result(&request))
+        }
+    }
+
+    fn tool_call_result(
+        request: &LlmGenerationRequest,
+        call_id: &str,
+        (tool_id, tool_name): (&str, &str),
+        arguments_ref: BlobRef,
+    ) -> LlmGenerationResult {
+        LlmGenerationResult {
+            run_id: request.run_id,
+            turn_id: request.turn_id,
+            status: LlmGenerationStatus::Succeeded,
+            failure_ref: None,
+            rejected_entry_ids: Vec::new(),
+            context_entries: Vec::new(),
+            facts: LlmGenerationFacts {
+                duration_ms: None,
+                provider_response_id: Some("resp-tool-call".to_owned()),
+                finish: LlmFinish::ToolCalls,
+                usage: None,
+                approval_requests: Vec::new(),
+                tool_calls: vec![ObservedToolCall {
+                    call_id: harness::ToolCallId::new(call_id),
+                    target: Some(ToolId::new(tool_id).into()),
+                    tool_name: ToolName::new(tool_name),
+                    provider_kind: None,
+                    arguments_ref,
+                    native_call_ref: None,
+                }],
+                context_token_estimate: None,
+            },
+        }
+    }
+
+    /// Starts a command in its first turn and only answers after that.
+    struct StartCommandThenAnswerLlm {
+        blobs: Arc<dyn BlobStore>,
+        requests: Mutex<Vec<LlmGenerationRequest>>,
+    }
+
+    #[async_trait]
+    impl CoreAgentLlm for StartCommandThenAnswerLlm {
+        async fn generate(
+            &self,
+            request: LlmGenerationRequest,
+        ) -> Result<LlmGenerationResult, CoreAgentIoError> {
+            let turn = {
+                let mut requests = self.requests.lock().expect("requests");
+                requests.push(request.clone());
+                requests.len()
+            };
+            let text = match turn {
+                1 => r#"{"cmd":"npm run dev","yield_time_ms":0}"#.to_owned(),
+                _ => format!("answer of turn {turn}"),
+            };
+            let content_ref = self
+                .blobs
+                .put_bytes(text.into_bytes())
+                .await
+                .expect("store text");
+            if turn == 1 {
+                return Ok(tool_call_result(
+                    &request,
+                    "call-start",
+                    ("env.run_process", "exec_command"),
+                    content_ref,
+                ));
+            }
+            let mut result = final_output_result(&request);
+            result.context_entries[0].content.content_ref = content_ref;
+            Ok(result)
+        }
+    }
+
+    /// A machine on which every command keeps running.
+    struct EndlessCommands;
+
+    #[async_trait]
+    impl ProcessExecutor for EndlessCommands {
+        async fn run_process(&self, request: ProcessRequest) -> ProcessExecResult<ProcessOutput> {
+            Ok(ProcessOutput {
+                status: ProcessStatus::Running,
+                handle: request.process_id.map(ProcessHandle::new),
+                pid: Some(1),
+                exit_code: None,
+                failure: None,
+                stdout: StreamOutput {
+                    bytes: b"listening on 3000\n".to_vec(),
+                    omitted_at: None,
+                },
+                stderr: StreamOutput::default(),
+                omitted_bytes: 0,
+                leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
+            })
+        }
+
+        async fn continue_process(
+            &self,
+            request: ContinueProcessRequest,
+        ) -> ProcessExecResult<ProcessOutput> {
+            Err(ProcessError::UnknownHandle {
+                handle: request.handle,
+            })
         }
     }
 
@@ -1224,71 +1183,44 @@ mod tests {
             },
             run_config: run_config(),
             model_facts: Default::default(),
+            prepare_at_start: false,
         })
     }
 
     fn config() -> SessionConfig {
-        SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "gpt-test".to_owned(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            context: ContextConfig {
-                input_limit_tokens: None,
-                compaction: None,
-            },
-            features: Default::default(),
-        }
+        SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+        })
     }
 
-    fn vfs_config(prompts: bool, skills: bool) -> SessionConfig {
-        let mut config = config();
-        config.features.vfs = Some(harness::VfsFeature {
-            prompts: prompts.then_some(harness::VfsPromptsConfig::default()),
-            skills: skills.then_some(harness::VfsSkillsConfig {
-                roots: Some(vec!["/skills/system".into()]),
-            }),
-            ..harness::VfsFeature::default()
-        });
-        config
-    }
-
-    fn vfs_config_with_attachments(
-        prompts: bool,
+    fn workspaces_config(
+        instructions: bool,
         skills: bool,
-        workspace_attachments: Vec<WorkspaceAttachment>,
+        attached: Vec<WorkspaceAttachment>,
     ) -> SessionConfig {
-        let mut config = vfs_config(prompts, skills);
-        config.features.vfs.as_mut().unwrap().workspaces = workspace_attachments;
-        config
-    }
-
-    fn snapshot_attachment(path: &str, snapshot_ref: &BlobRef) -> WorkspaceAttachment {
-        WorkspaceAttachment {
-            path: path.to_owned(),
-            target: WorkspaceAttachmentTarget::Snapshot {
-                snapshot_ref: snapshot_ref.clone(),
-            },
-            access: WorkspaceAccess::Read,
+        SessionConfig {
+            workspaces: Some(harness::WorkspacesConfig {
+                attached,
+                instructions,
+                skills,
+            }),
+            ..config()
         }
     }
 
     fn workspace_attachment(path: &str, workspace_id: &VfsWorkspaceId) -> WorkspaceAttachment {
         WorkspaceAttachment {
             path: path.to_owned(),
-            target: WorkspaceAttachmentTarget::Workspace {
-                workspace_id: workspace_id.to_string(),
-            },
+            workspace_id: workspace_id.to_string(),
             access: WorkspaceAccess::Edit,
         }
     }
 
     fn standalone_compaction_config() -> SessionConfig {
         let mut config = config();
-        config.context.compaction = Some(CompactionPolicy::ProviderStandalone {
+        config.options.compaction = Some(CompactionPolicy::ProviderStandalone {
             compact_threshold_tokens: None,
             target_tokens: Some(128),
         });
@@ -1345,6 +1277,7 @@ mod tests {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
                     config: standalone_compaction_config(),
                 },
                 max_steps: None,
@@ -1402,7 +1335,7 @@ mod tests {
     async fn request_run_refreshes_environment_projection_before_planning() {
         let sessions = Arc::new(InMemorySessionStore::new());
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let vfs = Arc::new(TestVfsCatalog::default());
+        let vfs = Arc::new(InMemoryWorkspaceStore::default());
         let stores =
             RunnerStores::new(sessions.clone(), blobs.clone()).with_vfs_catalog(vfs.clone());
         let session_id = SessionId::new("session-environment-projection");
@@ -1427,7 +1360,8 @@ mod tests {
         )
         .await
         .expect("create snapshot");
-        let attachment = snapshot_attachment("/workspace", &snapshot.snapshot_ref);
+        let (attachment, _) =
+            crate::attach_snapshot(vfs.as_ref(), "docs", &snapshot, "/workspace").await;
         let llm = Arc::new(CaptureFinalLlm::default());
         let runner = SessionRunner::new(stores, llm.clone());
 
@@ -1436,7 +1370,8 @@ mod tests {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenSession {
-                    config: vfs_config_with_attachments(false, false, vec![attachment]),
+                    origin: Default::default(),
+                    config: workspaces_config(false, false, vec![attachment]),
                 },
                 max_steps: None,
             })
@@ -1516,6 +1451,7 @@ mod tests {
                 session_id: source_id.clone(),
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
                     config: session_config.clone(),
                 },
                 max_steps: None,
@@ -1563,7 +1499,7 @@ mod tests {
                 .config
                 .as_ref()
                 .unwrap()
-                .context
+                .options
                 .compaction,
             None
         );
@@ -1625,14 +1561,14 @@ mod tests {
             token_estimate: None,
             supersedes: None,
         });
-        for vfs in [
+        for workspaces in [
             None,
-            Some(harness::VfsFeature {
-                prompts: Some(Default::default()),
+            Some(harness::WorkspacesConfig {
+                instructions: true,
                 ..Default::default()
             }),
         ] {
-            state.lifecycle.config.as_mut().unwrap().features.vfs = vfs;
+            state.lifecycle.config.as_mut().unwrap().workspaces = workspaces;
             let command = runner
                 .refresh_skill_catalog_command(&session_id, &state)
                 .await
@@ -1656,7 +1592,7 @@ mod tests {
     async fn request_run_refreshes_default_vfs_skill_catalog_before_planning() {
         let sessions = Arc::new(InMemorySessionStore::new());
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let vfs = Arc::new(TestVfsCatalog::default());
+        let vfs = Arc::new(InMemoryWorkspaceStore::default());
         let stores =
             RunnerStores::new(sessions.clone(), blobs.clone()).with_vfs_catalog(vfs.clone());
         let session_id = SessionId::new("session-a");
@@ -1683,7 +1619,8 @@ mod tests {
         )
         .await
         .expect("create snapshot");
-        let attachment = snapshot_attachment("/skills/system", &snapshot.snapshot_ref);
+        let (attachment, _) =
+            crate::attach_snapshot(vfs.as_ref(), "skills", &snapshot, "/skills/system").await;
         let runner = SessionRunner::new(
             stores,
             Arc::new(ToolThenFinalLlm {
@@ -1695,11 +1632,8 @@ mod tests {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenSession {
-                    config: {
-                        let mut config = vfs_config_with_attachments(false, true, vec![attachment]);
-                        config.features.vfs.as_mut().unwrap().skills = Some(Default::default());
-                        config
-                    },
+                    origin: Default::default(),
+                    config: workspaces_config(false, true, vec![attachment]),
                 },
                 max_steps: None,
             })
@@ -1732,12 +1666,12 @@ mod tests {
         assert_eq!(catalog.skills[0].name, "deploy-review");
         assert!(matches!(
             &catalog.skills[0].location,
-            SkillLocation::AttachedSnapshot {
-                source_snapshot_ref,
+            SkillLocation::AttachedWorkspace {
+                workspace_id,
                 source_attachment_path,
                 skill_doc_path,
                 ..
-            } if source_snapshot_ref == &snapshot.snapshot_ref
+            } if workspace_id.as_str() == "skills"
                 && source_attachment_path.as_str() == "/skills/system"
                 && skill_doc_path.as_str() == "/skills/system/.agents/skills/deploy-review/SKILL.md"
         ));
@@ -1756,7 +1690,7 @@ mod tests {
     async fn request_run_refreshes_conventional_vfs_prompt_instructions_before_planning() {
         let sessions = Arc::new(InMemorySessionStore::new());
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let vfs = Arc::new(TestVfsCatalog::default());
+        let vfs = Arc::new(InMemoryWorkspaceStore::default());
         let stores =
             RunnerStores::new(sessions.clone(), blobs.clone()).with_vfs_catalog(vfs.clone());
         let session_id = SessionId::new("session-prompts");
@@ -1796,7 +1730,8 @@ mod tests {
             display_name: None,
             base_snapshot_ref: Some(initial_snapshot.snapshot_ref.clone()),
             head_snapshot_ref: initial_snapshot.snapshot_ref,
-            head_totals: initial_snapshot.manifest.totals.clone(),
+            head_totals: initial_snapshot.totals,
+            author: RevisionAuthor::System,
             created_at_ms: 1,
         })
         .await
@@ -1809,7 +1744,8 @@ mod tests {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenSession {
-                    config: vfs_config_with_attachments(true, false, vec![attachment]),
+                    origin: Default::default(),
+                    config: workspaces_config(true, false, vec![attachment]),
                 },
                 max_steps: None,
             })
@@ -1898,12 +1834,14 @@ mod tests {
             .read_workspace(&workspace_id)
             .await
             .expect("read workspace");
-        vfs.compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+        vfs.commit_workspace(CommitWorkspace {
             workspace_id: workspace_id.clone(),
             expected_revision: Some(workspace.revision),
             display_name: None,
-            new_head_snapshot_ref: updated_snapshot.snapshot_ref,
-            new_head_totals: updated_snapshot.manifest.totals.clone(),
+            revisions: vec![NewRevision::change(
+                updated_snapshot,
+                RevisionAuthor::System,
+            )],
             updated_at_ms: 30,
         })
         .await
@@ -1960,12 +1898,11 @@ mod tests {
             .read_workspace(&workspace_id)
             .await
             .expect("read workspace");
-        vfs.compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+        vfs.commit_workspace(CommitWorkspace {
             workspace_id,
             expected_revision: Some(workspace.revision),
             display_name: None,
-            new_head_snapshot_ref: empty_snapshot.snapshot_ref,
-            new_head_totals: empty_snapshot.manifest.totals,
+            revisions: vec![NewRevision::change(empty_snapshot, RevisionAuthor::System)],
             updated_at_ms: 50,
         })
         .await
@@ -2025,7 +1962,7 @@ mod tests {
         let sessions = Arc::new(InMemorySessionStore::new());
         let blobs = Arc::new(InMemoryBlobStore::new());
         let blob_store: Arc<dyn BlobStore> = blobs.clone();
-        let vfs = Arc::new(TestVfsCatalog::default());
+        let vfs = Arc::new(InMemoryWorkspaceStore::default());
         let stores =
             RunnerStores::new(sessions.clone(), blob_store.clone()).with_vfs_catalog(vfs.clone());
         let session_id = SessionId::new("session-a");
@@ -2052,18 +1989,11 @@ mod tests {
         )
         .await
         .expect("create snapshot");
-        let attached_fs = AttachedVfsFileSystem::new(
-            blob_store.clone(),
-            vfs.clone(),
-            vec![ResolvedWorkspaceAttachment {
-                path: VfsPath::parse("/skills/system").unwrap(),
-                target: ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                    snapshot_ref: snapshot.snapshot_ref.clone(),
-                },
-                access: WorkspaceAccess::Read,
-            }],
-        )
-        .expect("attached fs");
+        let (_, attachment) =
+            crate::attach_snapshot(vfs.as_ref(), "skills", &snapshot, "/skills/system").await;
+        let attached_fs =
+            AttachedVfsFileSystem::new(blob_store.clone(), vfs.clone(), vec![attachment])
+                .expect("attached fs");
         let ctx =
             FsToolContext::new(Arc::new(attached_fs), blob_store.clone()).with_cwd(FsPath::root());
         let toolset = register_toolset(&ToolsetConfig::workspace()).expect("toolset");
@@ -2086,7 +2016,10 @@ mod tests {
             .drive_command(DriveCommand {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
-                command: CoreAgentCommand::OpenSession { config: config() },
+                command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
                 max_steps: None,
             })
             .await
@@ -2127,7 +2060,7 @@ mod tests {
         let sessions = Arc::new(InMemorySessionStore::new());
         let blobs = Arc::new(InMemoryBlobStore::new());
         let blob_store: Arc<dyn BlobStore> = blobs.clone();
-        let vfs = Arc::new(TestVfsCatalog::default());
+        let vfs = Arc::new(InMemoryWorkspaceStore::default());
         let stores =
             RunnerStores::new(sessions.clone(), blob_store.clone()).with_vfs_catalog(vfs.clone());
         let session_id = SessionId::new("session-workspace");
@@ -2160,7 +2093,8 @@ mod tests {
             display_name: None,
             base_snapshot_ref: Some(original_snapshot.snapshot_ref.clone()),
             head_snapshot_ref: original_snapshot.snapshot_ref.clone(),
-            head_totals: original_snapshot.manifest.totals.clone(),
+            head_totals: original_snapshot.totals,
+            author: RevisionAuthor::System,
             created_at_ms: 1,
         })
         .await
@@ -2199,7 +2133,10 @@ mod tests {
             .drive_command(DriveCommand {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
-                command: CoreAgentCommand::OpenSession { config: config() },
+                command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
                 max_steps: None,
             })
             .await
@@ -2245,12 +2182,14 @@ mod tests {
             .read_workspace(&workspace_id)
             .await
             .expect("read workspace");
-        vfs.compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+        vfs.commit_workspace(CommitWorkspace {
             workspace_id: workspace_id.clone(),
             expected_revision: Some(workspace.revision),
             display_name: None,
-            new_head_snapshot_ref: updated_snapshot.snapshot_ref,
-            new_head_totals: updated_snapshot.manifest.totals.clone(),
+            revisions: vec![NewRevision::change(
+                updated_snapshot,
+                RevisionAuthor::System,
+            )],
             updated_at_ms: 30,
         })
         .await
@@ -2276,6 +2215,7 @@ mod tests {
                     .into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -2306,6 +2246,93 @@ mod tests {
             .expect("recorded model-visible text");
         assert!(recorded_text.contains("Original body"));
         assert!(!recorded_text.contains("Updated body"));
+    }
+
+    /// The model said that its server runs. It learns that the run would stop it before
+    /// that happens, and the session keeps a note of what was stopped.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_command_left_running_is_asked_about_once_and_ends_with_its_run() {
+        let sessions = Arc::new(InMemorySessionStore::new());
+        let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
+        let session_id = SessionId::new("session-a");
+        sessions
+            .create_session(CreateSession {
+                metadata: Default::default(),
+                session_id: session_id.clone(),
+                display_name_source: None,
+                display_name: None,
+                origin: None,
+                delete_after_close_ms: None,
+                created_at_ms: 1,
+            })
+            .await
+            .expect("create session");
+        let mut toolset = ToolsetConfig::empty();
+        toolset.builtin.environment.run_process = true;
+        toolset.builtin.environment.continue_process = true;
+        let environment =
+            EnvironmentToolContext::new(Some(Arc::new(EndlessCommands)), blobs.clone())
+                .with_environment_id("env-1");
+        let llm = Arc::new(StartCommandThenAnswerLlm {
+            blobs: blobs.clone(),
+            requests: Mutex::default(),
+        });
+        let runner = SessionRunner::new(RunnerStores::new(sessions, blobs.clone()), llm.clone())
+            .with_tools(Arc::new(InlineToolRuntime::with_environment(
+                environment,
+                tools::runtime::ToolCatalog::new(),
+            )));
+        let mut outcome = None;
+        for command in [
+            CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config: config(),
+            },
+            CoreAgentCommand::ReplaceTools {
+                expected_revision: Some(0),
+                tools: register_toolset(&toolset).expect("toolset").tools,
+            },
+            request_run_command(BlobRef::from_bytes(b"input")),
+        ] {
+            outcome = Some(
+                runner
+                    .drive_command(DriveCommand {
+                        session_id: session_id.clone(),
+                        observed_at_ms: 10,
+                        command,
+                        max_steps: Some(96),
+                    })
+                    .await
+                    .expect("drive command"),
+            );
+        }
+        let state = outcome.expect("last outcome").state;
+
+        let run = &state.runs.finished[0];
+        assert_eq!(run.status, RunStatus::Completed);
+        let output = run.output.as_ref().expect("run output");
+        assert_eq!(
+            blobs.read_text(&output.content_ref).await.unwrap(),
+            "answer of turn 2",
+            "the reply to the question is not the answer of the run"
+        );
+        assert_eq!(llm.requests.lock().unwrap().len(), 3, "asked once");
+        let promise = &state.promises.promises[&harness::PromiseId::new("promise_1")];
+        assert!(promise.source.is_process());
+        assert_eq!(promise.status, harness::PromiseStatus::Cancelled);
+
+        let mut notes = Vec::new();
+        for entry in &state.context.entries {
+            if harness::is_running_command_note(entry) {
+                // The model gets the stored content, not the preview.
+                let content = blobs.read_text(&entry.content.content_ref).await;
+                notes.push(content.expect("content of a note"));
+            }
+        }
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        for note in &notes {
+            assert!(note.contains("promise_1 `npm run dev`"), "{note}");
+        }
     }
 
     fn tool_output_ref(outcome: &DriveOutcome, call_id: &str) -> BlobRef {
@@ -2429,7 +2456,10 @@ mod tests {
             .drive_command(DriveCommand {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
-                command: CoreAgentCommand::OpenSession { config: config() },
+                command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
                 max_steps: None,
             })
             .await
@@ -2482,7 +2512,10 @@ mod tests {
             .drive_command(DriveCommand {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
-                command: CoreAgentCommand::OpenSession { config: config() },
+                command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
                 max_steps: None,
             })
             .await
@@ -2539,7 +2572,10 @@ mod tests {
             .drive_command(DriveCommand {
                 session_id: session_id.clone(),
                 observed_at_ms: 10,
-                command: CoreAgentCommand::OpenSession { config: config() },
+                command: CoreAgentCommand::OpenSession {
+                    origin: Default::default(),
+                    config: config(),
+                },
                 max_steps: None,
             })
             .await

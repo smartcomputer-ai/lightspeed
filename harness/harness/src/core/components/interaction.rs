@@ -787,6 +787,7 @@ mod tests {
             input_delivered: false,
             run_config: crate::RunConfig::default(),
             model_facts: Default::default(),
+            awaiting_preparation: false,
             config_revision: 0,
             first_seq: crate::EventSeq::new(1),
             accepted_at_ms: 1,
@@ -803,6 +804,7 @@ mod tests {
             tool_batches: BTreeMap::new(),
             completed_tool_batches: BTreeMap::new(),
             notify_on_terminal: Vec::new(),
+            running_commands_question: None,
         });
         state
     }

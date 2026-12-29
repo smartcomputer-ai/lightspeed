@@ -4,8 +4,8 @@
 //! that run to finish, and resolves the parent's reply promise.
 //! Cancellation targets that assignment. A child's run has no time limit unless its grant sets one;
 //! a periodic check recovers missed run terminals and detects stopped sessions.
-//! To the parent this is indistinguishable from an
-//! environment job; the session workflow carries no sub-agent code.
+//! To the parent this is any other start-on-call workflow tool; the session
+//! workflow carries no sub-agent code.
 
 use crate::workflows::WorkflowContextExt as _;
 use std::time::{Duration, UNIX_EPOCH};
@@ -167,6 +167,7 @@ impl SubagentExecutionWorkflow {
                         finish_assignment(ctx, &start, true).await?;
                         let resolution = harness::PromiseResolution::Failed {
                             error_ref: Some(error_ref),
+                            summary: None,
                         };
                         ctx.state_mut(|state| {
                             state.snapshot.phase = SubagentExecutionPhase::Resolved;
@@ -709,7 +710,10 @@ mod tests {
                     "wte:other".to_owned(),
                     "universe/parent-session",
                     reply_promise(),
-                    PromiseResolution::Resolved { payload_ref: None },
+                    PromiseResolution::Resolved {
+                        payload_ref: None,
+                        summary: None,
+                    },
                 )
             ),
             None
@@ -791,6 +795,7 @@ mod tests {
         assert!(recovery_result(&snapshot).resolutions.is_empty());
         let resolution = PromiseResolution::Failed {
             error_ref: Some(BlobRef::from_bytes(b"{\"error\":\"deadline\"}")),
+            summary: None,
         };
         snapshot.phase = SubagentExecutionPhase::Resolved;
         snapshot.resolution = Some(resolution.clone());

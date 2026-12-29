@@ -148,6 +148,12 @@ def field_types(models: str) -> dict[str, dict[str, str]]:
         node.target.id for node in tree.body
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name)
     )
+    # A type with a field that is a Python keyword, such as `as`, is an assignment.
+    names.update(
+        node.targets[0].id for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "TypedDict"
+    )
     qualifier = QualifyTypes(names)
     fields = {}
     for node in tree.body:

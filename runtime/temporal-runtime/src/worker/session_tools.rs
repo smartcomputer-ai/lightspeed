@@ -1,18 +1,21 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use environment_client::{ClientError, DataClient};
-use environment_protocol::{
-    data::fs::{FileKind, GetMetadataParams},
-    paths::EnvironmentPath,
-};
+use environment_protocol::paths::EnvironmentPath;
 use environments::{EnvironmentId, EnvironmentRecord, EnvironmentRegistryError, EnvironmentStore};
 use harness::PromiseIdAllocator;
 use harness::{
     CoreAgentIoError, CoreAgentTools, PromiseSource, SessionId, ToolBatchOutcome, ToolCallStatus,
     ToolInvocationBatchRequest, ToolInvocationBatchResult, ToolInvocationResult,
     promise_create_effect,
-    storage::{BlobEdge, BlobGraphStore, BlobStore, BlobStoreError, SessionStore},
+    storage::{BlobGraphStore, BlobStore, BlobStoreError, SessionStore},
 };
 use store_pg::PgStore;
 use tools::{
@@ -23,16 +26,8 @@ use tools::{
         detach_promises_model_visible_text, is_concurrency_tool, sleep_model_visible_text,
     },
     environment::control::{
-        EnvironmentActivateArgs, EnvironmentActivateOutput, EnvironmentDeactivateArgs,
-        EnvironmentDeactivateOutput, EnvironmentListArgs, EnvironmentListOutput,
         EnvironmentModelView, EnvironmentReadArgs, EnvironmentReadOutput,
-        is_environment_control_tool, is_environment_selection_tool,
-    },
-    environment::jobs::{
-        DEFAULT_JOB_OUTPUT_BYTES, JOB_RUN_WORKFLOW_SEMANTIC_TYPE, JOB_RUN_WORKFLOW_TOOL_ID,
-        JOB_SUBMIT_WORKFLOW_SEMANTIC_TYPE, JOB_SUBMIT_WORKFLOW_TOOL_ID, JobHandle, JobHandleArg,
-        JobReadArgs, JobSubmitExecutionContextV1, ModelJobResult, ModelJobResultSet,
-        NormalizeJobResultInput, job_output_read, model_job_error, normalize_job_result,
+        is_environment_control_tool,
     },
     environment_protocol::RemoteEnvironmentConnection,
     fs::{AttachedVfsFileSystem, FsPath, FsToolContext},
@@ -45,12 +40,22 @@ use tools::{
 use vfs::{ResolvedWorkspaceAttachment, VfsCatalogError, VfsWorkspaceStore};
 
 use crate::{
-    credential_injection::EnvironmentCredentialResolver,
-    environments::runtime::{
-        ActiveEnvironmentBlocker, RuntimeEnvironment, SessionEnvironmentManager,
+    environment_variables::{EnvironmentVariableResolver, VariableTarget},
+    environments::{
+        connections::{ConnectionLease, DialPower, EnvironmentConnections},
+        runtime::{EnvironmentBlocker, RuntimeEnvironment},
+        workspaces::{
+            gate::{FolderGate, FolderReadiness, ReadyFolders},
+            lookup::Directories,
+            revisions::ConnectedRevisions,
+        },
     },
     subagents::{SubagentChildRuntime, await_spec_from_args},
 };
+
+mod commands;
+#[cfg(test)]
+pub(super) use commands::tests::FileReader;
 
 #[derive(Clone)]
 pub struct SessionTools {
@@ -59,27 +64,32 @@ pub struct SessionTools {
     sessions: Option<Arc<dyn SessionStore>>,
     pub(super) subagent_runtime: Option<Arc<dyn SubagentChildRuntime>>,
     workspace_store: Arc<dyn VfsWorkspaceStore>,
-    environments: SessionEnvironmentManager,
+    /// Machines that need no connection, by their ids. Only tests have them.
+    local_environments: BTreeMap<String, RuntimeEnvironment>,
     environment_store: Option<Arc<dyn EnvironmentStore>>,
     environment_resolver: Option<crate::environments::resolver::EnvironmentResolver>,
-    environment_credentials: Option<EnvironmentCredentialResolver>,
+    environment_variables: Option<EnvironmentVariableResolver>,
+    /// What a call waits for on a machine with connected workspaces.
+    folders: Option<FolderGate>,
     environment_gateway: Option<crate::environments::gateway::EnvironmentGatewayClientConfig>,
+    connections: EnvironmentConnections,
 }
 
 impl SessionTools {
     pub fn new(blobs: Arc<dyn BlobStore>, workspace_store: Arc<dyn VfsWorkspaceStore>) -> Self {
-        let environments = SessionEnvironmentManager::new(blobs.clone());
         Self {
             blobs,
             blob_graph: None,
             sessions: None,
             subagent_runtime: None,
             workspace_store,
-            environments,
+            local_environments: BTreeMap::new(),
             environment_store: None,
             environment_resolver: None,
-            environment_credentials: None,
+            environment_variables: None,
+            folders: None,
             environment_gateway: None,
+            connections: EnvironmentConnections::default(),
         }
     }
 
@@ -102,11 +112,16 @@ impl SessionTools {
         self
     }
 
-    pub(crate) fn with_environment_credentials(
+    pub(crate) fn with_environment_variables(
         mut self,
-        credentials: EnvironmentCredentialResolver,
+        variables: EnvironmentVariableResolver,
     ) -> Self {
-        self.environment_credentials = Some(credentials);
+        self.environment_variables = Some(variables);
+        self
+    }
+
+    pub(crate) fn with_folder_gate(mut self, folders: FolderGate) -> Self {
+        self.folders = Some(folders);
         self
     }
 
@@ -122,8 +137,10 @@ impl SessionTools {
         self
     }
 
-    pub fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {
-        self.environments.insert_environment(environment);
+    #[cfg(test)]
+    fn with_environment(mut self, environment: RuntimeEnvironment) -> Self {
+        self.local_environments
+            .insert(environment.environment_id().to_owned(), environment);
         self
     }
 
@@ -143,7 +160,8 @@ impl SessionTools {
         let blob_graph: Arc<dyn BlobGraphStore> = store.clone();
         let workspace_store: Arc<dyn VfsWorkspaceStore> = store.clone();
         let environments: Arc<dyn EnvironmentStore> = store.clone();
-        let credentials = EnvironmentCredentialResolver::from_pg_store(store.clone(), vaults);
+        let variables = EnvironmentVariableResolver::from_pg_store(store.clone(), vaults);
+        let folders = FolderGate::from_pg_store(&store);
         let resolver =
             crate::environments::resolver::EnvironmentResolver::from_pg_store(store.clone());
         Self::new(blobs, workspace_store)
@@ -151,7 +169,8 @@ impl SessionTools {
             .with_blob_graph(blob_graph)
             .with_environment_store(environments)
             .with_environment_resolver(resolver)
-            .with_environment_credentials(credentials)
+            .with_environment_variables(variables)
+            .with_folder_gate(folders)
     }
 
     fn with_blob_graph(mut self, blob_graph: Arc<dyn BlobGraphStore>) -> Self {
@@ -206,7 +225,7 @@ impl SessionTools {
             &request.session_id,
             super::agent_directory::OwnGrant::Invocation(
                 request.subagents_policy.as_ref(),
-                request.environment_policy.as_ref(),
+                request.machine(),
             ),
             after.as_ref(),
         )
@@ -512,180 +531,6 @@ impl SessionTools {
         }
     }
 
-    async fn invoke_environment_job_call(
-        &self,
-        request: &ToolInvocationBatchRequest,
-        call: &harness::ToolInvocationRequest,
-        environments: &SessionEnvironmentManager,
-    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
-        match call.tool_id.as_ref().map(|id| id.as_str()) {
-            Some("env.job_read") => {
-                let args: JobReadArgs = match self.read_tool_args(call).await? {
-                    Ok(args) => args,
-                    Err(failed) => return Ok(failed),
-                };
-                let result = self
-                    .read_environment_jobs(
-                        &request.session_id,
-                        request.active_environment_id.as_ref(),
-                        request.environment_policy.as_ref(),
-                        environments,
-                        args.jobs,
-                        args.output_bytes,
-                        args.after,
-                    )
-                    .await?;
-                self.succeeded_job_read_result(call, result.entries).await
-            }
-            _ => {
-                failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!("unknown environment job tool {}", call.tool_name),
-                )
-                .await
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn read_environment_jobs(
-        &self,
-        session_id: &SessionId,
-        active_environment_id: Option<&EnvironmentId>,
-        policy: Option<&harness::EnvironmentsFeature>,
-        environments: &SessionEnvironmentManager,
-        handles: Vec<JobHandleArg>,
-        output_bytes: Option<u64>,
-        after: Option<u64>,
-    ) -> Result<EnvironmentJobRead, CoreAgentIoError> {
-        let output_bytes = output_bytes
-            .unwrap_or(DEFAULT_JOB_OUTPUT_BYTES)
-            .min(ToolLimits::default().max_model_visible_output_bytes);
-        let mut entries = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let resolved = match resolve_job_handle_arg(active_environment_id, policy, handle) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    entries.push(model_job_error(None, error));
-                    continue;
-                }
-            };
-            let environment_id = match EnvironmentId::try_new(resolved.environment_id.clone()) {
-                Ok(environment_id) => environment_id,
-                Err(error) => {
-                    entries.push(model_job_error(
-                        Some(resolved),
-                        format!("invalid job handle environment_id: {error}"),
-                    ));
-                    continue;
-                }
-            };
-            // A handle may name a machine other than the active one (a job
-            // started before a switch), but only an attached one.
-            if !policy.is_some_and(|policy| policy.is_attached(environment_id.as_str())) {
-                entries.push(model_job_error(
-                    Some(resolved),
-                    format!("environment {environment_id} is not attached to this session"),
-                ));
-                continue;
-            }
-            let (environment, close_after_read) = if let Some(environment) =
-                environments.environment(environment_id.as_str()).cloned()
-            {
-                (Ok(environment), false)
-            } else if let Some(resolver) = self.environment_resolver.as_ref() {
-                // The single use gate, as for the active environment.
-                let resource = match now_unix_ms().and_then(|now| {
-                    i64::try_from(now)
-                        .map_err(|_| io_error("current timestamp does not fit in i64"))
-                }) {
-                    Ok(now) => resolver
-                        .resolve_for_connection(&environment_id, now)
-                        .await
-                        .map_err(RuntimeEnvironmentError::Refused),
-                    Err(error) => Err(error.into()),
-                };
-                (
-                    match resource {
-                        Ok(resource) => {
-                            self.runtime_environment_for_resource(session_id, resource, None)
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    },
-                    true,
-                )
-            } else if let Some(store) = self.environment_store.as_ref() {
-                (
-                    match store.read_environment(&environment_id).await {
-                        Ok(resource) => {
-                            self.runtime_environment_for_resource(session_id, resource, None)
-                                .await
-                        }
-                        Err(error) => Err(map_environments_error(error).into()),
-                    },
-                    true,
-                )
-            } else {
-                (
-                    Err(io_error("environment store is not configured on this runtime").into()),
-                    false,
-                )
-            };
-            let environment = match environment {
-                Ok(environment) => environment,
-                Err(error) => {
-                    entries.push(model_job_error(
-                        Some(resolved),
-                        format!("environment instance is not reachable: {error}"),
-                    ));
-                    continue;
-                }
-            };
-            let Some(jobs) = environment.tool_context().jobs.as_ref() else {
-                entries.push(model_job_error(
-                    Some(resolved),
-                    format!("environment does not support durable jobs: {environment_id}"),
-                ));
-                if close_after_read {
-                    environment.close().await;
-                }
-                continue;
-            };
-            // The head and the tail of the output, or a page from `after`,
-            // within the daemon's read ceiling.
-            let budget = jobs.limits().map_or(output_bytes, |limits| {
-                output_bytes.min(limits.max_read_bytes)
-            });
-            match jobs
-                .read_jobs(job_output_read(
-                    std::slice::from_ref(&resolved.job_id),
-                    after,
-                    budget,
-                ))
-                .await
-            {
-                Ok(response) => {
-                    let input =
-                        NormalizeJobResultInput::from_entries(Some(resolved), response.jobs);
-                    entries.push(
-                        normalize_job_result(self.blobs.as_ref(), input)
-                            .await
-                            .map_err(map_blob_error)?,
-                    );
-                }
-                Err(error) => {
-                    entries.push(model_job_error(Some(resolved), error.to_string()));
-                }
-            }
-            if close_after_read {
-                environment.close().await;
-            }
-        }
-        Ok(EnvironmentJobRead { entries })
-    }
-
     /// A call's arguments, or its failed result when they do not parse. The model
     /// wrote them, so that is this call's failure and must not touch its siblings.
     /// Only a store that cannot read them is an error.
@@ -749,69 +594,13 @@ impl SessionTools {
             )
             .await;
         }
-        let is_environment_job_workflow_tool = matches!(
-            (
-                binding.definition.workflow_tool_id.as_str(),
-                binding.definition.semantic_type.as_str()
-            ),
-            (
-                JOB_SUBMIT_WORKFLOW_TOOL_ID,
-                JOB_SUBMIT_WORKFLOW_SEMANTIC_TYPE
-            ) | (JOB_RUN_WORKFLOW_TOOL_ID, JOB_RUN_WORKFLOW_SEMANTIC_TYPE)
-        );
         let subagent_kind = SubagentToolKind::from_binding(
             binding.definition.workflow_tool_id.as_str(),
             binding.definition.semantic_type.as_str(),
         );
         let mut continuing_child = None;
-        let execution_context_ref = if is_environment_job_workflow_tool {
-            let Some(environment_id) = request.active_environment_id.as_ref() else {
-                return failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!(
-                        "{} requires an active environment",
-                        binding.definition.tool.id
-                    ),
-                )
-                .await;
-            };
-            // Durable job tools are installed for the union of attachment
-            // grants; the active attachment decides whether this call may
-            // start work, before any workflow invocation is emitted.
-            let policy = supplied_environment_policy(request)?;
-            let Some(attachment) = policy.attachment(environment_id.as_str()) else {
-                return failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!("active environment {environment_id} is not attached to this session"),
-                )
-                .await;
-            };
-            if !attachment.access.allows_jobs() {
-                return failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!(
-                        "{} requires jobs access on the active environment {environment_id}, which grants {}",
-                        binding.definition.tool.id,
-                        attachment.access.describe()
-                    ),
-                )
-                .await;
-            }
-            let context = JobSubmitExecutionContextV1::new(
-                environment_id.as_str().to_owned(),
-                attachment.working_directory.clone(),
-            );
-            Some(
-                self.blobs
-                    .put_bytes(serde_json::to_vec(&context).map_err(io_error)?)
-                    .await
-                    .map_err(map_blob_error)?,
-            )
-        } else if subagent_kind.is_some() {
-            // The tool dispatch pins the parent's profile and environment grants.
+        let execution_context_ref = if subagent_kind.is_some() {
+            // The tool dispatch pins the parent's grant and its machine.
             // Bind its selected target before handing off to the assignment workflow.
             let Some(policy) = request.subagents_policy.as_ref() else {
                 return failed_result(
@@ -832,7 +621,7 @@ impl SessionTools {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
                     .await;
             }
-            let environments = request.environment_policy.as_ref();
+            let machine = request.machine();
             let (name, external) = if let Some(id) = &args.child_session_id {
                 let store = self
                     .sessions
@@ -854,7 +643,7 @@ impl SessionTools {
                     )
                     .await;
                 };
-                if !origin.agent.permitted_by(policy, environments) {
+                if !origin.agent.permitted_by(policy, machine) {
                     return failed_result(
                         self.blobs.as_ref(),
                         call.call_id.clone(),
@@ -870,24 +659,24 @@ impl SessionTools {
                         (profile_id, None)
                     }
                 }
-            } else if let Some(external) = args.environment_agent {
-                if !policy.environment_agent_allowed(&external.environment_id, environments) {
-                    let message = format!(
-                        "Environment agent delegation requires an exec or jobs attachment to {} and allowEnvironmentAgents.",
-                        external.environment_id
-                    );
-                    return failed_result(self.blobs.as_ref(), call.call_id.clone(), message).await;
-                }
+            } else if let Some(agent_id) = args.environment_agent {
+                let Some((machine, _)) = machine.filter(|(_, granted)| granted.agents) else {
+                    return failed_result(
+                        self.blobs.as_ref(),
+                        call.call_id.clone(),
+                        "This session may not delegate to agents of its environment.",
+                    )
+                    .await;
+                };
+                let external = harness::SubagentExternalConfig {
+                    environment_id: machine.environment_id.clone(),
+                    agent_id,
+                };
                 (external.agent_id.clone(), Some(external))
             } else {
                 let name = args.agent.expect("validated native agent target");
                 if !policy.agent_allowed(&name) {
-                    let allowed = policy
-                        .agents
-                        .iter()
-                        .map(|agent| agent.profile_id.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                    let allowed = policy.agents.join(", ");
                     return failed_result(self.blobs.as_ref(), call.call_id.clone(), format!(
                         "agent {name} is not in this session's sub-agent catalog (allowed: {allowed})"
                     )).await;
@@ -899,15 +688,8 @@ impl SessionTools {
                 request.run_id.as_u64(),
                 name,
                 policy.limits,
-                request
-                    .active_environment_id
-                    .as_ref()
-                    .map(|id| id.as_str().to_owned()),
+                request.environment.clone(),
             );
-            context.external_working_directory = external
-                .as_ref()
-                .and_then(|target| environments?.attachment(&target.environment_id))
-                .and_then(|attachment| attachment.working_directory.clone());
             context.external = external;
             continuing_child = args.child_session_id.clone();
             context.child_session_id = args.child_session_id;
@@ -929,7 +711,8 @@ impl SessionTools {
                 )
                 .await;
             };
-            if let Err(error) = policy.validate() {
+            let granted = policy.limits();
+            if let Err(error) = granted.validate() {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
                     .await;
             }
@@ -942,8 +725,7 @@ impl SessionTools {
                 .map_err(map_blob_error)?
                 .byte_len;
             if argument_size
-                > policy
-                    .limits
+                > granted
                     .max_source_bytes
                     .saturating_mul(6)
                     .saturating_add(1024)
@@ -959,7 +741,7 @@ impl SessionTools {
                 Ok(args) => args,
                 Err(failed) => return Ok(failed),
             };
-            let limits = match args.effective_limits(policy.limits) {
+            let limits = match args.effective_limits(granted) {
                 Ok(limits) => limits,
                 Err(error) => {
                     return failed_result(
@@ -987,24 +769,6 @@ impl SessionTools {
                 parent_run_id: request.run_id.as_u64(),
                 source_ref,
                 limits,
-                allowed_tools: policy
-                    .allowed_tools
-                    .as_ref()
-                    .map(|names| {
-                        names
-                            .iter()
-                            .filter(|name| {
-                                !matches!(
-                                    name.as_str(),
-                                    tools::code::CODE_EXECUTE_TOOL_NAME | "code.execute"
-                                )
-                            })
-                            .cloned()
-                            .map(harness::ToolId::try_new)
-                            .collect::<Result<std::collections::BTreeSet<_>, _>>()
-                    })
-                    .transpose()
-                    .map_err(io_error)?,
             };
             context.validate().map_err(io_error)?;
             let context_ref = self
@@ -1144,56 +908,6 @@ impl SessionTools {
         })
     }
 
-    async fn succeeded_job_read_result(
-        &self,
-        call: &harness::ToolInvocationRequest,
-        jobs: Vec<ModelJobResult>,
-    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
-        let output = ModelJobResultSet { jobs };
-        let output_json = serde_json::to_vec(&output).map_err(io_error)?;
-        let output_bytes = output_json.len() as u64;
-        let output_ref = self
-            .blobs
-            .put_bytes(output_json)
-            .await
-            .map_err(map_blob_error)?;
-        let edges = output
-            .jobs
-            .iter()
-            .flat_map(|job| &job.output)
-            .filter_map(|segment| {
-                segment
-                    .blob_ref
-                    .clone()
-                    .map(|child| BlobEdge::contains(output_ref.clone(), child))
-            })
-            .collect::<Vec<_>>();
-        if !edges.is_empty()
-            && let Some(blob_graph) = &self.blob_graph
-        {
-            blob_graph
-                .record_blob_edges(edges)
-                .await
-                .map_err(map_blob_error)?;
-        }
-        Ok(ToolInvocationResult {
-            attachments: Vec::new(),
-            duration_ms: None,
-            output_bytes: Some(output_bytes),
-            truncated: false,
-            call_id: call.call_id.clone(),
-            status: ToolCallStatus::Succeeded,
-            output_ref: Some(output_ref.clone()),
-            model_visible_context_entries: vec![ToolInvocationResult::tool_result_context_entry(
-                &call.call_id,
-                ToolCallStatus::Succeeded,
-                output_ref,
-            )],
-            error_ref: None,
-            effects: Vec::new(),
-        })
-    }
-
     async fn invoke_environment_control_call(
         &self,
         request: &ToolInvocationBatchRequest,
@@ -1207,248 +921,95 @@ impl SessionTools {
             )
             .await;
         };
-        let policy = supplied_environment_policy(request)?;
-        let active = request.active_environment_id.as_ref();
-        match call.tool_id.as_ref().map(|id| id.as_str()) {
-            Some("environment.list") => {
-                let _: EnvironmentListArgs = match self.read_tool_args(call).await? {
-                    Ok(args) => args,
-                    Err(failed) => return Ok(failed),
-                };
-                let mut environments = Vec::with_capacity(policy.environments.len());
-                for attachment in &policy.environments {
-                    let environment_id =
-                        match EnvironmentId::try_new(attachment.environment_id.clone()) {
-                            Ok(id) => id,
-                            Err(error) => {
-                                return failed_result(
-                                    self.blobs.as_ref(),
-                                    call.call_id.clone(),
-                                    error.to_string(),
-                                )
-                                .await;
-                            }
-                        };
-                    let record = match resolver.read(&environment_id).await {
-                        Ok(record) => Some(record),
-                        Err(crate::environments::resolver::EnvironmentResolveError::Store(
-                            EnvironmentRegistryError::NotFound { .. },
-                        )) => None,
-                        Err(error) => {
-                            return failed_result(
-                                self.blobs.as_ref(),
-                                call.call_id.clone(),
-                                error.to_string(),
-                            )
-                            .await;
-                        }
-                    };
-                    environments.push(environment_model_view(
-                        attachment,
-                        record.as_ref(),
-                        active,
-                        policy,
-                    ));
-                }
-                let output = EnvironmentListOutput { environments };
-                self.succeeded_tool_result(
-                    call,
-                    &output,
-                    serde_json::to_string_pretty(&output).map_err(io_error)?,
-                )
-                .await
-            }
-            Some("environment.read") => {
-                let args: EnvironmentReadArgs = match self.read_tool_args(call).await? {
-                    Ok(args) => args,
-                    Err(failed) => return Ok(failed),
-                };
-                let environment_id = match environment_read_target(args, active, Some(policy)) {
-                    Ok(environment_id) => environment_id,
-                    Err(EnvironmentReadTargetError::NoActiveEnvironment) => {
-                        return failed_structured_result(
-                            self.blobs.as_ref(),
-                            call.call_id.clone(),
-                            "no_active_environment",
-                            "No active environment is selected for this session.",
-                        )
-                        .await;
-                    }
-                    Err(EnvironmentReadTargetError::InvalidEnvironmentId(message)) => {
-                        return failed_result(self.blobs.as_ref(), call.call_id.clone(), message)
-                            .await;
-                    }
-                };
-                let Some(attachment) = policy.attachment(environment_id.as_str()) else {
-                    return failed_result(
-                        self.blobs.as_ref(),
-                        call.call_id.clone(),
-                        unattached_message(&environment_id, policy),
-                    )
-                    .await;
-                };
-                let environment = match resolver.read(&environment_id).await {
-                    Ok(environment) => environment,
-                    Err(error) => {
-                        return failed_result(
-                            self.blobs.as_ref(),
-                            call.call_id.clone(),
-                            error.to_string(),
-                        )
-                        .await;
-                    }
-                };
-                let view = environment_model_view(attachment, Some(&environment), active, policy);
-                let observed = match &self.environment_gateway {
-                    Some(gateway) => {
-                        crate::environments::sources::observe_environment(
-                            resolver,
-                            gateway,
-                            &environment,
-                        )
-                        .await
-                    }
-                    None => None,
-                };
-                let output = EnvironmentReadOutput::new(view, observed);
-                self.succeeded_tool_result(
-                    call,
-                    &output,
-                    serde_json::to_string_pretty(&output).map_err(io_error)?,
-                )
-                .await
-            }
-            Some("environment.activate") => {
-                let args: EnvironmentActivateArgs = match self.read_tool_args(call).await? {
-                    Ok(args) => args,
-                    Err(failed) => return Ok(failed),
-                };
-                let environment_id =
-                    match resolve_attached_environment(&args.environment_id, Some(policy)) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            return failed_result(
-                                self.blobs.as_ref(),
-                                call.call_id.clone(),
-                                error.to_string(),
-                            )
-                            .await;
-                        }
-                    };
-                let Some(attachment) = policy.attachment(environment_id.as_str()) else {
-                    return failed_result(
-                        self.blobs.as_ref(),
-                        call.call_id.clone(),
-                        unattached_message(&environment_id, policy),
-                    )
-                    .await;
-                };
-                let environment = match resolver.selectable(&environment_id).await {
-                    Ok(environment) => environment,
-                    Err(error) => {
-                        return failed_result(
-                            self.blobs.as_ref(),
-                            call.call_id.clone(),
-                            error.to_string(),
-                        )
-                        .await;
-                    }
-                };
-                let status = environment.display_status();
-                let ready = status == environments::EnvironmentDisplayStatus::Ready;
-                let reference = tools::environment::handles::environment_reference(
-                    environment.environment_id.as_str(),
-                    policy
-                        .environments
-                        .iter()
-                        .map(|attachment| attachment.environment_id.as_str()),
-                );
-                let output = EnvironmentActivateOutput {
-                    environment_id: reference.clone(),
-                    active: true,
-                    ready,
-                    status: status.as_str().to_owned(),
-                    access: attachment.access.describe().to_owned(),
-                    working_directory: attachment.working_directory.clone(),
-                };
-                let summary = if ready {
-                    format!(
-                        "Active environment set to {} (access: {}).",
-                        reference,
-                        attachment.access.describe()
-                    )
-                } else {
-                    format!(
-                        "Active environment set to {} (access: {}; currently {}; availability is checked when an environment tool uses it).",
-                        reference,
-                        attachment.access.describe(),
-                        status
-                    )
-                };
-                let mut result = self.succeeded_tool_result(call, &output, summary).await?;
-                result.effects.push(harness::environment_activate_effect(
-                    &environment.environment_id,
-                ));
-                Ok(result)
-            }
-            Some("environment.deactivate") => {
-                let _: EnvironmentDeactivateArgs = match self.read_tool_args(call).await? {
-                    Ok(args) => args,
-                    Err(failed) => return Ok(failed),
-                };
-                let output = EnvironmentDeactivateOutput { active: false };
-                let mut result = self
-                    .succeeded_tool_result(call, &output, "Active environment cleared.")
-                    .await?;
-                result
-                    .effects
-                    .push(harness::environment_deactivate_effect());
-                Ok(result)
-            }
-            other => {
-                failed_result(
-                    self.blobs.as_ref(),
-                    call.call_id.clone(),
-                    format!("unknown environment control tool {other:?}"),
-                )
-                .await
-            }
+        if call.tool_id.as_ref().map(|id| id.as_str()) != Some("environment.read") {
+            return failed_result(
+                self.blobs.as_ref(),
+                call.call_id.clone(),
+                format!("unknown environment control tool {}", call.tool_name),
+            )
+            .await;
         }
+        let args: EnvironmentReadArgs = match self.read_tool_args(call).await? {
+            Ok(args) => args,
+            Err(failed) => return Ok(failed),
+        };
+        let Some((machine, granted)) = request.machine() else {
+            return failed_structured_result(
+                self.blobs.as_ref(),
+                call.call_id.clone(),
+                "no_environment",
+                "This session has no environment.",
+            )
+            .await;
+        };
+        let environment_id = machine.id();
+        let environment = match resolver.read(&environment_id).await {
+            Ok(environment) => environment,
+            Err(error) => {
+                return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
+                    .await;
+            }
+        };
+        let observed = match &self.environment_gateway {
+            Some(gateway) => {
+                crate::environments::sources::observe_environment(resolver, gateway, &environment)
+                    .await
+            }
+            None => None,
+        };
+        let default_directory = observed
+            .as_ref()
+            .map(|observed| observed.default_cwd.to_native());
+        // As the machine names it, if it has answered.
+        let directory = machine.directory.as_ref().map(|directory| {
+            observed
+                .as_ref()
+                .and_then(|observed| {
+                    environment_client::paths::resolve(&observed.default_cwd, directory).ok()
+                })
+                .map_or_else(|| directory.clone(), |directory| directory.to_native())
+        });
+        let view = environment_model_view(&environment, granted.access, directory);
+        let mut output = EnvironmentReadOutput::new(view, observed);
+        if let Some(folders) = &self.folders {
+            let directories = Directories {
+                working: machine.directory.as_deref(),
+                default: default_directory.as_deref(),
+            };
+            (output.connected_folders, output.path) = folders
+                .describe(
+                    self.blobs.as_ref(),
+                    &environment_id,
+                    args.path.as_deref(),
+                    directories,
+                )
+                .await
+                .map_err(io_error)?;
+        }
+        self.succeeded_tool_result(
+            call,
+            &output,
+            serde_json::to_string_pretty(&output).map_err(io_error)?,
+        )
+        .await
     }
 
-    async fn environment_manager_for_session(
+    /// The session's machine, or why a call cannot use it. `None` for a session without one.
+    async fn environment_for_session(
         &self,
         request: &ToolInvocationBatchRequest,
-    ) -> Result<SessionEnvironmentManager, CoreAgentIoError> {
-        let mut environments = self.environments.clone();
-        let Some(environment_id) = request.active_environment_id.as_ref() else {
-            return Ok(environments);
+    ) -> Result<Result<Option<RuntimeEnvironment>, EnvironmentBlocker>, CoreAgentIoError> {
+        let Some(machine) = &request.environment else {
+            return Ok(Ok(None));
         };
-        let policy = supplied_environment_policy(request)?;
-        let Some(attachment) = policy.attachment(environment_id.as_str()) else {
-            return Ok(
-                environments.with_active_blocker(ActiveEnvironmentBlocker::Unavailable {
-                    message: format!(
-                        "active environment {environment_id} is not attached to this session"
-                    ),
-                }),
-            );
-        };
-        let working_directory = attachment.working_directory.as_deref();
-        if let Some(environment) = environments.environment(environment_id.as_str()).cloned() {
-            if let Some(cwd) = working_directory {
-                let environment = environment
-                    .with_working_directory(FsPath::new(cwd).map_err(io_error)?)
-                    .await
-                    .map_err(io_error)?;
-                environments.insert_environment(environment);
-            }
-            return Ok(environments);
+        if let Some(environment) = self.local_environments.get(&machine.environment_id) {
+            return Ok(Ok(Some(environment.clone())));
         }
+        let environment_id = machine.id();
         let resource = if let Some(resolver) = self.environment_resolver.as_ref() {
             match resolver
                 .resolve_for_connection(
-                    environment_id,
+                    &environment_id,
                     i64::try_from(now_unix_ms()?)
                         .map_err(|_| io_error("current timestamp does not fit in i64"))?,
                 )
@@ -1458,24 +1019,8 @@ impl SessionTools {
                 Err(crate::environments::resolver::EnvironmentResolveError::Store(
                     environments::EnvironmentRegistryError::Store { message },
                 )) => return Err(io_error(message)),
-                Err(crate::environments::resolver::EnvironmentResolveError::NotReady {
-                    environment_id,
-                    reason,
-                    ..
-                }) => {
-                    return Ok(environments.with_active_blocker(
-                        ActiveEnvironmentBlocker::NotReady {
-                            environment_id,
-                            reason,
-                        },
-                    ));
-                }
                 Err(error) => {
-                    return Ok(environments.with_active_blocker(
-                        ActiveEnvironmentBlocker::Unavailable {
-                            message: error.to_string(),
-                        },
-                    ));
+                    return Ok(Err(RuntimeEnvironmentError::Refused(error).into_blocker()));
                 }
             }
         } else {
@@ -1483,31 +1028,32 @@ impl SessionTools {
                 .environment_store
                 .as_ref()
                 .ok_or_else(|| io_error("environment store is not configured on this runtime"))?;
-            match store.read_environment(environment_id).await {
+            match store.read_environment(&environment_id).await {
                 Ok(resource) => resource,
                 Err(environments::EnvironmentRegistryError::Store { message }) => {
                     return Err(io_error(message));
                 }
-                Err(_) => return Ok(environments),
+                Err(_) => return Ok(Ok(None)),
             }
         };
-        let environment = match self
-            .runtime_environment_for_resource(&request.session_id, resource, working_directory)
+        Ok(self
+            .runtime_environment_for_resource(
+                &request.session_id,
+                resource,
+                machine.directory.as_deref(),
+            )
             .await
-        {
-            Ok(environment) => environment,
-            Err(error) => return Ok(environments.with_active_blocker(error.into_blocker())),
-        };
-        environments.insert_environment(environment);
-        Ok(environments)
+            .map(Some)
+            .map_err(RuntimeEnvironmentError::into_blocker))
     }
 
-    async fn runtime_environment_for_resource(
+    /// A connection to a machine that has passed its use gate. Dialing wakes a machine
+    /// that is powered down unless `power` says to leave it alone.
+    async fn connection_to(
         &self,
-        session_id: &SessionId,
-        resource: EnvironmentRecord,
-        working_directory: Option<&str>,
-    ) -> Result<RuntimeEnvironment, RuntimeEnvironmentError> {
+        resource: &EnvironmentRecord,
+        power: DialPower,
+    ) -> Result<ConnectionLease, RuntimeEnvironmentError> {
         let gateway = self
             .environment_gateway
             .as_ref()
@@ -1517,48 +1063,86 @@ impl SessionTools {
                 .as_ref()
                 .map(|resolver| resolver.universe_id())
                 .unwrap_or_default(),
-            &resource,
+            resource,
         );
-        let (client, _) = DataClient::connect_initialized(
-            &endpoint,
-            gateway.connect_options("lightspeed-temporal-runtime"),
-        )
-        .await
-        .map_err(|error| {
-            match crate::environments::resolver::route_refusal_error(&resource, &error) {
-                Some(refusal) => RuntimeEnvironmentError::Refused(refusal),
-                None => map_environment_client_error(error).into(),
-            }
-        })?;
-        let cwd = match environment_working_directory(&client, working_directory).await {
-            Ok(cwd) => cwd,
-            Err(error) => {
-                let _ = client.close().await;
-                return Err(io_error(error).into());
-            }
-        };
-        let remote_connection =
-            RemoteEnvironmentConnection::new(client).with_cwd(FsPath::from_environment(cwd));
+        const USER_AGENT: &str = "lightspeed-temporal-runtime";
+        let options = match power {
+            DialPower::Wake => gateway.connect_options(USER_AGENT),
+            DialPower::Leave => gateway.no_wake_connect_options(USER_AGENT),
+        }
+        .with_request_timeout(ENVIRONMENT_REQUEST_TIMEOUT);
+        self.connections
+            .lease(
+                resource.environment_id.as_str(),
+                asleep_since_ms(resource),
+                power,
+                || async {
+                    DataClient::connect_initialized(&endpoint, options)
+                        .await
+                        .map(|(client, _)| client)
+                },
+            )
+            .await
+            .map_err(|error| {
+                // Only a dial that may not wake the machine is refused for its sleep.
+                if power == DialPower::Leave
+                    && matches!(error, ClientError::UpgradeRejected { status: 412, .. })
+                {
+                    return RuntimeEnvironmentError::Asleep;
+                }
+                match crate::environments::resolver::route_refusal_error(resource, &error) {
+                    Some(refusal) => RuntimeEnvironmentError::Refused(refusal),
+                    None if error.is_retryable() => {
+                        RuntimeEnvironmentError::Unreachable(map_environment_client_error(error))
+                    }
+                    None => map_environment_client_error(error).into(),
+                }
+            })
+    }
+
+    async fn runtime_environment_for_resource(
+        &self,
+        session_id: &SessionId,
+        resource: EnvironmentRecord,
+        directory: Option<&str>,
+    ) -> Result<RuntimeEnvironment, RuntimeEnvironmentError> {
+        let connection = self.connection_to(&resource, DialPower::Wake).await?;
+        let cwd = session_directory(connection.client(), directory).map_err(io_error)?;
+        let remote_connection = RemoteEnvironmentConnection::new(connection.client().clone())
+            .with_cwd(FsPath::from_environment(cwd));
         let (_fs_context, mut environment_context) =
             remote_connection.clone().into_contexts(self.blobs.clone());
-        if let Some(credentials) = &self.environment_credentials {
-            environment_context =
-                credentials.wrap_context(environment_context, resource.environment_id.clone());
+        if let Some(variables) = &self.environment_variables {
+            environment_context = variables.wrap_context(
+                environment_context,
+                resource.environment_id.clone(),
+                VariableTarget::from(remote_connection.initialize_response()),
+            );
+        }
+        if let (Some(gate), Some(filesystem)) =
+            (&self.folders, environment_context.filesystem.take())
+        {
+            let revisions = ConnectedRevisions {
+                gate: gate.clone(),
+                environment_id: resource.environment_id.clone(),
+                workspaces: self.workspace_store.clone(),
+                blobs: self.blobs.clone(),
+            };
+            environment_context.filesystem = Some(filesystem.with_revisions(Arc::new(revisions)));
         }
         let environment_context =
             environment_context.with_session_id(session_id.as_str().to_owned());
         Ok(
             RuntimeEnvironment::from_resource(resource, environment_context)
-                .with_remote_connection(remote_connection),
+                .with_connection(connection),
         )
     }
 
     async fn runtime_for_domains(
         &self,
+        session_id: &SessionId,
         attachments: Vec<ResolvedWorkspaceAttachment>,
-        environments: &SessionEnvironmentManager,
-        active_environment_id: Option<&EnvironmentId>,
-        vfs_working_directory: Option<&str>,
+        environment: Option<&RuntimeEnvironment>,
     ) -> Result<InlineToolRuntime, CoreAgentIoError> {
         let vfs = if attachments.is_empty() {
             None
@@ -1569,20 +1153,14 @@ impl SessionTools {
                 attachments.clone(),
             )
             .map_err(io_error)?
-            .with_blob_graph(self.blob_graph.clone());
-            let cwd = FsPath::new(vfs_working_directory.unwrap_or("/")).map_err(io_error)?;
-            let metadata = tools::fs::FileSystem::get_metadata(&fs, &cwd)
-                .await
-                .map_err(io_error)?;
-            if !metadata.is_directory {
-                return Err(io_error(format!(
-                    "VFS working directory is not a directory: {cwd}"
-                )));
-            }
+            .with_blob_graph(self.blob_graph.clone())
+            .with_author(vfs::RevisionAuthor::Session {
+                id: session_id.to_string(),
+            });
+            let cwd = FsPath::new("/").map_err(io_error)?;
             Some(FsToolContext::new(Arc::new(fs), self.blobs.clone()).with_cwd(cwd))
         };
-        let environment =
-            active_environment_id.and_then(|id| environments.active_tool_context(id.as_str()));
+        let environment = environment.map(|environment| environment.tool_context().clone());
         let mut runtime = InlineToolRuntime::with_contexts_and_blob_store(
             vfs,
             environment,
@@ -1637,33 +1215,21 @@ impl SessionTools {
     }
 }
 
-struct EnvironmentJobRead {
-    entries: Vec<ModelJobResult>,
-}
-
-/// One attached environment as the model sees it: the attachment's grant
-/// joined with the registry record, which may be missing.
+/// The session's machine as the model sees it.
 fn environment_model_view(
-    attachment: &harness::EnvironmentAttachment,
-    environment: Option<&EnvironmentRecord>,
-    active: Option<&EnvironmentId>,
-    policy: &harness::EnvironmentsFeature,
+    environment: &EnvironmentRecord,
+    access: harness::EnvironmentAccess,
+    directory: Option<String>,
 ) -> EnvironmentModelView {
     EnvironmentModelView {
-        environment_id: tools::environment::handles::environment_reference(
-            &attachment.environment_id,
-            policy
-                .environments
-                .iter()
-                .map(|attachment| attachment.environment_id.as_str()),
+        environment_id: tools::environment::handles::environment_handle(
+            environment.environment_id.as_str(),
         ),
-        display_name: environment.and_then(|environment| environment.display_name.clone()),
-        status: environment.map(|environment| environment.display_status().as_str().to_owned()),
-        access: attachment.access.describe().to_owned(),
-        default: attachment.default,
-        working_directory: attachment.working_directory.clone(),
-        active: active.is_some_and(|active| active.as_str() == attachment.environment_id),
-        status_message: environment.and_then(environment_status_message),
+        display_name: environment.display_name.clone(),
+        status: Some(environment.display_status().as_str().to_owned()),
+        access: access.describe().to_owned(),
+        working_directory: directory,
+        status_message: environment_status_message(environment),
     }
 }
 
@@ -1695,143 +1261,76 @@ fn environment_status_message(environment: &EnvironmentRecord) -> Option<String>
     }
 }
 
-fn unattached_message(
-    environment_id: &EnvironmentId,
-    policy: &harness::EnvironmentsFeature,
-) -> String {
-    let attached = policy
-        .environments
-        .iter()
-        .map(|attachment| attachment.environment_id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if attached.is_empty() {
-        format!(
-            "environment {environment_id} is not attached to this session (no environments are attached)"
-        )
-    } else {
-        format!(
-            "environment {environment_id} is not attached to this session (attached: {attached})"
-        )
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum EnvironmentReadTargetError {
-    NoActiveEnvironment,
-    InvalidEnvironmentId(String),
-}
-
-fn resolve_attached_environment(
-    reference: &str,
-    policy: Option<&harness::EnvironmentsFeature>,
-) -> Result<EnvironmentId, String> {
-    tools::environment::handles::resolve_environment_reference(
-        reference,
-        policy
-            .into_iter()
-            .flat_map(|policy| policy.environments.iter())
-            .map(|attachment| attachment.environment_id.as_str()),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn environment_read_target(
-    args: EnvironmentReadArgs,
-    active: Option<&EnvironmentId>,
-    policy: Option<&harness::EnvironmentsFeature>,
-) -> Result<EnvironmentId, EnvironmentReadTargetError> {
-    match args.environment_id {
-        Some(environment_id) => resolve_attached_environment(&environment_id, policy)
-            .map_err(EnvironmentReadTargetError::InvalidEnvironmentId),
-        None => active
-            .cloned()
-            .ok_or(EnvironmentReadTargetError::NoActiveEnvironment),
-    }
-}
-
-/// Reject operations the active attachment does not grant before
-/// connecting to or waking a machine. Tools are installed for the union of
-/// attachment grants, so this is where the active machine's own access
-/// applies. Without an active environment the environment-required path
-/// reports that instead.
+/// Refuse what the session may not do on its machine before that is connected or woken.
+/// The tools are installed by the same access, so this is only for calls that were made
+/// before it changed.
 fn environment_tool_denial(
-    policy: Option<&harness::EnvironmentsFeature>,
-    active: Option<&EnvironmentId>,
+    machine: Option<(&harness::SessionEnvironment, &harness::EnvironmentUse)>,
     call: &harness::ToolInvocationRequest,
 ) -> Option<String> {
-    let id = call.tool_id.as_ref()?.as_str();
-    let required = match id {
-        "env.read_file" | "env.reference" | "env.grep" | "env.glob" | "env.list_dir"
-        | "vfs.capture" => harness::EnvironmentAccess::Read,
-        "env.write_file" | "env.edit_file" | "env.apply_patch" | "vfs.materialize" => {
-            harness::EnvironmentAccess::Edit
+    use harness::EnvironmentAccess as Access;
+    let required = match call.tool_id.as_ref()?.as_str() {
+        "env.read_file" | "env.reference" | "env.grep" | "env.glob" | "env.list_dir" => {
+            Access::Read
         }
-        "env.run_process" | "env.continue_process" => harness::EnvironmentAccess::Exec,
+        "env.write_file" | "env.edit_file" | "env.apply_patch" => Access::Edit,
+        "env.run_process" | harness::CONTINUE_PROCESS_TOOL_ID => Access::Exec,
         _ => return None,
     };
-    let active = active?;
-    match policy.and_then(|policy| policy.attachment(active.as_str())) {
-        None => Some(format!(
-            "active environment {active} is not attached to this session"
-        )),
-        Some(attachment) if attachment.access >= required => None,
-        Some(attachment) => Some(format!(
-            "{} requires {} access on the active environment {active}, which grants {}",
+    let (environment, granted) = machine?;
+    (granted.access < required).then(|| {
+        format!(
+            "{} requires {} access on environment {}, and this session has {}",
             call.tool_name,
             match required {
-                harness::EnvironmentAccess::Read => "read",
-                harness::EnvironmentAccess::Edit => "edit",
-                harness::EnvironmentAccess::Exec => "exec",
-                harness::EnvironmentAccess::Jobs => "jobs",
+                Access::Read => "read",
+                Access::Edit => "edit",
+                Access::Exec => "exec",
             },
-            attachment.access.describe()
-        )),
-    }
+            environment.environment_id,
+            granted.access.describe()
+        )
+    })
 }
 
-fn supplied_environment_policy(
-    request: &ToolInvocationBatchRequest,
-) -> Result<&harness::EnvironmentsFeature, CoreAgentIoError> {
-    request
-        .environment_policy
-        .as_ref()
-        .ok_or_else(|| io_error("environment grant is missing from the batch request"))
-}
-
-/// The session's working directory in the environment: the attachment's
-/// configured one, else the daemon's `defaultCwd`. It must be a directory,
-/// a symlink to one inside the fs root included; a daemon without the
-/// filesystem family cannot be asked, so its directory is taken as given.
-async fn environment_working_directory(
+/// Where the session works on its machine. Nobody checks it beforehand: a command that
+/// finds it missing says so, and so does a file tool.
+fn session_directory(
     client: &DataClient,
-    configured: Option<&str>,
+    directory: Option<&str>,
 ) -> Result<EnvironmentPath, String> {
-    let initialized = client.initialize_response();
-    let cwd = match configured {
-        Some(value) => {
-            environment_client::paths::absolute(value, initialized.platform.path_convention)
-                .map_err(|error| format!("environment working directory {value}: {error}"))?
-        }
-        None => initialized.default_cwd.clone(),
-    };
-    if initialized.capabilities.filesystem.is_none() {
-        return Ok(cwd);
+    let default = &client.initialize_response().default_cwd;
+    match directory {
+        Some(directory) => environment_client::paths::resolve(default, directory)
+            .map_err(|error| format!("the session's directory {directory}: {error}")),
+        None => Ok(default.clone()),
     }
-    let response = client
-        .get_metadata(&GetMetadataParams {
-            path: cwd.clone(),
-            follow_symlinks: true,
-        })
-        .await
-        .map_err(|error| format!("working directory {}: {error}", cwd.as_str()))?;
-    if response.metadata.kind != FileKind::Directory {
-        return Err(format!(
-            "working directory is not a directory: {}",
-            cwd.as_str()
-        ));
+}
+
+/// Tools that would create a missing directory with the file that they write.
+fn may_create_directories(tool: &harness::ToolId) -> bool {
+    matches!(tool.as_str(), "env.write_file" | "env.apply_patch")
+}
+
+fn is_environment_file_tool(tool: &harness::ToolId) -> bool {
+    tool.as_str().starts_with("env.") && tool.as_str() != "env.run_process"
+}
+
+/// Says that the session's directory is missing, if it is. It asks the machine, so it is
+/// only for calls that have failed already, and for those that may create directories.
+async fn missing_directory(environment: &RuntimeEnvironment) -> Option<String> {
+    let filesystem = environment.tool_context().filesystem.as_ref()?;
+    let directory = filesystem.fs_cwd.as_ref()?;
+    match filesystem.fs.get_metadata(directory).await {
+        Ok(metadata) if metadata.is_directory => None,
+        Ok(_) => Some(format!(
+            "this session's directory {directory} is not a directory"
+        )),
+        Err(tools::fs::FsError::NotFound { .. }) => Some(format!(
+            "this session's directory {directory} does not exist on its environment"
+        )),
+        Err(_) => None,
     }
-    Ok(cwd)
 }
 
 #[async_trait]
@@ -1941,10 +1440,7 @@ impl CoreAgentTools for SessionTools {
                 failed_result(
                     self.blobs.as_ref(),
                     call_id,
-                    active_environment_blocker_message(&ActiveEnvironmentBlocker::NotReady {
-                        environment_id,
-                        reason,
-                    }),
+                    not_ready_message(&environment_id, &reason),
                 )
                 .await
             }
@@ -1956,13 +1452,14 @@ impl CoreAgentTools for SessionTools {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolCallExecution {
     Completed(ToolInvocationResult),
-    /// The call did not execute because the session's active environment is
-    /// provisioning, waking, booting, or its daemon is reconnecting. The
-    /// workflow waits for readiness and re-dispatches the same call.
+    /// The call did not execute because the session's machine is
+    /// provisioning, waking, booting, its daemon is reconnecting, or a folder of a
+    /// connected workspace is not complete. The workflow waits for readiness and
+    /// re-dispatches the same call.
     EnvironmentNotReady {
         call_id: harness::ToolCallId,
         environment_id: String,
-        reason: environments::EnvironmentWaitReason,
+        reason: String,
     },
 }
 
@@ -1984,15 +1481,6 @@ impl SessionTools {
         request: harness::ToolInvocationCallRequest,
     ) -> Result<CodeToolCallExecution, CoreAgentIoError> {
         let call = &request.call;
-        if let Some(message) = environment_tool_denial(
-            request.environment_policy.as_ref(),
-            request.active_environment_id.as_ref(),
-            call,
-        ) {
-            return failed_result(self.blobs.as_ref(), call.call_id.clone(), message)
-                .await
-                .map(CodeToolCallExecution::Completed);
-        }
         if call.workflow_tool.is_some() {
             let promise_ids = PromiseIdAllocator::new(request.promise_id_base);
             let batch = request.into_batch_request();
@@ -2016,7 +1504,7 @@ impl SessionTools {
                 Err(failed) => CodeToolCallExecution::Completed(failed),
             });
         }
-        Ok(match self.invoke_call_execution(request).await? {
+        Ok(match self.execute_call(request, false).await? {
             ToolCallExecution::Completed(result) => CodeToolCallExecution::Completed(result),
             ToolCallExecution::EnvironmentNotReady { environment_id, .. } => {
                 CodeToolCallExecution::EnvironmentNotReady { environment_id }
@@ -2024,19 +1512,51 @@ impl SessionTools {
         })
     }
 
-    /// Per-call execution that distinguishes "did not run because the active
+    /// Per-call execution that distinguishes "did not run because the
     /// environment is not ready yet" from ordinary results, so the workflow
     /// can wait outside the tool activity's tight class deadline.
     pub async fn invoke_call_execution(
         &self,
         request: harness::ToolInvocationCallRequest,
     ) -> Result<ToolCallExecution, CoreAgentIoError> {
+        self.execute_call(request, true).await
+    }
+
+    /// The same for a program that calls the tool, and never sees the text.
+    pub async fn invoke_scripted_call_execution(
+        &self,
+        request: harness::ToolInvocationCallRequest,
+    ) -> Result<ToolCallExecution, CoreAgentIoError> {
+        self.execute_call(request, false).await
+    }
+
+    /// `for_model` says that the text of the result is read. A program reads only the
+    /// structured output, and what a file tool has to say about its folders is not
+    /// part of that: the session hears it with its next call.
+    async fn execute_call(
+        &self,
+        request: harness::ToolInvocationCallRequest,
+        for_model: bool,
+    ) -> Result<ToolCallExecution, CoreAgentIoError> {
         let call = request.call.clone();
-        if let Some(message) = environment_tool_denial(
-            request.environment_policy.as_ref(),
-            request.active_environment_id.as_ref(),
-            &call,
-        ) {
+        let command = if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == harness::CONTINUE_PROCESS_TOOL_ID)
+        {
+            match self
+                .named_command(&call, request.environment.as_ref())
+                .await?
+            {
+                commands::NamedCommand::Answered(result) => {
+                    return Ok(ToolCallExecution::Completed(result));
+                }
+                commands::NamedCommand::Running(command) => Some(command),
+            }
+        } else {
+            None
+        };
+        if let Some(message) = environment_tool_denial(request.machine(), &call) {
             return failed_result(self.blobs.as_ref(), call.call_id, message)
                 .await
                 .map(ToolCallExecution::Completed);
@@ -2056,11 +1576,6 @@ impl SessionTools {
             )
             .await
             .map(ToolCallExecution::Completed);
-        }
-        if let Some(message) = per_call_batch_rule_violation(&request) {
-            return failed_result(self.blobs.as_ref(), call.call_id, message)
-                .await
-                .map(ToolCallExecution::Completed);
         }
         if call
             .tool_id
@@ -2131,10 +1646,6 @@ impl SessionTools {
                 .await
                 .map(ToolCallExecution::Completed);
         }
-        let is_job_call = call
-            .tool_id
-            .as_ref()
-            .is_some_and(|id| id.as_str() == "env.job_read");
         let is_vfs_call = call
             .tool_id
             .as_ref()
@@ -2143,75 +1654,277 @@ impl SessionTools {
             .tool_id
             .as_ref()
             .is_some_and(|id| BuiltinToolRequirements::for_id(id).active_environment);
-        let environments = if is_environment_call || is_job_call {
-            let environments = self.environment_manager_for_session(&batch_request).await?;
-            match environments.active_blocker() {
-                Some(ActiveEnvironmentBlocker::NotReady {
+        if !is_environment_call && command.is_none() {
+            return self
+                .invoke_inline_call(&batch_request, &call, is_vfs_call, None, None)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
+        let starts_command = call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == "env.run_process");
+        let environment_id = batch_request.environment.as_ref().map(|it| it.id());
+        let mut repeated = false;
+        loop {
+            // Asked while the machine is looked up, so an answer that is "all up to date"
+            // costs nobody any time.
+            let (environment, looked) = tokio::join!(
+                self.environment_for_session(&batch_request),
+                self.look_at_folders(&batch_request),
+            );
+            let mut environment = match environment? {
+                Ok(environment) => environment,
+                Err(EnvironmentBlocker::NotReady {
                     environment_id,
                     reason,
                 }) => {
                     return Ok(ToolCallExecution::EnvironmentNotReady {
                         call_id: call.call_id,
-                        environment_id: environment_id.clone(),
-                        reason: *reason,
+                        environment_id,
+                        reason: reason.to_string(),
                     });
                 }
-                Some(blocker @ ActiveEnvironmentBlocker::Unavailable { .. }) => {
+                // An earlier attempt may have started the command, and only another one
+                // can find it again. A result without it would leave it to nobody.
+                Err(EnvironmentBlocker::Unreachable { message }) if starts_command => {
+                    return Err(CoreAgentIoError::Retryable {
+                        message,
+                        retry_after: None,
+                    });
+                }
+                Err(
+                    EnvironmentBlocker::Unavailable { message }
+                    | EnvironmentBlocker::Unreachable { message },
+                ) => {
                     return failed_result(
                         self.blobs.as_ref(),
                         call.call_id,
-                        active_environment_blocker_message(blocker),
+                        format!("the environment is unavailable: {message}"),
                     )
                     .await
                     .map(ToolCallExecution::Completed);
                 }
-                None => {}
+            };
+            let folders = match looked {
+                // A running command goes on in the folders as they are.
+                Some(looked) if command.is_none() => {
+                    match self.ready_folders(&batch_request, looked?).await? {
+                        FolderReadiness::Ready(folders) => Some(folders),
+                        FolderReadiness::NotYet(reason) => {
+                            return Ok(ToolCallExecution::EnvironmentNotReady {
+                                call_id: call.call_id,
+                                environment_id: environment_id
+                                    .as_ref()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_default(),
+                                reason,
+                            });
+                        }
+                        FolderReadiness::Never(reason) => {
+                            return failed_result(
+                                self.blobs.as_ref(),
+                                call.call_id,
+                                format!("nothing can run on the environment: {reason}"),
+                            )
+                            .await
+                            .map(ToolCallExecution::Completed);
+                        }
+                    }
+                }
+                Some(looked) => looked.ok().map(ReadyFolders::of_running),
+                None => None,
+            };
+            let folders = folders.filter(|folders| folders.any);
+            let told = Arc::new(AtomicBool::new(false));
+            if let (Some(folders), Some(gate), Some(environment_id), Some(environment)) =
+                (&folders, &self.folders, &environment_id, &mut environment)
+            {
+                environment.wrap_process(|process| {
+                    gate.wrap_executor(
+                        process,
+                        environment_id.clone(),
+                        batch_request.session_id.clone(),
+                        folders.clone(),
+                        told.clone(),
+                    )
+                });
             }
-            environments
-        } else {
-            SessionEnvironmentManager::new(self.blobs.clone())
-        };
-        if is_job_call {
-            let outcome = self
-                .invoke_environment_job_call(&batch_request, &call, &environments)
+            // The directory of a session that has none of its own exists.
+            let in_directory = environment.as_ref().filter(|_| {
+                let machine = batch_request.environment.as_ref();
+                machine.is_some_and(|machine| machine.directory.is_some())
+            });
+            if let Some(environment) = in_directory
+                && call.tool_id.as_ref().is_some_and(may_create_directories)
+                && let Some(message) = missing_directory(environment).await
+            {
+                return failed_result(self.blobs.as_ref(), call.call_id, message)
+                    .await
+                    .map(ToolCallExecution::Completed);
+            }
+            match self
+                .invoke_inline_call(
+                    &batch_request,
+                    &call,
+                    is_vfs_call,
+                    environment.as_ref(),
+                    command.clone(),
+                )
                 .await
-                .map(ToolCallExecution::Completed);
-            environments.close().await;
-            return outcome;
+            {
+                // The connection was gone, and the call can be repeated on a new one.
+                Err(CoreAgentIoError::Retryable { .. }) if !repeated => {
+                    repeated = true;
+                }
+                outcome => {
+                    let mut result = outcome?;
+                    if result.status == ToolCallStatus::Failed
+                        && call.tool_id.as_ref().is_some_and(is_environment_file_tool)
+                        && let Some(environment) = in_directory
+                        && let Some(message) = missing_directory(environment).await
+                    {
+                        self.say_first(&mut result, &[message]).await?;
+                    }
+                    if for_model
+                        && !told.load(Ordering::Relaxed)
+                        && let (Some(folders), Some(gate), Some(environment_id)) =
+                            (&folders, &self.folders, &environment_id)
+                    {
+                        let news = gate
+                            .news(environment_id, Some(&batch_request.session_id), folders)
+                            .await;
+                        self.say_first(&mut result, &news).await?;
+                    }
+                    return Ok(ToolCallExecution::Completed(result));
+                }
+            }
         }
+    }
+
+    /// Put sentences before the text that the model reads.
+    async fn say_first(
+        &self,
+        result: &mut ToolInvocationResult,
+        sentences: &[String],
+    ) -> Result<(), CoreAgentIoError> {
+        if sentences.is_empty() {
+            return Ok(());
+        }
+        let Some(entry) = result
+            .model_visible_context_entries
+            .iter_mut()
+            .find(|entry| matches!(entry.kind, harness::ContextEntryKind::ToolResult { .. }))
+        else {
+            return Ok(());
+        };
+        let text = self
+            .blobs
+            .read_bytes(&entry.content.content_ref)
+            .await
+            .map_err(map_blob_error)?;
+        let mut told = format!("[{}]\n", sentences.join("\n")).into_bytes();
+        told.extend_from_slice(&text);
+        entry.content.content_ref = self.blobs.put_bytes(told).await.map_err(map_blob_error)?;
+        Ok(())
+    }
+
+    async fn look_at_folders(
+        &self,
+        request: &ToolInvocationBatchRequest,
+    ) -> Option<Result<environments::CommandFolders, CoreAgentIoError>> {
+        let gate = self.folders.as_ref()?;
+        let environment_id = request.environment.as_ref()?.id();
+        Some(
+            gate.look(&environment_id, Some(&request.session_id))
+                .await
+                .map_err(io_error),
+        )
+    }
+
+    async fn ready_folders(
+        &self,
+        request: &ToolInvocationBatchRequest,
+        looked: environments::CommandFolders,
+    ) -> Result<FolderReadiness, CoreAgentIoError> {
+        let (Some(gate), Some(environment)) = (&self.folders, &request.environment) else {
+            return Ok(FolderReadiness::Ready(ReadyFolders::default()));
+        };
+        gate.ready(&environment.id(), Some(&request.session_id), looked)
+            .await
+            .map_err(io_error)
+    }
+
+    /// Wait until the workspaces have what was changed on the machines of `request`, but
+    /// not for long. Never wakes a machine. What did not get through is
+    /// logged, and is synced later.
+    pub async fn sync_workspaces(&self, request: temporal_workflow::SyncWorkspacesActivityRequest) {
+        let Some(gate) = &self.folders else {
+            return;
+        };
+        let machines = request
+            .environment_ids
+            .into_iter()
+            .filter_map(|id| EnvironmentId::try_new(id).ok());
+        futures_util::future::join_all(machines.map(|environment_id| async move {
+            match gate.save(&environment_id).await {
+                Ok(behind) if behind.is_empty() => {}
+                Ok(behind) => tracing::warn!(
+                    %environment_id,
+                    workspaces = behind.join(", "),
+                    "a run ended before its changes were in the connected workspaces"
+                ),
+                Err(error) => tracing::warn!(
+                    %environment_id,
+                    %error,
+                    "could not sync the connected workspaces at the end of a run"
+                ),
+            }
+        }))
+        .await;
+    }
+
+    async fn invoke_inline_call(
+        &self,
+        request: &ToolInvocationBatchRequest,
+        call: &harness::ToolInvocationRequest,
+        is_vfs_call: bool,
+        environment: Option<&RuntimeEnvironment>,
+        command: Option<tools::environment::CommandCall>,
+    ) -> Result<ToolInvocationResult, CoreAgentIoError> {
         let attachments = if is_vfs_call {
             vfs::resolve_workspace_attachments(
                 self.blobs.clone(),
                 self.workspace_store.clone(),
-                &batch_request.workspace_attachments,
+                &request.workspace_attachments,
             )
             .await
             .map_err(map_catalog_error)?
         } else {
             Vec::new()
         };
-        let outcome = async {
-            let runtime = self
-                .runtime_for_domains(
-                    attachments,
-                    &environments,
-                    batch_request.active_environment_id.as_ref(),
-                    batch_request.vfs_working_directory.as_deref(),
-                )
-                .await?;
-            let runtime = self.with_recorded_content(runtime, &batch_request).await?;
-            runtime
-                .invoke_call(&call)
-                .await
-                .map(ToolCallExecution::Completed)
+        let runtime = self
+            .runtime_for_domains(&request.session_id, attachments, environment)
+            .await?;
+        let mut runtime = self.with_recorded_content(runtime, request).await?;
+        if let Some(command) = command {
+            runtime = runtime.with_command(command);
         }
-        .await;
-        environments.close().await;
-        outcome
+        runtime.invoke_call(call).await
     }
 }
 
 impl SessionTools {
+    async fn folders_usable(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<FolderReadiness, EnvironmentRegistryError> {
+        let Some(gate) = &self.folders else {
+            return Ok(FolderReadiness::Ready(ReadyFolders::default()));
+        };
+        gate.usable(environment_id).await
+    }
+
     /// Poll the registry (and probe the route) until the environment is
     /// ready for use, terminally unusable, or `deadline` passes. `heartbeat` is
     /// invoked on every poll so the hosting activity stays alive.
@@ -2244,7 +1957,19 @@ impl SessionTools {
             heartbeat().await;
             let now = i64::try_from(now_unix_ms().unwrap_or_default()).unwrap_or(i64::MAX);
             let poll = match resolver.ready_for_use(&environment_id, now).await {
-                Ok(_) => return Outcome::Ready,
+                Ok(_) => match self.folders_usable(&environment_id).await {
+                    Ok(FolderReadiness::Ready(_)) => return Outcome::Ready,
+                    Ok(FolderReadiness::Never(message)) => return Outcome::Failed { message },
+                    Ok(FolderReadiness::NotYet(status)) => {
+                        last_status = format!("not ready, because {status}");
+                        disconnected_since = None;
+                        ENVIRONMENT_RETRY_AFTER_MIN
+                    }
+                    Err(error) => {
+                        last_status = format!("store error: {error}");
+                        temporal_workflow::ENVIRONMENT_READY_POLL_INTERVAL
+                    }
+                },
                 Err(crate::environments::resolver::EnvironmentResolveError::NotReady {
                     reason,
                     retry_after_ms,
@@ -2313,76 +2038,18 @@ const ENVIRONMENT_RETRY_AFTER_MAX: std::time::Duration = std::time::Duration::fr
 /// already terminal.
 const REGISTERED_RECONNECT_WAIT: std::time::Duration =
     std::time::Duration::from_millis(environments::REGISTERED_RECONNECT_WAIT_MS.unsigned_abs());
+/// How long a call to a machine waits for its answer, unless it can take longer and
+/// has a deadline of its own. A machine that is gone may leave its connection open, and
+/// only an overdue answer keeps the next call from using it again. A tool that reads
+/// has time to try another connection after this.
+const ENVIRONMENT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const _: () = assert!(
+    ENVIRONMENT_REQUEST_TIMEOUT.as_secs()
+        < temporal_workflow::TOOL_INTERACTIVE_OPERATION_TIMEOUT.as_secs()
+);
 
-/// Model-facing text for a call that cannot use the active environment.
-/// A job handle names the session's active environment unless the model
-/// says otherwise: `job_submit` and `job_run` only ever start jobs there,
-/// so the common read needs just the job id.
-fn resolve_job_handle_arg(
-    active_environment_id: Option<&EnvironmentId>,
-    policy: Option<&harness::EnvironmentsFeature>,
-    handle: JobHandleArg,
-) -> Result<JobHandle, String> {
-    let environment_id = match handle.environment_id {
-        Some(environment_id) => resolve_attached_environment(&environment_id, policy)?,
-        None => active_environment_id.cloned().ok_or_else(|| {
-            "job handle omits environment_id and the session has no active environment".to_owned()
-        })?,
-    };
-    Ok(JobHandle {
-        environment_id: environment_id.as_str().to_owned(),
-        job_id: handle.job_id,
-    })
-}
-
-fn active_environment_blocker_message(blocker: &ActiveEnvironmentBlocker) -> String {
-    match blocker {
-        ActiveEnvironmentBlocker::NotReady {
-            environment_id,
-            reason,
-        } => format!(
-            "active environment {environment_id} is not reachable yet ({reason}); retry once it is ready"
-        ),
-        ActiveEnvironmentBlocker::Unavailable { message } => {
-            format!("active environment is unavailable: {message}")
-        }
-    }
-}
-
-/// Cross-call batch rules evaluated from the siblings' tool identities. Only the
-/// calls participating in a violation fail; unrelated siblings execute
-/// normally.
-fn per_call_batch_rule_violation(
-    request: &harness::ToolInvocationCallRequest,
-) -> Option<&'static str> {
-    let call = &request.call;
-    let is_env_dependent = |tool_id: Option<&harness::ToolId>| {
-        tool_id.is_some_and(|id| BuiltinToolRequirements::for_id(id).active_environment)
-    };
-    let sibling_selection = request
-        .sibling_tool_ids
-        .iter()
-        .any(is_environment_selection_tool);
-    if call
-        .tool_id
-        .as_ref()
-        .is_some_and(is_environment_selection_tool)
-        && (sibling_selection
-            || request
-                .sibling_tool_ids
-                .iter()
-                .any(|sibling| is_env_dependent(Some(sibling))))
-    {
-        return Some(
-            "environment activation/deactivation cannot share a batch with another selection or an environment-dependent tool",
-        );
-    }
-    if is_env_dependent(call.tool_id.as_ref()) && sibling_selection {
-        return Some(
-            "environment activation/deactivation cannot share a batch with another selection or an environment-dependent tool",
-        );
-    }
-    None
+fn not_ready_message(environment_id: &str, reason: &dyn std::fmt::Display) -> String {
+    format!("environment {environment_id} is not reachable yet ({reason}); retry once it is ready")
 }
 
 async fn failed_result(
@@ -2435,12 +2102,22 @@ fn map_catalog_error(error: VfsCatalogError) -> CoreAgentIoError {
     io_error(format!("load VFS mounts: {error}"))
 }
 
-fn map_environments_error(error: EnvironmentRegistryError) -> CoreAgentIoError {
-    io_error(format!("load session environment bindings: {error}"))
-}
-
 fn map_environment_client_error(error: ClientError) -> CoreAgentIoError {
     io_error(format!("environment data-plane call failed: {error}"))
+}
+
+/// When the machine was seen powered down, if that is the last thing known about it.
+/// It may have woken up since then.
+fn asleep_since_ms(environment: &EnvironmentRecord) -> Option<i64> {
+    use environments::EnvironmentDisplayStatus as Status;
+    if !matches!(
+        environment.display_status(),
+        Status::Paused | Status::Suspended | Status::Stopped
+    ) {
+        return None;
+    }
+    let observed = environment.provisioned()?.observed.as_ref()?;
+    Some(observed.observed_at_ms)
 }
 
 /// Why an environment record did not become a runtime environment.
@@ -2448,22 +2125,29 @@ fn map_environment_client_error(error: ClientError) -> CoreAgentIoError {
 enum RuntimeEnvironmentError {
     /// The use gate or a typed data-route refusal answered.
     Refused(crate::environments::resolver::EnvironmentResolveError),
+    /// The machine sleeps, and the dial was not to wake it.
+    Asleep,
+    /// Nothing answered the dial, or only that it cannot serve it right now.
+    Unreachable(CoreAgentIoError),
     Failed(CoreAgentIoError),
 }
 
 impl RuntimeEnvironmentError {
     /// A wait keeps the call for re-dispatch; anything else fails it.
-    fn into_blocker(self) -> ActiveEnvironmentBlocker {
+    fn into_blocker(self) -> EnvironmentBlocker {
         match self {
             Self::Refused(crate::environments::resolver::EnvironmentResolveError::NotReady {
                 environment_id,
                 reason,
                 ..
-            }) => ActiveEnvironmentBlocker::NotReady {
+            }) => EnvironmentBlocker::NotReady {
                 environment_id,
                 reason,
             },
-            other => ActiveEnvironmentBlocker::Unavailable {
+            Self::Unreachable(error) => EnvironmentBlocker::Unreachable {
+                message: error.to_string(),
+            },
+            other => EnvironmentBlocker::Unavailable {
                 message: other.to_string(),
             },
         }
@@ -2480,7 +2164,8 @@ impl std::fmt::Display for RuntimeEnvironmentError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(error) => error.fmt(formatter),
-            Self::Failed(error) => error.fmt(formatter),
+            Self::Asleep => formatter.write_str("the environment is asleep"),
+            Self::Unreachable(error) | Self::Failed(error) => error.fmt(formatter),
         }
     }
 }
@@ -2511,26 +2196,24 @@ mod tests {
         sync::{Arc, Mutex},
     };
     use tools::concurrency::AWAIT_TOOL_NAME;
-    use tools::environment::control::ENVIRONMENT_LIST_TOOL_NAME;
+    use tools::environment::control::ENVIRONMENT_READ_TOOL_NAME;
 
     use crate::environments::runtime::RuntimeEnvironment;
-    use environment_protocol::ids::{JobId, ProviderTargetId};
+    use environment_protocol::ids::ProviderTargetId;
     use environments::{
         CreateEnvironment, DaemonBuild, EnvironmentEndpoint, EnvironmentProviderBindingStore,
         EnvironmentProviderId, EnvironmentProviderStore, EnvironmentProvisionRequestId,
         EnvironmentSource, EnvironmentState, EnvironmentStore, EnvironmentTemplateId,
-        EnvironmentWaitReason, InMemoryEnvironmentRegistryStore, ObservedTarget, OpenEnvironment,
-        PowerState, ProviderCredentialChange, PutEnvironmentProvider,
-        PutEnvironmentProviderBinding, RecordTargetObservation, RegisteredIdentityMode,
-        RegisteredSource, TargetPhase,
+        InMemoryEnvironmentRegistryStore, ObservedTarget, OpenEnvironment, PowerState,
+        ProviderCredentialChange, PutEnvironmentProvider, PutEnvironmentProviderBinding,
+        RecordTargetObservation, RegisteredIdentityMode, RegisteredSource, TargetPhase,
     };
     use harness::{
         BlobRef, ContextEntryKind, FunctionToolSpec, RunId, SessionId, ToolBatchId, ToolCallId,
         ToolId, ToolKind, ToolName, ToolParallelism, ToolSpec, TurnId, WorkflowEndpointRef,
         WorkflowToolDefinition, WorkflowToolId, WorkspaceAccess, WorkspaceAttachment,
-        WorkspaceAttachmentTarget,
         storage::{
-            AppendSessionEvents, CreateSession, InMemoryBlobStore, InMemorySessionStore,
+            AppendSessionEvents, BlobEdge, CreateSession, InMemoryBlobStore, InMemorySessionStore,
             SessionStore,
         },
     };
@@ -2542,13 +2225,13 @@ mod tests {
         },
     };
     use vfs::{
-        CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-        InlineFile, VfsWorkspaceId, VfsWorkspaceRecord, create_inline_snapshot,
+        CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord, InMemoryWorkspaceStore, InlineFile,
+        RevisionAuthor, VfsWorkspaceId, create_inline_snapshot,
     };
 
     use super::*;
 
-    fn visible_tool_result_ref(result: &ToolInvocationResult) -> BlobRef {
+    pub(super) fn visible_tool_result_ref(result: &ToolInvocationResult) -> BlobRef {
         result
             .model_visible_context_entries
             .iter()
@@ -2566,19 +2249,13 @@ mod tests {
             "detach" => "concurrency.detach",
             "sleep" => "concurrency.sleep",
             "environment_read" => "environment.read",
-            "environment_list" => "environment.list",
-            "environment_activate" => "environment.activate",
-            "environment_deactivate" => "environment.deactivate",
             "read_file" => "env.read_file",
-            "env_reference" => "env.reference",
+            "file_reference" => "env.reference",
+            "write_file" => "env.write_file",
             "blob_info" => "blob.info",
             "blob_read" => "blob.read",
             "blob_put" => "blob.put",
-            "run_process" => "env.run_process",
-            "job_read" => "env.job_read",
-            "vfs_read_file" | "VfsRead" => "vfs.read_file",
-            "vfs_materialize" => "vfs.materialize",
-            "vfs_capture" => "vfs.capture",
+            "exec_command" => "env.run_process",
             "web_fetch" => "web.fetch",
             other => other,
         })
@@ -2597,30 +2274,21 @@ mod tests {
         }
     }
 
-    /// An environments grant attaching `attached` with jobs access and
-    /// selection tools: the widest grant, so tests exercise policy through
-    /// the active attachment rather than the tool surface.
-    fn test_environment_policy(attached: &[&str]) -> harness::EnvironmentsFeature {
-        test_environment_policy_with_access(attached, harness::EnvironmentAccess::Jobs)
+    pub(super) fn machine(id: &str) -> Option<harness::SessionEnvironment> {
+        Some(harness::SessionEnvironment {
+            environment_id: id.to_owned(),
+            directory: None,
+        })
     }
 
-    fn test_environment_policy_with_access(
-        attached: &[&str],
-        access: harness::EnvironmentAccess,
-    ) -> harness::EnvironmentsFeature {
-        harness::EnvironmentsFeature {
-            selection: true,
-            environments: attached
-                .iter()
-                .map(|id| harness::EnvironmentAttachment {
-                    environment_id: (*id).to_owned(),
-                    default: false,
-                    access,
-                    working_directory: None,
-                })
-                .collect(),
-            ..harness::EnvironmentsFeature::default()
-        }
+    pub(super) fn granted(access: harness::EnvironmentAccess) -> Option<harness::EnvironmentUse> {
+        Some(harness::EnvironmentUse {
+            access,
+            instructions: false,
+            skills: false,
+            mcp_servers: false,
+            agents: false,
+        })
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2631,11 +2299,7 @@ mod tests {
             EnvironmentAccess::Read,
             EnvironmentAccess::Edit,
             EnvironmentAccess::Exec,
-            EnvironmentAccess::Jobs,
         ] {
-            // Tools are installed for the union of grants; the active
-            // attachment's own access decides at execution.
-            let policy = test_environment_policy_with_access(&["environment-active"], access);
             for (id, allowed) in [
                 ("env.read_file", true),
                 ("env.reference", true),
@@ -2645,30 +2309,46 @@ mod tests {
                 ("env.write_file", access.allows_edit()),
                 ("env.edit_file", access.allows_edit()),
                 ("env.apply_patch", access.allows_edit()),
-                ("vfs.materialize", access.allows_edit()),
-                ("vfs.capture", true),
                 ("env.run_process", access.allows_exec()),
                 ("env.continue_process", access.allows_exec()),
             ] {
                 let blobs = Arc::new(InMemoryBlobStore::new());
-                let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+                let tools =
+                    SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
                 let mut request = per_call_request("read_file", b"{}", &[]);
                 request.call.tool_id = Some(ToolId::new(id));
-                request.active_environment_id = Some(active.clone());
-                request.environment_policy = Some(policy.clone());
-                let denial = environment_tool_denial(Some(&policy), Some(&active), &request.call);
+                if id == harness::CONTINUE_PROCESS_TOOL_ID {
+                    // This one needs the environment of the command that it names.
+                    request.call.arguments_ref = blobs
+                        .put_bytes(br#"{"promise":"promise_1"}"#.to_vec())
+                        .await
+                        .unwrap();
+                    request.call.commands = vec![harness::SessionCommand {
+                        promise_id: harness::PromiseId::from_number(1),
+                        environment_id: active.clone(),
+                        process_id: "cmd-1".to_owned(),
+                        command: "npm run dev".to_owned(),
+                        status: harness::PromiseStatus::Pending,
+                        payload_ref: None,
+                        error_ref: None,
+                        summary: None,
+                    }];
+                }
+                request.environment = machine("environment-active");
+                request.environment_use = granted(access);
+                let denial = environment_tool_denial(request.machine(), &request.call);
                 assert_eq!(denial.is_none(), allowed, "{id} under {access:?}");
                 if let Some(message) = &denial {
                     assert!(
-                        message.contains("environment-active") && message.contains("grants"),
+                        message.contains("environment-active") && message.contains("access"),
                         "{message}"
                     );
                 }
                 if allowed {
                     continue;
                 }
-                // No resolver, workspace attachments, or argument blob: refusal
-                // must happen before resolving any of these effectful resources.
+                // No resolver or workspace attachments, and no other argument blob:
+                // refusal must happen before resolving any of these effectful resources.
                 let result = tools.invoke_call(request).await.unwrap();
                 assert_eq!(result.status, ToolCallStatus::Failed);
                 assert!(
@@ -2676,7 +2356,7 @@ mod tests {
                         .read_text(result.error_ref.as_ref().unwrap())
                         .await
                         .unwrap()
-                        .contains("grants")
+                        .contains("access on environment")
                 );
             }
         }
@@ -2685,8 +2365,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn denied_environment_call_does_not_block_an_independent_vfs_read() {
         let (blobs, tools, session_id, attachments) = session_tools_with_readme_attachment().await;
-        let mut request =
-            per_call_request("vfs_read_file", br#"{"path":"/workspace/README.md"}"#, &[]);
+        let mut request = per_call_request("read_file", br#"{"path":"/workspace/README.md"}"#, &[]);
+        request.call.tool_id = Some(ToolId::new("vfs.read_file"));
         request.session_id = session_id;
         request.workspace_attachments = attachments;
         request.call.arguments_ref = blobs
@@ -2697,11 +2377,8 @@ mod tests {
         denied.call_id = ToolCallId::new("denied");
         denied.tool_id = Some(ToolId::new("env.write_file"));
         let mut batch = request.into_batch_request();
-        batch.active_environment_id = Some(EnvironmentId::new("environment-active"));
-        batch.environment_policy = Some(test_environment_policy_with_access(
-            &["environment-active"],
-            harness::EnvironmentAccess::Read,
-        ));
+        batch.environment = machine("environment-active");
+        batch.environment_use = granted(harness::EnvironmentAccess::Read);
         batch.calls.push(denied);
         let results = invoke_each(&tools, batch).await;
         assert_eq!(results[0].status, ToolCallStatus::Succeeded);
@@ -2720,14 +2397,13 @@ mod tests {
         calls: Vec<harness::ToolInvocationRequest>,
     ) -> ToolInvocationBatchRequest {
         ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id,
             run_id: RunId::new(9),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
@@ -2745,6 +2421,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
@@ -2762,6 +2439,7 @@ mod tests {
             workflow_tool: Some(harness::WorkflowToolCallRuntime::v1(binding.clone(), 0)),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
@@ -2781,21 +2459,20 @@ mod tests {
         results
     }
 
-    fn per_call_request(
+    pub(super) fn per_call_request(
         tool_name: &str,
         arguments: &[u8],
         siblings: &[&str],
     ) -> harness::ToolInvocationCallRequest {
         harness::ToolInvocationCallRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-a"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
@@ -2807,6 +2484,7 @@ mod tests {
                 workflow_tool: None,
                 promise_control: None,
                 remote_mcp: None,
+                commands: Vec::new(),
             },
             sibling_tool_ids: siblings.iter().map(|name| test_tool_id(name)).collect(),
             execution: harness::ToolExecutionSpec::default(),
@@ -2839,7 +2517,7 @@ mod tests {
             2,
         )
         .await;
-        let runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let runtime = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_session_store(sessions.clone());
         let args = b"{}";
         blobs.put_bytes(args.to_vec()).await.unwrap();
@@ -2901,11 +2579,26 @@ mod tests {
             unreachable!("agent_close never reads profiles")
         }
 
-        async fn start_session(
+        async fn new_config(
             &self,
-            _session_id: &SessionId,
-            _profile: api::ProfileSource,
-        ) -> Result<(), api::AgentApiError> {
+            _profile: api::SessionProfile,
+            _environment: Option<api::SessionEnvironment>,
+        ) -> Result<profiles::NewSessionConfig, api::AgentApiError> {
+            unreachable!("agent_close never starts sessions")
+        }
+
+        async fn reserve_assignment(
+            &self,
+            _execution_id: &str,
+            _child: CreateSession,
+            _engine: harness::storage::SessionEngine,
+            _existing: bool,
+            _config: Option<profiles::NewSessionConfig>,
+        ) -> Result<harness::storage::SessionRecord, harness::storage::SessionStoreError> {
+            unreachable!("agent_close never starts sessions")
+        }
+
+        async fn start_session(&self, _session_id: &SessionId) -> Result<(), api::AgentApiError> {
             unreachable!("agent_close never starts sessions")
         }
 
@@ -3000,10 +2693,11 @@ mod tests {
         )
         .await;
         let runtime = Arc::new(ClosingChildRuntime::default());
-        let mut tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
-            .with_session_store(sessions.clone());
+        let mut tools =
+            SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+                .with_session_store(sessions.clone());
         tools.subagent_runtime = Some(runtime.clone() as Arc<dyn SubagentChildRuntime>);
-        let close = |target: &str, grant: Option<harness::SubagentsFeature>| {
+        let close = |target: &str, grant: Option<harness::SubagentsConfig>| {
             let (session_tools, blobs) = (tools.clone(), blobs.clone());
             let args =
                 serde_json::to_vec(&serde_json::json!({ "child_session_id": target })).unwrap();
@@ -3115,7 +2809,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let runtime = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_blob_graph(blobs.clone())
             .with_session_store(sessions.clone());
         let child = blobs.put_bytes(b"child content".to_vec()).await.unwrap();
@@ -3189,9 +2883,10 @@ mod tests {
             })
             .await
             .unwrap();
-        let fresh_runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
-            .with_blob_graph(blobs.clone())
-            .with_session_store(sessions);
+        let fresh_runtime =
+            SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+                .with_blob_graph(blobs.clone())
+                .with_session_store(sessions);
         for reference_input in [serde_json::json!(handle), serde_json::json!(reference)] {
             let args =
                 serde_json::to_vec(&serde_json::json!({"ref":reference_input,"format":"json"}))
@@ -3230,107 +2925,18 @@ mod tests {
         assert_eq!(read.status, ToolCallStatus::Succeeded);
     }
 
-    #[test]
-    fn per_call_batch_rules_flag_only_participating_calls() {
-        for transfer in ["vfs_materialize", "vfs_capture"] {
-            assert!(
-                per_call_batch_rule_violation(&per_call_request(
-                    transfer,
-                    b"{}",
-                    &["environment_activate"],
-                ))
-                .is_some()
-            );
-            assert!(
-                per_call_batch_rule_violation(&per_call_request(
-                    "environment_activate",
-                    b"{}",
-                    &[transfer],
-                ))
-                .is_some()
-            );
-        }
-        // A selection call with an environment-dependent sibling fails, and
-        // an environment-dependent call with a selection sibling fails.
-        assert!(
-            per_call_batch_rule_violation(&per_call_request(
-                "environment_activate",
-                b"{}",
-                &["read_file"]
-            ),)
-            .is_some()
-        );
-        assert!(
-            per_call_batch_rule_violation(&per_call_request(
-                "read_file",
-                b"{}",
-                &["environment_activate"]
-            ),)
-            .is_some()
-        );
-        // Two selection calls in one batch both fail.
-        assert!(
-            per_call_batch_rule_violation(&per_call_request(
-                "environment_activate",
-                b"{}",
-                &["environment_deactivate"],
-            ),)
-            .is_some()
-        );
-        // An unrelated sibling in the same violating batch is untouched.
-        assert!(
-            per_call_batch_rule_violation(&per_call_request(
-                "web_fetch",
-                b"{}",
-                &["environment_activate", "read_file"],
-            ),)
-            .is_none()
-        );
-        // A lone selection call is allowed.
-        assert!(
-            per_call_batch_rule_violation(&per_call_request(
-                "environment_activate",
-                b"{}",
-                &["web_fetch"]
-            ),)
-            .is_none()
-        );
-    }
-
-    #[test]
-    fn environment_read_defaults_to_active_and_accepts_an_explicit_id() {
-        let active = EnvironmentId::new("environment_active");
-        assert_eq!(
-            environment_read_target(EnvironmentReadArgs::default(), Some(&active), None),
-            Ok(active.clone())
-        );
-        assert_eq!(
-            environment_read_target(
-                EnvironmentReadArgs {
-                    environment_id: Some("environment_other".to_owned()),
-                },
-                Some(&active),
-                Some(&test_environment_policy(&["environment_other"])),
-            ),
-            Ok(EnvironmentId::new("environment_other"))
-        );
-        assert_eq!(
-            environment_read_target(EnvironmentReadArgs::default(), None, None),
-            Err(EnvironmentReadTargetError::NoActiveEnvironment)
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn no_active_environment_failure_is_structured_and_model_visible() {
-        let blobs = InMemoryBlobStore::new();
-        let result = failed_structured_result(
-            &blobs,
-            ToolCallId::new("environment-read"),
-            "no_active_environment",
-            "No active environment is selected for this session.",
-        )
-        .await
-        .expect("structured failure");
+    async fn environment_read_without_a_machine_is_structured_and_model_visible() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+            .with_environment_resolver(test_resolver(Arc::new(
+                InMemoryEnvironmentRegistryStore::new(),
+            )));
+        blobs.put_bytes(b"{}".to_vec()).await.unwrap();
+        let result = tools
+            .invoke_call(per_call_request(ENVIRONMENT_READ_TOOL_NAME, b"{}", &[]))
+            .await
+            .expect("structured failure");
 
         assert_eq!(result.status, ToolCallStatus::Failed);
         let error = blobs
@@ -3340,8 +2946,8 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&error).expect("json error"),
             serde_json::json!({
-                "code": "no_active_environment",
-                "message": "No active environment is selected for this session.",
+                "code": "no_environment",
+                "message": "This session has no environment.",
             })
         );
         assert_eq!(
@@ -3444,7 +3050,7 @@ mod tests {
             })
             .await
             .expect("create session");
-        let config = crate::worker::default_session_config(harness::ModelSelection {
+        let config = harness::SessionConfig::new(harness::ModelSelection {
             api_kind: harness::ProviderApiKind::OpenAiResponses,
             provider_id: "test".to_owned(),
             model: "test-model".to_owned(),
@@ -3453,6 +3059,7 @@ mod tests {
             &harness::CoreAgentState::new(),
             harness::CoreAgentCommand::OpenDeclaredSession {
                 config,
+                origin: Default::default(),
                 session_universe_id: universe_id,
                 workflow_tools,
             },
@@ -3504,15 +3111,12 @@ mod tests {
         // Supplied workflow routing wins over a builtin-looking ID. The mismatch
         // must fail validation without demanding VFS setup, and must not take up
         // the sibling's place under the in-flight limit.
-        bad_route.tool_id = Some(test_tool_id("vfs_read_file"));
+        bad_route.tool_id = Some(ToolId::new("vfs.read_file"));
         let mut over_cap = workflow.clone();
         over_cap.call_id = ToolCallId::new("over-cap");
-        let calls = vec![
-            bad_route,
-            workflow,
-            call("vfs_read_file", "ordinary", workflow_args),
-            over_cap,
-        ];
+        let mut ordinary = call("read_file", "ordinary", workflow_args);
+        ordinary.tool_id = Some(ToolId::new("vfs.read_file"));
+        let calls = vec![bad_route, workflow, ordinary, over_cap];
         let expected_ids: Vec<_> = calls.iter().map(|call| call.call_id.clone()).collect();
         let results = tools
             .invoke_batch(ToolInvocationBatchRequest {
@@ -3522,10 +3126,9 @@ mod tests {
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 5,
                 // Nothing here may inspect this nonexistent cwd.
-                vfs_working_directory: Some("/missing".into()),
                 workspace_attachments,
-                active_environment_id: None,
-                environment_policy: Some(test_environment_policy(&[])),
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 calls,
@@ -3562,7 +3165,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn workflow_tool_calls_validate_schema_and_ack_and_a_notify_tool_is_never_limited() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let sessions = Arc::new(InMemorySessionStore::new());
         let (session_id, binding) = workflow_tool_session(blobs.as_ref(), sessions.as_ref()).await;
         let valid_arguments = blobs
@@ -3589,6 +3192,7 @@ mod tests {
             )),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }];
         calls.push(harness::ToolInvocationRequest {
             builtin: None,
@@ -3602,6 +3206,7 @@ mod tests {
             )),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         });
         calls.push(harness::ToolInvocationRequest {
             builtin: None,
@@ -3615,6 +3220,7 @@ mod tests {
             )),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         });
         calls.push(harness::ToolInvocationRequest {
             builtin: None,
@@ -3625,6 +3231,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         });
         calls.extend(
             (0..harness::MAX_IN_FLIGHT_WORKFLOW_TOOL_INVOCATIONS - in_flight_invocation_count).map(
@@ -3640,6 +3247,7 @@ mod tests {
                     )),
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 },
             ),
         );
@@ -3655,16 +3263,16 @@ mod tests {
             )),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         });
         let request = ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id,
             run_id: RunId::new(9),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
@@ -3755,178 +3363,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn job_submit_pins_active_environment_and_provider_policy_in_opaque_context() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
-        let schema_ref = blobs
-            .put_bytes(
-                br#"{"type":"object","properties":{"jobs":{"type":"array","items":{"type":"object"}}},"required":["jobs"],"additionalProperties":false}"#
-                    .to_vec(),
-            )
-            .await
-            .expect("put job schema");
-        let recipe = b"test environment job recipe".to_vec();
-        let recipe_fingerprint = temporal_workflow::workflow_tool_recipe_fingerprint(&recipe);
-        let recipe_ref = blobs.put_bytes(recipe).await.expect("put job recipe");
-        let definition = WorkflowToolDefinition {
-            workflow_tool_id: WorkflowToolId::new(JOB_SUBMIT_WORKFLOW_TOOL_ID),
-            schema_revision: 1,
-            semantic_type: JOB_SUBMIT_WORKFLOW_SEMANTIC_TYPE.to_owned(),
-            tool: ToolSpec {
-                id: ToolId::new(tools::environment::jobs::JOB_SUBMIT_TOOL_NAME),
-                execution: Default::default(),
-                kind: ToolKind::Function(FunctionToolSpec {
-                    description_ref: None,
-                    input_schema_ref: schema_ref,
-                    output_schema_ref: None,
-                    strict: Some(true),
-                    provider_options_ref: None,
-                }),
-                parallelism: ToolParallelism::ParallelSafe,
-            },
-        };
-        let binding = harness::WorkflowToolBinding::admit(
-            uuid::Uuid::from_u128(1),
-            definition,
-            harness::WorkflowToolTarget::Start {
-                start: harness::WorkflowStartRef {
-                    recipe_format: temporal_workflow::WORKFLOW_TOOL_RECIPE_FORMAT_V1,
-                    recipe_revision: 1,
-                    recipe_ref,
-                    recipe_fingerprint,
-                },
-            },
-            harness::WorkflowToolCompletion::Promises {
-                reply_schema_ref: None,
-                deadline_after_ms: None,
-                max_promises: harness::MAX_COMPLETION_PROMISES,
-                key_source: harness::WorkflowToolCompletionKeySource::ArrayItemField {
-                    pointer: "/jobs".to_owned(),
-                    field: "job_id".to_owned(),
-                },
-            },
-        )
-        .expect("admit environment job binding");
-        let arguments_ref = blobs
-            .put_bytes(br#"{"jobs":[{"job_id":"build","argv":["make"]}]}"#.to_vec())
-            .await
-            .expect("put job arguments");
-        let call = harness::ToolInvocationRequest {
-            builtin: None,
-            call_id: ToolCallId::new("call-job-start"),
-            tool_id: Some(binding.definition.tool.id.clone()),
-            tool_name: binding.definition.tool.id.as_wire_name(),
-            arguments_ref: arguments_ref.clone(),
-            workflow_tool: Some(harness::WorkflowToolCallRuntime::v1(binding.clone(), 0)),
-            promise_control: None,
-            remote_mcp: None,
-        };
-        let mut request = ToolInvocationBatchRequest {
-            vfs_working_directory: None,
-            session_id: SessionId::new("session-job-start"),
-            run_id: RunId::new(1),
-            turn_id: TurnId::new(1),
-            batch_id: ToolBatchId::new(1),
-            promise_id_base: 1,
-            active_environment_id: Some(EnvironmentId::new("environment-original")),
-            environment_policy: Some(test_environment_policy(&["environment-original"])),
-            subagents_policy: None,
-            code_mode_policy: None,
-            workspace_attachments: Vec::new(),
-            calls: vec![call.clone()],
-        };
-        request.environment_policy.as_mut().unwrap().environments[0].working_directory =
-            Some("/project".into());
-        let tools = SessionTools::new(blobs.clone(), catalog);
-
-        let first = tools
-            .invoke_batch(request.clone())
-            .await
-            .expect("invoke job_submit")
-            .completed_result()
-            .expect("completed job_submit");
-        assert_eq!(first.results[0].status, ToolCallStatus::Succeeded);
-        let effect = &first.results[0].effects[0];
-        assert_eq!(
-            effect.refs.get("arguments_ref").map(BlobRef::as_str),
-            Some(arguments_ref.as_str())
-        );
-        let context_ref = effect
-            .refs
-            .get("execution_context_ref")
-            .expect("execution context ref")
-            .clone();
-        let context: JobSubmitExecutionContextV1 = serde_json::from_slice(
-            &blobs
-                .read_bytes(&context_ref)
-                .await
-                .expect("read execution context"),
-        )
-        .expect("decode execution context");
-        assert_eq!(context.environment_id, "environment-original");
-        assert_eq!(context.working_directory.as_deref(), Some("/project"));
-        let mut code_call = request.call_request(0, Default::default()).unwrap();
-        code_call.call.call_id = ToolCallId::new("code-tool:job-submit");
-        code_call.promise_id_base = 65;
-        let CodeToolCallExecution::Completed(code_call) = tools
-            .invoke_code_tool_call_execution(code_call)
-            .await
-            .expect("prepare code tool job")
-        else {
-            panic!("code tool job effects")
-        };
-        assert_eq!(code_call.status, ToolCallStatus::Succeeded);
-        assert_eq!(
-            code_call.effects[0].refs["execution_context_ref"],
-            context_ref
-        );
-        let promises: BTreeMap<String, String> =
-            serde_json::from_str(&code_call.effects[0].data["completion_promises"]).unwrap();
-        assert_eq!(promises["build"], "promise_65");
-        let retried = tools
-            .invoke_batch(request)
-            .await
-            .expect("retry job_submit")
-            .completed_result()
-            .expect("completed retry");
-        assert_eq!(retried, first);
-
-        let missing_active = tools
-            .invoke_batch(ToolInvocationBatchRequest {
-                vfs_working_directory: None,
-                session_id: SessionId::new("session-job-start"),
-                run_id: RunId::new(2),
-                turn_id: TurnId::new(1),
-                batch_id: ToolBatchId::new(1),
-                promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: Some(test_environment_policy(&[])),
-                subagents_policy: None,
-                code_mode_policy: None,
-                workspace_attachments: Vec::new(),
-                calls: vec![call.clone()],
-            })
-            .await
-            .expect("invoke job_submit without active environment")
-            .completed_result()
-            .expect("completed missing-active call");
-        assert_eq!(missing_active.results[0].status, ToolCallStatus::Failed);
-        assert!(missing_active.results[0].effects.is_empty());
-        let error = blobs
-            .read_text(
-                missing_active.results[0]
-                    .error_ref
-                    .as_ref()
-                    .expect("missing-active error"),
-            )
-            .await
-            .expect("read missing-active error");
-        assert!(error.contains("requires an active environment"));
-    }
-
-    /// The `agent_run` system binding as the gateway admits it: a
-    /// start-on-call recipe with joined completion.
-    #[tokio::test(flavor = "current_thread")]
     async fn a_tool_with_replies_is_refused_at_its_in_flight_limit_and_says_so() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let sessions = Arc::new(InMemorySessionStore::new());
@@ -3948,18 +3384,18 @@ mod tests {
             )),
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
         let limit = harness::MAX_IN_FLIGHT_WORKFLOW_TOOL_INVOCATIONS;
-        let results = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let results = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .invoke_batch(ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id,
                 run_id: RunId::new(9),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -3984,6 +3420,8 @@ mod tests {
         );
     }
 
+    /// The `agent_run` system binding as the gateway admits it: a
+    /// start-on-call recipe with joined completion.
     async fn agent_run_binding(blobs: &InMemoryBlobStore) -> harness::WorkflowToolBinding {
         subagent_binding(blobs, tools::subagents::SubagentToolKind::Run).await
     }
@@ -4036,16 +3474,10 @@ mod tests {
     fn subagents_policy(
         agents: &[&str],
         limits: harness::SubagentLimits,
-    ) -> harness::SubagentsFeature {
-        harness::SubagentsFeature {
-            agents: agents
-                .iter()
-                .map(|profile_id| harness::SubagentAgentConfig {
-                    profile_id: (*profile_id).to_owned(),
-                })
-                .collect(),
+    ) -> harness::SubagentsConfig {
+        harness::SubagentsConfig {
+            agents: agents.iter().map(|id| (*id).to_owned()).collect(),
             limits,
-            ..harness::SubagentsFeature::default()
         }
     }
 
@@ -4053,21 +3485,20 @@ mod tests {
         blobs: &InMemoryBlobStore,
         binding: &harness::WorkflowToolBinding,
         arguments: &[u8],
-        policy: Option<harness::SubagentsFeature>,
+        policy: Option<harness::SubagentsConfig>,
     ) -> ToolInvocationBatchRequest {
         let arguments_ref = blobs
             .put_bytes(arguments.to_vec())
             .await
             .expect("put agent arguments");
         ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-parent"),
             run_id: RunId::new(7),
             turn_id: TurnId::new(2),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: policy,
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
@@ -4080,6 +3511,7 @@ mod tests {
                 workflow_tool: Some(harness::WorkflowToolCallRuntime::v1(binding.clone(), 0)),
                 promise_control: None,
                 remote_mcp: None,
+                commands: Vec::new(),
             }],
         }
     }
@@ -4113,7 +3545,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_session_store(sessions.clone());
         let call = |session: &str, args: serde_json::Value| {
             let blobs = blobs.clone();
@@ -4246,7 +3678,7 @@ mod tests {
     async fn agent_run_requires_the_subagents_grant() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = agent_run_binding(&blobs).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let request = agent_run_batch(
             &blobs,
             &binding,
@@ -4270,7 +3702,8 @@ mod tests {
         for kind in [SubagentToolKind::Run, SubagentToolKind::Delegate] {
             let blobs = Arc::new(InMemoryBlobStore::new());
             let binding = subagent_binding(&blobs, kind).await;
-            let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+            let tools =
+                SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
             let mut request = agent_run_batch(
                 &blobs,
                 &binding,
@@ -4372,80 +3805,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn code_tool_job_run_pins_active_environment_before_emitting_joined_work() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
-        let recipe = b"code tool job recipe";
-        let binding = harness::WorkflowToolBinding::admit(
-            uuid::Uuid::from_u128(1),
-            WorkflowToolDefinition {
-                workflow_tool_id: WorkflowToolId::new(JOB_RUN_WORKFLOW_TOOL_ID),
-                schema_revision: 1,
-                semantic_type: JOB_RUN_WORKFLOW_SEMANTIC_TYPE.to_owned(),
-                tool: tools::definitions::register(
-                    "env.job_run",
-                    Default::default(),
-                    ToolParallelism::ParallelSafe,
-                    Default::default(),
-                ),
-            },
-            harness::WorkflowToolTarget::Start {
-                start: harness::WorkflowStartRef {
-                    recipe_format: temporal_workflow::WORKFLOW_TOOL_RECIPE_FORMAT_V1,
-                    recipe_revision: 1,
-                    recipe_ref: blobs.put_bytes(recipe.to_vec()).await.unwrap(),
-                    recipe_fingerprint: temporal_workflow::workflow_tool_recipe_fingerprint(recipe),
-                },
-            },
-            harness::WorkflowToolCompletion::Joined {
-                reply_schema_ref: None,
-                deadline_after_ms: Some(tools::environment::jobs::JOB_RUN_DEADLINE_AFTER_MS),
-            },
-        )
-        .unwrap();
-        let arguments = br#"{"argv":["make"]}"#;
-        let mut request = per_call_request("job_run", arguments, &[]);
-        request.call.tool_id = Some(ToolId::new("env.job_run"));
-        request.call.call_id = ToolCallId::new("code-tool:job-run");
-        request.call.arguments_ref = blobs.put_bytes(arguments.to_vec()).await.unwrap();
-        request.call.workflow_tool = Some(harness::WorkflowToolCallRuntime::v1(binding, 0));
-        request.active_environment_id = Some(EnvironmentId::new("environment-original"));
-        request.environment_policy = Some(test_environment_policy(&["environment-original"]));
-        request.promise_id_base = 129;
-        let CodeToolCallExecution::Completed(result) = tools
-            .invoke_code_tool_call_execution(request.clone())
-            .await
-            .unwrap()
-        else {
-            panic!("code tool job_run preparation")
-        };
-        assert_eq!(result.status, ToolCallStatus::Succeeded);
-        let context_ref = result.effects[0].refs["execution_context_ref"].clone();
-        let context: JobSubmitExecutionContextV1 =
-            serde_json::from_slice(&blobs.read_bytes(&context_ref).await.unwrap()).unwrap();
-        assert_eq!(context.environment_id, "environment-original");
-        let promises: BTreeMap<String, String> =
-            serde_json::from_str(&result.effects[0].data["completion_promises"]).unwrap();
-        assert_eq!(promises[harness::REPLY_COMPLETION_KEY], "promise_129");
-        request.active_environment_id = None;
-        let CodeToolCallExecution::Completed(denied) = tools
-            .invoke_code_tool_call_execution(request)
-            .await
-            .unwrap()
-        else {
-            panic!("job requires active environment")
-        };
-        assert!(
-            failure_text(&blobs, &denied)
-                .await
-                .contains("requires an active environment")
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn code_tool_await_returns_wait_facts_and_rejects_invalid_arguments() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let mut request = per_call_request(
             "await",
             br#"{"promises":["promise_4","promise_5"],"mode":"any","timeout_ms":1000}"#,
@@ -4494,7 +3856,7 @@ mod tests {
     async fn agent_run_rejects_agents_outside_the_catalog_and_invalid_briefs() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = agent_run_binding(&blobs).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let policy = subagents_policy(&["reviewer", "planner"], harness::SubagentLimits::default());
 
         let unlisted = tools
@@ -4590,7 +3952,8 @@ mod tests {
                 joins: Default::default(),
                 event: harness::CoreAgentEvent::Lifecycle(
                     harness::CoreAgentLifecycleEvent::Opened {
-                        config: crate::worker::default_session_config(test_builtin_runtime().model),
+                        config: harness::SessionConfig::new(test_builtin_runtime().model),
+                        origin: Default::default(),
                     },
                 ),
             })
@@ -4609,7 +3972,7 @@ mod tests {
             .unwrap();
 
         let binding = agent_run_binding(&blobs).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_session_store(sessions);
         for (caller, grant, reason) in [
             (foreign, "reviewer", "open direct child"),
@@ -4635,47 +3998,24 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn environment_agent_pins_its_exec_attachment_and_cwd() {
+    async fn an_agent_of_the_machine_gets_the_machine_and_the_directory() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = agent_run_binding(&blobs).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let mut request = agent_run_batch(
             &blobs,
             &binding,
-            br#"{"environment_agent":{"environment_id":"review","agent_id":"codex"},"input":"Review the patch"}"#,
-            Some(harness::SubagentsFeature {
-                allow_environment_agents: true,
-                ..Default::default()
-            }),
+            br#"{"environment_agent":"codex","input":"Review the patch"}"#,
+            Some(harness::SubagentsConfig::default()),
         )
         .await;
-        request.active_environment_id = Some(EnvironmentId::new("active"));
-        let attachment = |id: &str, access| harness::EnvironmentAttachment {
-            environment_id: id.into(),
-            access,
-            working_directory: Some(format!("/{id}")),
-            default: false,
-        };
-        for (enabled, target_access, should_allow) in [
-            (true, None, false),
-            (true, Some(harness::EnvironmentAccess::Edit), false),
-            (false, Some(harness::EnvironmentAccess::Exec), false),
-            (true, Some(harness::EnvironmentAccess::Exec), true),
-            (true, Some(harness::EnvironmentAccess::Jobs), true),
-        ] {
-            let mut environments = vec![attachment("active", harness::EnvironmentAccess::Exec)];
-            if let Some(access) = target_access {
-                environments.push(attachment("review", access));
-            }
-            request.environment_policy = Some(harness::EnvironmentsFeature {
-                environments,
-                ..Default::default()
-            });
-            request
-                .subagents_policy
-                .as_mut()
-                .unwrap()
-                .allow_environment_agents = enabled;
+        request.environment = Some(harness::SessionEnvironment {
+            environment_id: "review".into(),
+            directory: Some("shop".into()),
+        });
+        for agents in [false, true] {
+            request.environment_use = granted(harness::EnvironmentAccess::Exec);
+            request.environment_use.as_mut().unwrap().agents = agents;
             let result = tools
                 .invoke_batch(request.clone())
                 .await
@@ -4683,7 +4023,7 @@ mod tests {
                 .completed_result()
                 .unwrap();
             let call = &result.results[0];
-            if should_allow {
+            if agents {
                 assert_eq!(call.status, ToolCallStatus::Succeeded);
                 let reference = &call.effects[0].refs["execution_context_ref"];
                 let context: SubagentExecutionContext =
@@ -4691,16 +4031,13 @@ mod tests {
                 let pin = context.external.unwrap();
                 assert_eq!(pin.environment_id, "review");
                 assert_eq!(pin.agent_id, "codex");
-                assert_eq!(
-                    context.external_working_directory.as_deref(),
-                    Some("/review")
-                );
+                assert_eq!(context.parent_environment, request.environment);
             } else {
                 assert_eq!(call.status, ToolCallStatus::Failed);
                 assert!(
                     failure_text(&blobs, call)
                         .await
-                        .contains("exec or jobs attachment")
+                        .contains("may not delegate")
                 );
                 assert!(call.effects.is_empty());
             }
@@ -4711,19 +4048,20 @@ mod tests {
     async fn agent_run_pins_the_grant_and_parent_identity_in_the_execution_context() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = agent_run_binding(&blobs).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let limits = harness::SubagentLimits {
             max_depth: 1,
             max_concurrent: 2,
             run_timeout_ms: Some(45_000),
         };
-        let request = agent_run_batch(
+        let mut request = agent_run_batch(
             &blobs,
             &binding,
             br#"{"agent":"reviewer","input":"review PR 1","label":"reviewer: PR 1"}"#,
             Some(subagents_policy(&["reviewer"], limits)),
         )
         .await;
+        request.environment = machine("environment-original");
 
         let first = tools
             .invoke_batch(request.clone())
@@ -4757,10 +4095,39 @@ mod tests {
                 7,
                 "reviewer".to_owned(),
                 limits,
-                None
+                machine("environment-original")
             )
         );
         assert_eq!(context.version, SubagentExecutionContext::VERSION);
+
+        // A script prepares the same call with the same pins.
+        let mut from_script = request.call_request(0, Default::default()).unwrap();
+        from_script.call.call_id = ToolCallId::new("code-tool:agent-run");
+        let CodeToolCallExecution::Completed(from_script) = tools
+            .invoke_code_tool_call_execution(from_script)
+            .await
+            .expect("prepare agent_run from a script")
+        else {
+            panic!("a workflow tool call never waits here")
+        };
+        assert_eq!(
+            from_script.effects[0].refs["execution_context_ref"],
+            context_ref
+        );
+
+        // The environment of a later call is that call's own.
+        let mut switched = request.clone();
+        switched.environment = None;
+        let switched = tools
+            .invoke_batch(switched)
+            .await
+            .expect("invoke agent_run without a machine")
+            .completed_result()
+            .expect("completed batch");
+        assert_ne!(
+            switched.results[0].effects[0].refs["execution_context_ref"],
+            context_ref
+        );
 
         // Admission is idempotent per call identity.
         let retried = tools
@@ -4816,7 +4183,7 @@ mod tests {
         blobs: &InMemoryBlobStore,
         binding: &harness::WorkflowToolBinding,
         args: &[u8],
-        policy: Option<harness::CodeModeFeature>,
+        policy: Option<harness::CodeModeConfig>,
     ) -> ToolInvocationBatchRequest {
         let mut request = agent_run_batch(blobs, binding, args, None).await;
         request.calls[0].tool_name = ToolName::new(tools::code::CODE_EXECUTE_TOOL_NAME);
@@ -4825,20 +4192,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn code_execute_pins_source_narrowed_grant_and_identity() {
+    async fn code_execute_pins_source_limits_and_identity() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_blob_graph(blobs.clone());
         let binding = code_binding(&blobs, tools::code::CODE_EXECUTION_DEADLINE_CEILING_MS).await;
-        let policy = harness::CodeModeFeature {
-            allowed_tools: Some(vec!["read_file".into(), "code_execute".into()]),
-            ..Default::default()
-        };
         let request = code_batch(
             &blobs,
             &binding,
             br#"{"code":"return 7;","timeout_ms":50}"#,
-            Some(policy),
+            Some(Default::default()),
         )
         .await;
         let first = tools
@@ -4854,10 +4217,6 @@ mod tests {
         assert_eq!(context.parent_session_id, "session-parent");
         assert_eq!(context.parent_run_id, 7);
         assert_eq!(context.limits.timeout_ms, 50);
-        assert_eq!(
-            context.allowed_tools,
-            Some(std::collections::BTreeSet::from([ToolId::new("read_file")]))
-        );
         assert_eq!(
             blobs.read_text(&context.source_ref).await.unwrap(),
             "return 7;"
@@ -4877,37 +4236,24 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn code_execute_rejects_missing_grant_budget_expansion_and_forged_context() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let binding = code_binding(&blobs, tools::code::CODE_EXECUTION_DEADLINE_CEILING_MS).await;
         for (args, policy) in [
             (br#"{"code":"return 7;"}"#.as_slice(), None),
             (
                 br#"{"code":"return 7;","timeout_ms":30001}"#.as_slice(),
-                Some(harness::CodeModeFeature {
-                    limits: harness::CodeModeLimits {
-                        timeout_ms: 30_000,
-                        ..Default::default()
-                    },
+                Some(harness::CodeModeConfig {
+                    timeout_ms: 30_000,
                     ..Default::default()
                 }),
             ),
             (
                 br#"{"code":"return 7;","timeout_ms":0}"#.as_slice(),
-                Some(harness::CodeModeFeature::default()),
+                Some(Default::default()),
             ),
             (
                 br#"{"code":"return 7;","source_ref":"forged"}"#.as_slice(),
-                Some(harness::CodeModeFeature::default()),
-            ),
-            (
-                br#"{"code":"return 7;"}"#.as_slice(),
-                Some(harness::CodeModeFeature {
-                    limits: harness::CodeModeLimits {
-                        max_source_bytes: 3,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+                Some(Default::default()),
             ),
         ] {
             let request = code_batch(&blobs, &binding, args, policy).await;
@@ -4944,11 +4290,6 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct TestCatalog {
-        workspaces: Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-    }
-
-    #[derive(Default)]
     struct RecordingProcessExecutor {
         requests: Mutex<Vec<ProcessRequest>>,
     }
@@ -4970,6 +4311,8 @@ mod tests {
                 stderr: StreamOutput::default(),
                 omitted_bytes: 0,
                 leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
             })
         }
 
@@ -4983,99 +4326,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
-    impl VfsWorkspaceStore for TestCatalog {
-        async fn create_workspace(
-            &self,
-            record: CreateVfsWorkspaceRecord,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let workspace = VfsWorkspaceRecord {
-                workspace_id: record.workspace_id,
-                display_name: record.display_name,
-                base_snapshot_ref: record.base_snapshot_ref,
-                head_snapshot_ref: record.head_snapshot_ref,
-                head_totals: record.head_totals,
-                revision: 0,
-                created_at_ms: record.created_at_ms,
-                updated_at_ms: record.created_at_ms,
-            };
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .insert(workspace.workspace_id.clone(), workspace.clone());
-            Ok(workspace)
-        }
-
-        async fn read_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
-        }
-
-        async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-            Ok(self
-                .workspaces
-                .lock()
-                .expect("workspace lock")
-                .values()
-                .cloned()
-                .collect())
-        }
-
-        async fn compare_and_set_head(
-            &self,
-            request: CompareAndSetVfsWorkspaceHead,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let mut workspaces = self.workspaces.lock().expect("workspace lock");
-            let workspace = workspaces.get_mut(&request.workspace_id).ok_or_else(|| {
-                VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                }
-            })?;
-            if let Some(expected_revision) = request.expected_revision
-                && workspace.revision != expected_revision
-            {
-                return Err(VfsCatalogError::RevisionConflict {
-                    workspace_id: request.workspace_id,
-                    expected_revision,
-                    actual_revision: workspace.revision,
-                });
-            }
-            if let Some(display_name) = request.display_name {
-                workspace.display_name = Some(display_name);
-            }
-            workspace.head_snapshot_ref = request.new_head_snapshot_ref;
-            workspace.head_totals = request.new_head_totals;
-            workspace.revision += 1;
-            workspace.updated_at_ms = request.updated_at_ms;
-            Ok(workspace.clone())
-        }
-
-        async fn delete_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .remove(workspace_id)
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
-        }
-    }
-
     async fn session_tools_with_readme_attachment() -> (
         Arc<InMemoryBlobStore>,
         SessionTools,
@@ -5083,7 +4333,7 @@ mod tests {
         Vec<WorkspaceAttachment>,
     ) {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let session_id = SessionId::new("session_1");
         let snapshot = create_inline_snapshot(
             blobs.as_ref(),
@@ -5101,16 +4351,15 @@ mod tests {
                 display_name: None,
                 base_snapshot_ref: Some(snapshot.snapshot_ref.clone()),
                 head_snapshot_ref: snapshot.snapshot_ref,
-                head_totals: snapshot.manifest.totals.clone(),
+                head_totals: snapshot.totals,
+                author: RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await
             .expect("workspace");
         let workspace_attachments = vec![WorkspaceAttachment {
             path: "/workspace".to_owned(),
-            target: WorkspaceAttachmentTarget::Workspace {
-                workspace_id: workspace_id.to_string(),
-            },
+            workspace_id: workspace_id.to_string(),
             access: WorkspaceAccess::Edit,
         }];
         let tools = SessionTools::new(blobs.clone(), catalog);
@@ -5133,7 +4382,7 @@ mod tests {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    mod transfers {
+    mod contents {
         use super::*;
         use environment_protocol::handshake::ImplementationInfo;
 
@@ -5185,136 +4434,80 @@ mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
-        async fn hosted_transfer_dispatch_loads_both_domains_and_publishes_capture() {
+        async fn hosted_calls_refer_to_files_of_a_machine_and_write_them() {
             for api_kind in [
                 ProviderApiKind::OpenAiResponses,
                 ProviderApiKind::AnthropicMessages,
                 ProviderApiKind::OpenAiCompletions,
             ] {
-                let (blobs, tools, session_id, workspace_attachments) =
-                    session_tools_with_readme_attachment().await;
+                let blobs = Arc::new(InMemoryBlobStore::new());
                 let temp = tempfile::tempdir().unwrap();
-                let root = temp.path().canonicalize().unwrap().join("root");
+                let base = temp.path().canonicalize().unwrap();
+                let root = base.join("root");
                 std::fs::create_dir_all(&root).unwrap();
-                let client =
-                    in_process_envd(&root, &temp.path().canonicalize().unwrap().join("state"))
-                        .await;
+                std::fs::write(root.join("source.bin"), b"\0content\xff").unwrap();
+                let client = in_process_envd(&root, &base.join("state")).await;
+                let (_, context) = RemoteEnvironmentConnection::new(client)
+                    .with_cwd(FsPath::new(root.to_string_lossy()).unwrap())
+                    .into_contexts(blobs.clone());
                 let environment =
                     test_environment(blobs.clone(), Arc::new(RecordingProcessExecutor::default()));
-                let mut context = environment.tool_context().clone();
-                context.process_cwd = Some(FsPath::new(root.to_string_lossy()).unwrap());
-                context.transfer = Some(Arc::new(client));
-                let environment =
-                    RuntimeEnvironment::from_resource(environment.resource().clone(), context);
-                let tools = tools
-                    .with_blob_graph(blobs.clone())
-                    .with_environment(environment);
-                let args = serde_json::to_vec(&serde_json::json!({
-                    "source_vfs_path": "/workspace/README.md",
-                    "destination_environment_path": "./created/nested/README.md",
-                }))
-                .unwrap();
-                let mut request = per_call_request("vfs_materialize", &args, &[]);
-                request.session_id = session_id;
-                request.workspace_attachments = workspace_attachments.clone();
-                request.active_environment_id = Some(EnvironmentId::new("test"));
-                request.environment_policy = Some(test_environment_policy(&["test"]));
-                request.call.arguments_ref = blobs.put_bytes(args).await.unwrap();
-                let builtin = request.call.builtin.as_mut().unwrap();
-                builtin.model.api_kind = api_kind;
-                builtin.spec.settings = serde_json::json!({"presentation":"provider_default"});
+                let environment = RuntimeEnvironment::from_resource(
+                    environment.resource().clone(),
+                    context.with_environment_id("test"),
+                );
+                let tools =
+                    SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+                        .with_blob_graph(blobs.clone())
+                        .with_environment(environment);
+                let claude = api_kind == ProviderApiKind::AnthropicMessages;
+                let call = async |id: &str, name: &str, arguments: serde_json::Value| {
+                    let args = serde_json::to_vec(&arguments).unwrap();
+                    let mut request = per_call_request(name, &args, &[]);
+                    request.environment = machine("test");
+                    request.environment_use = granted(harness::EnvironmentAccess::Exec);
+                    request.call.call_id = ToolCallId::new(id);
+                    request.call.arguments_ref = blobs.put_bytes(args).await.unwrap();
+                    if claude && name == "write_file" {
+                        request.call.tool_name = ToolName::new("Write");
+                    }
+                    let builtin = request.call.builtin.as_mut().unwrap();
+                    builtin.model.api_kind = api_kind.clone();
+                    builtin.spec.settings = serde_json::json!({"presentation":"provider_default"});
+                    request
+                };
+                let path_key = if claude { "file_path" } else { "path" };
+
+                let request = call(
+                    "reference",
+                    "file_reference",
+                    serde_json::json!({"path":"source.bin"}),
+                )
+                .await;
+                let result = tools.invoke_call(request).await.unwrap();
+                let output = succeeded(&blobs, &result).await;
+                let content = BlobRef::from_bytes(b"\0content\xff");
+                assert_eq!(output["content_ref"], content.as_str());
+                assert_eq!(output["source"]["kind"], "environment");
+                assert_eq!(output["source"]["id"], "test");
+                assert_eq!(result.attachments.len(), 1);
+                let kept = BlobEdge::contains(result.output_ref.unwrap(), content);
+                assert!(blobs.edges().contains(&kept));
+
+                let arguments =
+                    serde_json::json!({path_key:"created/nested/copy.bin", "content_ref":output});
+                let request = call("write", "write_file", arguments).await;
                 let result = tools.invoke_call(request.clone()).await.unwrap();
                 succeeded(&blobs, &result).await;
                 assert_eq!(
-                    std::fs::read(root.join("created/nested/README.md")).unwrap(),
-                    b"hello\n"
+                    std::fs::read(root.join("created/nested/copy.bin")).unwrap(),
+                    b"\0content\xff"
                 );
 
-                // A completed retry through the hosted path must keep its operation
-                // identity and preserve edits made after publication.
-                std::fs::write(root.join("created/nested/README.md"), b"environment edit").unwrap();
-                succeeded(&blobs, &tools.invoke_call(request.clone()).await.unwrap()).await;
+                let mut unattached = request;
+                unattached.environment = None;
                 assert_eq!(
-                    std::fs::read(root.join("created/nested/README.md")).unwrap(),
-                    b"environment edit"
-                );
-
-                let mut capture = request.clone();
-                capture.call.call_id = ToolCallId::new("capture");
-                capture.call.tool_id = Some(test_tool_id("vfs_capture"));
-                capture.call.tool_name = ToolName::new("vfs_capture");
-                capture.call.arguments_ref = blobs
-                    .put_bytes(
-                        serde_json::to_vec(&serde_json::json!({
-                            "source_environment_path":"./created/nested/README.md",
-                            "destination_vfs_path":"/workspace/results/nested/captured.txt",
-                        }))
-                        .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-                let result = tools.invoke_call(capture.clone()).await.unwrap();
-                let output = succeeded(&blobs, &result).await;
-                assert_eq!(output["published"], true);
-                let workspace = tools
-                    .workspace_store
-                    .read_workspace(&VfsWorkspaceId::new("workspace_1"))
-                    .await
-                    .unwrap();
-                let manifest =
-                    vfs::read_snapshot_manifest(blobs.as_ref(), &workspace.head_snapshot_ref)
-                        .await
-                        .unwrap();
-                assert_eq!(
-                    vfs::read_snapshot_file(
-                        blobs.as_ref(),
-                        &manifest,
-                        &vfs::VfsPath::parse("/results/nested/captured.txt").unwrap()
-                    )
-                    .await
-                    .unwrap(),
-                    b"environment edit"
-                );
-                assert_eq!(
-                    vfs::read_snapshot_file(
-                        blobs.as_ref(),
-                        &manifest,
-                        &vfs::VfsPath::parse("/README.md").unwrap()
-                    )
-                    .await
-                    .unwrap(),
-                    b"hello\n"
-                );
-                let output_ref = result.output_ref.unwrap();
-                let snapshot_ref =
-                    BlobRef::parse(output["snapshot_ref"].as_str().unwrap()).unwrap();
-                assert!(
-                    blobs
-                        .edges()
-                        .contains(&BlobEdge::contains(output_ref, snapshot_ref))
-                );
-                assert!(
-                    !result.effects.is_empty(),
-                    "workspace effects must be drained from the VFS context"
-                );
-
-                // Attachment permissions are enforced even if a call has an admitted
-                // editing-tool identity.
-                capture.call.call_id = ToolCallId::new("capture-readonly");
-                capture.workspace_attachments[0].access = WorkspaceAccess::Read;
-                assert_eq!(
-                    tools.invoke_call(capture).await.unwrap().status,
-                    ToolCallStatus::Failed
-                );
-                request.workspace_attachments.clear();
-                assert_eq!(
-                    tools.invoke_call(request.clone()).await.unwrap().status,
-                    ToolCallStatus::Failed
-                );
-                request.workspace_attachments = workspace_attachments;
-                request.active_environment_id = None;
-                assert_eq!(
-                    tools.invoke_call(request).await.unwrap().status,
+                    tools.invoke_call(unattached).await.unwrap().status,
                     ToolCallStatus::Failed
                 );
             }
@@ -5326,6 +4519,8 @@ mod tests {
             version: Some("test".to_owned()),
             git_sha: None,
             protocol_version: environment_protocol::ENVD_PROTOCOL_VERSION,
+            protocol_revision: environment_protocol::ENVD_PROTOCOL_REVISION,
+            os: None,
         }
     }
 
@@ -5342,6 +4537,9 @@ mod tests {
             idle: None,
             display_name: None,
             metadata: BTreeMap::new(),
+            variables: BTreeMap::new(),
+            network: None,
+            workspaces: BTreeMap::new(),
             created_at_ms,
         }
     }
@@ -5364,7 +4562,7 @@ mod tests {
         record
     }
 
-    async fn register_test_environment_provider(
+    pub(super) async fn register_test_environment_provider(
         store: &InMemoryEnvironmentRegistryStore,
         provider_id: &str,
     ) {
@@ -5394,7 +4592,7 @@ mod tests {
 
     /// Create a provisioned environment and open it, as the reconciler does
     /// after its first handshake.
-    async fn open_test_environment(
+    pub(super) async fn open_test_environment(
         store: &InMemoryEnvironmentRegistryStore,
         environment_id: &str,
         provider_id: &str,
@@ -5418,6 +4616,8 @@ mod tests {
                     phase: TargetPhase::Active,
                     power: Some(PowerState::Running),
                     message: None,
+                    mounts: Vec::new(),
+                    network: None,
                     observed_at_ms: opened_at_ms,
                 },
                 public_endpoint: None,
@@ -5436,7 +4636,7 @@ mod tests {
             .expect("open environment");
     }
 
-    fn test_resolver(
+    pub(super) fn test_resolver(
         registry: Arc<InMemoryEnvironmentRegistryStore>,
     ) -> crate::environments::resolver::EnvironmentResolver {
         crate::environments::resolver::EnvironmentResolver::new(registry)
@@ -5453,6 +4653,8 @@ mod tests {
                 phase: TargetPhase::Active,
                 power: Some(PowerState::Paused),
                 message: None,
+                mounts: Vec::new(),
+                network: None,
                 observed_at_ms: 3,
             });
         }
@@ -5545,6 +4747,8 @@ mod tests {
                         phase: TargetPhase::Active,
                         power,
                         message: None,
+                        mounts: Vec::new(),
+                        network: None,
                         observed_at_ms: 11,
                     },
                     public_endpoint: None,
@@ -5553,17 +4757,15 @@ mod tests {
                 })
                 .await
                 .expect("observe power");
-            let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
-                .with_environment_resolver(test_resolver(registry));
+            let tools =
+                SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+                    .with_environment_resolver(test_resolver(registry));
             blobs.put_bytes(b"{}".to_vec()).await.expect("arguments");
 
-            for tool_name in ["environment_read", "environment_list"] {
-                let mut request = per_call_request(tool_name, b"{}", &[]);
-                request.active_environment_id = Some(environment_id.clone());
-                request.environment_policy = Some(test_environment_policy(&[
-                    "environment-allowed-1",
-                    "environment-allowed-2",
-                ]));
+            {
+                let mut request = per_call_request(ENVIRONMENT_READ_TOOL_NAME, b"{}", &[]);
+                request.environment = machine(environment_id.as_str());
+                request.environment_use = granted(harness::EnvironmentAccess::Exec);
                 let result = tools.invoke_call(request).await.expect("invoke tool");
                 assert_eq!(result.status, ToolCallStatus::Succeeded);
                 let output: serde_json::Value = serde_json::from_str(
@@ -5574,35 +4776,29 @@ mod tests {
                 )
                 .expect("decode output");
                 let definition =
-                    tools::environment::control::environment_control_tool_definitions(true)
+                    tools::environment::control::environment_control_tool_definitions()
                         .unwrap()
-                        .into_iter()
-                        .find(|definition| definition.name.as_str() == tool_name)
-                        .unwrap();
+                        .remove(0);
                 jsonschema::validator_for(&definition.output_schema.unwrap())
                     .unwrap()
                     .validate(&output)
                     .expect("actual environment output matches its advertised schema");
-                let view = if tool_name == "environment_read" {
-                    &output
-                } else {
-                    &output["environments"][0]
-                };
+                let view = &output;
                 assert_eq!(view["status"], expected_status);
-                assert!(view.get("provider_id").is_none(), "{tool_name}: {view}");
-                assert!(view.get("observed_at_ms").is_none(), "{tool_name}: {view}");
-                assert!(view.get("platform").is_none(), "{tool_name}: {view}");
-                assert!(view.get("capabilities").is_none(), "{tool_name}: {view}");
+                assert!(view.get("provider_id").is_none(), "{view}");
+                assert!(view.get("observed_at_ms").is_none(), "{view}");
+                assert!(view.get("platform").is_none(), "{view}");
+                assert!(view.get("capabilities").is_none(), "{view}");
                 match expected_message {
                     Some(message) => assert_eq!(view["status_message"], message),
-                    None => assert!(view.get("status_message").is_none(), "{tool_name}: {view}"),
+                    None => assert!(view.get("status_message").is_none(), "{view}"),
                 }
             }
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn environment_read_inspects_an_attached_machine_with_a_configured_directory() {
+    async fn environment_read_shows_where_the_session_works() {
         use environment_protocol::jsonrpc;
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
@@ -5640,16 +4836,16 @@ mod tests {
         register_test_environment_provider(registry.as_ref(), "allowed").await;
         let target = "environment-allowed-2";
         open_test_environment(registry.as_ref(), target, "allowed", 10).await;
-        let runtime = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let runtime = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_environment_resolver(test_resolver(registry))
             .with_environment_gateway(gateway);
-        let args = br#"{"environment_id":"environment-allowed-2"}"#;
-        blobs.put_bytes(args.to_vec()).await.unwrap();
-        let mut request = per_call_request("environment_read", args, &[]);
-        request.active_environment_id = Some(EnvironmentId::new("environment-allowed-1"));
-        let mut policy = test_environment_policy(&["environment-allowed-1", target]);
-        policy.environments[1].working_directory = Some("/project".into());
-        request.environment_policy = Some(policy);
+        blobs.put_bytes(b"{}".to_vec()).await.unwrap();
+        let mut request = per_call_request(ENVIRONMENT_READ_TOOL_NAME, b"{}", &[]);
+        request.environment = Some(harness::SessionEnvironment {
+            environment_id: target.to_owned(),
+            directory: Some("shop".into()),
+        });
+        request.environment_use = granted(harness::EnvironmentAccess::Read);
         let result = runtime.invoke_call(request).await.unwrap();
         assert_eq!(result.status, ToolCallStatus::Succeeded);
         let content = blobs
@@ -5658,147 +4854,104 @@ mod tests {
             .unwrap();
         let view: serde_json::Value = serde_json::from_slice(&content).unwrap();
         assert_eq!(view["environment_id"], target);
-        assert_eq!(view["active"], false);
-        assert_eq!(view["working_directory"], "/project");
+        assert_eq!(view["access"], "read");
+        let directory = view["working_directory"].as_str().unwrap();
+        assert!(directory.starts_with('/') && directory.ends_with("/shop"));
         assert_eq!(view["platform"]["defaultShell"], "bash");
         assert_eq!(view["capabilities"]["process"]["pty"], true);
         endpoint.await.unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn short_environment_references_route_controls_to_canonical_ids() {
-        let id = "environment_9288e327bf634829b5127c7a14809ce9";
-        let handle = "env:9288e327bf63";
-        let blobs = Arc::new(InMemoryBlobStore::new());
+    async fn a_connection_without_answers_is_given_up_and_not_used_again() {
+        use environment_protocol::{
+            data::process::{ProcessSignal, TerminateProcessParams},
+            ids::ProcessId,
+            jsonrpc,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio_tungstenite::tungstenite::Message;
+
+        // The machine introduces itself on every connection and then falls silent.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = crate::environments::gateway::EnvironmentGatewayClientConfig::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "test",
+        );
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    let message = socket.next().await.unwrap().unwrap();
+                    let Ok(jsonrpc::Message::Request(request)) =
+                        jsonrpc::parse(message.to_text().unwrap())
+                    else {
+                        panic!("expected an initialize request");
+                    };
+                    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+                        "../../../../environments/environment-protocol/fixtures/data/initialize.json"
+                    ))
+                    .unwrap();
+                    let response = jsonrpc::Response::success(request.id, &fixture["response"]);
+                    let response = Message::Text(response.to_text().into());
+                    socket.send(response).await.unwrap();
+                    while socket.next().await.is_some() {}
+                });
+            }
+        });
         let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
         register_test_environment_provider(registry.as_ref(), "allowed").await;
-        open_test_environment(registry.as_ref(), id, "allowed", 10).await;
-        let resolver = test_resolver(registry.clone());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
-            .with_environment_resolver(resolver);
-        let policy = test_environment_policy(&[id]);
-        for tool_name in ["environment_read", "environment_activate"] {
-            for reference in [handle, id] {
-                let args =
-                    serde_json::to_vec(&serde_json::json!({"environment_id": reference})).unwrap();
-                let mut request = per_call_request(tool_name, &args, &[]);
-                request.environment_policy = Some(policy.clone());
-                request.call.arguments_ref = blobs.put_bytes(args).await.unwrap();
-                let result = tools.invoke_call(request).await.unwrap();
-                assert_eq!(result.status, ToolCallStatus::Succeeded);
-                let output: serde_json::Value = serde_json::from_slice(
-                    &blobs
-                        .read_bytes(result.output_ref.as_ref().unwrap())
-                        .await
-                        .unwrap(),
-                )
-                .unwrap();
-                assert_eq!(output["environment_id"], handle);
-                if tool_name == "environment_activate" {
-                    assert_eq!(
-                        result.effects,
-                        vec![harness::environment_activate_effect(&EnvironmentId::new(
-                            id
-                        ))]
-                    );
-                }
-            }
-        }
-        let job = resolve_job_handle_arg(
-            None,
-            Some(&policy),
-            JobHandleArg {
-                environment_id: Some(handle.into()),
-                job_id: JobId::new("build").unwrap(),
-            },
+        open_test_environment(registry.as_ref(), "machine", "allowed", 10).await;
+        let machine = registry
+            .read_environment(&EnvironmentId::new("machine"))
+            .await
+            .unwrap();
+        let tools = SessionTools::new(
+            Arc::new(InMemoryBlobStore::new()),
+            Arc::new(InMemoryWorkspaceStore::default()),
         )
-        .unwrap();
-        assert_eq!(job.environment_id, id);
-        let result = normalize_job_result(
-            blobs.as_ref(),
-            NormalizeJobResultInput {
-                handle: Some(job),
-                ..Default::default()
-            },
+        .with_environment_resolver(test_resolver(registry))
+        .with_environment_gateway(gateway);
+
+        let silent = tools
+            .connection_to(&machine, DialPower::Wake)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let asked = tokio::time::Instant::now();
+        let stop = TerminateProcessParams {
+            process_id: ProcessId::new("cmd-1").unwrap(),
+            signal: ProcessSignal::Terminate,
+        };
+        let overdue = tokio::time::timeout(
+            ENVIRONMENT_REQUEST_TIMEOUT * 2,
+            silent.client().terminate_process(&stop),
         )
         .await
-        .unwrap();
-        assert_eq!(result.handle.unwrap().environment_id, handle);
-        assert!(
-            resolve_job_handle_arg(
-                None,
-                Some(&test_environment_policy(&["other"])),
-                JobHandleArg {
-                    environment_id: Some(handle.into()),
-                    job_id: JobId::new("build").unwrap(),
-                }
-            )
-            .is_err()
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn invoke_call_executes_one_environment_control_call() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
-        let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
-        register_test_environment_provider(registry.as_ref(), "allowed").await;
-        open_test_environment(registry.as_ref(), "environment-allowed-1", "allowed", 10).await;
-        let resolver = test_resolver(registry.clone());
-        let tools = SessionTools::new(blobs.clone(), catalog).with_environment_resolver(resolver);
-        let arguments_ref = blobs
-            .put_bytes(br#"{}"#.to_vec())
-            .await
-            .expect("list arguments");
-        let request = harness::ToolInvocationCallRequest {
-            vfs_working_directory: None,
-            session_id: SessionId::new("session-per-call-list"),
-            run_id: RunId::new(1),
-            turn_id: TurnId::new(1),
-            batch_id: ToolBatchId::new(1),
-            promise_id_base: 1,
-            workspace_attachments: Vec::new(),
-            active_environment_id: Some(EnvironmentId::new("environment-allowed-1")),
-            environment_policy: Some(test_environment_policy(&[
-                "environment-allowed-1",
-                "environment-allowed-2",
-            ])),
-            subagents_policy: None,
-            code_mode_policy: None,
-            call: harness::ToolInvocationRequest {
-                builtin: Some(test_builtin_runtime()),
-                call_id: ToolCallId::new("call-environment-list"),
-                tool_id: Some(test_tool_id(ENVIRONMENT_LIST_TOOL_NAME)),
-                tool_name: ToolName::new(ENVIRONMENT_LIST_TOOL_NAME),
-                arguments_ref,
-                workflow_tool: None,
-                promise_control: None,
-                remote_mcp: None,
-            },
-            sibling_tool_ids: Vec::new(),
-            execution: harness::ToolExecutionSpec::default(),
-        };
-
-        let result = tools.invoke_call(request).await.expect("invoke call");
-
-        assert_eq!(result.status, ToolCallStatus::Succeeded);
-        let output: serde_json::Value = serde_json::from_slice(
-            &blobs
-                .read_bytes(result.output_ref.as_ref().expect("output"))
-                .await
-                .expect("read output"),
-        )
-        .expect("decode output");
+        .expect("no call waits forever");
+        assert!(matches!(overdue, Err(ClientError::DeadlineExceeded { .. })));
         assert_eq!(
-            output["environments"][0]["environment_id"],
-            "environment-allowed-1"
+            asked.elapsed().as_secs(),
+            ENVIRONMENT_REQUEST_TIMEOUT.as_secs()
         );
+        tokio::time::resume();
+
+        drop(silent);
+        tools
+            .connection_to(&machine, DialPower::Wake)
+            .await
+            .unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn per_call_environment_tool_reports_not_ready_instead_of_running() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
         register_test_environment_provider(registry.as_ref(), "allowed").await;
         // Created but never observed: the environment is still provisioning.
@@ -5817,15 +4970,14 @@ mod tests {
             .await
             .expect("read_file arguments");
         let request = harness::ToolInvocationCallRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-per-call-not-ready"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: Some(EnvironmentId::new("environment-pending")),
-            environment_policy: Some(test_environment_policy(&["environment-pending"])),
+            environment: machine("environment-pending"),
+            environment_use: granted(harness::EnvironmentAccess::Exec),
             subagents_policy: None,
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
@@ -5837,21 +4989,13 @@ mod tests {
                 workflow_tool: None,
                 promise_control: None,
                 remote_mcp: None,
+                commands: Vec::new(),
             },
             sibling_tool_ids: Vec::new(),
             execution: harness::ToolExecutionSpec::default(),
         };
 
         // Hosted per-call path: the call does not run and reports not-ready.
-        for name in ["vfs_materialize", "vfs_capture"] {
-            let mut transfer = request.clone();
-            transfer.call.tool_id = Some(test_tool_id(name));
-            transfer.call.tool_name = ToolName::new(name);
-            assert!(matches!(
-                tools.invoke_call_execution(transfer).await.unwrap(),
-                ToolCallExecution::EnvironmentNotReady { .. }
-            ));
-        }
         let execution = tools
             .invoke_call_execution(request.clone())
             .await
@@ -5860,9 +5004,9 @@ mod tests {
             execution,
             ToolCallExecution::EnvironmentNotReady {
                 ref environment_id,
-                reason: EnvironmentWaitReason::Provisioning,
+                ref reason,
                 ..
-            } if environment_id == "environment-pending"
+            } if environment_id == "environment-pending" && reason == "provisioning"
         ));
 
         // The generic trait path degrades to an ordinary failed result.
@@ -5884,7 +5028,6 @@ mod tests {
                 &temporal_workflow::AwaitEnvironmentReadyActivityRequest {
                     session_id: SessionId::new("session-per-call-not-ready"),
                     environment_id: "environment-pending".to_owned(),
-                    environment_policy: None,
                 },
                 tokio::time::Instant::now() + std::time::Duration::from_millis(50),
                 || async {},
@@ -5914,14 +5057,13 @@ mod tests {
             .await
             .expect("fail environment");
         let resolver = test_resolver(registry.clone());
-        let tools = SessionTools::new(blobs, Arc::new(TestCatalog::default()))
+        let tools = SessionTools::new(blobs, Arc::new(InMemoryWorkspaceStore::default()))
             .with_environment_resolver(resolver);
         let outcome = tools
             .await_environment_ready(
                 &temporal_workflow::AwaitEnvironmentReadyActivityRequest {
                     session_id: SessionId::new("session-failed"),
                     environment_id: "environment-failed".to_owned(),
-                    environment_policy: None,
                 },
                 tokio::time::Instant::now() + std::time::Duration::from_secs(30),
                 || async {},
@@ -5937,21 +5079,20 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn invoke_call_rejects_batch_unit_tools() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let arguments_ref = blobs
             .put_bytes(br#"{}"#.to_vec())
             .await
             .expect("await arguments");
         let request = harness::ToolInvocationCallRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-per-call-await"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
@@ -5963,6 +5104,7 @@ mod tests {
                 workflow_tool: None,
                 promise_control: None,
                 remote_mcp: None,
+                commands: Vec::new(),
             },
             sibling_tool_ids: Vec::new(),
             execution: harness::ToolExecutionSpec::default(),
@@ -5979,154 +5121,37 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn environment_list_shows_attachments_with_live_registry_state() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
-        let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
-        register_test_environment_provider(registry.as_ref(), "allowed").await;
-        register_test_environment_provider(registry.as_ref(), "denied").await;
-        open_test_environment(registry.as_ref(), "environment-allowed-1", "allowed", 10).await;
-        open_test_environment(registry.as_ref(), "environment-denied", "denied", 10).await;
-        let resolver = test_resolver(registry.clone());
-        let tools = SessionTools::new(blobs.clone(), catalog).with_environment_resolver(resolver);
-        let arguments_ref = blobs
-            .put_bytes(br#"{}"#.to_vec())
-            .await
-            .expect("list arguments");
-        let request = ToolInvocationBatchRequest {
-            vfs_working_directory: None,
-            session_id: SessionId::new("session-environment-list"),
-            run_id: RunId::new(1),
-            turn_id: TurnId::new(1),
-            batch_id: ToolBatchId::new(1),
-            promise_id_base: 1,
-            active_environment_id: Some(EnvironmentId::new("environment-allowed-1")),
-            environment_policy: Some(test_environment_policy(&[
-                "environment-allowed-1",
-                "environment-allowed-2",
-            ])),
-            subagents_policy: None,
-            code_mode_policy: None,
-            workspace_attachments: Vec::new(),
-            calls: vec![harness::ToolInvocationRequest {
-                builtin: Some(test_builtin_runtime()),
-                call_id: ToolCallId::new("call-environment-list"),
-                tool_id: Some(test_tool_id(ENVIRONMENT_LIST_TOOL_NAME)),
-                tool_name: ToolName::new(ENVIRONMENT_LIST_TOOL_NAME),
-                arguments_ref,
-                workflow_tool: None,
-                promise_control: None,
-                remote_mcp: None,
-            }],
-        };
-
-        let first = invoke_each(&tools, request.clone()).await;
-        let first_output: serde_json::Value = serde_json::from_slice(
-            &blobs
-                .read_bytes(first[0].output_ref.as_ref().expect("first output"))
-                .await
-                .expect("read first output"),
-        )
-        .expect("decode first output");
-        let first_environments = first_output["environments"]
-            .as_array()
-            .expect("first environments");
-        // Every attachment is listed, never an unattached registry record;
-        // a missing record shows as unknown status rather than vanishing.
-        assert_eq!(first_environments.len(), 2);
-        assert_eq!(
-            first_environments[0]["environment_id"],
-            "environment-allowed-1"
-        );
-        assert_eq!(first_environments[0]["active"], true);
-        assert_eq!(first_environments[0]["access"], "read, edit, exec, jobs");
-        assert_eq!(first_environments[0]["status"], "ready");
-        assert_eq!(
-            first_environments[1]["environment_id"],
-            "environment-allowed-2"
-        );
-        assert_eq!(first_environments[1]["status"], serde_json::Value::Null);
-        assert!(
-            !first_environments
-                .iter()
-                .any(|environment| environment["environment_id"] == "environment-denied")
-        );
-
-        open_test_environment(registry.as_ref(), "environment-allowed-2", "allowed", 20).await;
-        let second = invoke_each(&tools, request).await;
-        let second_output: serde_json::Value = serde_json::from_slice(
-            &blobs
-                .read_bytes(second[0].output_ref.as_ref().expect("second output"))
-                .await
-                .expect("read second output"),
-        )
-        .expect("decode second output");
-        let second_environments = second_output["environments"]
-            .as_array()
-            .expect("second environments");
-        assert_eq!(second_environments.len(), 2);
-        assert_eq!(second_environments[1]["status"], "ready");
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn vfs_relative_paths_use_only_the_configured_directory() {
-        for (cwd, succeeds) in [(None, false), (Some("/workspace"), true)] {
-            let (blobs, tools, session_id, attachments) =
-                session_tools_with_readme_attachment().await;
-            let mut request = per_call_request("vfs_read_file", br#"{"path":"README.md"}"#, &[]);
-            request.session_id = session_id;
-            request.workspace_attachments = attachments;
-            request.vfs_working_directory = cwd.map(String::from);
-            request.call.arguments_ref = blobs
-                .put_bytes(br#"{"path":"README.md"}"#.to_vec())
-                .await
-                .unwrap();
-            let result = tools.invoke_call(request).await.unwrap();
-            assert_eq!(result.status == ToolCallStatus::Succeeded, succeeds);
-            if succeeds {
-                assert!(
-                    blobs
-                        .read_text(result.output_ref.as_ref().unwrap())
-                        .await
-                        .unwrap()
-                        .contains("hello")
-                );
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
     async fn session_tools_read_vfs_workspace_attachment() {
         let (blobs, tools, session_id, workspace_attachments) =
             session_tools_with_readme_attachment().await;
         let arguments_ref = blobs
-            .put_bytes(br#"{"path":"README.md","offset":1,"limit":10}"#.to_vec())
+            .put_bytes(br#"{"path":"/workspace/README.md","offset":1,"limit":10}"#.to_vec())
             .await
             .expect("arguments");
 
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: Some("/workspace".into()),
                 session_id,
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments,
                 calls: vec![harness::ToolInvocationRequest {
                     builtin: Some(test_builtin_runtime()),
                     call_id: ToolCallId::new("call_1"),
-                    tool_id: Some(test_tool_id("vfs_read_file")),
-                    tool_name: ToolName::new("vfs_read_file"),
+                    tool_id: Some(ToolId::new("vfs.read_file")),
+                    tool_name: ToolName::new("read_file"),
                     arguments_ref,
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -6145,21 +5170,20 @@ mod tests {
         let (blobs, tools, session_id, workspace_attachments) =
             session_tools_with_readme_attachment().await;
         let arguments_ref = blobs
-            .put_bytes(br#"{"file_path":"README.md","offset":1,"limit":10}"#.to_vec())
+            .put_bytes(br#"{"file_path":"/workspace/README.md","offset":1,"limit":10}"#.to_vec())
             .await
             .expect("arguments");
 
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: Some("/workspace".into()),
                 session_id,
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments,
@@ -6173,12 +5197,13 @@ mod tests {
                         },
                     }),
                     call_id: ToolCallId::new("call_1"),
-                    tool_id: Some(test_tool_id("VfsRead")),
-                    tool_name: ToolName::new("VfsRead"),
+                    tool_id: Some(ToolId::new("vfs.read_file")),
+                    tool_name: ToolName::new("Read"),
                     arguments_ref,
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -6199,25 +5224,24 @@ mod tests {
         let process = Arc::new(RecordingProcessExecutor::default());
         let tools = tools.with_environment(test_environment(blobs.clone(), process.clone()));
         let read_args = blobs
-            .put_bytes(br#"{"path":"README.md","offset":1,"limit":10}"#.to_vec())
+            .put_bytes(br#"{"path":"/workspace/README.md","offset":1,"limit":10}"#.to_vec())
             .await
             .expect("read arguments");
         let process_args = blobs
-            .put_bytes(br#"{"argv":["echo","hello"]}"#.to_vec())
+            .put_bytes(br#"{"cmd":"echo hello"}"#.to_vec())
             .await
             .expect("process arguments");
 
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: Some("/workspace".into()),
                 session_id,
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: Some(EnvironmentId::new("test")),
-                environment_policy: Some(test_environment_policy(&["test"])),
+                environment: machine("test"),
+                environment_use: granted(harness::EnvironmentAccess::Exec),
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments,
@@ -6225,24 +5249,24 @@ mod tests {
                     harness::ToolInvocationRequest {
                         builtin: Some(test_builtin_runtime()),
                         call_id: ToolCallId::new("call_read"),
-                        tool_id: Some(test_tool_id("vfs_read_file")),
-                        tool_name: ToolName::new("vfs_read_file"),
+                        tool_id: Some(ToolId::new("vfs.read_file")),
+                        tool_name: ToolName::new("read_file"),
                         arguments_ref: read_args,
                         workflow_tool: None,
                         promise_control: None,
                         remote_mcp: None,
+                        commands: Vec::new(),
                     },
                     harness::ToolInvocationRequest {
                         builtin: Some(test_builtin_runtime()),
                         call_id: ToolCallId::new("call_process"),
-                        // The canonical surface takes argv; `exec_command` is
-                        // the Codex-like shape and takes a shell string.
-                        tool_id: Some(test_tool_id("run_process")),
-                        tool_name: ToolName::new("run_process"),
+                        tool_id: Some(test_tool_id("exec_command")),
+                        tool_name: ToolName::new("exec_command"),
                         arguments_ref: process_args,
                         workflow_tool: None,
                         promise_control: None,
                         remote_mcp: None,
+                        commands: Vec::new(),
                     },
                 ],
             },
@@ -6272,8 +5296,8 @@ mod tests {
         let requests = process.requests.lock().expect("process lock");
         assert_eq!(requests.len(), 1);
         assert_eq!(
-            requests[0].argv,
-            vec!["echo".to_owned(), "hello".to_owned()]
+            requests[0].argv.last().map(String::as_str),
+            Some("echo hello")
         );
         assert_eq!(requests[0].cwd, Some(FsPath::new("/workspace").unwrap()));
     }
@@ -6283,7 +5307,7 @@ mod tests {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let sessions = InMemorySessionStore::new();
         let (session_id, binding) = workflow_tool_session(blobs.as_ref(), &sessions).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let wait_args = blobs
             .put_bytes(br#"{"promises":["promise_1"]}"#.to_vec())
             .await
@@ -6329,7 +5353,7 @@ mod tests {
     async fn a_malformed_await_fails_alone_and_keeps_the_spawn_beside_it() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let binding = subagent_binding(&blobs, SubagentToolKind::Delegate).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let mut request = agent_run_batch(
             &blobs,
             &binding,
@@ -6372,7 +5396,7 @@ mod tests {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let sessions = InMemorySessionStore::new();
         let (session_id, binding) = workflow_tool_session(blobs.as_ref(), &sessions).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let workflow_args = blobs
             .put_bytes(br#"{"status":"complete"}"#.to_vec())
             .await
@@ -6412,7 +5436,7 @@ mod tests {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let sessions = InMemorySessionStore::new();
         let (session_id, binding) = workflow_tool_session(blobs.as_ref(), &sessions).await;
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let valid = blobs
             .put_bytes(br#"{"status":"complete"}"#.to_vec())
             .await
@@ -6453,7 +5477,7 @@ mod tests {
     async fn malformed_arguments_are_the_calls_own_failure_on_every_route() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
             .with_environment_resolver(test_resolver(registry));
         let malformed = blobs
             .put_bytes(br#"{"unexpected_field":true}"#.to_vec())
@@ -6463,12 +5487,10 @@ mod tests {
             ::tools::concurrency::SLEEP_TOOL_NAME,
             ::tools::concurrency::CANCEL_TOOL_NAME,
             ::tools::concurrency::DETACH_TOOL_NAME,
-            ENVIRONMENT_LIST_TOOL_NAME,
-            "job_read",
+            ENVIRONMENT_READ_TOOL_NAME,
         ] {
             let mut request = per_call_request(tool, b"{}", &[]);
             request.call.arguments_ref = malformed.clone();
-            request.environment_policy = Some(test_environment_policy(&[]));
             let result = tools
                 .invoke_call(request)
                 .await
@@ -6486,74 +5508,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn arguments_the_store_cannot_read_stay_an_error() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()));
+        let tools = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()));
         let mut request = per_call_request(::tools::concurrency::SLEEP_TOOL_NAME, b"{}", &[]);
         request.call.arguments_ref = BlobRef::from_bytes(b"never stored");
         assert!(tools.invoke_call(request).await.is_err());
     }
 
-    /// The per-call summary of a call's siblings covers every pending call,
-    /// including the ones that wait for the batch activity, so the selection rule
-    /// cannot be escaped by adding a workflow tool to the batch.
-    #[tokio::test(flavor = "current_thread")]
-    async fn two_selections_beside_a_workflow_tool_both_fail_with_no_effect() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let sessions = InMemorySessionStore::new();
-        let (session_id, binding) = workflow_tool_session(blobs.as_ref(), &sessions).await;
-        let registry = Arc::new(InMemoryEnvironmentRegistryStore::new());
-        let tools = SessionTools::new(blobs.clone(), Arc::new(TestCatalog::default()))
-            .with_environment_resolver(test_resolver(registry));
-        let args = |id: &str| {
-            let blobs = blobs.clone();
-            let bytes = serde_json::to_vec(&serde_json::json!({ "environment_id": id })).unwrap();
-            async move { blobs.put_bytes(bytes).await.unwrap() }
-        };
-        let selection = |call_id: &str, arguments_ref: BlobRef| harness::ToolInvocationRequest {
-            builtin: None,
-            call_id: ToolCallId::new(call_id),
-            tool_id: Some(ToolId::new("environment.activate")),
-            tool_name: ToolName::new("environment_activate"),
-            arguments_ref,
-            workflow_tool: None,
-            promise_control: None,
-            remote_mcp: None,
-        };
-        let workflow_args = blobs
-            .put_bytes(br#"{"status":"complete"}"#.to_vec())
-            .await
-            .unwrap();
-        let mut batch = batch_request_of(
-            session_id,
-            vec![
-                selection("call_a", args("environment-a").await),
-                selection("call_b", args("environment-b").await),
-                workflow_call("call_report", &binding, workflow_args),
-            ],
-        );
-        batch.environment_policy =
-            Some(test_environment_policy(&["environment-a", "environment-b"]));
-
-        for index in [0, 1] {
-            let result = tools
-                .invoke_call(batch.call_request(index, Default::default()).unwrap())
-                .await
-                .expect("selection result");
-            assert_eq!(result.status, ToolCallStatus::Failed);
-            assert!(result.effects.is_empty());
-            assert!(
-                blobs
-                    .read_text(result.error_ref.as_ref().unwrap())
-                    .await
-                    .unwrap()
-                    .contains("cannot share a batch")
-            );
-        }
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn await_defers_without_session_store() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let sessions = Arc::new(InMemorySessionStore::new());
         let parent = SessionId::new("parent_no_fleet_await");
         sessions
@@ -6590,6 +5554,9 @@ mod tests {
                                         payload_ref: None,
                                         error_ref: None,
                                         deadline_at_ms: None,
+                                        delivered: false,
+                                        notify: true,
+                                        summary: None,
                                     },
                                 },
                             ),
@@ -6607,14 +5574,13 @@ mod tests {
 
         let result = tools
             .invoke_batch(ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: parent,
                 run_id: RunId::new(9),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -6627,6 +5593,7 @@ mod tests {
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             })
             .await
@@ -6649,7 +5616,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn cancel_uses_supplied_runtime_without_session_store() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let parent = SessionId::new("parent_no_fleet_cancel");
         let tools = SessionTools::new(blobs.clone(), catalog.clone());
         let cancel_args = blobs
@@ -6660,14 +5627,13 @@ mod tests {
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: parent,
                 run_id: RunId::new(9),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -6689,6 +5655,7 @@ mod tests {
                         },
                     ])),
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -6705,7 +5672,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn detach_uses_supplied_runtime_without_session_store() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let parent = SessionId::new("parent_no_fleet_detach");
         let tools = SessionTools::new(blobs.clone(), catalog.clone());
         let detach_args = blobs
@@ -6716,14 +5683,13 @@ mod tests {
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: parent,
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -6747,6 +5713,7 @@ mod tests {
                         },
                     ])),
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -6770,7 +5737,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn sleep_emits_timer_promise_effects_numbered_from_the_batch_base() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let tools = SessionTools::new(blobs.clone(), catalog);
         let sleep_args = blobs
             .put_bytes(br#"{"ms":50}"#.to_vec())
@@ -6785,19 +5752,19 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         };
 
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session_sleep"),
                 run_id: RunId::new(9),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 5,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -6828,82 +5795,36 @@ mod tests {
         assert_eq!(minted, vec!["promise_5", "promise_6"]);
     }
 
-    #[test]
-    fn job_handles_default_to_the_active_environment() {
-        let active = EnvironmentId::new("environment_active");
-        let resolved = resolve_job_handle_arg(
-            Some(&active),
-            Some(&test_environment_policy(&[
-                "environment_active",
-                "environment_other",
-            ])),
-            JobHandleArg {
-                environment_id: None,
-                job_id: JobId::new("build").unwrap(),
-            },
-        )
-        .expect("defaults to the active environment");
-        assert_eq!(resolved.environment_id, "environment_active");
-        assert_eq!(resolved.job_id.as_str(), "build");
-
-        let explicit = resolve_job_handle_arg(
-            Some(&active),
-            Some(&test_environment_policy(&[
-                "environment_active",
-                "environment_other",
-            ])),
-            JobHandleArg {
-                environment_id: Some("environment_other".to_owned()),
-                job_id: JobId::new("build").unwrap(),
-            },
-        )
-        .expect("explicit environment wins");
-        assert_eq!(explicit.environment_id, "environment_other");
-
-        assert!(
-            resolve_job_handle_arg(
-                None,
-                None,
-                JobHandleArg {
-                    environment_id: None,
-                    job_id: JobId::new("build").unwrap(),
-                },
-            )
-            .is_err(),
-            "no active environment and no explicit id is a tool error"
-        );
-    }
-
     #[tokio::test(flavor = "current_thread")]
     async fn session_tools_fail_vfs_tool_without_workspace_attachments() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let tools = SessionTools::new(blobs.clone(), catalog);
         let arguments_ref = BlobRef::from_bytes(b"{}");
 
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session_1"),
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {
                     builtin: Some(test_builtin_runtime()),
                     call_id: ToolCallId::new("call_1"),
-                    tool_id: Some(test_tool_id("vfs_read_file")),
-                    tool_name: ToolName::new("vfs_read_file"),
+                    tool_id: Some(ToolId::new("vfs.read_file")),
+                    tool_name: ToolName::new("read_file"),
                     arguments_ref,
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -6920,7 +5841,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn web_fetch_runs_without_filesystem_domains() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let catalog = Arc::new(TestCatalog::default());
+        let catalog = Arc::new(InMemoryWorkspaceStore::default());
         let tools = SessionTools::new(blobs.clone(), catalog);
         let arguments_ref = blobs
             .put_bytes(br#"{"url":"http://127.0.0.1:1/","max_chars":1000}"#.to_vec())
@@ -6930,14 +5851,13 @@ mod tests {
         let result = invoke_each(
             &tools,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session_1"),
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -6950,6 +5870,7 @@ mod tests {
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )

@@ -68,11 +68,11 @@ cannot be reached or does not support the state. Lightspeed does not repeat it
 later.
 
 **It does not check for running work.** Pausing freezes it, and stopping ends it.
-Unfinished jobs become `interrupted`. Installed agents also end, and can continue
+Installed agents also end, and can continue
 a conversation only if they can load it again.
 
 What does not wake a machine: a conversation without tool calls on it, work on
-workspace files, making it the active machine, and visitors of an application on
+workspace files, choosing it for a session, and visitors of an application on
 it.
 
 Lightspeed cannot change the power of your own machines. Start them, or their
@@ -106,10 +106,11 @@ lightspeed api environments/create --params machine.json
 
 The policy of a machine cannot change afterwards.
 
-**What keeps a machine awake.** Running processes and jobs, services that a
-command left running, installed agents and MCP servers, and open connections
-from Lightspeed. File operations and new commands start the idle time again.
-Looking for prompt files and skills does not count. Lightspeed stops an installed
+**What keeps a machine awake.** Running commands, services that a
+command left running, and installed agents and MCP servers. File operations and
+new commands start the idle time again. Looking for prompt files and skills does
+not count, and neither does a connection that Lightspeed keeps open for the next
+command. Lightspeed stops an installed
 agent when its session has been idle for a while. See
 [Keep the agent's conversation](../using-lightspeed/sessions-and-runs.md#keep-the-agents-conversation).
 
@@ -122,8 +123,8 @@ are not exact. The idle time continues while a machine is paused: with a policy 
 Nothing closes a machine together with a session or bot. Close it yourself when
 its work is done, or let the idle policy do it.
 
-Before you close a provisioned machine, [save the files](vfs-transfer.md) that
-you want to keep, and look for other sessions, bots and profiles that use it.
+Before you close a provisioned machine, save the files that you want to
+keep, in a [connected workspace](connected-workspaces.md) or as [links](files.md), and look for other sessions, bots and profiles that use it.
 
 ```bash
 lightspeed environment close ENVIRONMENT_ID

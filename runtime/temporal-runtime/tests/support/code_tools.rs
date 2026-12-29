@@ -338,6 +338,7 @@ impl Fixture {
             &invocation,
             PromiseResolution::Resolved {
                 payload_ref: Some(payload_ref),
+                summary: None,
             },
         )
         .await
@@ -353,6 +354,7 @@ impl Fixture {
             &self.outer,
             PromiseResolution::Resolved {
                 payload_ref: Some(self.store.put_bytes(b"{\"done\":true}".to_vec()).await?),
+                summary: None,
             },
         )
         .await?;
@@ -467,7 +469,7 @@ where
             for (name, joined) in [(OUTER, true), (JOB, true), (AGENT, true), (SUBMIT, false)] {
                 declarations.push(declaration(store.as_ref(), name, &receiver_id, joined).await?);
             }
-            api.start_integrated_session_for_workflow_with_profile(
+            api.start_integrated_session_for_workflow(
                 &session_id,
                 false,
                 None,
@@ -476,16 +478,16 @@ where
             .await?;
             api.put_session_config(api::SessionConfigPutParams {
                 session_id: session_id.to_string(),
-                expected_config_revision: None,
-                config: api::SessionConfig {
-                    features: Some(api::FeaturesConfig {
-                        timers: Some(api::TimersFeature {
-                            version: api::CURRENT_FEATURE_VERSION,
-                        }),
+                profile: None,
+                config: Some(api::AgentConfig {
+                    tools: api::Tools {
+                        timers: true,
                         ..Default::default()
-                    }),
+                    },
                     ..Default::default()
-                }.into(),
+                }),
+                environment: None,
+                expected_config_revision: None,
             })
             .await?;
             let run_id = api

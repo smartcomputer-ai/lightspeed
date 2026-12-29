@@ -26,7 +26,10 @@ impl Session {
             log: Vec::new(),
             now: 1_780_000_000_000,
         };
-        session.admit(CoreAgentCommand::OpenSession { config: config() });
+        session.admit(CoreAgentCommand::OpenSession {
+            origin: Default::default(),
+            config: config(),
+        });
         session.admit(CoreAgentCommand::ReplaceTools {
             expected_revision: None,
             tools: BTreeMap::from([(ToolId::new("read_file"), function_tool("read_file"))]),
@@ -180,21 +183,19 @@ fn blob(tag: impl AsRef<[u8]>) -> BlobRef {
 
 fn config() -> SessionConfig {
     SessionConfig {
-        model: ModelSelection {
-            api_kind: ProviderApiKind::OpenAiResponses,
-            provider_id: "openai".to_owned(),
-            model: "gpt-test".to_owned(),
-        },
-        generation: Default::default(),
-        limits: Default::default(),
-        context: ContextConfig {
+        options: ModelOptions {
             input_limit_tokens: Some(200_000),
             compaction: Some(CompactionPolicy::ProviderStandalone {
                 compact_threshold_tokens: None,
                 target_tokens: None,
             }),
+            ..Default::default()
         },
-        features: Default::default(),
+        ..SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::OpenAiResponses,
+            provider_id: "openai".to_owned(),
+            model: "gpt-test".to_owned(),
+        })
     }
 }
 
@@ -258,6 +259,7 @@ fn request_run(index: u64) -> CoreAgentCommand {
         },
         run_config: RunConfig::default(),
         model_facts: Default::default(),
+        prepare_at_start: false,
     })
 }
 
@@ -979,6 +981,7 @@ impl Session {
             promise_id: promise_id.clone(),
             resolution: PromiseResolution::Resolved {
                 payload_ref: Some(blob("done")),
+                summary: None,
             },
         });
     }

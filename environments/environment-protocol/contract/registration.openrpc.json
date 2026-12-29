@@ -10,11 +10,12 @@
             "type": "string"
           },
           {
-            "const": "sourceChanged",
-            "description": "A file or directory changed while it was being read.",
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
             "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "Admission": {
         "description": "Whether this admission created the environment or rejoined it.",
@@ -45,6 +46,13 @@
           "name": {
             "description": "Always `lightspeed-envd`.",
             "type": "string"
+          },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The binary's `ENVD_PROTOCOL_REVISION`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "protocolVersion": {
             "description": "The binary's `ENVD_PROTOCOL_VERSION`.",
@@ -78,11 +86,6 @@
             "type": "string"
           },
           {
-            "const": "transferCapacity",
-            "description": "The daemon's limit on active transfer operations.",
-            "type": "string"
-          },
-          {
             "const": "rateLimited",
             "description": "A rate limit on the caller's identity.",
             "type": "string"
@@ -91,8 +94,14 @@
             "const": "capacityExhausted",
             "description": "A registration key's limit on active environments.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A limit this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "Capability": {
         "description": "A capability a request needed and the endpoint lacks.",
@@ -118,11 +127,6 @@
             "type": "string"
           },
           {
-            "const": "job",
-            "description": "The `job` family.",
-            "type": "string"
-          },
-          {
             "const": "server",
             "description": "The `server` family of supervised, journaled processes.",
             "type": "string"
@@ -136,8 +140,39 @@
             "const": "ingress",
             "description": "The controller's `ingress` capability.",
             "type": "string"
+          },
+          {
+            "const": "network",
+            "description": "The controller's `network` capability, or a template without\n`network`.",
+            "type": "string"
+          },
+          {
+            "const": "folder",
+            "description": "The `folder` family.",
+            "type": "string"
+          },
+          {
+            "const": "folderEdit",
+            "description": "`capabilities.folder.edit`.",
+            "type": "string"
+          },
+          {
+            "const": "secretFile",
+            "description": "`capabilities.secrets.file`.",
+            "type": "string"
+          },
+          {
+            "const": "secretHidden",
+            "description": "`capabilities.secrets.hidden`.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A capability this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "ChallengeNonce": {
         "description": "`nonce`: the gateway's 32 random bytes for one control connection.",
@@ -149,6 +184,13 @@
         "properties": {
           "nonce": {
             "$ref": "#/components/schemas/ChallengeNonce"
+          },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The gateway's `ENVD_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "protocolVersion": {
             "description": "The gateway's `ENVD_PROTOCOL_VERSION`.",
@@ -271,6 +313,13 @@
           "gitSha": {
             "type": "string"
           },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The published envd's `ENVD_PROTOCOL_REVISION`.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "protocolVersion": {
             "description": "The published envd's `ENVD_PROTOCOL_VERSION`.",
             "format": "uint32",
@@ -310,10 +359,9 @@
         "type": "string"
       },
       "ErrorData": {
-        "description": "The `data` member of an error object: the kind and its typed fields.\n\nKinds without fields are empty struct variants rather than unit\nvariants: serde does not apply `deny_unknown_fields` to the unit\nvariants of an internally tagged enum, and every kind must refuse\nunknown members.",
+        "description": "The `data` member of an error object: the kind and its typed fields.\n`ProtocolError` says how a kind this side does not know yet is read.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "parseError",
@@ -326,7 +374,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "invalidRequest",
@@ -339,7 +386,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "methodNotFound",
@@ -352,7 +398,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "ceiling": {
                 "description": "The advertised ceiling the value exceeded.",
@@ -375,7 +420,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "notInitialized",
@@ -388,7 +432,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "expected": {
                 "description": "The version of the peer that sent this error.",
@@ -415,7 +458,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "notFound",
@@ -435,7 +477,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "alreadyExists",
@@ -448,7 +489,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "failedPrecondition",
@@ -465,7 +505,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "permissionDenied",
@@ -485,7 +524,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "capability": {
                 "$ref": "#/components/schemas/Capability"
@@ -502,7 +540,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "busy",
@@ -528,7 +565,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "deadlineExceeded",
@@ -541,7 +577,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "expired",
@@ -554,7 +589,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "aborted",
@@ -574,7 +608,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "payloadTooLarge",
@@ -599,11 +632,18 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "processFailed",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StartFailure"
+                  }
+                ],
+                "description": "Set when a start failed for a reason that the system names."
               }
             },
             "required": [
@@ -612,7 +652,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "unavailable",
@@ -630,7 +669,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "internal",
@@ -642,7 +680,8 @@
             ],
             "type": "object"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "internal"
       },
       "GoodbyeParams": {
         "additionalProperties": false,
@@ -668,7 +707,6 @@
         ]
       },
       "ImplementationInfo": {
-        "additionalProperties": false,
         "description": "What a peer says about its own build: `clientInfo`, `serverInfo` and a\ndaemon's registration `implementation`. Descriptive only; the protocol\nversion alone decides whether two peers can talk, and nothing here\nselects, authenticates or gates. Every field is 1 to 256 bytes without control characters,\nchecked on decode and by every constructor, so a value that would be\nrefused can never be built or sent.",
         "properties": {
           "gitSha": {
@@ -746,8 +784,14 @@
             "const": "unknownDaemon",
             "description": "A daemon identity the gateway has never admitted presented no\nregistration key.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "OpenStreamParams": {
         "additionalProperties": false,
@@ -772,7 +816,6 @@
         "type": "object"
       },
       "OpenStreamResponse": {
-        "additionalProperties": false,
         "description": "`registration/openStream` response, sent once the stream socket is\nupgraded and served. A failed dial answers `unavailable`; the gateway\nfails the waiting route at once.",
         "type": "object"
       },
@@ -808,8 +851,14 @@
             "const": "registrationKeyRevoked",
             "description": "The registration key was revoked.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "PreconditionReason": {
         "description": "The state that forbids a `failedPrecondition` request.",
@@ -856,7 +905,7 @@
           },
           {
             "const": "symlinkRejected",
-            "description": "A capture met a symlink that leaves the selection, or one the\nselection's symlink policy rejects.",
+            "description": "The system does not follow this link.",
             "type": "string"
           },
           {
@@ -875,33 +924,28 @@
             "type": "string"
           },
           {
-            "const": "jobIdInUse",
-            "description": "A job id is in use by a job with another `requestId` or spec; choose\na new job id.",
-            "type": "string"
-          },
-          {
             "const": "serverInstanceIdInUse",
             "description": "An `server/start` with different input already reserved this `instanceId`.",
             "type": "string"
           },
           {
             "const": "operationIdInUse",
-            "description": "A transfer or server send already reserved this `operationId` for different input.",
-            "type": "string"
-          },
-          {
-            "const": "transferPhase",
-            "description": "The transfer action is not valid in the operation's current phase.",
-            "type": "string"
-          },
-          {
-            "const": "transferOffset",
-            "description": "A transfer write's `offset` is not the digest's next expected offset.",
+            "description": "A server send already reserved this `operationId` for different input.",
             "type": "string"
           },
           {
             "const": "digestMismatch",
             "description": "Uploaded bytes do not hash to their digest.",
+            "type": "string"
+          },
+          {
+            "const": "folderSuperseded",
+            "description": "A folder is connected under a higher number, or a later sync of it has\nstarted.",
+            "type": "string"
+          },
+          {
+            "const": "folderNotReady",
+            "description": "A folder that a command relies on is not connected, or not in the state the\ncommand needs. Nothing was started; sync it and start again. Or a folder\nwas replaced while it was synced: begin with another scan.",
             "type": "string"
           },
           {
@@ -933,12 +977,17 @@
             "const": "targetNotActive",
             "description": "A power change on a target whose `phase` is not `active`\n(provisioning, closing, closed or failed).",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A state this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "ProtocolError": {
-        "additionalProperties": false,
-        "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`.",
+        "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`. An\nerror object of a kind this side does not know yet decodes as the kind its\n`code` stands for, or else as `internal`.",
         "properties": {
           "code": {
             "description": "Fixed by `data.kind`; see `ProtocolErrorKind::code`.",
@@ -961,7 +1010,6 @@
         "type": "object"
       },
       "RegisterParams": {
-        "additionalProperties": false,
         "description": "`registration/register` params. `registrationKey`, `displayName` and\n`metadata` are read only at a daemon identity's first admission; a\ndaemon sends the key until it is admitted once and never afterwards.\n\nThe gateway decodes them with `RegisterParams::decode`: build facts,\na display name or metadata out of bounds refuse admission with\n`invalidRequest`; anything else that does not decode is\n`invalidParams`.",
         "properties": {
           "daemonPublicKey": {
@@ -979,6 +1027,13 @@
           },
           "metadata": {
             "$ref": "#/components/schemas/Metadata"
+          },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The daemon's `ENVD_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "protocolVersion": {
             "description": "The daemon's `ENVD_PROTOCOL_VERSION`.",
@@ -1011,7 +1066,6 @@
         "type": "object"
       },
       "RegisterResponse": {
-        "additionalProperties": false,
         "description": "`registration/register` response: the daemon is admitted.",
         "properties": {
           "heartbeatIntervalMs": {
@@ -1046,7 +1100,6 @@
         ]
       },
       "RegistrationReceipt": {
-        "additionalProperties": false,
         "description": "What the daemon learns about the environment it serves. Written to the\nreceipt file as is; contains no secret.",
         "properties": {
           "admission": {
@@ -1083,6 +1136,32 @@
         "description": "A secret value carried on the wire, such as a `secretEnv` value, a\nregistration key or a stream token. It serializes as a plain string;\n`Debug` is redacted so structured logging never prints it.",
         "type": "string"
       },
+      "StartFailure": {
+        "description": "Why a command could not be started.",
+        "oneOf": [
+          {
+            "const": "commandNotFound",
+            "description": "There is no such program.",
+            "type": "string"
+          },
+          {
+            "const": "notExecutable",
+            "description": "The program is there, but the system refuses to run it: a missing\npermission, or a format it does not know.",
+            "type": "string"
+          },
+          {
+            "const": "workingDirectory",
+            "description": "`cwd` does not exist or is not a directory.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
+          }
+        ],
+        "x-lightspeed-unknown-value": "unknown"
+      },
       "StreamSpec": {
         "description": "What the dialed stream carries.",
         "oneOf": [
@@ -1105,9 +1184,9 @@
     }
   },
   "info": {
-    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 7. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
+    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 8. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
     "title": "Lightspeed environment registration channel",
-    "version": "7"
+    "version": "8.0"
   },
   "methods": [
     {
@@ -1144,6 +1223,17 @@
           "required": false,
           "schema": {
             "$ref": "#/components/schemas/Metadata"
+          }
+        },
+        {
+          "name": "protocolRevision",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "The daemon's `ENVD_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         {
@@ -1239,6 +1329,17 @@
           "required": true,
           "schema": {
             "$ref": "#/components/schemas/ChallengeNonce"
+          }
+        },
+        {
+          "name": "protocolRevision",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "The gateway's `ENVD_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         {
@@ -1415,5 +1516,7 @@
       "retryable": false
     }
   ],
-  "x-lightspeed-plane": "registration"
+  "x-lightspeed-plane": "registration",
+  "x-lightspeed-protocol-revision": 0,
+  "x-lightspeed-protocol-version": 8
 }

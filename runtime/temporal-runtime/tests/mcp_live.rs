@@ -9,15 +9,13 @@ use api::VaultApiService as _;
 use std::{collections::BTreeSet, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 
 use api::{
-    AgentApiService, FeaturesConfig, InputItem, InteractionAction, InteractionResponseInput,
-    InteractionResponseStatus, InteractionsRespondParams, McpServerAttachment,
-    McpServerDeleteParams, McpServerInput, McpServerListParams, McpServerPutParams,
-    McpServerReadParams, McpServerStatus, McpServerToolsDiscoverParams,
-    McpServerToolsDiscoverResponse, RemoteMcpApprovalPolicy, RemoteMcpExecution, RemoteMcpExposure,
-    RunStartParams, RunStartSource, SessionConfig, SessionConfigPutParams, SessionEventsReadParams,
-    SessionReadParams, SessionStartParams, TimersFeature,
+    AgentApiService, InputItem, InteractionAction, InteractionResponseInput,
+    InteractionResponseStatus, InteractionsRespondParams, McpServerDeleteParams, McpServerInput,
+    McpServerListParams, McpServerPutParams, McpServerReadParams, McpServerStatus,
+    McpServerToolsDiscoverParams, McpServerToolsDiscoverResponse, RemoteMcpApprovalPolicy,
+    RemoteMcpExecution, RemoteMcpExposure, RunStartParams, RunStartSource, SessionEventsReadParams,
+    SessionReadParams, SessionStartParams,
 };
-use api_projection::model_to_api;
 use async_trait::async_trait;
 use axum::{
     Json, Router,
@@ -520,44 +518,13 @@ async fn run_matrix_client(
     );
     fixture.set_large_tool_count(LARGE_TOOL_COUNT).await;
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                features: Some(FeaturesConfig {
-                    mcp: Some(api::McpFeature {
-                        environment: None,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        servers: vec![
-                            McpServerAttachment {
-                                server_id: ids.small.clone(),
-                                tools: None,
-                            },
-                            McpServerAttachment {
-                                server_id: ids.large.clone(),
-                                tools: None,
-                            },
-                            McpServerAttachment {
-                                server_id: ids.selected.clone(),
-                                tools: None,
-                            },
-                        ],
-                    }),
-                    ..FeaturesConfig::default()
-                }),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
+    api.start_session(support::live::session_with(
+        &session_id,
+        api::AgentConfig {
+            mcp_servers: vec![ids.small.clone(), ids.large.clone(), ids.selected.clone()],
+            ..support::live::config_with_model(&model)
+        },
+    ))
     .await?;
     let started = api
         .start_run(RunStartParams {
@@ -1870,34 +1837,13 @@ impl SharedVaultMcpScenario {
             .require_tokens("tools/list", &self.bearer_token, &self.header_token)
             .await?;
 
-        api.start_session(SessionStartParams {
-            engine: None,
-            access: None,
-            metadata: Default::default(),
-            session_id: Some(session_id.as_str().to_owned()),
-            display_name: None,
-            config: Some(
-                SessionConfig {
-                    model: Some(model_to_api(&model)),
-                    features: Some(FeaturesConfig {
-                        mcp: Some(api::McpFeature {
-                            environment: None,
-                            version: api::CURRENT_FEATURE_VERSION,
-                            servers: vec![McpServerAttachment {
-                                server_id: self.server_id.clone(),
-                                tools: None,
-                            }],
-                        }),
-                        ..FeaturesConfig::default()
-                    }),
-                    ..SessionConfig::default()
-                }
-                .into(),
-            ),
-            profile: None,
-            delete_after_close_ms: None,
-            integration: None,
-        })
+        api.start_session(support::live::session_with(
+            &session_id,
+            api::AgentConfig {
+                mcp_servers: vec![self.server_id.clone()],
+                ..support::live::config_with_model(&model)
+            },
+        ))
         .await?;
         let started = api
             .start_run(RunStartParams {
@@ -2111,36 +2057,17 @@ async fn run_unavailable_server_live_client(
                 expected_revision: revision,
             }
         };
-    let attaching = |servers: &[&str]| SessionConfig {
-        model: Some(model_to_api(&model)),
-        features: Some(FeaturesConfig {
-            mcp: Some(api::McpFeature {
-                environment: None,
-                version: api::CURRENT_FEATURE_VERSION,
-                servers: servers
-                    .iter()
-                    .map(|server_id| McpServerAttachment {
-                        server_id: (*server_id).to_owned(),
-                        tools: None,
-                    })
-                    .collect(),
-            }),
-            ..Default::default()
-        }),
-        ..SessionConfig::default()
+    let attaching = |servers: &[&str]| api::AgentConfig {
+        mcp_servers: servers.iter().map(|id| (*id).to_owned()).collect(),
+        ..support::live::config_with_model(&model)
     };
-    let start_params =
-        |session_id: Option<String>, config: Option<SessionConfig>| SessionStartParams {
-            engine: None,
-            access: None,
-            metadata: Default::default(),
-            session_id,
-            display_name: None,
-            config: config.map(Into::into),
-            profile: None,
-            delete_after_close_ms: None,
-            integration: None,
-        };
+    let put = |config: api::AgentConfig| api::SessionConfigPutParams {
+        session_id: session_id.as_str().to_owned(),
+        profile: None,
+        config: Some(config),
+        environment: None,
+        expected_config_revision: None,
+    };
 
     let server_id = format!("degrade_{unique}");
     api.put_mcp_server(put_server(
@@ -2161,15 +2088,18 @@ async fn run_unavailable_server_live_client(
 
     // A caller naming a server it cannot use hears so, before anything exists.
     let refused = api
-        .start_session(start_params(None, Some(attaching(&[&disabled_id]))))
+        .start_session(SessionStartParams {
+            config: Some(attaching(&[&disabled_id])),
+            ..Default::default()
+        })
         .await
         .expect_err("start names a disabled server");
     assert_eq!(refused.kind, api::AgentApiErrorKind::Rejected);
     assert!(refused.message.contains("disabled"), "{refused:?}");
 
-    api.start_session(start_params(
-        Some(session_id.as_str().to_owned()),
-        Some(attaching(&[&server_id])),
+    api.start_session(support::live::session_with(
+        &session_id,
+        attaching(&[&server_id]),
     ))
     .await?;
     let has_tool = |view: &api::SessionView| {
@@ -2215,21 +2145,10 @@ async fn run_unavailable_server_live_client(
 
     // A save keeping the attachment still goes through; only a new one is refused.
     let mut edited = attaching(&[&server_id]);
-    edited.limits = Some(api::LimitsConfig {
-        max_turns: Some(50),
-    });
-    api.put_session_config(SessionConfigPutParams {
-        session_id: session_id.as_str().to_owned(),
-        expected_config_revision: None,
-        config: edited.into(),
-    })
-    .await?;
+    support::live::limit_output(&mut edited, 50);
+    api.put_session_config(put(edited)).await?;
     let refused = api
-        .put_session_config(SessionConfigPutParams {
-            session_id: session_id.as_str().to_owned(),
-            expected_config_revision: None,
-            config: attaching(&[&server_id, &disabled_id]).into(),
-        })
+        .put_session_config(put(attaching(&[&server_id, &disabled_id])))
         .await
         .expect_err("the put newly names a disabled server");
     assert_eq!(refused.kind, api::AgentApiErrorKind::Rejected);
@@ -2245,39 +2164,46 @@ async fn run_unavailable_server_live_client(
     );
     let text = notice(&read_session_view(&api, &session_id).await?).expect("the model is told");
     assert!(text.contains("not found"), "{text}");
-    api.apply_profile(api::ProfileApplyParams {
-        session_id: session_id.as_str().to_owned(),
-        profile: api::ProfileSource::Inline {
-            profile: Box::new(api::InlineAgentProfile {
-                display_name: None,
-                description: None,
-                document: api::ProfileDocument {
-                    config: Some(attaching(&[&server_id, &disabled_id])),
-                    instructions: None,
-                    metadata: Default::default(),
-                    retention: None,
-                },
-            }),
+    let profile_id = api::ProfileId::new(format!("degrade_{unique}"));
+    api.create_profile(api::ProfileCreateParams {
+        profile: api::AgentProfileInput {
+            profile_id: profile_id.clone(),
+            display_name: None,
+            description: None,
+            document: api::ProfileDocument {
+                config: attaching(&[&server_id, &disabled_id]),
+                ..Default::default()
+            },
         },
-        expected_config_revision: None,
-        expected_tools_revision: None,
     })
     .await?;
+    let profile = api::SessionProfile {
+        profile_id: profile_id.clone(),
+        revision: None,
+        follow: false,
+    };
+    api.put_session_config(api::SessionConfigPutParams {
+        session_id: session_id.as_str().to_owned(),
+        profile: Some(profile.clone()),
+        config: None,
+        environment: None,
+        expected_config_revision: None,
+    })
+    .await?;
+    assert_eq!(
+        run_to_completion("third").await?.status,
+        api::RunStatus::Completed
+    );
+    let text = notice(&read_session_view(&api, &session_id).await?).expect("the model is told");
+    assert!(
+        text.contains(&server_id) && text.contains(&disabled_id),
+        "{text}"
+    );
     let from_profile = SessionId::new(format!("degrade_profile_{unique}"));
     api.start_session(SessionStartParams {
-        profile: Some(api::ProfileSource::Inline {
-            profile: Box::new(api::InlineAgentProfile {
-                display_name: None,
-                description: None,
-                document: api::ProfileDocument {
-                    config: Some(attaching(&[&server_id])),
-                    instructions: None,
-                    metadata: Default::default(),
-                    retention: None,
-                },
-            }),
-        }),
-        ..start_params(Some(from_profile.as_str().to_owned()), None)
+        session_id: Some(from_profile.as_str().to_owned()),
+        profile: Some(profile),
+        ..Default::default()
     })
     .await?;
     assert!(notice(&read_session_view(&api, &from_profile).await?).is_some());
@@ -2290,54 +2216,15 @@ async fn run_unavailable_server_live_client(
         None,
     ))
     .await?;
-    api.put_session_config(SessionConfigPutParams {
-        session_id: session_id.as_str().to_owned(),
-        expected_config_revision: None,
-        config: {
-            let mut chosen = attaching(&[&server_id]);
-            chosen.generation = Some(api::GenerationConfig {
-                tool_choice: Some(api::ToolChoice::Specific {
-                    tool_id: tool_id.clone(),
-                }),
-                ..Default::default()
-            });
-            chosen
-        }
-        .into(),
-    })
-    .await?;
-    let view = read_session_view(&api, &session_id).await?;
-    assert!(has_tool(&view));
-    assert_eq!(notice(&view), None);
-
-    // A session's own choice left dangling fails its runs with the real message,
-    // and the session stays usable.
-    api.put_mcp_server(put_server(
-        server_id.clone(),
-        label,
-        McpServerStatus::Disabled,
-        Some(1),
-    ))
-    .await?;
-    let failed = run_to_completion("third").await?;
-    assert_eq!(failed.status, api::RunStatus::Failed);
-    let message = failed.failure.expect("a failure").message;
-    assert!(
-        message.contains(&format!(
-            "tool_choice references missing active tool {tool_id}"
-        )),
-        "{message}"
-    );
-    api.put_session_config(SessionConfigPutParams {
-        session_id: session_id.as_str().to_owned(),
-        expected_config_revision: None,
-        config: attaching(&[&server_id]).into(),
-    })
-    .await?;
+    api.put_session_config(put(attaching(&[&server_id])))
+        .await?;
     assert_eq!(
         run_to_completion("fourth").await?.status,
         api::RunStatus::Completed
     );
+    let view = read_session_view(&api, &session_id).await?;
+    assert!(has_tool(&view));
+    assert_eq!(notice(&view), None);
 
     for session in [&session_id, &from_profile] {
         api.close_session(api::SessionCloseParams {
@@ -2346,6 +2233,8 @@ async fn run_unavailable_server_live_client(
         })
         .await?;
     }
+    api.delete_profile(api::ProfileDeleteParams { profile_id })
+        .await?;
     api.delete_mcp_server(McpServerDeleteParams { server_id })
         .await?;
     api.delete_mcp_server(McpServerDeleteParams {
@@ -2679,18 +2568,12 @@ async fn run_approval_live_client(
         .with_task_queue(task_queue)
         .build();
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -2859,34 +2742,13 @@ async fn run_runtime_mcp_live_client(
     })
     .await?;
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                features: Some(FeaturesConfig {
-                    mcp: Some(api::McpFeature {
-                        environment: None,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        servers: vec![api::McpServerAttachment {
-                            server_id: server_id.clone(),
-                            tools: None,
-                        }],
-                    }),
-                    ..FeaturesConfig::default()
-                }),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
+    api.start_session(support::live::session_with(
+        &session_id,
+        api::AgentConfig {
+            mcp_servers: vec![server_id.clone()],
+            ..support::live::config_with_model(&model)
+        },
+    ))
     .await?;
     let started = api
         .start_run(RunStartParams {
@@ -3023,55 +2885,34 @@ async fn run_mcp_live_client(
     );
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
     })
     .await?;
 
-    // Link declaratively: put the session config back with the MCP server
-    // declared in features.mcp, merged into the existing config document.
-    let session = api
-        .read_session(SessionReadParams {
-            session_id: session_id.as_str().to_owned(),
-            run_limit: None,
-        })
-        .await?
-        .session;
-    let mut linked_config = session
-        .config
-        .clone()
-        .and_then(api::SessionConfigDocument::into_core)
-        .expect("session config");
-    let mut features = linked_config.features.clone().unwrap_or_default();
-    features.mcp = Some(api::McpFeature {
-        environment: None,
-        version: api::CURRENT_FEATURE_VERSION,
-        servers: vec![api::McpServerAttachment {
-            server_id: server_id.clone(),
-            tools: None,
-        }],
-    });
-    linked_config.features = Some(features);
+    // A configuration with the server reaches the session's tools with its next run.
     let linked = api
-        .put_session_config(SessionConfigPutParams {
+        .put_session_config(api::SessionConfigPutParams {
             session_id: session_id.as_str().to_owned(),
-            expected_config_revision: Some(session.config_revision),
-            config: linked_config.clone().into(),
+            profile: None,
+            config: Some(api::AgentConfig {
+                mcp_servers: vec![server_id.clone()],
+                ..support::live::config_with_model(&model)
+            }),
+            environment: None,
+            expected_config_revision: Some(1),
         })
         .await?;
+    assert_eq!(linked.session.config_revision, 2);
+    let run = support::live::start_text_run(&api, &session_id, "with the server").await?;
+    wait_for_terminal_run(&api, &session_id, run.id.as_str()).await?;
     let linked_view = read_session_view(&api, &session_id).await?;
     // The toolset entry is named after the model-facing server label, not
     // the record id: `crm` links as `mcp_crm`.
@@ -3109,17 +2950,17 @@ async fn run_mcp_live_client(
     assert_eq!(*approval, RemoteMcpApprovalPolicy::Never);
     assert_eq!(*defer_loading, Some(true));
 
-    // Unlink declaratively: put the config again without the server.
-    let mut unlinked_config = linked_config;
-    if let Some(features) = unlinked_config.features.as_mut() {
-        features.mcp = None;
-    }
-    api.put_session_config(SessionConfigPutParams {
+    // And one without it takes them away again.
+    api.put_session_config(api::SessionConfigPutParams {
         session_id: session_id.as_str().to_owned(),
+        profile: None,
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         expected_config_revision: Some(linked.session.config_revision),
-        config: unlinked_config.into(),
     })
     .await?;
+    let run = support::live::start_text_run(&api, &session_id, "without the server").await?;
+    wait_for_terminal_run(&api, &session_id, run.id.as_str()).await?;
     let unlinked_view = read_session_view(&api, &session_id).await?;
     assert!(
         unlinked_view
@@ -3537,37 +3378,17 @@ async fn run_mixed_batch_live_client(
     })
     .await?;
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                features: Some(FeaturesConfig {
-                    timers: Some(TimersFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                    }),
-                    mcp: Some(api::McpFeature {
-                        environment: None,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        servers: vec![api::McpServerAttachment {
-                            server_id: server_id.clone(),
-                            tools: None,
-                        }],
-                    }),
-                    ..FeaturesConfig::default()
-                }),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
+    api.start_session(support::live::session_with(
+        &session_id,
+        api::AgentConfig {
+            mcp_servers: vec![server_id.clone()],
+            tools: api::Tools {
+                timers: true,
+                ..Default::default()
+            },
+            ..support::live::config_with_model(&model)
+        },
+    ))
     .await?;
     let started = api
         .start_run(RunStartParams {

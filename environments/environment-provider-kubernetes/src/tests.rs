@@ -25,6 +25,7 @@ const POD: &str = "/api/v1/namespaces/workloads/pods";
 const PVC: &str = "/api/v1/namespaces/workloads/persistentvolumeclaims";
 const SERVICE: &str = "/api/v1/namespaces/workloads/services";
 const SET: &str = "/apis/apps/v1/namespaces/workloads/statefulsets";
+const POLICY: &str = "/apis/networking.k8s.io/v1/namespaces/workloads/networkpolicies";
 const NOW: &str = "2026-01-01T00:00:00Z";
 
 #[derive(Default)]
@@ -34,6 +35,11 @@ pub(crate) struct Store {
     pub(crate) claim: Option<Value>,
     pub(crate) service: Option<Value>,
     pub(crate) set: Option<Value>,
+    pub(crate) policy: Option<Value>,
+    pub(crate) policy_writes: usize,
+    pub(crate) reject_policy: Option<StatusCode>,
+    /// The CRD of an earlier version, which knows no network.
+    pub(crate) old_crd: bool,
     pub(crate) claims: usize,
     pub(crate) launches: usize,
     pub(crate) fail_status_once: bool,
@@ -48,10 +54,16 @@ fn error(status: StatusCode, reason: &str) -> Response {
     (status,Json(json!({"apiVersion":"v1","kind":"Status","status":"Failure","message":reason,"reason":reason,"code":status.as_u16()}))).into_response()
 }
 
+fn advance(object: &mut Value) {
+    let version = object["metadata"]["resourceVersion"].as_str().unwrap();
+    let next = version.parse::<u64>().unwrap() + 1;
+    object["metadata"]["resourceVersion"] = json!(next.to_string());
+}
+
 async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: Bytes) -> Response {
     let path = uri.path();
     let mut store = cluster.lock().unwrap();
-    let input: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let mut input: Value = serde_json::from_slice(&bytes).unwrap_or_default();
     if path.ends_with("/status") && store.fail_status_once {
         store.fail_status_once = false;
         return error(StatusCode::CONFLICT, "Conflict");
@@ -66,11 +78,42 @@ async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: By
     if method == Method::GET {
         store.api_reads += 1;
     }
-    let base = [POD, CR, PVC, SERVICE, SET]
+    let base = [POD, CR, PVC, SERVICE, SET, POLICY]
         .into_iter()
         .find(|base| path.starts_with(base))
         .expect("unexpected Kubernetes API");
     assert!(path.starts_with(base));
+    if base == CR && store.old_crd && input["spec"].is_object() {
+        input["spec"].as_object_mut().unwrap().remove("network");
+    }
+    if base == POLICY && method == Method::PATCH {
+        if let Some(code) = store.reject_policy {
+            return error(code, "private denial details");
+        }
+        // A server-side apply creates or replaces what this manager set.
+        let query = uri.query().unwrap();
+        assert!(query.contains("force=true") && query.contains(crate::resource::MANAGER));
+        assert_eq!(
+            path,
+            format!("{base}/{}", input["metadata"]["name"].as_str().unwrap())
+        );
+        store.policy_writes += 1;
+        input["metadata"]["uid"] = json!("policy-uid");
+        input["metadata"]["resourceVersion"] = json!(store.policy_writes.to_string());
+        if input["spec"]["egress"] == json!([]) {
+            input["spec"].as_object_mut().unwrap().remove("egress");
+        }
+        store.policy = Some(input.clone());
+        return Json(input).into_response();
+    }
+    if method == Method::POST && (is_pod || base == SET) {
+        // Whatever starts a program comes after its rules.
+        let policy = store.policy.as_ref().expect("the policy comes first");
+        assert_eq!(
+            policy["spec"]["podSelector"]["matchLabels"][crate::resource::TARGET_ID],
+            store.environment.as_ref().unwrap()["metadata"]["uid"]
+        );
+    }
     if method == Method::POST && is_pod {
         store.launches += 1;
         if let Some(code) = store.reject {
@@ -91,6 +134,7 @@ async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: By
         PVC => (&mut store.claim, "pvc-uid"),
         SERVICE => (&mut store.service, "service-uid"),
         SET => (&mut store.set, "set-uid"),
+        POLICY => (&mut store.policy, "policy-uid"),
         CR => (&mut store.environment, "cr-uid"),
         _ => unreachable!(),
     };
@@ -104,6 +148,12 @@ async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: By
         let mut object = input;
         object["metadata"]["uid"] = json!(uid);
         object["metadata"]["resourceVersion"] = json!("1");
+        if uri
+            .query()
+            .is_some_and(|query| query.contains("dryRun=All"))
+        {
+            return Json(object).into_response();
+        }
         *slot = Some(object.clone());
         return Json(object).into_response();
     }
@@ -130,6 +180,11 @@ async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: By
             );
             if path.ends_with("/status") {
                 object["status"] = input["status"].clone();
+            } else if input["spec"].is_object() {
+                if let Some(network) = input["spec"].get("network") {
+                    object["spec"]["network"] = network.clone();
+                }
+                advance(object);
             } else if let Some(changes) = input["metadata"]["annotations"].as_object() {
                 for (key, value) in changes {
                     if value.is_null() {
@@ -141,13 +196,7 @@ async fn api(State(cluster): State<Cluster>, method: Method, uri: Uri, bytes: By
                         object["metadata"]["annotations"][key] = value.clone();
                     }
                 }
-                let version = object["metadata"]["resourceVersion"]
-                    .as_str()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap()
-                    + 1;
-                object["metadata"]["resourceVersion"] = json!(version.to_string());
+                advance(object);
             } else {
                 assert!(object["metadata"]["deletionTimestamp"].is_string());
                 assert_eq!(input["metadata"]["finalizers"], json!([]));
@@ -193,6 +242,7 @@ pub(crate) fn sync_cache(backend: &Kubernetes, cluster: &Cluster) {
         objects(&store.claim),
         objects(&store.service),
         objects(&store.set),
+        objects(&store.policy),
     );
 }
 
@@ -205,9 +255,10 @@ pub(crate) fn request() -> CreateTargetParams {
         template_id: TemplateId::new("small").unwrap(),
         display_name: None,
         idle: None,
+        network: None,
     }
 }
-fn target() -> TargetRef {
+pub(crate) fn target() -> TargetRef {
     TargetRef {
         owner: request().owner,
         target_id: Some(ProviderTargetId::new("cr-uid").unwrap()),
@@ -215,7 +266,7 @@ fn target() -> TargetRef {
 }
 
 #[test]
-fn crd_matches_export_and_spec_is_immutable() {
+fn crd_matches_export_and_only_the_network_can_change() {
     let crd = LightspeedEnvironment::crd();
     assert_eq!(
         include_str!(
@@ -227,7 +278,7 @@ fn crd_matches_export_and_spec_is_immutable() {
     assert_eq!(
         json["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["x-kubernetes-validations"]
             [0]["rule"],
-        "self == oldSelf"
+        "self.universeId == oldSelf.universeId && self.environmentId == oldSelf.environmentId && self.template == oldSelf.template"
     );
 }
 
@@ -947,6 +998,7 @@ async fn persistent_crash_loop_is_not_a_successful_first_launch() {
 }
 
 mod application;
+mod network;
 
 #[tokio::test]
 async fn successful_guest_handshake_still_requires_live_verification() {

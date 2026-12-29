@@ -9,6 +9,27 @@
     "idle": {
       "pauseAfterMs": 600000,
       "stopAfterMs": 3600000
+    },
+    "network": {
+      "revision": 3,
+      "access": "restricted",
+      "destinations": [
+        {
+          "name": "ledger",
+          "host": "10.20.0.0/16",
+          "ports": [
+            1521
+          ]
+        },
+        {
+          "name": "github",
+          "host": "*.github.com",
+          "ports": [
+            22,
+            443
+          ]
+        }
+      ]
     }
   },
   "response": {

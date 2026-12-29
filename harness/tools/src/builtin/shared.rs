@@ -5,11 +5,47 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::{
-    environment::process::{LeftoverProcess, ProcessOutput, ProcessStatus, StreamOutput},
+    environment::{
+        EnvironmentToolContext,
+        process::{
+            LeftoverProcess, ProcessError, ProcessHandle, ProcessOutput, ProcessStatus,
+            StreamOutput,
+        },
+        variables::missing_variable_sentences,
+    },
     error::ToolError,
 };
 
-pub(super) const ARGV_DESCRIPTION: &str = "Executable in argv[0], followed by separate arguments; no shell parsing or expansion. For shell syntax, invoke a shell explicitly, e.g. [\"bash\", \"-c\", \"...\"].";
+/// Said by every tool that starts a command.
+pub(super) const SAME_TIME_SENTENCE: &str = "Several calls in one answer run at the same time; put commands that depend on each other into one call, for example with `&&`.";
+
+/// The machine's name for the command a call continues. Whoever runs the call has
+/// looked it up from the promise the model gave; without that, the given ID is the
+/// name itself.
+pub(super) fn running_process(ctx: &EnvironmentToolContext, given: &str) -> ProcessHandle {
+    ProcessHandle::new(
+        ctx.command
+            .as_ref()
+            .map_or(given, |command| command.process_id.as_str()),
+    )
+}
+
+/// An error about a command names it the way the model does.
+pub(super) fn command_error(ctx: &EnvironmentToolContext, error: ToolError) -> ToolError {
+    let Some(command) = &ctx.command else {
+        return error;
+    };
+    let named = ProcessHandle::new(command.promise_id.as_str());
+    match error {
+        ToolError::Process(ProcessError::UnknownHandle { .. }) => {
+            ProcessError::UnknownHandle { handle: named }.into()
+        }
+        ToolError::Process(ProcessError::StdinClosed { .. }) => {
+            ProcessError::StdinClosed { handle: named }.into()
+        }
+        error => error,
+    }
+}
 
 /// Model-visible marker for a search that stopped at one of its bounds,
 /// naming the bound and how to narrow the search.
@@ -49,12 +85,13 @@ pub(super) fn visible_with_search_stop(
 /// model was trained on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ProcessPresentation {
-    /// Lightspeed's own plain state line.
-    Canonical,
+    /// The stored result of a finished command, shown by whatever delivers it.
+    Finished,
     /// Codex's `Wall time` / `Process …` / `Output:` header.
-    Codex { wall_time: Duration },
-    /// Claude Code's `Bash`; a background start returns the ID line.
-    ClaudeBash { background: bool },
+    /// The start of a command that is still running also says what happens to it.
+    Codex { wall_time: Duration, started: bool },
+    /// Claude Code's `Bash`; a command that is still running returns the ID line.
+    ClaudeBash,
     /// Claude Code's `BashOutput`: `[exited with code N]` or `[still running]`.
     ClaudeBashOutput,
     /// Claude Code's `KillShell`.
@@ -62,22 +99,21 @@ pub(super) enum ProcessPresentation {
 }
 
 /// Renders the state the model needs to act on, not only the bytes: the
-/// handle and pid while running, the exit code once exited, and what the
-/// command left running. Nothing the model needs lives only in the JSON.
+/// variables the command went without, its handle while it runs, the exit code
+/// once it exited, and what it left running. Nothing the model needs lives only
+/// in the JSON.
 pub(super) fn process_visible_output(
     output: &ProcessOutput,
     presentation: ProcessPresentation,
 ) -> String {
     let body = process_body(output);
     let mut visible = match presentation {
-        ProcessPresentation::Canonical | ProcessPresentation::ClaudeBash { background: false } => {
-            join_lines(body, state_line(output))
-        }
-        ProcessPresentation::ClaudeBash { background: true } => match &output.handle {
+        ProcessPresentation::Finished => join_lines(body, state_line(output)),
+        ProcessPresentation::ClaudeBash => match &output.handle {
             Some(handle) => join_lines(
                 body,
                 format!(
-                    "Command running in background with ID: {handle}. Use BashOutput to read its output and KillShell to stop it."
+                    "Command running in background with ID: {handle}. Read on with BashOutput, stop it with KillShell, or await {handle} for the result. It ends with this run unless you detach it."
                 ),
             ),
             None => join_lines(body, state_line(output)),
@@ -91,15 +127,19 @@ pub(super) fn process_visible_output(
             },
         ),
         ProcessPresentation::ClaudeKillShell => join_lines(body, state_line(output)),
-        ProcessPresentation::Codex { wall_time } => codex_visible(output, body, wall_time),
+        ProcessPresentation::Codex { wall_time, started } => {
+            codex_visible(output, body, wall_time, started)
+        }
     };
+    // First, so that a long output or a cut one never hides it: the command
+    // may have used another login or an old file instead.
+    let mut before = missing_variable_sentences(&output.missing_variables);
+    before.extend(output.workspace_notices.iter().cloned());
+    if !before.is_empty() && !matches!(presentation, ProcessPresentation::Codex { .. }) {
+        visible = join_lines(format!("[{}]", before.join("\n")), visible);
+    }
     if let Some(note) = leftover_note(&output.leftover_processes) {
         visible = join_lines(visible, note);
-    }
-    if output.status == ProcessStatus::Running
-        && let Some(failure) = &output.failure
-    {
-        visible = join_lines(visible, format!("[note: {failure}]"));
     }
     visible
 }
@@ -147,10 +187,9 @@ fn stream_text(stream: &StreamOutput, omitted_bytes: u64) -> String {
 
 fn state_line(output: &ProcessOutput) -> String {
     match output.status {
-        ProcessStatus::Running => match (&output.handle, output.pid) {
-            (Some(handle), Some(pid)) => format!("[running: handle {handle}, pid {pid}]"),
-            (Some(handle), None) => format!("[running: handle {handle}]"),
-            (None, _) => "[running]".to_owned(),
+        ProcessStatus::Running => match &output.handle {
+            Some(handle) => format!("[still running: {handle}]"),
+            None => "[still running]".to_owned(),
         },
         ProcessStatus::Succeeded | ProcessStatus::Failed => match output.exit_code {
             Some(code) => format!("[exited with code {code}]"),
@@ -164,15 +203,17 @@ fn state_line(output: &ProcessOutput) -> String {
     }
 }
 
-fn codex_visible(output: &ProcessOutput, body: String, wall_time: Duration) -> String {
+fn codex_visible(
+    output: &ProcessOutput,
+    body: String,
+    wall_time: Duration,
+    started: bool,
+) -> String {
     let mut text = format!("Wall time: {} seconds\n", format_seconds(wall_time));
     let status = match output.status {
-        ProcessStatus::Running => match (&output.handle, output.pid) {
-            (Some(handle), Some(pid)) => {
-                format!("Process running with session ID {handle}, pid {pid}")
-            }
-            (Some(handle), None) => format!("Process running with session ID {handle}"),
-            (None, _) => "Process running".to_owned(),
+        ProcessStatus::Running => match &output.handle {
+            Some(handle) => format!("Process running as {handle}"),
+            None => "Process running".to_owned(),
         },
         ProcessStatus::Succeeded | ProcessStatus::Failed => match output.exit_code {
             Some(code) => format!("Process exited with code {code}"),
@@ -186,6 +227,13 @@ fn codex_visible(output: &ProcessOutput, body: String, wall_time: Duration) -> S
     };
     text.push_str(&status);
     text.push('\n');
+    for sentence in missing_variable_sentences(&output.missing_variables)
+        .iter()
+        .chain(&output.workspace_notices)
+    {
+        text.push_str(sentence);
+        text.push('\n');
+    }
     if output.omitted_bytes > 0 {
         let delivered = output.stdout.bytes.len() + output.stderr.bytes.len();
         text.push_str(&format!(
@@ -197,6 +245,14 @@ fn codex_visible(output: &ProcessOutput, body: String, wall_time: Duration) -> S
     if !body.is_empty() {
         text.push('\n');
         text.push_str(&body);
+    }
+    if started && let Some(handle) = &output.handle {
+        text = join_lines(
+            text,
+            format!(
+                "[Read on with write_stdin, or await {handle} for the result. It ends with this run unless you detach it.]"
+            ),
+        );
     }
     text
 }
@@ -294,22 +350,6 @@ pub(super) fn optional_enum<const N: usize>(
     })
 }
 
-pub(super) fn array_of_strings(description: &'static str) -> Value {
-    json!({
-        "type": "array",
-        "items": { "type": "string" },
-        "description": description
-    })
-}
-
-pub(super) fn string_map(description: &'static str) -> Value {
-    json!({
-        "type": "object",
-        "additionalProperties": { "type": "string" },
-        "description": description
-    })
-}
-
 pub(crate) fn invalid_request(message: impl Into<String>) -> ToolError {
     ToolError::InvalidRequest {
         message: message.into(),
@@ -324,7 +364,7 @@ mod tests {
     fn output(status: ProcessStatus, stdout: &str, stderr: &str) -> ProcessOutput {
         ProcessOutput {
             status,
-            handle: (status == ProcessStatus::Running).then(|| ProcessHandle::new("proc-7")),
+            handle: (status == ProcessStatus::Running).then(|| ProcessHandle::new("promise_7")),
             pid: Some(91),
             exit_code: match status {
                 ProcessStatus::Succeeded => Some(0),
@@ -342,55 +382,66 @@ mod tests {
             },
             omitted_bytes: 0,
             leftover_processes: Vec::new(),
+            missing_variables: Vec::new(),
+            workspace_notices: Vec::new(),
         }
     }
 
     #[test]
-    fn every_presentation_shows_why_a_running_result_came_back_early() {
-        let mut interrupted = output(ProcessStatus::Running, "partial\n", "");
-        interrupted.failure = Some("the wait was interrupted".to_owned());
+    fn a_finished_result_shows_the_output_and_how_the_command_ended() {
+        for (output, expected) in [
+            (
+                output(ProcessStatus::Failed, "", "boom"),
+                "boom\n[exited with code 2]",
+            ),
+            (output(ProcessStatus::Killed, "", ""), "[killed]"),
+            (output(ProcessStatus::TimedOut, "", ""), "[timed out]"),
+            (
+                ProcessOutput {
+                    exit_code: None,
+                    failure: Some("killed by SIGSEGV".to_owned()),
+                    ..output(ProcessStatus::Failed, "", "")
+                },
+                "[failed: killed by SIGSEGV]",
+            ),
+        ] {
+            for presentation in [
+                ProcessPresentation::Finished,
+                ProcessPresentation::ClaudeBash,
+                ProcessPresentation::ClaudeBashOutput,
+                ProcessPresentation::ClaudeKillShell,
+            ] {
+                assert_eq!(
+                    process_visible_output(&output, presentation),
+                    expected,
+                    "{presentation:?}"
+                );
+            }
+        }
+    }
+
+    /// The model stops a command by its promise. A pid next to it only invites `kill`.
+    #[test]
+    fn a_running_result_names_its_promise_and_no_pid() {
+        let running = output(ProcessStatus::Running, "partial\n", "");
         for presentation in [
-            ProcessPresentation::Canonical,
-            ProcessPresentation::ClaudeBash { background: false },
-            ProcessPresentation::ClaudeBash { background: true },
+            ProcessPresentation::Finished,
+            ProcessPresentation::ClaudeBash,
+            ProcessPresentation::ClaudeKillShell,
             ProcessPresentation::Codex {
                 wall_time: Duration::from_secs(1),
+                started: true,
+            },
+            ProcessPresentation::Codex {
+                wall_time: Duration::from_secs(1),
+                started: false,
             },
         ] {
-            let visible = process_visible_output(&interrupted, presentation);
+            let visible = process_visible_output(&running, presentation);
             assert!(visible.contains("partial"), "{presentation:?}: {visible}");
-            assert!(visible.contains("proc-7"), "{presentation:?}: {visible}");
-            assert!(
-                visible.ends_with("[note: the wait was interrupted]"),
-                "{presentation:?}: {visible}"
-            );
+            assert!(visible.contains("promise_7"), "{presentation:?}: {visible}");
+            assert!(!visible.contains("91"), "{presentation:?}: {visible}");
         }
-    }
-
-    #[test]
-    fn canonical_text_carries_handle_pid_and_exit_state() {
-        let running = process_visible_output(
-            &output(ProcessStatus::Running, "building\n", ""),
-            ProcessPresentation::Canonical,
-        );
-        assert_eq!(running, "building\n\n[running: handle proc-7, pid 91]");
-
-        let exited = process_visible_output(
-            &output(ProcessStatus::Failed, "", "boom"),
-            ProcessPresentation::Canonical,
-        );
-        assert_eq!(exited, "boom\n[exited with code 2]");
-
-        let killed = process_visible_output(
-            &output(ProcessStatus::Killed, "", ""),
-            ProcessPresentation::Canonical,
-        );
-        assert_eq!(killed, "[killed]");
-        let timed_out = process_visible_output(
-            &output(ProcessStatus::TimedOut, "", ""),
-            ProcessPresentation::Canonical,
-        );
-        assert_eq!(timed_out, "[timed out]");
     }
 
     #[test]
@@ -400,7 +451,7 @@ mod tests {
             pid: 91,
             command: "python -m http.server 8080".to_owned(),
         }];
-        let text = process_visible_output(&exited, ProcessPresentation::Canonical);
+        let text = process_visible_output(&exited, ProcessPresentation::Finished);
         assert_eq!(
             text,
             "[exited with code 0]\n[note: 1 process is still running after the command exited: pid 91 `python -m http.server 8080`. It keeps running until you stop it or the environment is closed or powered down.]"
@@ -411,14 +462,14 @@ mod tests {
             pid: 92,
             command: String::new(),
         });
-        let text = process_visible_output(&exited, ProcessPresentation::Canonical);
+        let text = process_visible_output(&exited, ProcessPresentation::Finished);
         assert!(text.contains("2 processes are still running"));
         assert!(text.contains("pid 91 `python -m http.server 8080`, pid 92."));
         assert!(text.contains("They keep running until you stop them"));
 
         let clean = process_visible_output(
             &output(ProcessStatus::Succeeded, "", ""),
-            ProcessPresentation::Canonical,
+            ProcessPresentation::Finished,
         );
         assert!(!clean.contains("[note:"));
     }
@@ -428,7 +479,7 @@ mod tests {
         let mut exited = output(ProcessStatus::Succeeded, "headtail", "");
         exited.omitted_bytes = 4096;
         exited.stdout.omitted_at = Some(4);
-        let text = process_visible_output(&exited, ProcessPresentation::Canonical);
+        let text = process_visible_output(&exited, ProcessPresentation::Finished);
         assert_eq!(
             text,
             "head\n[omitted 4096 bytes]\ntail\n[exited with code 0]"
@@ -437,6 +488,7 @@ mod tests {
         let codex = process_visible_output(
             &exited,
             ProcessPresentation::Codex {
+                started: true,
                 wall_time: Duration::from_millis(3200),
             },
         );
@@ -448,24 +500,26 @@ mod tests {
 
     #[test]
     fn codex_header_matches_codex_wording() {
-        let running = process_visible_output(
-            &output(ProcessStatus::Running, "line\n", ""),
-            ProcessPresentation::Codex {
-                wall_time: Duration::from_micros(10_001_200),
-            },
+        let codex = |output: &ProcessOutput, wall_time, started| {
+            process_visible_output(output, ProcessPresentation::Codex { wall_time, started })
+        };
+        let running = output(ProcessStatus::Running, "line\n", "");
+        let wall_time = Duration::from_micros(10_001_200);
+        let read = "Wall time: 10.0012 seconds\nProcess running as promise_7\nOutput:\nline\n";
+        assert_eq!(codex(&running, wall_time, false), read);
+        assert_eq!(
+            codex(&running, wall_time, true),
+            format!(
+                "{read}\n[Read on with write_stdin, or await promise_7 for the result. It ends with this run unless you detach it.]"
+            ),
+            "only the start says what happens to the command"
         );
         assert_eq!(
-            running,
-            "Wall time: 10.0012 seconds\nProcess running with session ID proc-7, pid 91\nOutput:\nline\n"
-        );
-        let exited = process_visible_output(
-            &output(ProcessStatus::Succeeded, "", ""),
-            ProcessPresentation::Codex {
-                wall_time: Duration::from_secs(1),
-            },
-        );
-        assert_eq!(
-            exited,
+            codex(
+                &output(ProcessStatus::Succeeded, "", ""),
+                Duration::from_secs(1),
+                true
+            ),
             "Wall time: 1.0 seconds\nProcess exited with code 0\nOutput:"
         );
     }
@@ -473,27 +527,22 @@ mod tests {
     #[test]
     fn claude_code_texts_name_the_companion_tools() {
         let background = process_visible_output(
-            &output(ProcessStatus::Running, "", ""),
-            ProcessPresentation::ClaudeBash { background: true },
+            &output(ProcessStatus::Running, "building", ""),
+            ProcessPresentation::ClaudeBash,
         );
         assert_eq!(
             background,
-            "Command running in background with ID: proc-7. Use BashOutput to read its output and KillShell to stop it."
+            "building\nCommand running in background with ID: promise_7. Read on with BashOutput, stop it with KillShell, or await promise_7 for the result. It ends with this run unless you detach it."
         );
         let still_running = process_visible_output(
             &output(ProcessStatus::Running, "more\n", ""),
             ProcessPresentation::ClaudeBashOutput,
         );
         assert_eq!(still_running, "more\n\n[still running]");
-        let finished = process_visible_output(
-            &output(ProcessStatus::Succeeded, "done", ""),
-            ProcessPresentation::ClaudeBashOutput,
-        );
-        assert_eq!(finished, "done\n[exited with code 0]");
-        let killed = process_visible_output(
-            &output(ProcessStatus::Killed, "partial", ""),
+        let survived = process_visible_output(
+            &output(ProcessStatus::Running, "", ""),
             ProcessPresentation::ClaudeKillShell,
         );
-        assert_eq!(killed, "partial\n[killed]");
+        assert_eq!(survived, "[still running: promise_7]");
     }
 }

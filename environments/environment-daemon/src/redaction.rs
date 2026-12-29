@@ -1,17 +1,4 @@
-//! Shared byte redaction for captured process and job output.
-
-use environment_protocol::bytes::SecretString;
-use std::collections::BTreeMap;
-
-pub(crate) fn redactions_for_secret_env(
-    secret_env: &BTreeMap<String, SecretString>,
-) -> Vec<Vec<u8>> {
-    secret_env
-        .values()
-        .filter(|value| !value.is_empty())
-        .map(|value| value.expose().as_bytes().to_vec())
-        .collect()
-}
+//! Shared byte redaction for captured output.
 
 pub(crate) fn redact_bytes(bytes: &[u8], redactions: &[Vec<u8>]) -> Vec<u8> {
     let mut output = bytes.to_vec();

@@ -19,6 +19,8 @@ mod settings;
 mod support;
 #[path = "external_sessions_live/worker_restart.rs"]
 mod worker_restart;
+#[path = "external_sessions_live/workspaces.rs"]
+mod workspaces;
 
 use anyhow::{Context, ensure};
 use api::{AgentApiService, SessionEventKindView};
@@ -28,7 +30,7 @@ use environment_daemon::{
 };
 use harness::SessionId;
 use serde_json::json;
-use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, path::PathBuf, sync::Arc, time::Duration};
 use support::live::*;
 use temporal_runtime::{
     environments::gateway::EnvironmentGatewayClientConfig,
@@ -37,7 +39,7 @@ use temporal_runtime::{
         gateway_router,
     },
     pg_store_from_env,
-    worker::WorkerActivities,
+    worker::{SessionTools, WorkerActivities},
 };
 
 enum Trial {
@@ -56,6 +58,7 @@ struct TrialContext {
     follow_url: String,
     link: Option<reconnect::Link>,
     daemon: DaemonRuntime,
+    gateway: EnvironmentGatewayClientConfig,
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -340,13 +343,13 @@ async fn trial(
     scenario: Trial,
     exercise: impl AsyncFnOnce(&TrialContext) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
-    trial_with_config(argv, scenario, None, exercise).await
+    trial_with_options(argv, scenario, Default::default(), exercise).await
 }
 
-async fn trial_with_config(
+async fn trial_with_options(
     argv: Vec<String>,
     scenario: Trial,
-    config: Option<api::ExternalSessionConfig>,
+    options: BTreeMap<String, api::ExternalOptionValue>,
     exercise: impl AsyncFnOnce(&TrialContext) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
@@ -403,7 +406,7 @@ async fn trial_with_config(
         let api = Arc::new(
             GatewayAgentApi::builder(client.clone(), pg_store_from_env().await?)
                 .with_task_queue(queue)
-                .with_environment_gateway(gateway)
+                .with_environment_gateway(gateway.clone())
                 .build(),
         );
         let router = gateway_router(
@@ -440,9 +443,10 @@ async fn trial_with_config(
             follow_url,
             link,
             daemon,
+            gateway,
         };
         let result = async {
-            open_session(&ctx, &catalog_url, config).await?;
+            open_session(&ctx, &catalog_url, options).await?;
             exercise(&ctx).await
         }
         .await;
@@ -475,10 +479,13 @@ async fn trial_with_config(
             worker_restart::run_workers(worker_gateway, restart, run_client).await
         }
         _ => {
+            let hosted = SessionTools::from_pg_store(pg_store_from_env().await?)
+                .with_environment_gateway(worker_gateway.clone());
             let activities = WorkerActivities::for_universe(
                 live_universe_id()?,
                 fake_activity_state()
                     .await?
+                    .with_hosted_tools(Arc::new(hosted))
                     .with_environment_gateway(worker_gateway),
             );
             // The restoration trial also waits out the real idle timer between model turns.
@@ -495,10 +502,25 @@ async fn trial_with_config(
     result
 }
 
+/// Starts the advertised agent in the root directory of the machine.
+fn start_params(ctx: &TrialContext, id: &SessionId) -> api::ExternalSessionStartParams {
+    api::ExternalSessionStartParams {
+        session_id: Some(id.to_string()),
+        display_name: None,
+        metadata: Default::default(),
+        delete_after_close_ms: None,
+        access: None,
+        environment_id: ctx.environment.clone(),
+        agent_id: "live".to_owned(),
+        directory: None,
+        options: Default::default(),
+    }
+}
+
 async fn open_session(
     ctx: &TrialContext,
     catalog_url: &str,
-    config: Option<api::ExternalSessionConfig>,
+    options: BTreeMap<String, api::ExternalOptionValue>,
 ) -> anyhow::Result<()> {
     let api = ctx.api.as_ref();
     let id = &ctx.id;
@@ -518,24 +540,20 @@ async fn open_session(
         ctx.daemon.idle_report().await.running_server_count == 0,
         "agent discovery started a harness"
     );
-    let params = api::SessionStartParams {
-        session_id: Some(id.to_string()),
-        config: config.map(Into::into),
-        engine: Some(api::SessionEngineInput::External {
-            environment_id: ctx.environment.clone(),
-            agent_id: agent.agent_id.clone(),
-            cwd: None,
-        }),
-        ..Default::default()
+    let params = api::ExternalSessionStartParams {
+        options,
+        ..start_params(ctx, id)
     };
-    api.start_session(params.clone()).await?;
-    api.start_session(params).await?;
+    api.start_external_session(params.clone()).await?;
+    api.start_external_session(params).await?;
     let view = read_session_view(api, id).await?;
     ensure!(
-        view.engine == api::SessionEngine::External
-            && view.external_agent_id.as_deref() == Some(agent.agent_id.as_str())
-            && view.external_cwd.as_deref().map(std::path::Path::new) == Some(ctx.work.as_path())
-            && view.active_environment_id.as_deref() == Some(ctx.environment.as_str()),
+        view.external.as_ref().is_some_and(|external| {
+            external.agent_id == agent.agent_id
+                && external.directory.as_deref().map(std::path::Path::new)
+                    == Some(ctx.work.as_path())
+                && external.environment_id == ctx.environment
+        }),
         "session/read did not identify the external agent and environment: {view:?}"
     );
     Ok(())

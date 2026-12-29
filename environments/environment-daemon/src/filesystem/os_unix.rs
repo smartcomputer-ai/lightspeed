@@ -27,9 +27,8 @@ pub(crate) struct Directory(OwnedFd);
 pub(crate) const SELF: &str = ".";
 
 impl Directory {
-    /// Open an administrator-configured directory by its host path. Only the
-    /// filesystem root and the transfer journal are opened this way; every
-    /// wire path is resolved beneath the root's descriptor.
+    /// Open an administrator-configured directory by its host path.
+    /// Resolve every wire path beneath the filesystem root's descriptor.
     pub fn open_host(path: &Path) -> io::Result<Self> {
         Ok(Self(rfs::open(
             path,
@@ -40,6 +39,11 @@ impl Directory {
 
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self(self.0.try_clone()?))
+    }
+
+    /// The same directory. Nothing is pinned by an open one here.
+    pub fn shared(&self) -> io::Result<Self> {
+        self.try_clone()
     }
 
     /// Open the child directory `name`; a symlink or non-directory fails
@@ -87,6 +91,11 @@ impl Directory {
         .into())
     }
 
+    /// Open `name` for [`flush_file`].
+    pub fn open_flush(&self, name: &OsStr) -> io::Result<File> {
+        self.open_read(name)
+    }
+
     /// Create `name` exclusively, never following a symlink.
     pub fn create_file(&self, name: &OsStr, mode: u32) -> io::Result<File> {
         Ok(rfs::openat(
@@ -123,9 +132,6 @@ impl Directory {
             RenameMode::NoReplace => {
                 rfs::renameat_with(&self.0, from, &destination.0, to, RenameFlags::NOREPLACE)?
             }
-            RenameMode::Exchange => {
-                rfs::renameat_with(&self.0, from, &destination.0, to, RenameFlags::EXCHANGE)?
-            }
         }
         Ok(())
     }
@@ -152,6 +158,21 @@ impl Directory {
 
     pub fn sync(&self) -> io::Result<()> {
         Ok(rfs::fsync(&self.0)?)
+    }
+
+    /// Whether [`Self::flush_filesystem`] stands in for [`flush_file`].
+    pub const FLUSHES_FILESYSTEM: bool = cfg!(target_os = "linux");
+
+    /// Wait until everything written to this directory's filesystem is on the
+    /// disk, which is much cheaper than file by file for many of them. macOS
+    /// has only the last step of it, so files are flushed before. Other
+    /// systems need a free name for it.
+    pub fn flush_filesystem(&self, _mark: &OsStr) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        rfs::syncfs(&self.0)?;
+        #[cfg(target_os = "macos")]
+        rfs::fcntl_fullfsync(&self.0)?;
+        Ok(())
     }
 
     /// Remove `name` and everything below it without following symlinks.
@@ -212,8 +233,6 @@ pub(crate) enum RenameMode {
     Replace,
     /// Fail with `EEXIST` when the destination exists.
     NoReplace,
-    /// Swap source and destination atomically.
-    Exchange,
 }
 
 /// `ELOOP` (a symlink met with `O_NOFOLLOW`) or `ENOTDIR`.
@@ -379,6 +398,12 @@ pub(crate) fn utf8_name(name: &OsStr) -> Option<&str> {
     std::str::from_utf8(name.as_bytes()).ok()
 }
 
+/// Hand a file over to the disk. On macOS the disk may still hold it in its own
+/// memory; [`Directory::flush_filesystem`] ends that for many files at once.
+pub(crate) fn flush_file(file: &File) -> io::Result<()> {
+    Ok(rfs::fsync(file)?)
+}
+
 /// Set the permission bits of an open file.
 pub(crate) fn set_mode(file: &File, mode: u32) -> io::Result<()> {
     Ok(rfs::fchmod(file, Mode::from_raw_mode(mode as _))?)
@@ -440,7 +465,7 @@ mod tests {
     }
 
     #[test]
-    fn rename_modes_refuse_replace_and_exchange() {
+    fn rename_modes_refuse_and_replace() {
         let root = tempfile::tempdir().unwrap();
         let directory = Directory::open_host(root.path()).unwrap();
         std::fs::write(root.path().join("a"), "a").unwrap();
@@ -459,10 +484,9 @@ mod tests {
                 OsStr::new("a"),
                 &directory,
                 OsStr::new("b"),
-                RenameMode::Exchange,
+                RenameMode::Replace,
             )
             .unwrap();
-        assert_eq!(std::fs::read(root.path().join("a")).unwrap(), b"b");
         assert_eq!(std::fs::read(root.path().join("b")).unwrap(), b"a");
     }
 

@@ -421,6 +421,7 @@ mod tests {
             PromiseId::new("promise_1"),
             PromiseResolution::Resolved {
                 payload_ref: Some(BlobRef::from_bytes(b"done")),
+                summary: None,
             },
         );
         let encoded = serde_json::to_string(&envelope).expect("encode envelope");

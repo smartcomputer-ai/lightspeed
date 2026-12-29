@@ -107,6 +107,7 @@ mod tests {
             source: RunRequestSource::Input { input: vec![] },
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             requested_by: None,
         };
         let mut run = AcceptedRunEvent {
@@ -117,6 +118,7 @@ mod tests {
             config_revision: 15,
             run_config: request.run_config.clone(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             requested_by: None,
         };
         let mut detached = run.clone();

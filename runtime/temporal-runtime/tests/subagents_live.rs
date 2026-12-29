@@ -14,10 +14,10 @@ mod support;
 use std::{future::Future, sync::Arc, time::Duration};
 
 use api::{
-    AgentApiService, AgentProfileInput, ContextEntryKindView, InputItem, ProfileCreateParams,
-    ProfileDeleteParams, ProfileDocument, ProfileId, ProfileInstructions, ProfileReadParams,
-    ProfileSource, RunStartParams, RunStartSource, SessionCloseParams, SessionConfig,
-    SessionEventsReadParams, SessionReadParams, SessionStartParams,
+    AgentApiService, AgentConfig, AgentProfileInput, ContextEntryKindView, InputItem,
+    ProfileCreateParams, ProfileDeleteParams, ProfileDocument, ProfileId, ProfileReadParams,
+    RunStartParams, RunStartSource, SessionCloseParams, SessionEventsReadParams, SessionReadParams,
+    SessionStartParams,
 };
 use api_projection::model_to_api;
 use async_trait::async_trait;
@@ -130,14 +130,13 @@ async fn temporal_live_parent_cancel_cancels_the_spawned_assignment() -> anyhow:
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_inherits_parent_environment() -> anyhow::Result<()> {
+async fn temporal_live_a_child_works_where_its_parent_does() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
-    // `environment: { type: "inherit" }` on the child profile activates the
-    // parent's provisioned environment in the child and never closes it.
-    run_with_scripted_subagent_live_worker(run_agent_run_inherit_environment_live_client).await
+    // The child's profile may use a machine and names none.
+    run_with_scripted_subagent_live_worker(run_agent_run_same_environment_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -661,11 +660,11 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                     &request,
                     vec![
                         (
-                            "vfs_reference",
+                            "file_reference",
                             serde_json::json!({"path":"/workspace/report.md"}),
                         ),
                         (
-                            "vfs_reference",
+                            "file_reference",
                             serde_json::json!({"path":"/workspace/intermediate.txt"}),
                         ),
                     ],
@@ -692,7 +691,7 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 .tool_calls_result(
                     &request,
                     vec![(
-                        "vfs_read_file",
+                        "read_file",
                         serde_json::json!({"path": "/workspace/render.png", "offset": null, "limit": null}),
                     )],
                 )
@@ -925,39 +924,35 @@ fn io_error(error: impl std::fmt::Display) -> CoreAgentIoError {
     }
 }
 
-/// `features.subagents` granting exactly one agent profile.
-fn subagents_features(profile_id: &ProfileId, max_concurrent: u32) -> api::FeaturesConfig {
-    subagents_features_with_deadline(profile_id, max_concurrent, None)
+/// A configuration that may delegate to exactly one profile.
+fn subagents_config(profile_id: &ProfileId, max_concurrent: u32) -> AgentConfig {
+    subagents_config_with_deadline(profile_id, max_concurrent, None)
 }
 
-fn subagents_features_with_deadline(
+fn subagents_config_with_deadline(
     profile_id: &ProfileId,
     max_concurrent: u32,
     run_timeout_ms: Option<u64>,
-) -> api::FeaturesConfig {
-    api::FeaturesConfig {
-        subagents: Some(api::SubagentsFeature {
-            allow_environment_agents: false,
-            version: api::CURRENT_FEATURE_VERSION,
-            agents: vec![api::SubagentAgentRef {
-                profile_id: profile_id.clone(),
-            }],
-            max_depth: 2,
-            max_concurrent,
+) -> AgentConfig {
+    AgentConfig {
+        subagents: Some(api::Subagents {
+            agents: vec![profile_id.clone()],
+            max_depth: None,
+            max_concurrent: Some(max_concurrent),
             run_timeout_ms,
         }),
-        ..api::FeaturesConfig::default()
+        ..AgentConfig::default()
     }
 }
 
 /// A child profile for the scripted worker: no tools, scripted instructions.
 async fn create_child_profile(api: &GatewayAgentApi) -> anyhow::Result<ProfileId> {
-    create_child_profile_with_config(api, SessionConfig::default()).await
+    create_child_profile_with_config(api, AgentConfig::default()).await
 }
 
 async fn create_child_profile_with_config(
     api: &GatewayAgentApi,
-    config: SessionConfig,
+    config: AgentConfig,
 ) -> anyhow::Result<ProfileId> {
     let profile_id = ProfileId::new(format!(
         "live_subagent_child_{}",
@@ -969,12 +964,11 @@ async fn create_child_profile_with_config(
             display_name: Some("Live child".to_owned()),
             description: Some("Answers CHILD_TASK briefs".to_owned()),
             document: ProfileDocument {
-                metadata: Default::default(),
-                config: Some(config),
-                instructions: Some(ProfileInstructions::Text {
-                    text: "You are a scripted live sub-agent.".to_owned(),
-                }),
-                retention: None,
+                config: AgentConfig {
+                    instructions: Some("You are a scripted live sub-agent.".to_owned()),
+                    ..config
+                },
+                ..Default::default()
             },
         },
     })
@@ -990,37 +984,35 @@ async fn start_subagent_parent(
     max_concurrent: u32,
     script: &str,
 ) -> anyhow::Result<String> {
-    start_subagent_parent_with_features(
+    start_subagent_parent_with_config(
         api,
         session_id,
         model,
-        subagents_features(profile_id, max_concurrent),
+        subagents_config(profile_id, max_concurrent),
+        None,
         script,
     )
     .await
 }
 
-async fn start_subagent_parent_with_features(
+async fn start_subagent_parent_with_config(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     model: &ModelSelection,
-    features: api::FeaturesConfig,
+    config: AgentConfig,
+    environment: Option<api::SessionEnvironment>,
     script: &str,
 ) -> anyhow::Result<String> {
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(model)),
-                features: Some(features),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(AgentConfig {
+            model: Some(model_to_api(model).into()),
+            ..config
+        }),
+        environment,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -1115,14 +1107,12 @@ async fn run_agent_run_media_live_client(
         })
         .await?
         .workspace;
-    let child_config: SessionConfig = serde_json::from_value(serde_json::json!({
-        "features": {"vfs": {
-            "workspaces": [{
-                "path": "/workspace",
-                "workspaceId": workspace.workspace_id,
-                "access": "read"
-            }]
-        }}
+    let child_config: AgentConfig = serde_json::from_value(serde_json::json!({
+        "workspaces": {"attached": [{
+            "path": "/workspace",
+            "workspaceId": workspace.workspace_id,
+            "access": "read"
+        }]}
     }))?;
     let profile_id = create_child_profile_with_config(api.as_ref(), child_config).await?;
     let run_id = start_subagent_parent(
@@ -1229,10 +1219,9 @@ async fn run_file_attachment_live_client(
         .await?
         .workspace;
     // Only the child receives the workspace. The parent's link must stand alone.
-    let child_config =
-        serde_json::from_value(serde_json::json!({"features":{"vfs":{"workspaces":[{
-            "path":"/workspace", "workspaceId":workspace.workspace_id, "access":"read"
-        }]}}}))?;
+    let child_config = serde_json::from_value(serde_json::json!({"workspaces":{"attached":[{
+        "path":"/workspace", "workspaceId":workspace.workspace_id, "access":"read"
+    }]}}))?;
     let profile_id = create_child_profile_with_config(api.as_ref(), child_config).await?;
     let script = if spawned {
         "AGENT_DELEGATE_FILES"
@@ -1312,6 +1301,7 @@ async fn run_agent_run_inline_live_client(
     let profile = api
         .read_profile(ProfileReadParams {
             profile_id: profile_id.clone(),
+            revision: None,
         })
         .await?
         .profile;
@@ -1623,11 +1613,12 @@ async fn run_agent_run_deadline_live_client(
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
     // The slow child takes 12 s; a 3 s grant deadline must cut it off.
-    let run_id = start_subagent_parent_with_features(
+    let run_id = start_subagent_parent_with_config(
         api.as_ref(),
         &session_id,
         &model,
-        subagents_features_with_deadline(&profile_id, 16, Some(3_000)),
+        subagents_config_with_deadline(&profile_id, 16, Some(3_000)),
+        None,
         &format!("AGENT_RUN_SLOW {profile_id}"),
     )
     .await?;
@@ -1772,11 +1763,12 @@ async fn run_deadline_across_rollovers_live_client(
 ) -> anyhow::Result<()> {
     let rolled_over_before = rolled_over_executions(&client).await?;
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent_with_features(
+    let run_id = start_subagent_parent_with_config(
         api.as_ref(),
         &session_id,
         &model,
-        subagents_features_with_deadline(&profile_id, 16, Some(5_000)),
+        subagents_config_with_deadline(&profile_id, 16, Some(5_000)),
+        None,
         &format!("AGENT_RUN_SLOW {profile_id}"),
     )
     .await?;
@@ -1842,7 +1834,7 @@ async fn run_result_across_rollovers_live_client(
     Ok(())
 }
 
-async fn run_agent_run_inherit_environment_live_client(
+async fn run_agent_run_same_environment_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1856,119 +1848,59 @@ async fn run_agent_run_inherit_environment_live_client(
 
     let store = pg_store_from_env().await?;
     let suffix = uuid::Uuid::new_v4().simple().to_string();
-    let provider_id = format!("fake-inherit-{suffix}");
+    let provider_id = format!("fake-same-{suffix}");
     // Serves the controller and data routes until the test returns.
     let controller = FakeController::start().await?;
     register_fake_provider(&store, &controller, &provider_id).await?;
 
-    // Child profile: inherits whatever environment its parent has active.
-    let child_profile_id = ProfileId::new(format!("live_inherit_child_{suffix}"));
-    api.create_profile(ProfileCreateParams {
-        profile: AgentProfileInput {
-            profile_id: child_profile_id.clone(),
-            display_name: Some("Inheriting child".to_owned()),
-            description: Some("Answers CHILD_TASK briefs on the parent\'s environment".to_owned()),
-            document: ProfileDocument {
-                metadata: Default::default(),
-                config: Some(SessionConfig {
-                    features: Some(api::FeaturesConfig {
-                        environments: Some(environments_feature(api::EnvironmentAttachment {
-                            environment_id: None,
-                            inherit: true,
-                            default: true,
-                            access: api::EnvironmentAccess::Exec,
-                            working_directory: None,
-                        })),
-                        ..api::FeaturesConfig::default()
-                    }),
-                    ..SessionConfig::default()
-                }),
-                instructions: Some(ProfileInstructions::Text {
-                    text: "You are a scripted live sub-agent.".to_owned(),
-                }),
-                retention: None,
-            },
+    let environment_use = api::EnvironmentUse {
+        access: api::EnvironmentAccess::Exec,
+        instructions: false,
+        skills: false,
+        mcp_servers: false,
+        agents: false,
+    };
+    let child_profile_id = create_child_profile_with_config(
+        &api,
+        AgentConfig {
+            environment_use: Some(environment_use.clone()),
+            ..Default::default()
         },
-    })
+    )
     .await?;
 
     let independent_environment = api
         .create_environment(api::EnvironmentCreateParams {
             environment_id: None,
-            request_id: format!("inherit-env-{suffix}"),
+            request_id: format!("same-env-{suffix}"),
             provider_id: provider_id.clone(),
             template_id: "rust-v1".into(),
             display_name: None,
             metadata: BTreeMap::new(),
             idle: None,
+            variables: Default::default(),
+            workspaces: Default::default(),
+            network: None,
         })
         .await?
         .environment;
-    // Parent selects an independently created environment and may run the child.
-    api.start_session(SessionStartParams {
-        engine: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: None,
-        delete_after_close_ms: None,
-        access: None,
-        profile: Some(ProfileSource::Inline {
-            profile: Box::new(api::InlineAgentProfile {
-                display_name: None,
-                description: None,
-                document: ProfileDocument {
-                    metadata: Default::default(),
-                    config: Some(SessionConfig {
-                        model: Some(model_to_api(&model)),
-                        features: Some(api::FeaturesConfig {
-                            environments: Some(environments_feature(api::EnvironmentAttachment {
-                                environment_id: Some(
-                                    independent_environment.environment_id.clone(),
-                                ),
-                                inherit: false,
-                                default: true,
-                                access: api::EnvironmentAccess::Exec,
-                                working_directory: None,
-                            })),
-                            ..subagents_features(&child_profile_id, 16)
-                        }),
-                        ..SessionConfig::default()
-                    }),
-                    instructions: None,
-                    retention: None,
-                },
-            }),
-        }),
-        integration: None,
-    })
+    let place = api::SessionEnvironment {
+        environment_id: Some(independent_environment.environment_id.clone()),
+        directory: Some("shop".to_owned()),
+    };
+    let run_id = start_subagent_parent_with_config(
+        &api,
+        &session_id,
+        &model,
+        AgentConfig {
+            environment_use: Some(environment_use),
+            ..subagents_config(&child_profile_id, 16)
+        },
+        Some(place.clone()),
+        &format!("AGENT_RUN {child_profile_id}"),
+    )
     .await?;
-    let parent_environment = api
-        .read_session(SessionReadParams {
-            session_id: session_id.as_str().to_owned(),
-            run_limit: None,
-        })
-        .await?
-        .session
-        .active_environment_id
-        .expect("parent should have a provisioned environment");
-
-    let run = api
-        .start_run(RunStartParams {
-            notify_on_terminal: None,
-            submission_id: None,
-            session_id: session_id.as_str().to_owned(),
-            source: RunStartSource::Input {
-                items: vec![InputItem::Text {
-                    provenance_ref: None,
-                    origin: None,
-                    text: format!("AGENT_RUN {child_profile_id}"),
-                }],
-            },
-            config: None,
-        })
-        .await?;
-    let parent_run = wait_for_terminal_run(api.as_ref(), &session_id, &run.run.id).await?;
+    let parent_run = wait_for_terminal_run(api.as_ref(), &session_id, &run_id).await?;
     assert_eq!(parent_run.status, api::RunStatus::Completed);
     let parent_output = final_assistant_text(&parent_run).expect("parent assistant output");
     assert!(
@@ -1977,32 +1909,22 @@ async fn run_agent_run_inherit_environment_live_client(
     );
 
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
-    // Check the durable activation of the parent's environment.
-    let child_events = api
-        .read_session_events(SessionEventsReadParams {
-            direction: Default::default(),
-            before: None,
-            session_id: children[0].session_id.as_str().to_owned(),
-            after: None,
-            limit: Some(500),
-            wait_ms: Some(0),
+    let child = api
+        .read_session(SessionReadParams {
+            session_id: children[0].session_id.to_string(),
+            run_limit: None,
         })
         .await?
-        .events;
-    let inherited = child_events.iter().any(|event| {
-        serde_json::to_string(&event.kind).is_ok_and(|json| {
-            json.contains("activeEnvironmentChanged") && json.contains(parent_environment.as_str())
-        })
-    });
-    assert!(
-        inherited,
-        "child should have activated the parent\'s environment {parent_environment}; events: {}",
-        serde_json::to_string(&child_events)?
-    );
-    // The child never closes an inherited environment.
+        .session;
+    let config = child.active_config.expect("an active configuration");
+    assert_eq!(config.environment, Some(place));
+    let profile = child.profile.expect("profile");
+    assert_eq!(profile.profile_id, child_profile_id);
+    assert_eq!((profile.revision, profile.follow), (Some(1), false));
+    // The child never closes the environment.
     let environment = api
         .read_environment(api::EnvironmentReadParams {
-            environment_id: parent_environment.clone(),
+            environment_id: independent_environment.environment_id.clone(),
         })
         .await?
         .environment;
@@ -2011,7 +1933,7 @@ async fn run_agent_run_inherit_environment_live_client(
             environment.state,
             api::EnvironmentStateView::Closing | api::EnvironmentStateView::Closed
         ),
-        "inherited environment must stay open after the child closes, got {:?}",
+        "the environment must stay open after the child closes, got {:?}",
         environment.state
     );
 
@@ -2023,16 +1945,6 @@ async fn run_agent_run_inherit_environment_live_client(
     })
     .await?;
     Ok(())
-}
-
-fn environments_feature(attachment: api::EnvironmentAttachment) -> api::EnvironmentsFeature {
-    api::EnvironmentsFeature {
-        version: api::CURRENT_FEATURE_VERSION,
-        selection: false,
-        prompts: None,
-        skills: None,
-        environments: vec![attachment],
-    }
 }
 
 /// Registers the fake controller as a provider bound to this universe,

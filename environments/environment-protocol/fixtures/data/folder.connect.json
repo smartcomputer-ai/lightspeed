@@ -1,0 +1,39 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "path": {
+      "kind": "relative",
+      "path": "skills"
+    },
+    "adopt": true,
+    "access": "edit",
+    "patterns": [
+      "*.tmp",
+      "!keep.tmp"
+    ],
+    "limits": {
+      "maxEntries": 100000,
+      "maxNewFiles": 2000,
+      "maxNewBytes": 268435456,
+      "maxFileBytes": 1073741824
+    }
+  },
+  "response": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "epoch": 0,
+    "path": "/workspace/skills",
+    "access": "edit",
+    "condition": "fresh",
+    "changeCount": 1766840000003
+  },
+  "error": {
+    "code": -32007,
+    "message": "/workspace/skills is not empty",
+    "data": {
+      "kind": "failedPrecondition",
+      "reason": "notEmpty"
+    }
+  }
+}

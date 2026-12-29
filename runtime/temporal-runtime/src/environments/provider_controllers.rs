@@ -80,6 +80,7 @@ impl ProviderControllerConnector for WebSocketProviderControllerConnector {
 pub(crate) enum ControllerFeature {
     Power,
     Ingress,
+    Network,
 }
 
 impl ControllerFeature {
@@ -87,6 +88,7 @@ impl ControllerFeature {
         match self {
             Self::Power => "power control",
             Self::Ingress => "ingress",
+            Self::Network => "network rules",
         }
     }
 
@@ -94,6 +96,7 @@ impl ControllerFeature {
         match self {
             Self::Power => capabilities.power,
             Self::Ingress => capabilities.ingress,
+            Self::Network => capabilities.network,
         }
     }
 }

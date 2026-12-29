@@ -24,8 +24,8 @@ use temporal_runtime::gateway::{GatewayAgentApi, GatewayRoutes, GatewayState, ga
 use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
 use uuid::Uuid;
 use vfs::{
-    CompareAndSetVfsWorkspaceHead, CreateVfsWorkspaceRecord, VfsCatalogError, VfsTotals,
-    VfsWorkspaceId, VfsWorkspaceStore,
+    CommitWorkspace, CreateVfsWorkspaceRecord, EditedTree, NewRevision, RevisionAuthor,
+    VfsCatalogError, VfsTotals, VfsWorkspaceId, VfsWorkspaceStore,
 };
 
 struct Watch {
@@ -183,6 +183,7 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
                 base_snapshot_ref: None,
                 head_snapshot_ref: snapshot.clone(),
                 head_totals: VfsTotals::default(),
+                author: RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await?;
@@ -190,23 +191,28 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
         let listed = api_call(&endpoint, universe, "vfs/workspaces/list", json!({})).await?;
         assert_eq!(changed["workspace"], listed["workspaces"][0]);
         let next = writer.put_bytes(b"manifest two".to_vec()).await?;
-        let request = CompareAndSetVfsWorkspaceHead {
+        let request = CommitWorkspace {
             workspace_id: workspace_id.clone(),
             expected_revision: Some(created.revision),
             display_name: Some("Updated".into()),
-            new_head_snapshot_ref: next.clone(),
-            new_head_totals: VfsTotals {
-                files: 1,
-                bytes: 10,
-            },
+            revisions: vec![NewRevision::change(
+                EditedTree {
+                    snapshot_ref: next.clone(),
+                    totals: VfsTotals {
+                        files: 1,
+                        bytes: 10,
+                    },
+                },
+                RevisionAuthor::System,
+            )],
             updated_at_ms: 2,
         };
-        writer.compare_and_set_head(request.clone()).await?;
+        writer.commit_workspace(request.clone()).await?;
         let changed = workspaces.method("workspaces/changed").await?;
         assert_eq!(changed["workspace"]["headSnapshotRef"], next.to_string());
         assert_eq!(changed["workspace"]["revision"], 1);
         assert!(matches!(
-            writer.compare_and_set_head(request).await,
+            writer.commit_workspace(request).await,
             Err(VfsCatalogError::RevisionConflict { .. })
         ));
         assert!(
@@ -220,6 +226,76 @@ async fn committed_rows_reach_http_watch_across_connections() -> anyhow::Result<
             workspaces.method("workspaces/removed").await?["workspaceId"],
             "watched"
         );
+
+        // The same through the API: files, a name, and an earlier state.
+        let call = async |method: &str, params: Value| -> anyhow::Result<Value> {
+            Ok(api_call(&endpoint, universe, method, params).await?["workspace"].clone())
+        };
+        let content = writer.put_bytes(b"# Notes".to_vec()).await?;
+        call("vfs/workspaces/create", json!({"workspaceId": "edited"})).await?;
+        workspaces.method("workspaces/changed").await?;
+        let put = json!({"workspaceId": "edited", "changes": [
+            {"type": "put", "path": "/notes.md", "blobRef": content, "expected": {"type": "nothing"}},
+        ]});
+        let edited = call("vfs/workspaces/files/update", put.clone()).await?;
+        assert_eq!((&edited["revision"], &edited["files"]), (&json!(1), &json!(1)));
+        let changed = workspaces.method("workspaces/changed").await?;
+        assert_eq!(changed["workspace"], edited);
+        assert!(call("vfs/workspaces/files/update", put).await.is_err());
+        let renamed = call(
+            "vfs/workspaces/update",
+            json!({"workspaceId": "edited", "snapshotRef": edited["headSnapshotRef"], "displayName": "Notes"}),
+        )
+        .await?;
+        assert_eq!(renamed["revision"], 1, "a name is no revision");
+        let changed = workspaces.method("workspaces/changed").await?;
+        assert_eq!(changed["workspace"]["displayName"], "Notes");
+        let restored = call(
+            "vfs/workspaces/revisions/restore",
+            json!({"workspaceId": "edited", "revision": 0, "expectedRevision": 1}),
+        )
+        .await?;
+        assert_eq!((&restored["revision"], &restored["files"]), (&json!(2), &json!(0)));
+        workspaces.method("workspaces/changed").await?;
+        let page = api_call(
+            &endpoint,
+            universe,
+            "vfs/workspaces/revisions/list",
+            json!({"workspaceId": "edited", "limit": 1}),
+        )
+        .await?;
+        assert_eq!(page["revisions"][0]["sourceRevision"], 0);
+        assert_eq!(page["nextBefore"], 2);
+
+        // Somebody computes a tree himself and uploads its lists as plain blobs.
+        let own = harness::storage::InMemoryBlobStore::new();
+        let file = vfs::VfsFile {
+            blob_ref: content.clone(),
+            size_bytes: 7,
+            media_type: None,
+            executable: false,
+        };
+        let edits = vec![vfs::TreeEdit::file(vfs::VfsPath::parse("/a/b/own.md")?, file)];
+        let tree = vfs::edit_tree(&own, None, None, edits).await?.snapshot_ref;
+        writer.put_bytes(own.read_bytes(&tree).await?).await?;
+        let update = json!({"workspaceId": "edited", "snapshotRef": tree});
+        assert!(
+            call("vfs/workspaces/update", update.clone()).await.is_err(),
+            "the lists below are missing"
+        );
+        for list in own.blob_refs() {
+            writer.put_bytes(own.read_bytes(&list).await?).await?;
+        }
+        assert_eq!(call("vfs/workspaces/update", update).await?["files"], 1);
+        workspaces.method("workspaces/changed").await?;
+        let edges: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM cas_blob_edges WHERE universe_id = $1 AND child_digest = $2")
+                .bind(universe)
+                .bind(content.as_str().trim_start_matches("sha256:"))
+                .fetch_one(writer.pool())
+                .await?;
+        assert_eq!(edges, 2, "of /notes.md and of /a/b/own.md");
+
         reader_bus.reset();
         workspaces.method("watch/reset").await?;
 

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use harness::storage::BlobStore;
 
 use crate::{
-    environment::{jobs::JobExecutor, process::ProcessExecutor},
+    environment::process::ProcessExecutor,
     fs::{FsPath, FsToolContext},
     limits::ToolLimits,
 };
@@ -14,27 +14,37 @@ pub mod attachments;
 pub(crate) mod catalog_text;
 pub mod control;
 pub mod handles;
-pub mod jobs;
 pub mod output;
 pub mod process;
 pub mod projection;
 pub mod sources;
 pub mod tools;
+pub mod variables;
 
 #[derive(Clone)]
 pub struct EnvironmentToolContext {
     pub platform: Option<environment_protocol::data::platform::PlatformFacts>,
     pub environment_id: Option<String>,
     pub filesystem: Option<FsToolContext>,
-    pub transfer: Option<crate::transfer::SharedEnvironmentTransfer>,
     pub process: Option<Arc<dyn ProcessExecutor>>,
-    pub jobs: Option<Arc<dyn JobExecutor>>,
     pub blobs: Arc<dyn BlobStore>,
     pub limits: ToolLimits,
     pub process_cwd: Option<FsPath>,
     pub session_id: Option<String>,
-    /// Stable invocation identity used by resumable content transfers.
+    /// The name of this call, the same when it is repeated. The machine recognizes by it
+    /// that it is asked again for the same output.
     pub operation_id: Option<String>,
+    /// The command that this call starts or continues.
+    pub command: Option<CommandCall>,
+}
+
+/// The two names of a command: one for its machine, one for the model and the
+/// session. A call that starts a command brings both before it runs, so a repeated
+/// attempt finds the same command and reports the same promise.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandCall {
+    pub process_id: String,
+    pub promise_id: harness::PromiseId,
 }
 
 impl EnvironmentToolContext {
@@ -43,14 +53,13 @@ impl EnvironmentToolContext {
             platform: None,
             environment_id: None,
             filesystem: None,
-            transfer: None,
             process,
-            jobs: None,
             blobs,
             limits: ToolLimits::default(),
             process_cwd: None,
             session_id: None,
             operation_id: None,
+            command: None,
         }
     }
 
@@ -137,11 +146,6 @@ impl EnvironmentToolContext {
 
     pub fn with_filesystem(mut self, filesystem: FsToolContext) -> Self {
         self.filesystem = Some(filesystem);
-        self
-    }
-
-    pub fn with_jobs(mut self, jobs: Arc<dyn JobExecutor>) -> Self {
-        self.jobs = Some(jobs);
         self
     }
 

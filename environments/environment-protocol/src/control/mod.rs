@@ -28,10 +28,11 @@
 //!    the upgrade at most
 //!    [`MAX_DATA_ROUTE_HOLD_MS`](crate::limits::MAX_DATA_ROUTE_HOLD_MS)
 //!    before it answers a [`DataRouteRefusal`](crate::routes::DataRouteRefusal);
-//! 3. decides idleness from envd `env/getIdle`, so running processes, jobs
+//! 3. decides idleness from envd `env/getIdle`, so running processes
 //!    and leftover process groups keep the target awake
 //!    ([`idle`](crate::idle));
-//! 4. never powers a target down while it relays a data connection to it;
+//! 4. closes a target's data connections before it powers the target down or
+//!    closes it, and does not let an open connection keep it awake;
 //! 5. reports a target it removed on its own, such as by a lifetime limit
 //!    or an idle `closeAfterMs`, as `closed`, or answers `notFound` from
 //!    `target/get` once it no longer holds it;
@@ -40,5 +41,6 @@
 
 pub mod handshake;
 pub mod ingress;
+pub mod network;
 pub mod target;
 pub mod template;

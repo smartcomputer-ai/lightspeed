@@ -4,9 +4,16 @@ use tools::fs::{FileSystem, FsPath, FsToolContext, InMemoryFileSystem};
 use tools::toolset::{BuiltinToolPresentation, EnvironmentToolsetConfig, ToolsetConfig};
 
 fn editing_request(presentation: BuiltinToolPresentation) -> LlmGenerationRequest {
-    let mut request = generation_request();
-    let mut config = ToolsetConfig::workspace();
+    let mut config = ToolsetConfig::empty();
     config.builtin.environment = EnvironmentToolsetConfig::basic();
+    editing_request_with(config, presentation)
+}
+
+fn editing_request_with(
+    mut config: ToolsetConfig,
+    presentation: BuiltinToolPresentation,
+) -> LlmGenerationRequest {
+    let mut request = generation_request();
     config.builtin.presentation = presentation;
     request.request.tools = tools::toolset::register_toolset(&config)
         .unwrap()
@@ -33,19 +40,23 @@ async fn responses_patches_use_freeform_and_scripts_keep_json_arguments() {
         BuiltinToolPresentation::ProviderDefault,
         BuiltinToolPresentation::CodexLike,
     ] {
-        for code_mode in [false, true] {
-            let mut generation = editing_request(presentation);
+        for (code_mode, id) in [
+            (false, "env.apply_patch"),
+            (true, "env.apply_patch"),
+            (false, "vfs.apply_patch"),
+            (true, "vfs.apply_patch"),
+        ] {
+            let mut generation = if id.starts_with("vfs.") {
+                editing_request_with(ToolsetConfig::workspace(), presentation)
+            } else {
+                editing_request(presentation)
+            };
             let request = &mut generation.request;
             if code_mode {
-                request.code_mode = Some(harness::CodeModePresentation {
-                    allowed_tools: request.tools.iter().map(|tool| tool.id.clone()).collect(),
-                    ..Default::default()
-                });
+                request.code_mode = Some(Default::default());
             }
-            for (id, name) in [
-                ("env.apply_patch", "apply_patch"),
-                ("vfs.apply_patch", "vfs_apply_patch"),
-            ] {
+            {
+                let name = "apply_patch";
                 request.tool_choice = Some(ToolChoice::Specific {
                     tool_id: ToolId::new(id),
                 });
@@ -55,10 +66,7 @@ async fn responses_patches_use_freeform_and_scripts_keep_json_arguments() {
                 .unwrap();
                 assert_eq!(wire["tool_choice"], json!({"type":"custom","name":name}));
                 let tools = wire["tools"].as_array().unwrap();
-                assert!(!tools.iter().any(|tool| matches!(
-                    tool["name"].as_str(),
-                    Some("edit_file" | "vfs_edit_file")
-                )));
+                assert!(!tools.iter().any(|tool| tool["name"] == "edit_file"));
                 let patch = tools.iter().find(|tool| tool["name"] == name).unwrap();
                 assert_eq!(patch["type"], "custom");
                 assert_eq!(patch["format"]["type"], "grammar");
@@ -88,7 +96,7 @@ async fn responses_patches_use_freeform_and_scripts_keep_json_arguments() {
             .await
             .unwrap()
             .into_iter()
-            .find(|tool| tool.id.as_str() == "vfs.apply_patch")
+            .find(|tool| tool.id.as_str() == id)
             .unwrap()
             .into_callable()
             .unwrap();
@@ -129,7 +137,6 @@ async fn freeform_patches_normalize_for_execution_and_replay_original_call_types
         "*** Begin Patch\n*** Add File: /hello.txt\n+hello \"world\"\\test\n*** End Patch\n";
     let output = json!([
         {"type":"custom_tool_call","id":"ct_env","call_id":"env_patch","name":"apply_patch","input":patch,"extension":"retained"},
-        {"type":"custom_tool_call","id":"ct_vfs","call_id":"vfs_patch","name":"vfs_apply_patch","input":patch},
         {"type":"function_call","id":"fc_old","call_id":"old_patch","name":"apply_patch","arguments":json!({"patch":patch}).to_string()}
     ]);
     let api = fake_api_with(response(output.clone()));
@@ -141,12 +148,13 @@ async fn freeform_patches_normalize_for_execution_and_replay_original_call_types
     let result = execution.result;
     assert_eq!(result.status, LlmGenerationStatus::Succeeded);
     assert_eq!(result.facts.finish, LlmFinish::ToolCalls);
-    assert_eq!(result.facts.tool_calls.len(), 3);
-    for (call, id) in result.facts.tool_calls.iter().zip([
-        "env.apply_patch",
-        "vfs.apply_patch",
-        "env.apply_patch",
-    ]) {
+    assert_eq!(result.facts.tool_calls.len(), 2);
+    for (call, id) in result
+        .facts
+        .tool_calls
+        .iter()
+        .zip(["env.apply_patch", "env.apply_patch"])
+    {
         assert_eq!(call.tool_id(), Some(&ToolId::new(id)));
         assert_eq!(
             read_json(blobs.as_ref(), &call.arguments_ref)
@@ -206,24 +214,20 @@ async fn freeform_patches_normalize_for_execution_and_replay_original_call_types
     )
     .unwrap();
     assert_eq!(
-        &wire["input"].as_array().unwrap()[..3],
+        &wire["input"].as_array().unwrap()[..2],
         output.as_array().unwrap()
     );
-    for (index, kind) in [
-        "custom_tool_call_output",
-        "custom_tool_call_output",
-        "function_call_output",
-    ]
-    .iter()
-    .enumerate()
+    for (index, kind) in ["custom_tool_call_output", "function_call_output"]
+        .iter()
+        .enumerate()
     {
-        assert_eq!(wire["input"][index + 3]["type"], *kind);
+        assert_eq!(wire["input"][index + 2]["type"], *kind);
         assert_eq!(
-            wire["input"][index + 3]["call_id"],
+            wire["input"][index + 2]["call_id"],
             output[index]["call_id"]
         );
         assert_eq!(
-            wire["input"][index + 3]["output"],
+            wire["input"][index + 2]["output"],
             "Patch failed: read-only filesystem"
         );
     }

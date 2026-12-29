@@ -77,12 +77,18 @@ pub enum CredentialBrokerError {
     RefreshFailed {
         credential_id: CredentialId,
         message: String,
+        /// The token endpoint did not answer or was overloaded, so a later
+        /// attempt can succeed.
+        temporary: bool,
     },
 
     #[error("credential {credential_id} token mint failed: {message}")]
     MintFailed {
         credential_id: CredentialId,
         message: String,
+        /// GitHub did not answer or was overloaded, so a later attempt can
+        /// succeed.
+        temporary: bool,
     },
 
     #[error(
@@ -95,6 +101,32 @@ pub enum CredentialBrokerError {
 
     #[error("auth broker store failure: {message}")]
     Store { message: String },
+}
+
+impl CredentialBrokerError {
+    /// Whether the same request can succeed a moment later, without anyone
+    /// changing the credential.
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            Self::RefreshFailed { temporary, .. } | Self::MintFailed { temporary, .. } => {
+                *temporary
+            }
+            Self::Store { .. } => true,
+            Self::CredentialNotFound { .. }
+            | Self::CredentialNotActive { .. }
+            | Self::CredentialExpired { .. }
+            | Self::AudienceMismatch { .. }
+            | Self::ValueNotSet { .. }
+            | Self::SecretMissing { .. }
+            | Self::SourceNotConfigured { .. } => false,
+        }
+    }
+}
+
+/// Whether an HTTP request failed only for now: no answer at all, or one
+/// that asks to come back later.
+pub(crate) fn http_failure_is_temporary(status: Option<u16>) -> bool {
+    status.is_none_or(|status| matches!(status, 408 | 429 | 500..=599))
 }
 
 #[async_trait]
@@ -270,6 +302,7 @@ impl StoredTokenSource {
         let refresh_error = |message: String| CredentialBrokerError::RefreshFailed {
             credential_id: credential_id.clone(),
             message,
+            temporary: false,
         };
 
         let client_id = credential
@@ -332,7 +365,20 @@ impl StoredTokenSource {
                     status: CredentialStatus::NeedsReauth,
                 });
             }
-            Err(error) => return Err(refresh_error(error.to_string())),
+            Err(error) => {
+                return Err(CredentialBrokerError::RefreshFailed {
+                    credential_id: credential_id.clone(),
+                    message: error.to_string(),
+                    temporary: match &error {
+                        OAuthTokenError::Http { status, .. } => http_failure_is_temporary(*status),
+                        // The OAuth codes that stand for 503 and 500.
+                        OAuthTokenError::Protocol { error, .. } => {
+                            matches!(error.as_str(), "temporarily_unavailable" | "server_error")
+                        }
+                        _ => false,
+                    },
+                });
+            }
         };
         if !response.token_type.eq_ignore_ascii_case("bearer") {
             return Err(refresh_error(format!(
@@ -442,6 +488,7 @@ impl CredentialTokenSource for StoredTokenSource {
             return Err(CredentialBrokerError::RefreshFailed {
                 credential_id: credential.credential_id.clone(),
                 message: "oauth refresh is not configured".to_owned(),
+                temporary: false,
             });
         };
         match self.refresh_credential(credential, oauth, now_ms).await {
@@ -1194,6 +1241,60 @@ mod tests {
             .expect_err("expired token with failing refresh must error");
 
         assert!(matches!(error, CredentialBrokerError::RefreshFailed { .. }));
+        assert!(error.is_temporary());
+    }
+
+    #[test]
+    fn only_a_missing_answer_or_an_overloaded_service_is_temporary() {
+        for status in [None, Some(408), Some(429), Some(500), Some(503), Some(599)] {
+            assert!(http_failure_is_temporary(status), "{status:?}");
+        }
+        for status in [302, 400, 401, 403, 404, 409, 422, 600] {
+            assert!(!http_failure_is_temporary(Some(status)), "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_refresh_is_not_temporary() {
+        let refused = |error: &str| OAuthTokenError::Protocol {
+            error: error.to_owned(),
+            description: None,
+        };
+        for (response, temporary) in [
+            (refused("invalid_client"), false),
+            (refused("temporarily_unavailable"), true),
+            (
+                OAuthTokenError::Http {
+                    status: Some(403),
+                    message: "forbidden".to_owned(),
+                },
+                false,
+            ),
+            (
+                OAuthTokenError::InvalidResponse {
+                    message: "no token".to_owned(),
+                },
+                false,
+            ),
+            (
+                OAuthTokenError::Http {
+                    status: None,
+                    message: "connection refused".to_owned(),
+                },
+                true,
+            ),
+        ] {
+            let harness = oauth_harness(vec![Err(response.clone())], 2_000).await;
+            let error = harness
+                .broker
+                .bearer_token(
+                    &oauth_credential_id(),
+                    &mcp_audience("https://crm.example.com/mcp"),
+                )
+                .await
+                .expect_err("the refresh fails");
+            assert_eq!(error.is_temporary(), temporary, "{response}");
+        }
     }
 
     #[tokio::test]

@@ -9,7 +9,8 @@ use crate::{
     core::components::{
         config::{validate_config_update_for_state, validate_run_config_for_state},
         context::{
-            compaction_abandoned_proposal, entries_applied_proposal, missing_steering_entries_after,
+            cancelled_input_proposal, compaction_abandoned_proposal, entries_applied_proposal,
+            missing_run_input_entries, missing_steering_entries_after,
         },
         interaction::open_interaction_expirations,
         tooling::{open_tool_group_closing_entries, validate_tool_map},
@@ -42,11 +43,13 @@ pub fn admit_command(
             origin,
             result,
             claim_observed_at_ms,
+            delivered,
         } => crate::resume_code_tool_call_proposals(
             state,
             origin,
             result,
             claim_observed_at_ms,
+            delivered,
             observed_at_ms,
         )
         .map_err(command_rejection_from_domain),
@@ -54,7 +57,7 @@ pub fn admit_command(
             crate::close_code_tool_scope_proposals(state, execution_id)
                 .map_err(command_rejection_from_domain)
         }
-        CoreAgentCommand::OpenSession { config } => {
+        CoreAgentCommand::OpenSession { config, origin } => {
             if state.lifecycle.status != CoreAgentStatus::New {
                 return reject(
                     CommandRejectionKind::SessionLifecycle,
@@ -64,11 +67,12 @@ pub fn admit_command(
             config.validate().map_err(command_rejection_from_domain)?;
             Ok(vec![CoreAgentEventProposal::new(
                 CoreAgentJoins::default(),
-                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config }),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config, origin }),
             )])
         }
         CoreAgentCommand::OpenDeclaredSession {
             config,
+            origin,
             session_universe_id,
             workflow_tools,
         } => {
@@ -85,7 +89,7 @@ pub fn admit_command(
             Ok(vec![
                 CoreAgentEventProposal::new(
                     CoreAgentJoins::default(),
-                    CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config }),
+                    CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened { config, origin }),
                 ),
                 CoreAgentEventProposal::new(
                     CoreAgentJoins::default(),
@@ -151,13 +155,11 @@ pub fn admit_command(
         }
         CoreAgentCommand::ReplaceSessionConfig {
             expected_revision,
-            mut config,
+            config,
+            origin,
         } => {
             require_open(state)?;
-            require_no_active_or_queued_work(
-                state,
-                "session config can only change while no run or compaction is active or queued",
-            )?;
+            require_between_runs(state, CONFIG_WHILE_BUSY)?;
             if let Some(expected_revision) = expected_revision {
                 let actual_revision = state.lifecycle.config_revision;
                 if expected_revision != actual_revision {
@@ -175,12 +177,11 @@ pub fn admit_command(
                     "open session is missing config".to_owned(),
                 ))
             })?;
-            keep_written_standalone_compaction(&mut config, current);
             validate_config_update_for_state(state, &config)
                 .map_err(command_rejection_from_domain)?;
-            if &config == current {
-                // Replacing with the identical document is an idempotent
-                // no-op; the revision stays untouched.
+            if &config == current && state.lifecycle.origin.as_ref() == Some(&origin) {
+                // Replacing with the identical document of the same origin is an
+                // idempotent no-op; the revision stays untouched.
                 return Ok(Vec::new());
             }
             let revision = state
@@ -192,57 +193,33 @@ pub fn admit_command(
                         "config revision exhausted".to_owned(),
                     ))
                 })?;
-            // The attachment list is the allowed set: an active environment
-            // the new document no longer attaches is cleared in the same
-            // batch so no batch runs against an unlisted machine. A pointer
-            // that ends up empty is then filled when the document names a new
-            // default, since choosing one is a deliberate act. An unchanged
-            // default does not undo an explicit deactivation during an
-            // unrelated configuration edit.
-            let default_id = |config: &crate::SessionConfig| {
-                config
-                    .features
-                    .environments
-                    .as_ref()
-                    .and_then(|environments| environments.default_attachment())
-                    .map(|attachment| attachment.environment_id.clone())
-            };
-            let active = state.environment.active_environment_id.as_ref();
-            let clears_active = active.is_some_and(|active| {
-                !config
-                    .features
-                    .environments
-                    .as_ref()
-                    .is_some_and(|environments| environments.is_attached(active.as_str()))
-            });
-            let fills_with = default_id(&config)
-                .filter(|_| {
-                    default_id(&config) != default_id(current)
-                        && (active.is_none() || clears_active)
-                })
-                .map(crate::EnvironmentId::new);
-            let mut proposals = vec![CoreAgentEventProposal::new(
+            Ok(vec![CoreAgentEventProposal::new(
                 CoreAgentJoins::default(),
                 CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::ConfigChanged {
                     config,
                     revision,
+                    origin,
                 }),
-            )];
-            if clears_active {
-                proposals.push(CoreAgentEventProposal::new(
-                    CoreAgentJoins::default(),
-                    CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentCleared),
-                ));
+            )])
+        }
+        CoreAgentCommand::RefuseSessionConfig { origin, message } => {
+            require_open(state)?;
+            require_between_runs(state, CONFIG_WHILE_BUSY)?;
+            if state
+                .lifecycle
+                .refused
+                .as_ref()
+                .is_some_and(|refused| refused.origin == origin && refused.message == message)
+            {
+                return Ok(Vec::new());
             }
-            if let Some(environment_id) = fills_with {
-                proposals.push(CoreAgentEventProposal::new(
-                    CoreAgentJoins::default(),
-                    CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentSet {
-                        environment_id,
-                    }),
-                ));
-            }
-            Ok(proposals)
+            Ok(vec![CoreAgentEventProposal::new(
+                CoreAgentJoins::default(),
+                CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::ConfigRefused {
+                    origin,
+                    message,
+                }),
+            )])
         }
         CoreAgentCommand::RequestRun(request) => {
             // Duplicate detection precedes every other check so a retried
@@ -296,6 +273,7 @@ pub fn admit_command(
                     source,
                     run_config: request.run_config,
                     model_facts: request.model_facts,
+                    prepare_at_start: request.prepare_at_start,
                     config_revision: state.lifecycle.config_revision,
                     notify_on_terminal: request.notify_on_terminal,
                     requested_by: request.requested_by,
@@ -475,10 +453,7 @@ pub fn admit_command(
                     || !state.runs.queued.is_empty()
                     || state.context.compaction.is_pending()
                     || state.context.compaction.is_queued()
-                    || state
-                        .promises
-                        .pending()
-                        .any(|promise| matches!(promise.scope, crate::PromiseScope::Session)))
+                    || state.promises.pending_followups().next().is_some())
             {
                 return reject(
                     CommandRejectionKind::ActiveWork,
@@ -488,11 +463,14 @@ pub fn admit_command(
             let mut proposals = Vec::new();
             if force {
                 // A closed session never compacts, so a request still open would
-                // stay open for good. Nothing else in this append reads the revision.
+                // stay open for good.
+                let mut base_revision = state.context.revision;
                 if state.context.compaction.is_pending() || state.context.compaction.is_queued() {
                     proposals.push(compaction_abandoned_proposal(state));
+                    base_revision += 1;
                 }
                 if let Some(active_run) = state.runs.active.as_ref() {
+                    proposals.extend(cancelled_input_proposal(state, active_run, base_revision)?);
                     proposals.extend(open_interaction_expirations(active_run));
                     proposals.push(CoreAgentEventProposal::new(
                         CoreAgentJoins {
@@ -507,18 +485,20 @@ pub fn admit_command(
                 for queued in &state.runs.queued {
                     proposals.push(queued_cancellation(queued.run_id, None));
                 }
-                for promise in state
-                    .promises
-                    .pending()
-                    .filter(|promise| matches!(promise.scope, crate::PromiseScope::Session))
-                {
-                    proposals.push(CoreAgentEventProposal::new(
-                        CoreAgentJoins::default(),
-                        CoreAgentEvent::Promise(PromiseEvent::Cancelled {
-                            promise_id: promise.promise_id.clone(),
-                        }),
-                    ));
-                }
+            }
+            // Without force only quiet promises are left: nobody waits for them, and
+            // they end with the session.
+            for promise in state
+                .promises
+                .pending()
+                .filter(|promise| matches!(promise.scope, crate::PromiseScope::Session))
+            {
+                proposals.push(CoreAgentEventProposal::new(
+                    CoreAgentJoins::default(),
+                    CoreAgentEvent::Promise(PromiseEvent::Cancelled {
+                        promise_id: promise.promise_id.clone(),
+                    }),
+                ));
             }
             proposals.push(CoreAgentEventProposal::new(
                 CoreAgentJoins::default(),
@@ -663,13 +643,18 @@ pub fn admit_command(
                 return Ok(Vec::new());
             }
             let event = match resolution {
-                PromiseResolution::Resolved { payload_ref } => PromiseEvent::Resolved {
+                PromiseResolution::Resolved {
+                    payload_ref,
+                    summary,
+                } => PromiseEvent::Resolved {
                     promise_id,
                     payload_ref,
+                    summary,
                 },
-                PromiseResolution::Failed { error_ref } => PromiseEvent::Failed {
+                PromiseResolution::Failed { error_ref, summary } => PromiseEvent::Failed {
                     promise_id,
                     error_ref,
+                    summary,
                 },
                 PromiseResolution::Cancelled => PromiseEvent::Cancelled { promise_id },
             };
@@ -677,7 +662,7 @@ pub fn admit_command(
             push_settlement(state, promise, event, &mut proposals)?;
             Ok(proposals)
         }
-        CoreAgentCommand::PrepareDetachedRun {
+        CoreAgentCommand::PrepareRun {
             run_id,
             input,
             model_facts,
@@ -694,14 +679,19 @@ pub fn admit_command(
                     format!("run {run_id} is not awaiting preparation"),
                 );
             };
-            validate_run_input(state, &run.run_config, &model_facts, &input)?;
-            for batch in &run.steering {
-                refuse_unreadable_input(
-                    &model_facts,
-                    &run_model(state, &run.run_config)?.model,
-                    &batch.input,
-                )?;
-            }
+            let read = match &run.source {
+                RunSource::DetachedPromise { .. } => &input,
+                RunSource::Input { input: accepted } if input.is_empty() => accepted,
+                RunSource::Input { .. } => {
+                    return reject(
+                        CommandRejectionKind::Invalid,
+                        format!("run {run_id} already has its input"),
+                    );
+                }
+            };
+            // Steering that the model can't read never fails the run: the request says that it
+            // is left out.
+            validate_run_input(state, &run.run_config, &model_facts, read)?;
             Ok(vec![CoreAgentEventProposal::new(
                 CoreAgentJoins {
                     run_id: Some(run_id),
@@ -807,6 +797,12 @@ pub fn admit_command(
             if !closing.is_empty() {
                 proposals.push(entries_applied_proposal(state, run_id, closing));
             }
+            // Only one of the two is there: a run that is being prepared has no open calls.
+            proposals.extend(cancelled_input_proposal(
+                state,
+                active_run,
+                state.context.revision,
+            )?);
             proposals.push(CoreAgentEventProposal::new(
                 CoreAgentJoins {
                     run_id: Some(run_id),
@@ -818,6 +814,7 @@ pub fn admit_command(
         }
         CoreAgentCommand::FailRun {
             run_id,
+            kind,
             message_ref,
         } => {
             require_open(state)?;
@@ -829,7 +826,7 @@ pub fn admit_command(
             else {
                 return Ok(Vec::new());
             };
-            fail_run_proposals(state, active_run, message_ref).map_err(CommandError::Domain)
+            fail_run_proposals(state, active_run, kind, message_ref).map_err(CommandError::Domain)
         }
         CoreAgentCommand::UnparkToolBatch(command) => {
             require_open(state)?;
@@ -880,56 +877,18 @@ pub fn admit_command(
                 }),
             )])
         }
-        CoreAgentCommand::SetActiveEnvironment { environment_id } => {
-            require_open(state)?;
-            let Some(environments) = state
-                .lifecycle
-                .config
-                .as_ref()
-                .and_then(|config| config.features.environments.as_ref())
-            else {
-                return reject(
-                    CommandRejectionKind::Invalid,
-                    "active environment requires the environments feature",
-                );
-            };
-            if !environments.is_attached(environment_id.as_str()) {
-                return reject(
-                    CommandRejectionKind::Invalid,
-                    format!("environment {environment_id} is not attached to this session"),
-                );
-            }
-            if state.environment.active_environment_id.as_ref() == Some(&environment_id) {
-                return Ok(Vec::new());
-            }
-
-            Ok(vec![CoreAgentEventProposal::new(
-                CoreAgentJoins::default(),
-                CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentSet {
-                    environment_id,
-                }),
-            )])
-        }
-        CoreAgentCommand::ClearActiveEnvironment => {
-            require_open(state)?;
-            if state.environment.active_environment_id.is_none() {
-                return Ok(Vec::new());
-            }
-
-            Ok(vec![CoreAgentEventProposal::new(
-                CoreAgentJoins::default(),
-                CoreAgentEvent::Environment(crate::EnvironmentEvent::ActiveEnvironmentCleared),
-            )])
-        }
     }
 }
 
 /// One append that leaves nothing of the run for a later request to trip on: open
 /// calls answered, approvals ended, accepted steering written down, then the failure.
-/// A cancelling run's steering stays dropped, as it would have been.
+/// A cancelling run's steering stays dropped, as it would have been. The input of a run
+/// that was still being prepared is written down too, so the conversation shows it. If
+/// the run was refused, it is withdrawn right away, as after a rejected request.
 fn fail_run_proposals(
     state: &CoreAgentState,
     active_run: &crate::ActiveRun,
+    kind: crate::RunFailureKind,
     message_ref: crate::BlobRef,
 ) -> Result<Vec<CoreAgentEventProposal>, DomainError> {
     let run_id = active_run.run_id;
@@ -947,6 +906,29 @@ fn fail_run_proposals(
         base_revision += 1;
     }
     proposals.extend(open_interaction_expirations(active_run));
+    if active_run.needs_preparation() {
+        let input = missing_run_input_entries(state)?;
+        let entry_ids = input.iter().map(|entry| entry.entry_id).collect::<Vec<_>>();
+        if let Some(last) = entry_ids.last() {
+            last_entry_id = last.as_u64();
+            proposals.push(CoreAgentEventProposal::new(
+                joins.clone(),
+                CoreAgentEvent::Context(ContextEvent::entries_applied(base_revision, input)),
+            ));
+            base_revision += 1;
+            if kind == crate::RunFailureKind::RequestRejected {
+                proposals.push(CoreAgentEventProposal::new(
+                    joins.clone(),
+                    CoreAgentEvent::Context(ContextEvent::EntriesRemoved {
+                        base_revision,
+                        entry_ids,
+                        reason: crate::ContextRemovalReason::InputRejected,
+                    }),
+                ));
+                base_revision += 1;
+            }
+        }
+    }
     if active_run.status != RunStatus::Cancelling {
         let steering = missing_steering_entries_after(state, last_entry_id)?;
         if !steering.is_empty() {
@@ -961,7 +943,7 @@ fn fail_run_proposals(
         CoreAgentEvent::Run(RunEvent::Failed {
             run_id,
             failure: crate::RunFailure {
-                kind: crate::RunFailureKind::Internal,
+                kind,
                 message_ref: Some(message_ref),
                 entry_ids: Vec::new(),
             },
@@ -1042,6 +1024,7 @@ fn push_settlement(
             source,
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: true,
             config_revision: state.lifecycle.config_revision,
             notify_on_terminal: Vec::new(),
             requested_by: None,
@@ -1070,6 +1053,7 @@ fn fail_pending_completion_promises(
                 PromiseEvent::Failed {
                     promise_id: promise_id.clone(),
                     error_ref: Some(error_ref.clone()),
+                    summary: None,
                 },
                 proposals,
             )?;
@@ -1078,14 +1062,11 @@ fn fail_pending_completion_promises(
     Ok(())
 }
 
-fn require_no_active_or_queued_work(
-    state: &CoreAgentState,
-    message: &'static str,
-) -> Result<(), CommandError> {
-    if state.runs.active.is_some()
-        || !state.runs.queued.is_empty()
-        || state.context.compaction.is_pending()
-    {
+const CONFIG_WHILE_BUSY: &str =
+    "session config can only change while no run or compaction is active or queued";
+
+fn require_between_runs(state: &CoreAgentState, message: &'static str) -> Result<(), CommandError> {
+    if !state.runs.between_runs() || state.context.compaction.is_pending() {
         reject(CommandRejectionKind::ActiveWork, message)
     } else {
         Ok(())
@@ -1274,25 +1255,6 @@ fn unknown_reference_rejection_from_domain(error: DomainError) -> CommandError {
     ))
 }
 
-/// Sessions opened before an unset compaction policy stayed unset had standalone
-/// compaction with no thresholds written into their settings. A document that leaves
-/// compaction unset meant exactly that policy then, so it keeps what is written:
-/// replaying an old no-op replacement stays a no-op, and the session keeps the policy
-/// its history ran with.
-fn keep_written_standalone_compaction(
-    config: &mut crate::SessionConfig,
-    current: &crate::SessionConfig,
-) {
-    let written = crate::CompactionPolicy::ProviderStandalone {
-        compact_threshold_tokens: None,
-        target_tokens: None,
-    };
-    if config.context.compaction.is_none() && current.context.compaction.as_ref() == Some(&written)
-    {
-        config.context.compaction = Some(written);
-    }
-}
-
 /// The model a run with this configuration generates with.
 fn run_model(
     state: &CoreAgentState,
@@ -1320,33 +1282,6 @@ fn refuse_unreadable_input(
     match crate::core::components::model_facts::unreadable_input_message(facts, model, input) {
         Some(message) => reject(CommandRejectionKind::InputTypeUnsupported, message),
         None => Ok(()),
-    }
-}
-
-/// Facts for a run an interaction response starts. That run is admitted here, not
-/// through run preparation, and the harness asks nobody about models. The last
-/// generation recorded what its run's model was resolved to, so a run on the same
-/// model takes those facts. Its limit is taken only when the session declares none
-/// for the model, as preparation would have resolved it.
-fn interaction_run_model_facts(
-    state: &CoreAgentState,
-    run_config: &crate::RunConfig,
-) -> crate::RunModelFacts {
-    let (Some(config), Some(generation)) = (
-        state.lifecycle.config.as_ref(),
-        state.context.last_generation.as_ref(),
-    ) else {
-        return crate::RunModelFacts::default();
-    };
-    let model = run_config.model_override.as_ref().unwrap_or(&config.model);
-    if generation.model != *model {
-        return crate::RunModelFacts::default();
-    }
-    let declared = model == &config.model && config.context.input_limit_tokens.is_some();
-    crate::RunModelFacts {
-        input_limit_tokens: generation.input_limit_tokens.filter(|_| !declared),
-        input_types: generation.input_types.clone(),
-        model_defaults: generation.model_defaults.clone(),
     }
 }
 
@@ -1449,14 +1384,14 @@ fn admit_interaction_response(
                 })
             }
             (InteractionAction::Accept, _) => {
-                let model_facts = interaction_run_model_facts(state, &delivery.run_config);
                 Some(CoreAgentCommand::RequestRun(crate::RunRequestCommand {
                     submission_id: Some(delivery.submission_id),
                     source: RunRequestSource::Input {
                         input: delivery.input,
                     },
                     run_config: delivery.run_config,
-                    model_facts,
+                    model_facts: Default::default(),
+                    prepare_at_start: true,
                     notify_on_terminal: Vec::new(),
                     requested_by: responded_by,
                 }))
@@ -1630,6 +1565,9 @@ mod tests {
                     payload_ref: None,
                     error_ref: None,
                     deadline_at_ms: None,
+                    delivered: false,
+                    notify: true,
+                    summary: None,
                 },
             );
         }
@@ -1654,6 +1592,7 @@ mod tests {
                 let CoreAgentEvent::Promise(PromiseEvent::Failed {
                     promise_id,
                     error_ref: actual_error,
+                    ..
                 }) = &proposal.event
                 else {
                     panic!("expected promise failure");

@@ -1139,8 +1139,7 @@ async fn materialize_tools(
                         ToolName::new(name.clone()),
                         Some(runtime_tool.target(&tool.id, spec)),
                     )?;
-                    let description =
-                        catalog.runtime_mcp_description(&tool.id, &name, &runtime_tool);
+                    let description = catalog.runtime_mcp_description(&name, &runtime_tool);
                     materialized.push(oai_c::CompletionTool {
                         r#type: oai_c::CompletionToolType::Function,
                         function: oai_c::CompletionFunction {
@@ -1810,43 +1809,31 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        for allowed in [true, false] {
-            request.code_mode = Some(harness::CodeModePresentation {
-                allowed_tools: if allowed {
-                    [ToolId::new("mcp_schema")].into_iter().collect()
-                } else {
-                    Default::default()
-                },
-                workflow_results: Default::default(),
-            });
-            let wire = serde_json::to_value(
-                materialize_create_request_with_inventory(&blobs, &StaticMcpInventory, &request)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            let function = &wire["tools"][0]["function"];
-            let description = function["description"].as_str().unwrap();
-            assert_eq!(function["name"], "mcp_schema__lookup");
-            assert!(description.contains("only result.structuredContent"));
-            assert!(description.contains("error.value"));
-            assert_eq!(
-                description.contains("await tools[\"mcp_schema__lookup\"](args)"),
-                allowed
-            );
-            let schema: serde_json::Value = serde_json::from_str(
-                description
-                    .split_once("MCP structuredContent JSON Schema: ")
-                    .unwrap()
-                    .1,
-            )
-            .unwrap();
-            assert_eq!(schema["properties"]["found"]["type"], "boolean");
-            let mut restored = wire.clone();
-            let before = &ordinary["tools"][0]["function"];
-            restored["tools"][0]["function"]["description"] = before["description"].clone();
-            assert_eq!(restored, ordinary);
-        }
+        request.code_mode = Some(Default::default());
+        let wire = serde_json::to_value(
+            materialize_create_request_with_inventory(&blobs, &StaticMcpInventory, &request)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let function = &wire["tools"][0]["function"];
+        let description = function["description"].as_str().unwrap();
+        assert_eq!(function["name"], "mcp_schema__lookup");
+        assert!(description.contains("only result.structuredContent"));
+        assert!(description.contains("error.value"));
+        assert!(description.contains("await tools[\"mcp_schema__lookup\"](args)"));
+        let schema: serde_json::Value = serde_json::from_str(
+            description
+                .split_once("MCP structuredContent JSON Schema: ")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(schema["properties"]["found"]["type"], "boolean");
+        let mut restored = wire.clone();
+        let before = &ordinary["tools"][0]["function"];
+        restored["tools"][0]["function"]["description"] = before["description"].clone();
+        assert_eq!(restored, ordinary);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3745,6 +3732,7 @@ mod tests {
             )
         );
 
+        // Steering only gets a note, so the run goes on.
         let mut with_steering = history.clone();
         with_steering.push(unread_media(
             7,
@@ -3752,20 +3740,20 @@ mod tests {
             "application/pdf",
             "[document: a.pdf]",
         ));
-        assert_eq!(
-            refused(with_steering).await,
-            (
-                vec![7],
-                "deepseek-v4-pro accepts text only, so the attached application/pdf was not sent"
-                    .to_owned()
-            )
-        );
+        let mut steered = request(with_steering.clone());
+        on_text_only_model(&mut steered);
+        let sent = materialize_for_run(&blobs, &steered, 2)
+            .await
+            .expect("steering never fails the run");
+        let sent = serde_json::to_string(&sent.messages).expect("json");
+        let note = text_only_note(with_steering.last().expect("steering"), "document: a.pdf");
+        assert!(sent.contains(&note), "{sent}");
 
         let mut with_both = with_input;
-        with_both.push(unread_media(8, steering(2), "image/png", "[image]"));
+        with_both.push(unread_media(8, run_input(2, 2), "image/png", "[image]"));
         with_both.push(unread_media(
             9,
-            steering(2),
+            run_input(2, 3),
             "application/pdf",
             "[document: a.pdf]",
         ));
@@ -3970,7 +3958,7 @@ mod tests {
             unread_media(1, run_input(1, 0), "application/pdf", "[document: old.pdf]"),
             unread_media(2, run_input(2, 0), "application/pdf", "[document: a.pdf]"),
             unread_media(3, run_input(2, 1), "image/png", "[image]"),
-            unread_media(4, steering(2), "application/pdf", "[document: b.pdf]"),
+            unread_media(4, run_input(2, 2), "application/pdf", "[document: b.pdf]"),
         ]);
         compatible_request.model = model_for(COMPATIBLE_PROVIDER, COMPATIBLE_MODEL);
 

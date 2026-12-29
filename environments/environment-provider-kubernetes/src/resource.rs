@@ -1,5 +1,8 @@
 use crate::config::Template;
-use environment_protocol::control::target::TargetOwner;
+use environment_protocol::control::{
+    network::{NetworkAccess, TargetNetwork},
+    target::TargetOwner,
+};
 use kube::{CustomResource, KubeSchema};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -40,12 +43,73 @@ pub(crate) const TARGET_ID: &str = "environments.lightspeed.ai/target-id";
     namespaced,
     status = "EnvironmentStatus"
 )]
-#[x_kube(validation = "self == oldSelf")]
+#[x_kube(
+    validation = "self.universeId == oldSelf.universeId && self.environmentId == oldSelf.environmentId && self.template == oldSelf.template"
+)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentSpec {
     pub universe_id: String,
     pub environment_id: String,
     pub template: Template,
+    /// Where the machine may connect to. Absent means open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+}
+
+/// Always written with all of its fields: the merge patch that replaces it
+/// would keep the old value of one that is left out.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Network {
+    /// Counts the caller's changes.
+    #[schemars(transform = plain_integers)]
+    pub revision: u64,
+    pub access: Access,
+    /// All that a restricted machine may reach.
+    pub destinations: Vec<Destination>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Access {
+    Open,
+    Restricted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Destination {
+    pub name: String,
+    pub host: String,
+    #[schemars(transform = plain_integers)]
+    pub ports: Vec<u16>,
+}
+
+/// The API server warns about the formats of Rust's integers.
+fn plain_integers(schema: &mut schemars::Schema) {
+    schema.remove("format");
+    schemars::transform::transform_subschemas(&mut plain_integers, schema);
+}
+
+impl From<TargetNetwork> for Network {
+    fn from(network: TargetNetwork) -> Self {
+        Self {
+            revision: network.revision,
+            access: match network.access {
+                NetworkAccess::Open => Access::Open,
+                NetworkAccess::Restricted => Access::Restricted,
+            },
+            destinations: network
+                .destinations
+                .into_iter()
+                .map(|destination| Destination {
+                    name: destination.name.to_string(),
+                    host: destination.host.to_string(),
+                    ports: destination.ports,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, Default)]
@@ -68,13 +132,18 @@ pub(crate) fn name(owner: &TargetOwner) -> String {
 }
 
 impl LightspeedEnvironment {
-    pub(crate) fn approved(owner: &TargetOwner, template: Template) -> Self {
+    pub(crate) fn approved(
+        owner: &TargetOwner,
+        template: Template,
+        network: Option<TargetNetwork>,
+    ) -> Self {
         let mut cr = Self::new(
             &name(owner),
             EnvironmentSpec {
                 universe_id: owner.universe_id.to_string(),
                 environment_id: owner.environment_id.to_string(),
                 template,
+                network: network.map(Into::into),
             },
         );
         cr.metadata.finalizers = Some(vec![FINALIZER.into()]);

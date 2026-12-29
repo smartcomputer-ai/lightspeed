@@ -14,8 +14,11 @@ export const CLIENT_HELPERS = {
   listSessions: "session/list",
   renameSession: "session/rename",
   putSessionMetadata: "session/metadata/put",
-  getSessionConfigOptions: "session/config/options",
   putSessionConfig: "session/config/put",
+  putSessionEnvironment: "session/environment/put",
+  startExternalSession: "session/external/start",
+  readExternalSession: "session/external/read",
+  putExternalSession: "session/external/put",
   shareSession: "session/share",
   unshareSession: "session/unshare",
   restartSession: "session/restart",
@@ -27,15 +30,13 @@ export const CLIENT_HELPERS = {
   respondInteractions: "session/interactions/respond",
   appendContext: "session/context/append",
   compactContext: "session/context/compact",
-  applyProfile: "session/profiles/apply",
   listSessionSkills: "session/skills/list",
-  activateEnvironment: "session/environments/activate",
-  deactivateEnvironment: "session/environments/deactivate",
   createProfile: "profiles/create",
   readProfile: "profiles/read",
   listProfiles: "profiles/list",
   putProfile: "profiles/put",
   deleteProfile: "profiles/delete",
+  listProfileRevisions: "profiles/revisions/list",
   listModels: "models/list",
   readModelDefaults: "models/defaults/read",
   createEnvironment: "environments/create",
@@ -43,6 +44,9 @@ export const CLIENT_HELPERS = {
   listEnvironmentAgents: "environments/agents/list",
   listEnvironments: "environments/list",
   closeEnvironment: "environments/close",
+  startEnvironmentCommand: "environments/commands/start",
+  readEnvironmentCommand: "environments/commands/read",
+  cancelEnvironmentCommand: "environments/commands/cancel",
   listEnvironmentTemplates: "environments/templates/list",
   createWorkspace: "vfs/workspaces/create",
   readWorkspace: "vfs/workspaces/read",
@@ -58,9 +62,15 @@ export const CLIENT_HELPERS = {
   putSessionRetention: "session/retention/put",
   removeContext: "session/context/remove",
   replaceContext: "session/context/replace",
-  bindEnvironmentCredential: "environments/credentials/bind",
-  listEnvironmentCredentials: "environments/credentials/list",
-  unbindEnvironmentCredential: "environments/credentials/unbind",
+  putEnvironmentVariables: "environments/variables/put",
+  listEnvironmentVariables: "environments/variables/list",
+  deleteEnvironmentVariable: "environments/variables/delete",
+  putEnvironmentWorkspaces: "environments/workspaces/put",
+  listEnvironmentWorkspaces: "environments/workspaces/list",
+  deleteEnvironmentWorkspace: "environments/workspaces/delete",
+  listWorkspaceEnvironments: "vfs/workspaces/environments/list",
+  readEnvironmentNetwork: "environments/network/read",
+  updateEnvironmentNetwork: "environments/network/update",
   updateEnvironment: "environments/update",
   createExternalEnvironment: "environments/external/create",
   putRegisteredEnvironment: "environments/registered/put",
@@ -70,9 +80,6 @@ export const CLIENT_HELPERS = {
   listAvailableEnvironmentProviders: "environments/providers/list",
   readAvailableEnvironmentProvider: "environments/providers/read",
   readEnvironmentTemplate: "environments/templates/read",
-  createEnvironmentJobs: "environments/jobs/create",
-  readEnvironmentJobs: "environments/jobs/read",
-  cancelEnvironmentJobs: "environments/jobs/cancel",
   createEnvironmentRegistrationKey: "environments/registration-keys/create",
   putEnvironmentRegistrationKey: "environments/registration-keys/put",
   readEnvironmentRegistrationKey: "environments/registration-keys/read",
@@ -90,6 +97,9 @@ export const CLIENT_HELPERS = {
   commitSnapshot: "vfs/snapshots/commit",
   readSnapshot: "vfs/snapshots/read",
   updateWorkspace: "vfs/workspaces/update",
+  updateWorkspaceFiles: "vfs/workspaces/files/update",
+  listWorkspaceRevisions: "vfs/workspaces/revisions/list",
+  restoreWorkspaceRevision: "vfs/workspaces/revisions/restore",
   putMcpServer: "mcp/servers/put",
   discoverMcpServerTools: "mcp/servers/tools/discover",
   deleteMcpServer: "mcp/servers/delete",
@@ -193,7 +203,7 @@ export abstract class LightspeedHelpers {
   /**
    * Start a session
    *
-   * Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
+   * Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.
    */
   startSession(options: Api.SessionStartParams & CallOptions = {}): Promise<Api.SessionStartResponse> {
     return this.invoke("session/start", {  }, options);
@@ -236,21 +246,48 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Discover external session settings
+   * Configure a session
    *
-   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
+   * Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.
    */
-  getSessionConfigOptions(sessionId: Api.SessionConfigOptionsParams["sessionId"], options: Omit<Api.SessionConfigOptionsParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionConfigOptionsResponse> {
-    return this.invoke("session/config/options", { sessionId }, options);
+  putSessionConfig(sessionId: Api.SessionConfigPutParams["sessionId"], options: Omit<Api.SessionConfigPutParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionConfigPutResponse> {
+    return this.invoke("session/config/put", { sessionId }, options);
   }
 
   /**
-   * Replace session configuration
+   * Choose where a session works
    *
-   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
+   * Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.
    */
-  putSessionConfig(sessionId: Api.SessionConfigPutParams["sessionId"], options: Omit<Api.SessionConfigPutParams, "sessionId"> & CallOptions): Promise<Api.SessionConfigPutResponse> {
-    return this.invoke("session/config/put", { sessionId }, options);
+  putSessionEnvironment(sessionId: Api.SessionEnvironmentPutParams["sessionId"], options: Omit<Api.SessionEnvironmentPutParams, "sessionId"> & CallOptions): Promise<Api.SessionEnvironmentPutResponse> {
+    return this.invoke("session/environment/put", { sessionId }, options);
+  }
+
+  /**
+   * Start an external session
+   *
+   * Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.
+   */
+  startExternalSession(options: Api.ExternalSessionStartParams & CallOptions): Promise<Api.SessionStartResponse> {
+    return this.invoke("session/external/start", {  }, options);
+  }
+
+  /**
+   * Read an external agent's options
+   *
+   * Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.
+   */
+  readExternalSession(sessionId: Api.ExternalSessionReadParams["sessionId"], options: Omit<Api.ExternalSessionReadParams, "sessionId"> & CallOptions = {}): Promise<Api.ExternalSessionReadResponse> {
+    return this.invoke("session/external/read", { sessionId }, options);
+  }
+
+  /**
+   * Set an external agent's options
+   *
+   * Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.
+   */
+  putExternalSession(sessionId: Api.ExternalSessionPutParams["sessionId"], options: Omit<Api.ExternalSessionPutParams, "sessionId"> & CallOptions): Promise<Api.ExternalSessionPutResponse> {
+    return this.invoke("session/external/put", { sessionId }, options);
   }
 
   /**
@@ -353,39 +390,12 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Apply a profile to a session
-   *
-   * Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.
-   */
-  applyProfile(sessionId: Api.ProfileApplyParams["sessionId"], options: Omit<Api.ProfileApplyParams, "sessionId"> & CallOptions): Promise<Api.ProfileApplyResponse> {
-    return this.invoke("session/profiles/apply", { sessionId }, options);
-  }
-
-  /**
    * List available session skills
    *
    * Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.
    */
   listSessionSkills(sessionId: Api.SkillListParams["sessionId"], options: Omit<Api.SkillListParams, "sessionId"> & CallOptions = {}): Promise<Api.SkillListResponse> {
     return this.invoke("session/skills/list", { sessionId }, options);
-  }
-
-  /**
-   * Activate a session environment
-   *
-   * Selects an attached, live universe environment for environment-targeted tools while the session is idle.
-   */
-  activateEnvironment(sessionId: Api.SessionEnvironmentActivateParams["sessionId"], environmentId: Api.SessionEnvironmentActivateParams["environmentId"], options: Omit<Api.SessionEnvironmentActivateParams, "sessionId" | "environmentId"> & CallOptions = {}): Promise<Api.SessionEnvironmentActivateResponse> {
-    return this.invoke("session/environments/activate", { sessionId, environmentId }, options);
-  }
-
-  /**
-   * Deactivate the session environment
-   *
-   * Clears active environment selection without changing or closing the universe environment.
-   */
-  deactivateEnvironment(sessionId: Api.SessionEnvironmentDeactivateParams["sessionId"], options: Omit<Api.SessionEnvironmentDeactivateParams, "sessionId"> & CallOptions = {}): Promise<Api.SessionEnvironmentDeactivateResponse> {
-    return this.invoke("session/environments/deactivate", { sessionId }, options);
   }
 
   /**
@@ -400,7 +410,7 @@ export abstract class LightspeedHelpers {
   /**
    * Read an agent profile
    *
-   * Returns the complete profile document and current revision.
+   * Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.
    */
   readProfile(profileId: Api.ProfileReadParams["profileId"], options: Omit<Api.ProfileReadParams, "profileId"> & CallOptions = {}): Promise<Api.ProfileReadResponse> {
     return this.invoke("profiles/read", { profileId }, options);
@@ -418,7 +428,7 @@ export abstract class LightspeedHelpers {
   /**
    * Create or replace an agent profile
    *
-   * Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
+   * Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
    */
   putProfile(options: Api.ProfilePutParams & CallOptions): Promise<Api.ProfilePutResponse> {
     return this.invoke("profiles/put", {  }, options);
@@ -427,10 +437,19 @@ export abstract class LightspeedHelpers {
   /**
    * Delete an agent profile
    *
-   * Deletes the catalog document; sessions previously created or configured from it retain their materialized state.
+   * Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.
    */
   deleteProfile(profileId: Api.ProfileDeleteParams["profileId"], options: Omit<Api.ProfileDeleteParams, "profileId"> & CallOptions = {}): Promise<Api.ProfileDeleteResponse> {
     return this.invoke("profiles/delete", { profileId }, options);
+  }
+
+  /**
+   * List the revisions of an agent profile
+   *
+   * Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.
+   */
+  listProfileRevisions(profileId: Api.ProfileRevisionListParams["profileId"], options: Omit<Api.ProfileRevisionListParams, "profileId"> & CallOptions = {}): Promise<Api.ProfileRevisionListResponse> {
+    return this.invoke("profiles/revisions/list", { profileId }, options);
   }
 
   /**
@@ -454,7 +473,7 @@ export abstract class LightspeedHelpers {
   /**
    * Create an environment
    *
-   * Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.
+   * Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.
    */
   createEnvironment(options: Api.EnvironmentCreateParams & CallOptions): Promise<Api.EnvironmentCreateResponse> {
     return this.invoke("environments/create", {  }, options);
@@ -497,9 +516,36 @@ export abstract class LightspeedHelpers {
   }
 
   /**
+   * Start a command
+   *
+   * Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.
+   */
+  startEnvironmentCommand(environmentId: Api.EnvironmentCommandStartParams["environmentId"], commandId: Api.EnvironmentCommandStartParams["commandId"], options: Omit<Api.EnvironmentCommandStartParams, "environmentId" | "commandId"> & CallOptions): Promise<Api.EnvironmentCommandStartResponse> {
+    return this.invoke("environments/commands/start", { environmentId, commandId }, options);
+  }
+
+  /**
+   * Read a command
+   *
+   * Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.
+   */
+  readEnvironmentCommand(environmentId: Api.EnvironmentCommandReadParams["environmentId"], commandId: Api.EnvironmentCommandReadParams["commandId"], options: Omit<Api.EnvironmentCommandReadParams, "environmentId" | "commandId"> & CallOptions = {}): Promise<Api.EnvironmentCommandReadResponse> {
+    return this.invoke("environments/commands/read", { environmentId, commandId }, options);
+  }
+
+  /**
+   * Cancel a command
+   *
+   * Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.
+   */
+  cancelEnvironmentCommand(environmentId: Api.EnvironmentCommandCancelParams["environmentId"], commandId: Api.EnvironmentCommandCancelParams["commandId"], options: Omit<Api.EnvironmentCommandCancelParams, "environmentId" | "commandId"> & CallOptions = {}): Promise<Api.EnvironmentCommandCancelResponse> {
+    return this.invoke("environments/commands/cancel", { environmentId, commandId }, options);
+  }
+
+  /**
    * List environment templates
    *
-   * Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.
+   * Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.
    */
   listEnvironmentTemplates(options: Api.EnvironmentTemplateListParams & CallOptions = {}): Promise<Api.EnvironmentTemplateListResponse> {
     return this.invoke("environments/templates/list", {  }, options);
@@ -632,30 +678,84 @@ export abstract class LightspeedHelpers {
   }
 
   /**
-   * Bind a credential into an environment
+   * Set environment variables
    *
-   * Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
+   * Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.
    */
-  bindEnvironmentCredential(environmentId: Api.EnvironmentCredentialBindParams["environmentId"], envName: Api.EnvironmentCredentialBindParams["envName"], options: Omit<Api.EnvironmentCredentialBindParams, "environmentId" | "envName"> & CallOptions): Promise<Api.EnvironmentCredentialBindResponse> {
-    return this.invoke("environments/credentials/bind", { environmentId, envName }, options);
+  putEnvironmentVariables(environmentId: Api.EnvironmentVariablePutParams["environmentId"], options: Omit<Api.EnvironmentVariablePutParams, "environmentId"> & CallOptions): Promise<Api.EnvironmentVariablePutResponse> {
+    return this.invoke("environments/variables/put", { environmentId }, options);
   }
 
   /**
-   * List environment credential bindings
+   * List environment variables
    *
-   * Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.
+   * Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.
    */
-  listEnvironmentCredentials(environmentId: Api.EnvironmentCredentialListParams["environmentId"], options: Omit<Api.EnvironmentCredentialListParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentCredentialListResponse> {
-    return this.invoke("environments/credentials/list", { environmentId }, options);
+  listEnvironmentVariables(environmentId: Api.EnvironmentVariableListParams["environmentId"], options: Omit<Api.EnvironmentVariableListParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentVariableListResponse> {
+    return this.invoke("environments/variables/list", { environmentId }, options);
   }
 
   /**
-   * Unbind an environment credential
+   * Delete an environment variable
    *
-   * Removes one variable-to-credential mapping without deleting the credential or provider it names.
+   * Removes one variable without touching the credential or provider it names. Running programs keep what they have.
    */
-  unbindEnvironmentCredential(environmentId: Api.EnvironmentCredentialUnbindParams["environmentId"], envName: Api.EnvironmentCredentialUnbindParams["envName"], options: Omit<Api.EnvironmentCredentialUnbindParams, "environmentId" | "envName"> & CallOptions = {}): Promise<Api.EnvironmentCredentialUnbindResponse> {
-    return this.invoke("environments/credentials/unbind", { environmentId, envName }, options);
+  deleteEnvironmentVariable(environmentId: Api.EnvironmentVariableDeleteParams["environmentId"], name: Api.EnvironmentVariableDeleteParams["name"], options: Omit<Api.EnvironmentVariableDeleteParams, "environmentId" | "name"> & CallOptions = {}): Promise<Api.EnvironmentVariableDeleteResponse> {
+    return this.invoke("environments/variables/delete", { environmentId, name }, options);
+  }
+
+  /**
+   * Connect workspaces to an environment
+   *
+   * Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.
+   */
+  putEnvironmentWorkspaces(environmentId: Api.EnvironmentWorkspacePutParams["environmentId"], options: Omit<Api.EnvironmentWorkspacePutParams, "environmentId"> & CallOptions): Promise<Api.EnvironmentWorkspacePutResponse> {
+    return this.invoke("environments/workspaces/put", { environmentId }, options);
+  }
+
+  /**
+   * List an environment's connected workspaces
+   *
+   * Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.
+   */
+  listEnvironmentWorkspaces(environmentId: Api.EnvironmentWorkspaceListParams["environmentId"], options: Omit<Api.EnvironmentWorkspaceListParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentWorkspaceListResponse> {
+    return this.invoke("environments/workspaces/list", { environmentId }, options);
+  }
+
+  /**
+   * Disconnect a workspace from an environment
+   *
+   * Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.
+   */
+  deleteEnvironmentWorkspace(environmentId: Api.EnvironmentWorkspaceDeleteParams["environmentId"], workspaceId: Api.EnvironmentWorkspaceDeleteParams["workspaceId"], options: Omit<Api.EnvironmentWorkspaceDeleteParams, "environmentId" | "workspaceId"> & CallOptions = {}): Promise<Api.EnvironmentWorkspaceDeleteResponse> {
+    return this.invoke("environments/workspaces/delete", { environmentId, workspaceId }, options);
+  }
+
+  /**
+   * List the environments a VFS workspace is connected to
+   *
+   * Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.
+   */
+  listWorkspaceEnvironments(workspaceId: Api.VfsWorkspaceEnvironmentListParams["workspaceId"], options: Omit<Api.VfsWorkspaceEnvironmentListParams, "workspaceId"> & CallOptions = {}): Promise<Api.VfsWorkspaceEnvironmentListResponse> {
+    return this.invoke("vfs/workspaces/environments/list", { workspaceId }, options);
+  }
+
+  /**
+   * Read an environment's network
+   *
+   * Returns where the environment's programs may connect to, and what its provider last reported as active.
+   */
+  readEnvironmentNetwork(environmentId: Api.EnvironmentNetworkReadParams["environmentId"], options: Omit<Api.EnvironmentNetworkReadParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentNetworkReadResponse> {
+    return this.invoke("environments/network/read", { environmentId }, options);
+  }
+
+  /**
+   * Change an environment's network
+   *
+   * Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.
+   */
+  updateEnvironmentNetwork(environmentId: Api.EnvironmentNetworkUpdateParams["environmentId"], options: Omit<Api.EnvironmentNetworkUpdateParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentNetworkUpdateResponse> {
+    return this.invoke("environments/network/update", { environmentId }, options);
   }
 
   /**
@@ -688,7 +788,7 @@ export abstract class LightspeedHelpers {
   /**
    * Release a declared environment's daemon
    *
-   * Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
+   * Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
    */
   releaseRegisteredEnvironment(environmentId: Api.EnvironmentRegisteredReleaseParams["environmentId"], options: Omit<Api.EnvironmentRegisteredReleaseParams, "environmentId"> & CallOptions = {}): Promise<Api.EnvironmentRegisteredReleaseResponse> {
     return this.invoke("environments/registered/release", { environmentId }, options);
@@ -737,33 +837,6 @@ export abstract class LightspeedHelpers {
    */
   readEnvironmentTemplate(providerId: Api.EnvironmentTemplateReadParams["providerId"], templateId: Api.EnvironmentTemplateReadParams["templateId"], options: Omit<Api.EnvironmentTemplateReadParams, "providerId" | "templateId"> & CallOptions = {}): Promise<Api.EnvironmentTemplateReadResponse> {
     return this.invoke("environments/templates/read", { providerId, templateId }, options);
-  }
-
-  /**
-   * Create environment jobs
-   *
-   * Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.
-   */
-  createEnvironmentJobs(environmentId: Api.EnvironmentJobCreateParams["environmentId"], options: Omit<Api.EnvironmentJobCreateParams, "environmentId"> & CallOptions): Promise<Api.EnvironmentJobCreateResponse> {
-    return this.invoke("environments/jobs/create", { environmentId }, options);
-  }
-
-  /**
-   * Read environment jobs
-   *
-   * Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.
-   */
-  readEnvironmentJobs(options: Api.EnvironmentJobReadParams & CallOptions): Promise<Api.EnvironmentJobReadResponse> {
-    return this.invoke("environments/jobs/read", {  }, options);
-  }
-
-  /**
-   * Cancel environment jobs
-   *
-   * Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.
-   */
-  cancelEnvironmentJobs(options: Api.EnvironmentJobCancelParams & CallOptions): Promise<Api.EnvironmentJobCancelResponse> {
-    return this.invoke("environments/jobs/cancel", {  }, options);
   }
 
   /**
@@ -913,10 +986,37 @@ export abstract class LightspeedHelpers {
   /**
    * Update a VFS workspace
    *
-   * Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.
+   * Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.
    */
   updateWorkspace(workspaceId: Api.VfsWorkspaceUpdateParams["workspaceId"], options: Omit<Api.VfsWorkspaceUpdateParams, "workspaceId"> & CallOptions): Promise<Api.VfsWorkspaceUpdateResponse> {
     return this.invoke("vfs/workspaces/update", { workspaceId }, options);
+  }
+
+  /**
+   * Change files of a VFS workspace
+   *
+   * Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.
+   */
+  updateWorkspaceFiles(workspaceId: Api.VfsWorkspaceFilesUpdateParams["workspaceId"], options: Omit<Api.VfsWorkspaceFilesUpdateParams, "workspaceId"> & CallOptions): Promise<Api.VfsWorkspaceFilesUpdateResponse> {
+    return this.invoke("vfs/workspaces/files/update", { workspaceId }, options);
+  }
+
+  /**
+   * List earlier states of a VFS workspace
+   *
+   * Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.
+   */
+  listWorkspaceRevisions(workspaceId: Api.VfsWorkspaceRevisionListParams["workspaceId"], options: Omit<Api.VfsWorkspaceRevisionListParams, "workspaceId"> & CallOptions = {}): Promise<Api.VfsWorkspaceRevisionListResponse> {
+    return this.invoke("vfs/workspaces/revisions/list", { workspaceId }, options);
+  }
+
+  /**
+   * Restore an earlier state of a VFS workspace
+   *
+   * Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.
+   */
+  restoreWorkspaceRevision(workspaceId: Api.VfsWorkspaceRevisionRestoreParams["workspaceId"], revision: Api.VfsWorkspaceRevisionRestoreParams["revision"], options: Omit<Api.VfsWorkspaceRevisionRestoreParams, "workspaceId" | "revision"> & CallOptions = {}): Promise<Api.VfsWorkspaceRevisionRestoreResponse> {
+    return this.invoke("vfs/workspaces/revisions/restore", { workspaceId, revision }, options);
   }
 
   /**

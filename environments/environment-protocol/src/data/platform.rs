@@ -7,14 +7,17 @@ use thiserror::Error;
 
 use crate::paths::{EnvironmentPath, PathConvention};
 
-/// The remote OS. `other` does not imply Unix execution support.
+/// The remote OS. `other` does not imply Unix execution support; a system this
+/// side does not know yet reads as `other`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "other")))]
 #[serde(rename_all = "camelCase")]
 pub enum OperatingSystem {
     Linux,
     Macos,
     Windows,
+    #[serde(other)]
     Other,
 }
 
@@ -34,7 +37,7 @@ pub enum ShellKind {
 /// versions are observed by the daemon, not inferred from executable names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ShellInfo {
     pub kind: ShellKind,
     pub executable: EnvironmentPath,
@@ -51,7 +54,7 @@ pub struct ShellInfo {
 /// PowerShell is available. Unix defaults to verified Bash when available.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct PlatformFacts {
     pub os: OperatingSystem,
     pub path_convention: PathConvention,
@@ -166,20 +169,19 @@ impl PlatformFacts {
     }
 }
 
-/// Ownership model of a process or job. This describes what tree membership
+/// Ownership model of a process. This describes what tree membership
 /// means; it must not be inferred from a numeric PID or a build target string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
 pub enum ProcessTree {
     /// Own process group. Descendants may escape with setsid. On daemon restart,
-    /// identify surviving groups using boot/creation identity; adopt process
-    /// leftovers and sweep jobs. No guarantee of cleanup at daemon death.
+    /// identify surviving groups using boot/creation identity; adopt
+    /// leftovers. No guarantee of cleanup at daemon death.
     PosixProcessGroup,
     /// Non-breakaway Job Object attached before execution, owned by the daemon
-    /// with non-inheritable handles and kill-on-close. Natural process root exit
-    /// keeps the job handle and surviving descendants; natural job root exit
-    /// sweeps descendants. Explicit close, timeout, cancellation and daemon death
+    /// with non-inheritable handles and kill-on-close. Natural root exit
+    /// keeps the handle and surviving descendants. Explicit close, timeout, cancellation and daemon death
     /// terminate the owned tree. Restart never adopts a raw persisted PID.
     /// Refuse spawn if atomic containment/nested-job constraints cannot be met.
     WindowsJobObject,
@@ -189,7 +191,7 @@ pub enum ProcessTree {
 /// flags mean `capabilityUnavailable`, never forced kill presented as interrupt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct InterruptCapabilities {
     #[serde(default, skip_serializing_if = "crate::serde_util::is_false")]
     pub pipe: bool,
@@ -197,7 +199,7 @@ pub struct InterruptCapabilities {
     pub pty: bool,
 }
 
-/// How semantic termination works. Kill always forces the whole owned group/job.
+/// How semantic termination works. Kill always forces the whole owned tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -283,14 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn discovery_and_lifecycle_shapes_are_explicit_and_strict() {
+    fn discovery_and_lifecycle_shapes_are_explicit() {
         let windows = serde_json::json!({"os": "windows", "pathConvention": "windows"});
         let facts: PlatformFacts = serde_json::from_value(windows.clone()).unwrap();
         facts.validate().unwrap();
         assert_eq!(serde_json::to_value(facts).unwrap(), windows);
-        let mut invalid = windows;
-        invalid["target"] = serde_json::json!("guess-from-this");
-        assert!(serde_json::from_value::<PlatformFacts>(invalid).is_err());
+        let later: PlatformFacts =
+            serde_json::from_value(serde_json::json!({"os": "plan9", "pathConvention": "posix"}))
+                .unwrap();
+        assert_eq!(later.os, OperatingSystem::Other);
+        later.validate().unwrap();
         let process: super::super::handshake::ProcessCapabilities = serde_json::from_value(serde_json::json!({
             "tree": "windowsJobObject", "termination": "immediateKill", "interrupt": {}, "pty": true
         })).unwrap();

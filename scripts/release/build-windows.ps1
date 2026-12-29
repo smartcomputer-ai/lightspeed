@@ -56,7 +56,8 @@ $build = & $binary --print-build | ConvertFrom-Json
 Check-Exit 'Packaged build identity'
 if ($build.name -ne 'lightspeed-envd' -or $build.gitSha -ne $ExpectedSha -or
     $build.version -ne $metadata.LIGHTSPEED_ENVIRONMENTS_VERSION -or $build.target -ne $target -or
-    $build.protocolVersion -ne [int]$metadata.LIGHTSPEED_ENVD_PROTOCOL_VERSION) { throw 'Packaged build identity mismatch' }
+    $build.protocolVersion -ne [int]$metadata.LIGHTSPEED_ENVD_PROTOCOL_VERSION -or
+    $build.protocolRevision -ne [int]$metadata.LIGHTSPEED_ENVD_PROTOCOL_REVISION) { throw 'Packaged build identity mismatch' }
 & $binary --version
 Check-Exit 'Packaged version'
 $dependencies = & dumpbin /DEPENDENTS $binary | Out-String
@@ -75,7 +76,8 @@ try {
 } finally { Remove-Item Env:/LIGHTSPEED_TEST_ENVD_BINARY -ErrorAction SilentlyContinue }
 $linker = (Get-Command link.exe).Source
 $record = [ordered]@{
-    version = $build.version; gitSha = $ExpectedSha; target = $target; protocolVersion = $build.protocolVersion
+    version = $build.version; gitSha = $ExpectedSha; target = $target
+    protocolVersion = $build.protocolVersion; protocolRevision = $build.protocolRevision
     file = $filename; sha256 = (Get-FileHash "$($archives.FullName)/$filename" -Algorithm SHA256).Hash.ToLowerInvariant()
     rustVersion = $rustVersion; cargoVersion = $cargoVersion
     cargoLockSha256 = (Get-FileHash Cargo.lock -Algorithm SHA256).Hash.ToLowerInvariant()

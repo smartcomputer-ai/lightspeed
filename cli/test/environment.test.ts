@@ -27,11 +27,11 @@ describe("lists", () => {
   it("say so when they are empty", async () => {
     const { run } = await commandRuntime(environmentCommand, {
       "environments/list": () => ({}), "environments/agents/list": () => ({ agents: [] }), "environments/providers/list": () => ({ providers: [] }), "deployment/environment-providers/list": () => ({ providers: [] }),
-      "environments/credentials/list": () => ({}), "environments/registration-keys/list": () => ({}),
+      "environments/variables/list": () => ({ variables: [] }), "environments/registration-keys/list": () => ({}),
     });
     for (const [args, text] of [
       [["list"], "No environments found."], [["agents", "env1"], "advertises no agents"], [["provider", "available"], "No environment providers are available to this universe."], [["provider", "list"], "No environment provider controllers configured."],
-      [["templates", "list"], "No environment templates available."], [["credential", "list", "env1"], "No credentials bound"], [["registration-keys", "list"], "No environment registration keys found."],
+      [["templates", "list"], "No environment templates available."], [["variable", "list", "env1"], "This environment has no variables."], [["registration-keys", "list"], "No environment registration keys found."],
     ] as const) expect(await run("environment", ...args)).toContain(text);
   });
 
@@ -95,15 +95,147 @@ describe("one environment", () => {
     expect(await run("environment", "close", "env2")).toContain("Closing env2;");
   });
 
-  it("gets variables from a credential or a provider's key", async () => {
-    const { calls, run } = await commandRuntime(environmentCommand, { "environments/credentials/bind": () => ({ credential: { envName: "TOKEN" } }), "environments/credentials/unbind": () => ({ credential: { envName: "TOKEN" } }) });
-    const bind = ["environment", "credential", "bind", "env1", "--env-name", "TOKEN"];
-    expect(await run(...bind, "--credential", "tracker", "--vault", "shared")).toBe("Env name: TOKEN\n");
-    await run(...bind, "--provider-id", "openai");
-    await run("environment", "credentials", "unbind", "env1", "--env-name", "TOKEN");
-    expect(calls.map(({ params }) => params.source)).toEqual([{ type: "credential", credentialId: "tracker", vault: "shared" }, { type: "providerKey", providerId: "openai" }, undefined]);
-    await expect(run(...bind)).rejects.toThrow("--credential or --provider-id");
-    await expect(run(...bind, "--credential", "a", "--provider-id", "b")).rejects.toMatchObject(conflict);
+  it("starts with plain variables and a restricted network", async () => {
+    const { calls, run } = await commandRuntime(environmentCommand, { "environments/create": () => ({ environment: view("new", { state: "provisioning" }) }) });
+    const create = ["environment", "create", "--provider", "kube", "--template", "linux", "--request-id", "r"];
+    await run(...create, "--variable", "AWS_REGION=eu-central-1", "--variable", "FLAGS=a=b", "--restrict-network", "--allow", "ledger=10.20.0.5:5432,5433", "--allow", "web=*.example.com", "--allow", "six=[fd00::5]:443", "--allow", "range=fd00::/8", "--allow", "bracketed=[fd00::6]");
+    expect(await run(...create, "--allow", "web=example.com")).toContain("Its network is open");
+    expect(await run(...create)).not.toContain("network");
+    const requested = { providerId: "kube", templateId: "linux", requestId: "r" };
+    expect(calls.map(({ params }) => params)).toEqual([
+      {
+        ...requested, variables: { AWS_REGION: { source: { type: "value", value: "eu-central-1" } }, FLAGS: { source: { type: "value", value: "a=b" } } },
+        network: { access: "restricted", destinations: { ledger: { host: "10.20.0.5", ports: [5432, 5433] }, web: { host: "*.example.com" }, six: { host: "fd00::5", ports: [443] }, range: { host: "fd00::/8" }, bracketed: { host: "fd00::6" } } },
+      },
+      { ...requested, network: { access: "open", destinations: { web: { host: "example.com" } } } }, requested,
+    ]);
+    for (const wrong of [["db"], ["=host"], ["db="], ["db=host:"], ["db=host:0"], ["db=host:65536"], ["db=host:5432,"], ["db=[fd00::5"], ["db=a", "--allow", "db=b"]])
+      await expect(run(...create, "--allow", ...wrong), wrong.join(" ")).rejects.toMatchObject(invalid);
+    expect(calls).toHaveLength(3);
+  });
+
+  it("gets variables from plain text, a credential or a provider's key", async () => {
+    const variable = { environmentId: "env1", name: "TOKEN", source: { type: "credential", credentialId: "tracker" }, createdAtMs: 0, updatedAtMs: 0 };
+    const { calls, run, json } = await commandRuntime(environmentCommand, {
+      "environments/variables/put": () => ({ variables: [variable] }), "environments/variables/delete": () => ({ variable }),
+      "environments/variables/list": () => ({ variables: [
+        { ...variable, name: "CA_FILE", as: "file", source: { type: "credential", credentialId: "company-ca" }, problem: "credential company-ca has expired" },
+        { ...variable, name: "LONG", source: { type: "value", value: `a\n${"b".repeat(60)}` }, description: "Search path" }, { ...variable, name: "OPENAI_API_KEY", source: { type: "providerKey", providerId: "model:openai" } },
+      ] }),
+    });
+    const set = ["environment", "variable", "set", "env1", "TOKEN"];
+    expect(await run(...set, "--credential", "tracker", "--vault", "shared", "--as", "file", "--description", "Tracker login", "--create-only")).toContain("Name: TOKEN\n");
+    await run(...set, "--provider-id", "openai");
+    await run(...set, "--value", "");
+    expect(calls.map(({ params }) => params)).toEqual([
+      { environmentId: "env1", variables: { TOKEN: { source: { type: "credential", credentialId: "tracker", vault: "shared" }, as: "file", description: "Tracker login" } }, createOnly: true },
+      { environmentId: "env1", variables: { TOKEN: { source: { type: "providerKey", providerId: "openai" } } } }, { environmentId: "env1", variables: { TOKEN: { source: { type: "value", value: "" } } } },
+    ]);
+    expect(await run("environment", "variables", "list", "env1")).toBe([
+      "NAME            FROM                                              DESCRIPTION  PROBLEM",
+      "CA_FILE         credential company-ca (as file)                   —            credential company-ca has expired",
+      `LONG            value a\\n${"b".repeat(38)}…  Search path  —`, "OPENAI_API_KEY  provider model:openai                             —            —", "",
+    ].join("\n"));
+    expect(await run("environment", "variable", "delete", "env1", "TOKEN")).toBe("Deleted TOKEN. Running programs keep what they have.\n");
+    expect(calls.at(-1)!.params).toEqual({ environmentId: "env1", name: "TOKEN" });
+    expect(await json("environment", "variable", "delete", "env1", "TOKEN")).toEqual({ variable });
+    await expect(run(...set)).rejects.toThrow(UsageError);
+    for (const two of [["--credential", "a", "--provider-id", "b"], ["--value", "a", "--credential", "b"], ["--value", "a", "--provider-id", "b"], ["--value", "a", "--vault", "b"]]) await expect(run(...set, ...two), two.join(" ")).rejects.toMatchObject(conflict);
+    await expect(run(...set, "--value", "a", "--as", "hidden")).rejects.toMatchObject(invalid);
+  });
+
+  it("starts with workspaces in folders of its own", async () => {
+    const { calls, run } = await commandRuntime(environmentCommand, { "environments/create": () => ({ environment: view("new", { state: "provisioning" }) }) });
+    const create = ["environment", "create", "--provider", "kube", "--template", "linux", "--request-id", "r"];
+    await run(...create, "--workspace", "handbook", "--workspace", "scripts=/srv/a=b", "--edit-workspace", "skills=library");
+    expect(calls.map(({ params }) => params)).toEqual([{
+      providerId: "kube", templateId: "linux", requestId: "r",
+      workspaces: { handbook: { access: "read" }, scripts: { access: "read", path: "/srv/a=b" }, skills: { access: "edit", path: "library" } },
+    }]);
+    await expect(run(...create, "--workspace", "skills", "--edit-workspace", "skills")).rejects.toThrow(UsageError);
+    for (const wrong of [["=folder"], ["docs="], [""], ["docs", "--workspace", "docs=other"]]) await expect(run(...create, "--workspace", ...wrong), wrong.join(" ")).rejects.toMatchObject(invalid);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("gets workspaces connected, and says what is not the same on both sides", async () => {
+    const connection = (workspaceId: string, sync: Json, fields: Json = {}) => ({ environmentId: "env1", workspaceId, access: "read", path: workspaceId, limits: {}, createdAtMs: 0, updatedAtMs: 0, sync: { sinceMs: 0, ...sync }, ...fields });
+    const skills = connection("skills", {
+      status: "upToDate", revision: 12, leftBehind: [{ path: ".venv", files: 12_431, reason: "generated" }, { path: "data", files: 5_000, filesTruncated: true, reason: "tooManyNew" }, { path: "current", files: 1, reason: "notAFile" }],
+      refused: [{ path: "aux.md", message: "Windows does not allow this name" }],
+    }, { access: "edit", folderPath: "/home/agent/skills" });
+    const { calls, run, json } = await commandRuntime(environmentCommand, {
+      "environments/workspaces/put": () => ({ workspaces: [connection("skills", { status: "syncing" }, { access: "edit" })] }), "environments/workspaces/delete": () => ({ workspace: skills }),
+      "environments/workspaces/list": ({ environmentId }) => ({ workspaces: environmentId === "empty" ? [] : [connection("handbook", { status: "waiting", message: "the machine is asleep" }), skills] }),
+    });
+    const connect = ["environment", "workspace", "connect", "env1", "skills"];
+    expect(await run(...connect, "--access", "edit", "--path", "/srv/skills", "--description", "Skills of the team", "--exclude", "*.log", "--exclude", "!keep.log", "--max-new-files", "20000", "--create-only"))
+      .toBe("WORKSPACE  FOLDER  ACCESS  STATE    SINCE                     REVISION\nskills     skills  edit    syncing  1970-01-01T00:00:00.000Z  —\n");
+    await run(...connect);
+    expect(calls.map(({ params }) => params)).toEqual([
+      { environmentId: "env1", createOnly: true, workspaces: { skills: { access: "edit", path: "/srv/skills", description: "Skills of the team", patterns: ["*.log", "!keep.log"], limits: { maxNewFiles: 20_000 } } } },
+      { environmentId: "env1", workspaces: { skills: { access: "read" } } },
+    ]);
+    expect(await run("environment", "workspaces", "list", "env1")).toBe([
+      "WORKSPACE  FOLDER              ACCESS  STATE       SINCE                     REVISION  REASON",
+      "handbook   handbook            read    waiting     1970-01-01T00:00:00.000Z  —         the machine is asleep",
+      "skills     /home/agent/skills  edit    up to date  1970-01-01T00:00:00.000Z  12        —",
+      "", "Only on the machine, not saved in skills:", "  .venv: 12,431 files (generated by a program)",
+      "  data: more than 5,000 files (too many new files at once; exclude them, or let them through with --exclude '!pattern' or a higher limit)", "  current: 1 file (a link or a device)",
+      "", "Files of skills that the machine could not take:", "  aux.md: Windows does not allow this name", "",
+    ].join("\n"));
+    expect(await run("environment", "workspace", "list", "empty")).toContain("No workspaces are connected");
+    expect(await run("environment", "workspace", "disconnect", "env1", "skills")).toBe("Disconnected skills. /home/agent/skills stays on the machine as an ordinary folder.\n");
+    expect(calls.at(-1)!.params).toEqual({ environmentId: "env1", workspaceId: "skills" });
+    expect(await json("environment", "workspace", "disconnect", "env1", "skills", "--force")).toEqual({ workspace: skills });
+    expect(calls.at(-1)!.params).toEqual({ environmentId: "env1", workspaceId: "skills", force: "true" });
+    await expect(run(...connect, "--access", "write")).rejects.toMatchObject(invalid);
+  });
+
+  it("explains why a workspace stays editable, and switches it anyway with --force", async () => {
+    const connected = (access: string) => ({ environmentId: "env1", workspaceId: "skills", access, path: "skills", limits: {}, createdAtMs: 0, updatedAtMs: 0, sync: { status: "waiting", sinceMs: 0 } });
+    const reason = "workspace skills stays editable, because its changes on the machine could not be synced first: data/big.bin is too large. Nothing was changed.";
+    let current = connected("edit");
+    const { calls, run } = await commandRuntime(environmentCommand, {
+      "environments/workspaces/put": ({ force }) => { if (!force) throw new Refusal(422, "rejected", reason); return { workspaces: [connected("read")] }; },
+      "environments/workspaces/list": () => ({ workspaces: [current] }),
+    });
+    const connect = ["environment", "workspace", "connect", "env1", "skills"];
+    await expect(run(...connect)).rejects.toThrow(`${reason}\nTo switch to read without this last sync, run the command again with --force.`);
+    expect(await run(...connect, "--force")).toContain("skills     skills  read");
+    expect(calls.at(-1)!.params).toEqual({ environmentId: "env1", workspaces: { skills: { access: "read" } }, force: true });
+    // Refused for another reason: --force would not help.
+    await expect(run(...connect, "--access", "edit")).rejects.toThrow(new RegExp(`${reason}$`));
+    current = connected("read");
+    await expect(run(...connect)).rejects.toThrow(new RegExp(`${reason}$`));
+  });
+
+  it("is restricted to its destinations, and says whether that is enforced", async () => {
+    let network: Json = { environmentId: "env1", access: "open", destinations: [], revision: 1 };
+    const answer = () => ({ network });
+    const { calls, run, json } = await commandRuntime(environmentCommand, {
+      "environments/network/read": answer, "environments/network/update": answer,
+    });
+    expect(await run("environment", "network", "open", "env1")).toMatch(/^Open: .*\n\nNo destinations\.\n$/);
+    network = { ...network, access: "restricted", enforcement: { status: "notEnforced", message: "someone connected this machine" }, destinations: [{ name: "ledger", host: "10.20.0.5", ports: [5432, 5433] }] };
+    expect(await run("environment", "network", "restrict", "env1")).toBe("Restricted, but NOT ENFORCED: the machine can still connect to other addresses. Someone connected this machine.\n\nNAME    HOST       PORTS\nledger  10.20.0.5  5432,5433\n");
+    network = { ...network, enforcement: { status: "pending" } };
+    expect(await run("environment", "network", "allow", "env1", "ledger", "--host", "10.20.0.5", "--port", "5432", "--port", "5433", "--description", "Ledger", "--create-only")).toContain("the latest change is pending");
+    network = {
+      ...network, enforcement: { status: "enforced" },
+      destinations: [{ name: "ledger", host: "10.20.0.5", ports: [5432], description: "Ledger", state: "active" }, { name: "web", host: "example.com", ports: [443], state: "blocked", message: "Only addresses." }],
+    };
+    expect(await run("environment", "network", "show", "env1")).toBe([
+      "Restricted and enforced: the machine reaches its destinations and nothing else.", "", "NAME    HOST         PORTS  STATE    DESCRIPTION  MESSAGE",
+      "ledger  10.20.0.5    5432   active   Ledger       —", "web     example.com  443    blocked  —            Only addresses.", "",
+    ].join("\n"));
+    expect(await json("environment", "network", "remove", "env1", "web")).toEqual({ network });
+    expect(calls.map(({ operation, params }) => [operation, params])).toEqual([
+      ["environments/network/update", { environmentId: "env1", access: "open" }], ["environments/network/update", { environmentId: "env1", access: "restricted" }],
+      ["environments/network/update", { environmentId: "env1", destinations: { ledger: { host: "10.20.0.5", ports: [5432, 5433], description: "Ledger" } }, createOnly: true }],
+      ["environments/network/read", { environmentId: "env1" }], ["environments/network/update", { environmentId: "env1", removeDestinations: ["web"] }],
+    ]);
+    await expect(run("environment", "network", "allow", "env1", "web")).rejects.toMatchObject(missingOption);
+    await expect(run("environment", "network", "allow", "env1", "web", "--host", "h", "--port", "70000")).rejects.toMatchObject(invalid);
   });
 
   it("refuses wrong flags before it sends anything", async () => {

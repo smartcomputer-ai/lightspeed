@@ -55,10 +55,7 @@ pub(crate) fn activity_failure_message(error: &ActivityExecutionError) -> String
 /// path. Every other failure stays untyped and fatal.
 pub(crate) fn append_failure(error: &ActivityExecutionError) -> anyhow::Error {
     let message = activity_failure_message(error);
-    let rejected = application_failure(error).is_some_and(|failure| {
-        failure.type_name() == Some(crate::SESSION_DATA_REJECTED_ERROR_TYPE)
-    });
-    if rejected {
+    if activity_failure_has_type(error, crate::SESSION_DATA_REJECTED_ERROR_TYPE) {
         anyhow::Error::new(StoreDataRejection { message })
     } else {
         anyhow::anyhow!(message)

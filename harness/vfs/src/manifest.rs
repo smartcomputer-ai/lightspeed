@@ -18,9 +18,6 @@ pub enum VfsError {
     #[error("duplicate vfs path: {path}")]
     DuplicatePath { path: VfsPath },
 
-    #[error("vfs path already exists: {path}")]
-    AlreadyExists { path: VfsPath },
-
     #[error("vfs path conflicts with an existing {existing}: {path}")]
     PathConflict {
         path: VfsPath,
@@ -39,8 +36,8 @@ pub enum VfsError {
     #[error("vfs directory is not empty: {path}")]
     DirectoryNotEmpty { path: VfsPath },
 
-    #[error("invalid vfs operation: {message}")]
-    InvalidOperation { message: String },
+    #[error("vfs entry cannot be moved into itself or onto a folder that contains it: {path}")]
+    MoveIntoItself { path: VfsPath },
 
     #[error("vfs snapshot limit exceeded for {limit}: value {value} is greater than max {max}")]
     LimitExceeded {
@@ -68,6 +65,8 @@ pub enum VfsError {
     BlobStore(#[from] BlobStoreError),
 }
 
+/// A whole snapshot as one document: how the API sends and takes it, and how older
+/// snapshots are stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VfsSnapshotManifest {
     pub schema_version: String,
@@ -132,7 +131,7 @@ pub struct VfsFile {
     pub executable: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VfsTotals {
     pub files: u64,
     pub bytes: u64,
@@ -158,7 +157,7 @@ fn validate_directory(directory: &VfsDirectory, totals: &mut VfsTotals) -> Resul
     Ok(())
 }
 
-fn validate_name(name: &str) -> Result<(), VfsError> {
+pub(crate) fn validate_name(name: &str) -> Result<(), VfsError> {
     if name.is_empty() || name == "." || name == ".." || name.as_bytes().contains(&0) {
         return Err(VfsError::InvalidManifest {
             message: format!("invalid directory entry name '{name}'"),

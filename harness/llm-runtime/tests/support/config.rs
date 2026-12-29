@@ -10,14 +10,13 @@ use llm_clients::{
 };
 use std::{env::VarError, path::PathBuf};
 
-/// OpenAI's Chat Completions API refuses function tools on GPT-6 models
-/// unless reasoning effort is `none` (and `gpt-6.2-sol` takes no `none`),
-/// and GPT-6 without reasoning misreads small test images. These suites send
-/// tools and images through that API, so they default to `gpt-5.5`.
+/// For what only OpenAI's own Chat Completions API has. Everything else over this API
+/// runs on DeepSeek. OpenAI refuses tools there unless reasoning effort is `none`, which
+/// this is the newest model to take.
 pub fn openai_completions_live_model() -> String {
     env_or_dotenv_var("OPENAI_COMPLETIONS_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-5.5".to_owned())
+        .unwrap_or_else(|_| "gpt-6.1-terra".to_owned())
 }
 
 pub fn openai_completions_live_client() -> CompletionsClient {
@@ -50,7 +49,7 @@ pub(super) fn openai_completions_config_with(
 }
 
 pub fn deepseek_completions_live_model() -> String {
-    env_or_dotenv_var("DEEPSEEK_COMPLETIONS_MODEL").unwrap_or_else(|_| "deepseek-v4-pro".to_owned())
+    env_or_dotenv_var("DEEPSEEK_COMPLETIONS_MODEL").unwrap_or_else(|_| "deepseek-flash".to_owned())
 }
 
 pub fn env_or_dotenv_var(name: &str) -> Result<String, std::env::VarError> {
@@ -106,7 +105,7 @@ fn unquote_dotenv_value(value: &str) -> String {
 pub fn openai_responses_live_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
+        .unwrap_or_else(|_| "gpt-6.2-sol".to_string())
 }
 
 pub fn openai_responses_live_client() -> oai::Client {
@@ -142,7 +141,7 @@ pub(super) fn openai_responses_config_with(
 pub fn anthropic_messages_live_model() -> String {
     env_or_dotenv_var("ANTHROPIC_MESSAGES_MODEL")
         .or_else(|_| env_or_dotenv_var("ANTHROPIC_LIVE_MODEL"))
-        .unwrap_or_else(|_| "claude-opus-5-5".to_string())
+        .unwrap_or_else(|_| "claude-opus-5-6".to_string())
 }
 
 pub fn anthropic_messages_live_client() -> am::Client {

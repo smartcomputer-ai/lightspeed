@@ -6,7 +6,7 @@
 //! `capabilityUnavailable` (`filesystemWrite`).
 //!
 //! **Pattern grammar** ([`TreeFilter`]), shared by `fs/searchText`,
-//! `fs/globFiles`, `fs/scan` and transfer captures. Patterns match paths
+//! `fs/globFiles` and `fs/scan`. Patterns match paths
 //! relative to the walk's root, gitignore-style: `*` and `?` match within
 //! one segment, `**` spans segments, `[...]` is a character class and
 //! `{a,b}` an alternation. A pattern without `/` matches the entry's name
@@ -21,10 +21,15 @@
 //! **Two entry shapes, on purpose.** [`FileMetadata`] describes one path as
 //! it is now (`fs/getMetadata`, `fs/readDirectory`): kind including
 //! symlinks, times and a `version` for preconditions. [`TreeContent`]
-//! describes what a tree holds (`fs/scan` entries, transfer inventories):
+//! describes what a tree holds (`fs/scan` and `folder/*` entries):
 //! directories and files with size, mode and digest, the facts two trees
 //! are compared by. Trees never hold symlink entries: scans skip or follow
-//! links and captures expand or skip them.
+//! links.
+//!
+//! **Files of any size.** One message carries a few megabytes. A larger file is
+//! read in ranges, and `version` tells whether it is still the same one. It is
+//! written in parts ([`FilePart`]). Whoever moves contents asks for the digest first
+//! (`fs/getMetadata`), because the other side may have the content already.
 
 use serde::{Deserialize, Serialize};
 
@@ -50,7 +55,7 @@ pub enum FileKind {
 /// One file-entry shape for `fs/getMetadata` and `fs/readDirectory`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct FileMetadata {
     pub kind: FileKind,
     /// Size in bytes; for a symlink, the length of its target text.
@@ -109,15 +114,14 @@ impl<'de> Deserialize<'de> for FileVersion {
     }
 }
 
-/// What a tree entry is: a scan entry or a transfer inventory entry.
+/// What a tree entry is, in a scan or a folder.
 /// Digests identify raw file bytes, not paths or modes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum TreeContent {
     Directory {},
@@ -125,13 +129,32 @@ pub enum TreeContent {
         size_bytes: u64,
         #[serde(default, skip_serializing_if = "is_false")]
         executable: bool,
-        /// Scans: present when `includeDigests` was set. Transfer
-        /// inventories: always present; an appended file entry without it
-        /// is `invalidParams`.
+        /// Scans: present when `includeDigests` was set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         digest: Option<ContentDigest>,
     },
 }
+
+/// [`TreeContent`] as requests decode it: an unknown member is refused.
+#[derive(Deserialize)]
+#[serde(
+    remote = "TreeContent",
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum StrictTreeContent {
+    Directory {},
+    File {
+        size_bytes: u64,
+        #[serde(default)]
+        executable: bool,
+        #[serde(default)]
+        digest: Option<ContentDigest>,
+    },
+}
+
 /// `fs/readFile` params. Reads a regular file only; anything else is
 /// `failedPrecondition` (`notRegularFile`) and is never opened for a
 /// blocking read.
@@ -150,7 +173,7 @@ pub struct ReadFileParams {
 /// `fs/readFile` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadFileResponse {
     pub data: ByteChunk,
     /// Size of the whole file when it was read.
@@ -198,9 +221,13 @@ impl WriteCondition {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WriteFileParams {
     pub path: EnvironmentPath,
-    /// At most `limits.filesystem.maxWriteFileBytes`; larger files go
-    /// through `transfer/*` with a `writeFile` selection.
+    /// The whole file, or with `part` a part of it. At most
+    /// `limits.filesystem.maxWriteFileBytes`.
     pub data: ByteChunk,
+    /// `data` is only a part of the file. The file is written once all of it is
+    /// here, with the other members of the request that completed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<FilePart>,
     #[serde(default, skip_serializing_if = "WriteCondition::is_default")]
     pub create: WriteCondition,
     /// Write only when the current file's version equals this token;
@@ -213,13 +240,45 @@ pub struct WriteFileParams {
     pub executable: bool,
 }
 
+/// Which part of a file a request carries. The daemon collects the parts of a `path`
+/// and `digest` in order, for as long as it runs, also over several connections. Parts
+/// that nobody continues are dropped after a while, and the oldest ones earlier if there
+/// are too many.
+///
+/// Nothing is lost when an answer is: send any part again, and `receivedBytes` says
+/// where to go on. Once all of them are here, any part has the file written, so one that
+/// could not be written is not sent again. Whether it was written, its digest says.
+///
+/// Nothing is written after the request was cancelled or its connection closed. The
+/// conditions of the request are checked with each part, and right before the target is
+/// replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilePart {
+    /// Of the whole file. Other content is `failedPrecondition`
+    /// (`digestMismatch`), and nothing is written.
+    pub digest: ContentDigest,
+    /// Size of the whole file.
+    pub size_bytes: u64,
+    /// Where `data` begins. What is here already is skipped. A part after a gap
+    /// is not taken, and `receivedBytes` says where the gap begins.
+    #[serde(default, skip_serializing_if = "crate::serde_util::is_zero_u64")]
+    pub offset: u64,
+}
+
 /// `fs/writeFile` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct WriteFileResponse {
-    /// Version of the written file.
-    pub version: FileVersion,
+    /// Version of the written file. Absent while parts of it are missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<FileVersion>,
+    /// Present while parts are missing: how much of the file is here. The next
+    /// part begins there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_bytes: Option<u64>,
 }
 
 /// `fs/createDirectory` params.
@@ -236,7 +295,7 @@ pub struct CreateDirectoryParams {
 /// `fs/createDirectory` response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateDirectoryResponse {}
 
 /// `fs/getMetadata` params.
@@ -249,14 +308,23 @@ pub struct GetMetadataParams {
     /// confinement).
     #[serde(default, skip_serializing_if = "is_false")]
     pub follow_symlinks: bool,
+    /// Also answer the `digest` of a regular file. The daemon reads all of it for
+    /// that, so allow a large one its time.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub include_digest: bool,
 }
 
 /// `fs/getMetadata` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct GetMetadataResponse {
     pub metadata: FileMetadata,
+    /// Of the content that `metadata` describes, if `includeDigest` was set. Absent
+    /// for anything but a regular file, and for one that kept changing while it was
+    /// read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<ContentDigest>,
 }
 
 /// `fs/readDirectory` params. Pages in name order.
@@ -277,7 +345,7 @@ pub struct ReadDirectoryParams {
 /// `fs/readDirectory` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ReadDirectoryResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<DirectoryEntry>,
@@ -294,7 +362,7 @@ pub struct ReadDirectoryResponse {
 /// One `fs/readDirectory` entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct DirectoryEntry {
     pub name: EntryName,
     /// The entry itself, not a symlink's target. Entries that vanish while
@@ -320,7 +388,7 @@ pub struct RemoveParams {
 /// `fs/remove` response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RemoveResponse {}
 
 /// `fs/rename` params. Atomic within one filesystem; across filesystems it
@@ -344,7 +412,7 @@ pub struct RenameParams {
 /// `fs/rename` response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct RenameResponse {}
 
 /// Which entries a walk visits. The default visits everything except
@@ -418,7 +486,7 @@ pub struct SearchTextLimits {
 /// `fs/searchText` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchTextResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub matches: Vec<SearchTextMatch>,
@@ -441,7 +509,7 @@ pub struct SearchTextResponse {
 /// One matching line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct SearchTextMatch {
     pub path: EnvironmentPath,
     /// 1-based.
@@ -497,7 +565,7 @@ pub struct GlobFilesLimits {
 /// `fs/globFiles` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct GlobFilesResponse {
     /// In walk order (sorted by path).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

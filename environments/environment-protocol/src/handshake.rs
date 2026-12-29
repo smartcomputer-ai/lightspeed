@@ -47,7 +47,7 @@ impl std::fmt::Display for Plane {
 /// refused can never be built or sent.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ImplementationInfo {
     /// Product name, such as `lightspeed-envd`.
     #[cfg_attr(
@@ -80,7 +80,7 @@ pub struct ImplementationInfo {
 
 /// The decoded shape before the bounds are checked.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ImplementationInfoFields {
     name: String,
     #[serde(default)]
@@ -174,7 +174,7 @@ impl ImplementationInfo {
 
     /// For a value that has the shape of an `ImplementationInfo` but breaks
     /// its bounds, the offending member. `None` when the value decodes, or
-    /// when it does not even have the shape (a strict decode reports that).
+    /// when it does not even have the shape (decoding reports that).
     pub fn bounds_violation(value: &Value) -> Option<ImplementationInfoError> {
         ImplementationInfoFields::deserialize(value)
             .ok()?
@@ -210,13 +210,12 @@ mod tests {
 
     #[test]
     fn implementation_info_is_bounded_on_decode() {
-        let ok = serde_json::json!({"name": "lightspeed-envd", "version": "0.5.0"});
+        let ok = serde_json::json!({"name": "lightspeed-envd", "version": "0.5.0", "extra": 1});
         assert!(serde_json::from_value::<ImplementationInfo>(ok).is_ok());
         for bad in [
             serde_json::json!({"name": ""}),
             serde_json::json!({"name": "x", "version": "a\nb"}),
             serde_json::json!({"name": "x", "gitSha": "a".repeat(257)}),
-            serde_json::json!({"name": "x", "extra": 1}),
         ] {
             assert!(serde_json::from_value::<ImplementationInfo>(bad).is_err());
         }

@@ -230,8 +230,8 @@ async fn exercise(pool: &sqlx::PgPool) {
     exercise_cached_write_fence(pool).await;
 }
 
-/// An upload admitted before the fence may finish, but storage teardown must
-/// observe its catalog publication before removing the object namespace.
+/// An upload that reads from a slow source when the universe is fenced holds nobody
+/// up, and leaves nothing behind when it comes to its end.
 async fn exercise_upload_fence(pool: &sqlx::PgPool) {
     use futures_util::TryStreamExt as _;
     use object_store::ObjectStore as _;
@@ -298,32 +298,19 @@ async fn exercise_upload_fence(pool: &sqlx::PgPool) {
     store_pg::update_universe_deletion(pool, id, &record)
         .await
         .unwrap();
-    let cleanup = store_pg::lock_universe_objects_for_deletion(pool, id);
-    tokio::pin!(cleanup);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut cleanup)
-            .await
-            .is_err(),
-        "storage must wait for the admitted upload"
-    );
-    resume.send(()).unwrap();
-    upload.await.unwrap().unwrap();
-    let mut cleanup = cleanup.await.unwrap();
-    assert_eq!(
-        objects
-            .list(None)
-            .try_collect::<Vec<_>>()
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    let mut cleanup = tokio::time::timeout(
+        Duration::from_secs(2),
+        store_pg::lock_universe_objects_for_deletion(pool, id),
+    )
+    .await
+    .expect("storage must not wait for a source")
+    .unwrap();
     let prefix = store_pg::universe_cas_object_prefix("", id);
     assert_eq!(
         store_pg::delete_objects_under_prefix(objects.as_ref(), &prefix)
             .await
             .unwrap(),
-        1
+        0
     );
     assert!(
         store_pg::finish_universe_deletion_in_transaction(&mut cleanup, id, 700)
@@ -331,6 +318,8 @@ async fn exercise_upload_fence(pool: &sqlx::PgPool) {
             .unwrap()
     );
     cleanup.commit().await.unwrap();
+    resume.send(()).unwrap();
+    assert!(upload.await.unwrap().is_err());
     assert!(store.put_bytes(vec![0x74; 32]).await.is_err());
     assert!(
         objects

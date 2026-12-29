@@ -132,9 +132,10 @@ Replace the Incus address, the paths, the storage pool and the fingerprint.
   after four hours. Leave it out if you want to manage power by hand. See
   [Set an idle policy](power-and-cleanup.md#set-an-idle-policy).
 - **`deniedEgressCidrs`** blocks destinations for the VMs, here the metadata
-  service of cloud providers. It is not a complete network policy. The entries
-  must not overlap the guest networks. The provider also separates the networks
-  of different universes.
+  service of cloud providers. It is not a complete network policy, and it applies to
+  all VMs: this provider cannot [restrict a single
+  machine](network-access.md). The entries must not overlap the guest networks. The
+  provider also separates the networks of different universes.
 
 Start the provider:
 
@@ -197,7 +198,7 @@ The first VM of a universe takes longer, because the provider also creates an
 Incus project and a network for it. The environment is `provisioning` until
 Lightspeed has connected to the daemon in the VM, and then `ready`.
 
-To test it, attach `build-machine` in a profile with `exec` access and ask the
+To test it, name `build-machine` in a profile with `exec` access and ask the
 agent to run a command, as in
 [Bring your own compute](bring-your-own-compute.md#run-a-command-from-a-chat).
 Commands start in `/workspace`.

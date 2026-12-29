@@ -8,8 +8,6 @@
 //! - **Opaque** (provider-assigned ids and daemon-minted tokens): 1 to 255
 //!   bytes without control characters. Container, Kubernetes and cloud ids
 //!   such as `default/pod-abc` or an ARN are valid as they are.
-//!
-//! [`JobName`] is a third, caller-chosen name space with its own rule.
 
 use std::{fmt, str::FromStr};
 
@@ -18,12 +16,11 @@ use thiserror::Error;
 
 pub const GENERAL_ID_MAX_BYTES: u32 = 128;
 pub const OPAQUE_ID_MAX_BYTES: u32 = 255;
-pub const JOB_NAME_MAX_BYTES: u32 = 128;
 
 /// JSON Schema pattern of the general grammar.
 pub const GENERAL_ID_PATTERN: &str = "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$";
 /// JSON Schema pattern of a string without control characters (Unicode
-/// category Cc), the character rule of opaque ids and job names.
+/// category Cc), the character rule of opaque ids.
 pub const NO_CONTROL_PATTERN: &str = "^[^\\u0000-\\u001F\\u007F-\\u009F]+$";
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -76,13 +73,6 @@ pub fn validate_general_id(kind: &'static str, value: &str) -> Result<(), IdErro
 /// Check the opaque id grammar.
 pub fn validate_opaque_id(kind: &'static str, value: &str) -> Result<(), IdError> {
     check_length(kind, value, OPAQUE_ID_MAX_BYTES)?;
-    check_no_control(kind, value)
-}
-
-/// Check the job name rule: 1 to [`JOB_NAME_MAX_BYTES`] bytes without
-/// control characters.
-pub fn validate_job_name(kind: &'static str, value: &str) -> Result<(), IdError> {
-    check_length(kind, value, JOB_NAME_MAX_BYTES)?;
     check_no_control(kind, value)
 }
 
@@ -236,25 +226,9 @@ protocol_id!(
     general
 );
 protocol_id!(
-    /// `jobId`: caller-chosen name of one job run on one daemon.
-    JobId,
-    general
-);
-protocol_id!(
-    /// `requestId` of a `job/start` call. Part of each job's identity: a
-    /// retried start with the same request id and spec replays the job; any
-    /// other reuse of the job id is refused.
-    JobRequestId,
-    general
-);
-protocol_id!(
-    /// `queueKey`: jobs sharing a key run one at a time, in start order.
-    QueueKey,
-    general
-);
-protocol_id!(
-    /// `operationId` of one transfer operation.
-    TransferOperationId,
+    /// `name` of a network destination, chosen by the caller and unique
+    /// among the destinations of one target.
+    DestinationName,
     general
 );
 protocol_id!(
@@ -295,15 +269,6 @@ protocol_id!(
     opaque
 );
 protocol_id!(
-    /// `name` of a job and `dependsOn {kind: name}`: a caller-chosen name,
-    /// unique within one `job/start`, 1 to 128 bytes without control
-    /// characters.
-    JobName,
-    validate_job_name,
-    length(min = 1, max = 128),
-    pattern(NO_CONTROL_PATTERN)
-);
-protocol_id!(
     /// `cursor` and `nextCursor` of `fs/readDirectory`: an opaque position
     /// the daemon mints, echoed back unchanged.
     DirectoryCursor,
@@ -316,7 +281,7 @@ mod tests {
 
     #[test]
     fn general_ids_validate_on_decode() {
-        assert!(serde_json::from_str::<JobId>("\"build.1:a-b_c\"").is_ok());
+        assert!(serde_json::from_str::<ProcessId>("\"build.1:a-b_c\"").is_ok());
         for bad in ["\"\"", "\"-lead\"", "\"has space\"", "\"é\""] {
             assert!(serde_json::from_str::<ProcessId>(bad).is_err(), "{bad}");
         }
@@ -336,13 +301,5 @@ mod tests {
         assert!(ProviderTargetId::new("a\nb").is_err());
         assert!(ProviderTargetId::new("").is_err());
         assert!(ProviderTargetId::new("x".repeat(OPAQUE_ID_MAX_BYTES as usize + 1)).is_err());
-    }
-
-    #[test]
-    fn job_names_allow_spaces_but_not_control_characters() {
-        assert!(JobName::new("build & test").is_ok());
-        assert!(JobName::new("a\tb").is_err());
-        assert!(JobName::new("").is_err());
-        assert!(JobName::new("x".repeat(JOB_NAME_MAX_BYTES as usize + 1)).is_err());
     }
 }

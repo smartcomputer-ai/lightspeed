@@ -39,8 +39,9 @@ use store_pg::{PgStore, PgStoreConfig, SecretsMasterKey};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use vfs::{
-    CompareAndSetVfsWorkspaceHead, CreateVfsWorkspaceRecord, VfsCatalogError, VfsSnapshotRecord,
-    VfsSnapshotSource, VfsSnapshotStore, VfsTotals, VfsWorkspaceId, VfsWorkspaceStore,
+    CommitWorkspace, CreateVfsWorkspaceRecord, EditedTree, NewRevision, RevisionAuthor,
+    VfsCatalogError, VfsSnapshotRecord, VfsSnapshotSource, VfsSnapshotStore, VfsTotals,
+    VfsWorkspaceId, VfsWorkspaceStore,
 };
 
 static MIGRATED: OnceCell<()> = OnceCell::const_new();
@@ -109,6 +110,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
         source: harness::RunSource::Input { input: vec![] },
         run_config: Default::default(),
         model_facts: Default::default(),
+        prepare_at_start: false,
         config_revision: 0,
         notify_on_terminal: vec![],
         requested_by: None,
@@ -837,6 +839,7 @@ async fn pg_live_clone_copies_resources_and_links_sessions() {
             base_snapshot_ref: Some(snapshot_ref.clone()),
             head_snapshot_ref: snapshot_ref.clone(),
             head_totals: VfsTotals::default(),
+            author: RevisionAuthor::System,
             created_at_ms: 13,
         })
         .await
@@ -1632,6 +1635,84 @@ async fn pg_live_streamed_blobs_verify_ranges_reuse_and_reject_corruption() {
     }
 }
 
+/// A machine far away can take minutes for a large file. Nobody waits for a
+/// connection to the database meanwhile, and the file goes on after an interruption.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_slow_source_holds_no_connection_and_goes_on_later() {
+    use harness::storage::{BlobSource, BlobStoreError};
+
+    struct Machine {
+        pool: PgPool,
+        bytes: Vec<u8>,
+        offset: usize,
+        lost_at: usize,
+        read: usize,
+    }
+    #[async_trait::async_trait]
+    impl BlobSource for Machine {
+        async fn skip(&mut self, bytes: u64) -> Result<bool, BlobStoreError> {
+            self.offset = bytes as usize;
+            Ok(true)
+        }
+
+        async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
+            // All that the pool has.
+            let all = async { (self.pool.acquire().await, self.pool.acquire().await) };
+            let all = tokio::time::timeout(std::time::Duration::from_secs(5), all).await;
+            assert!(all.is_ok(), "the upload holds a connection");
+            drop(all);
+            if self.offset >= self.lost_at {
+                return Err(BlobStoreError::Store {
+                    message: "the machine is lost".into(),
+                });
+            }
+            let end = (self.offset + max_bytes).min(self.bytes.len());
+            let chunk = self.bytes[self.offset..end].to_vec();
+            self.offset = end;
+            self.read += chunk.len();
+            Ok(chunk)
+        }
+    }
+
+    let store = live_store("slow-source", 64).await;
+    assert_eq!(store.pool().options().get_max_connections(), 2);
+    let bytes: Vec<u8> = (0..20_000_000).map(|i| (i % 253) as u8).collect();
+    let expected = BlobRef::from_bytes(&bytes);
+    let machine = |lost_at| Machine {
+        pool: store.pool().clone(),
+        bytes: bytes.clone(),
+        offset: 0,
+        lost_at,
+        read: 0,
+    };
+    let size = bytes.len() as u64;
+    store
+        .put_stream(&expected, size, &mut machine(12_000_000))
+        .await
+        .unwrap_err();
+    assert!(!store.has_blob(&expected).await.unwrap());
+    let mut back = machine(usize::MAX);
+    store.put_stream(&expected, size, &mut back).await.unwrap();
+    assert!(back.read < 9_000_000, "{} bytes were read again", back.read);
+    assert_eq!(store.read_bytes(&expected).await.unwrap(), bytes);
+
+    // Reading can begin anywhere as well.
+    for offset in [0, 1, 19_999_990, 20_000_000, 20_000_001] {
+        let mut reader = store.open_blob_at(&expected, offset).await.unwrap();
+        let mut rest = Vec::new();
+        loop {
+            let chunk = reader.read_chunk(1 << 20).await.unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            rest.extend(chunk);
+        }
+        assert_eq!(rest, bytes[(offset as usize).min(bytes.len())..]);
+    }
+    delete_fixture_universe(&store).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_event_appends_record_roots_and_reject_missing_blobs() {
@@ -1921,17 +2002,12 @@ async fn pg_live_a_value_postgres_cannot_hold_is_a_data_rejection_and_writes_not
     let content_ref = put_blob(&store, "catalog body").await;
     let commands = [
         harness::CoreAgentCommand::OpenSession {
-            config: harness::SessionConfig {
-                model: harness::ModelSelection {
-                    api_kind: harness::ProviderApiKind::OpenAiCompletions,
-                    provider_id: "openai".to_owned(),
-                    model: "gpt-test".to_owned(),
-                },
-                generation: Default::default(),
-                limits: Default::default(),
-                context: Default::default(),
-                features: Default::default(),
-            },
+            config: harness::SessionConfig::new(harness::ModelSelection {
+                api_kind: harness::ProviderApiKind::OpenAiCompletions,
+                provider_id: "openai".to_owned(),
+                model: "gpt-test".to_owned(),
+            }),
+            origin: Default::default(),
         },
         harness::CoreAgentCommand::UpsertContext {
             expected_revision: None,
@@ -2045,6 +2121,7 @@ async fn pg_live_sweep_frees_only_unreachable_blobs_after_grace() {
     let snapshot_manifest = put("vfs snapshot manifest").await;
     let workspace_head = put("vfs workspace head manifest").await;
     let workspace_base = put("vfs workspace base manifest").await;
+    let workspace_revision = put("vfs workspace earlier revision").await;
     let bot_document = put("bot event document").await;
     let bot_prompt = put("bot event prompt rendering").await;
     let parent = put("nested parent that embeds a child ref").await;
@@ -2128,6 +2205,20 @@ async fn pg_live_sweep_frees_only_unreachable_blobs_after_grace() {
     .execute(store.pool())
     .await
     .expect("insert vfs workspace");
+    sqlx::query(
+        r#"
+        INSERT INTO vfs_workspace_revisions (
+            universe_id, workspace_id, revision, snapshot_digest, files, bytes,
+            created_at_ms, kind, author_json
+        )
+        VALUES ($1, 'ws-sweep', 0, $2, 0, 0, 1, 'change', '{"kind":"system"}')
+        "#,
+    )
+    .bind(universe_id)
+    .bind(digest(&workspace_revision))
+    .execute(store.pool())
+    .await
+    .expect("insert vfs workspace revision");
     sqlx::query(
         r#"
         INSERT INTO bots (universe_id, bot_id, revision, document_json, created_at_ms, updated_at_ms)
@@ -2270,6 +2361,7 @@ async fn pg_live_sweep_frees_only_unreachable_blobs_after_grace() {
         &snapshot_manifest,
         &workspace_head,
         &workspace_base,
+        &workspace_revision,
         &bot_document,
         &bot_prompt,
         &child,
@@ -2554,7 +2646,7 @@ fn entries_event(at_ms: u64, input: Vec<ContextEntryInput>) -> UncommittedStored
     encoded_event(
         at_ms,
         CoreAgentEvent::Run(RunEvent::SteeringAccepted {
-            submission_id: harness::SubmissionId::new("steer-1"),
+            submission_id: harness::SubmissionId::new(format!("steer-{at_ms}")),
             run_id: RunId::new(1),
             steering_id: SteeringId::new(1),
             input,
@@ -2619,6 +2711,7 @@ async fn pg_live_vfs_catalog_tracks_workspace_heads() {
             base_snapshot_ref: Some(snapshot_ref.clone()),
             head_snapshot_ref: snapshot_ref.clone(),
             head_totals: VfsTotals { files: 1, bytes: 8 },
+            author: RevisionAuthor::System,
             created_at_ms: 2,
         })
         .await
@@ -2634,6 +2727,7 @@ async fn pg_live_vfs_catalog_tracks_workspace_heads() {
                 base_snapshot_ref: None,
                 head_snapshot_ref: snapshot_ref.clone(),
                 head_totals: VfsTotals::default(),
+                author: RevisionAuthor::System,
                 created_at_ms: 3,
             })
             .await,
@@ -2641,15 +2735,20 @@ async fn pg_live_vfs_catalog_tracks_workspace_heads() {
     ));
 
     let updated = store
-        .compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+        .commit_workspace(CommitWorkspace {
             workspace_id: workspace_id.clone(),
             expected_revision: Some(0),
             display_name: Some("Scratch v2".to_string()),
-            new_head_snapshot_ref: next_ref,
-            new_head_totals: VfsTotals {
-                files: 2,
-                bytes: 16,
-            },
+            revisions: vec![NewRevision::change(
+                EditedTree {
+                    snapshot_ref: next_ref,
+                    totals: VfsTotals {
+                        files: 2,
+                        bytes: 16,
+                    },
+                },
+                RevisionAuthor::System,
+            )],
             updated_at_ms: 4,
         })
         .await
@@ -2665,12 +2764,17 @@ async fn pg_live_vfs_catalog_tracks_workspace_heads() {
     );
     assert!(matches!(
         store
-            .compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+            .commit_workspace(CommitWorkspace {
                 workspace_id: workspace_id.clone(),
                 expected_revision: Some(0),
                 display_name: None,
-                new_head_snapshot_ref: snapshot_ref.clone(),
-                new_head_totals: VfsTotals::default(),
+                revisions: vec![NewRevision::change(
+                    EditedTree {
+                        snapshot_ref: snapshot_ref.clone(),
+                        totals: VfsTotals::default(),
+                    },
+                    RevisionAuthor::System,
+                )],
                 updated_at_ms: 5,
             })
             .await,
@@ -2706,7 +2810,7 @@ async fn pg_live_vfs_catalog_tracks_workspace_heads() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_profile_put_creates_and_replaces() {
-    use api::{AgentProfileInput, ProfileDocument, ProfileId, ProfileInstructions};
+    use api::{AgentProfileInput, ProfileDocument, ProfileId};
 
     let store = live_store("profile-put", 1024).await;
     let profile_id = ProfileId::new("support");
@@ -2715,9 +2819,10 @@ async fn pg_live_profile_put_creates_and_replaces() {
         display_name: Some("Support".to_owned()),
         description: None,
         document: ProfileDocument {
-            instructions: Some(ProfileInstructions::Text {
-                text: instructions.to_owned(),
-            }),
+            config: api::AgentConfig {
+                instructions: Some(instructions.to_owned()),
+                ..Default::default()
+            },
             ..ProfileDocument::default()
         },
     };
@@ -2726,7 +2831,8 @@ async fn pg_live_profile_put_creates_and_replaces() {
     let created = store
         .put_agent_profile(input("v1"), Some(7), 10)
         .await
-        .expect("put creates absent profile");
+        .expect("put creates absent profile")
+        .profile;
     assert_eq!(created.revision, 1);
     assert_eq!(created.created_at_ms, 10);
 
@@ -2741,15 +2847,13 @@ async fn pg_live_profile_put_creates_and_replaces() {
             20,
         )
         .await
-        .expect("put replaces existing profile");
+        .expect("put replaces existing profile")
+        .profile;
     assert_eq!(replaced.revision, 2);
     assert_eq!(replaced.created_at_ms, 10);
     assert_eq!(replaced.updated_at_ms, 20);
     assert_eq!(replaced.display_name.as_deref(), Some("Support v2"));
-    assert!(matches!(
-        replaced.document.instructions,
-        Some(ProfileInstructions::Text { ref text }) if text == "v2"
-    ));
+    assert_eq!(replaced.document.config.instructions.as_deref(), Some("v2"));
 
     // Stale expected revision on an existing profile is a conflict.
     assert!(matches!(
@@ -2766,7 +2870,220 @@ async fn pg_live_profile_put_creates_and_replaces() {
         .put_agent_profile(input("v3"), Some(2), 30)
         .await
         .expect("put with matching expected revision");
-    assert_eq!(third.revision, 3);
+    assert!(third.added);
+    assert_eq!(third.profile.revision, 3);
+
+    // Saving the same again adds nothing, and a stale editor is still told.
+    let same = store
+        .put_agent_profile(input("v3"), Some(3), 40)
+        .await
+        .expect("put without a change");
+    assert!(!same.added);
+    assert_eq!(same.profile, third.profile);
+    assert!(matches!(
+        store.put_agent_profile(input("v3"), Some(1), 40).await,
+        Err(ProfileError::RevisionConflict { actual: 3, .. })
+    ));
+    assert_eq!(
+        profile_revisions(&store, &profile_id, None, 10).await,
+        [3, 2, 1]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_a_profile_that_cannot_be_read_is_replaced() {
+    use api::{AgentProfileInput, ProfileDocument, ProfileId};
+
+    let store = live_store("profile-unreadable", 1024).await;
+    let profile_id = ProfileId::new("old");
+    let input = || AgentProfileInput {
+        profile_id: profile_id.clone(),
+        display_name: None,
+        description: None,
+        document: ProfileDocument::default(),
+    };
+    store.create_agent_profile(input(), 10).await.unwrap();
+    // One does not decode, and the other breaks a rule.
+    for (revision, document) in [
+        (1, serde_json::json!({ "config": { "features": {} } })),
+        (
+            2,
+            serde_json::json!({ "tools": { "codeMode": { "maxToolCalls": 0 } } }),
+        ),
+    ] {
+        sqlx::query(
+            "UPDATE agent_profile_revisions SET document_json = $4
+             WHERE universe_id = $1 AND profile_id = $2 AND revision = $3",
+        )
+        .bind(store.config().universe_id)
+        .bind(profile_id.as_str())
+        .bind(revision)
+        .bind(document)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            store.read_agent_profile(&profile_id).await,
+            Err(ProfileError::Unreadable { revision: read, .. }) if read == revision as u64
+        ));
+        let expected = Some(revision as u64);
+        let saved = store.put_agent_profile(input(), expected, 20).await;
+        let saved = saved.expect("a save replaces it");
+        assert!(saved.added);
+        assert_eq!(saved.profile.revision, revision as u64 + 1);
+        assert_eq!(
+            store.read_agent_profile(&profile_id).await.unwrap(),
+            saved.profile
+        );
+    }
+}
+
+async fn profile_revisions(
+    store: &PgStore,
+    profile_id: &api::ProfileId,
+    before: Option<u64>,
+    limit: u32,
+) -> Vec<u64> {
+    store
+        .list_agent_profile_revisions(profile_id, before, limit)
+        .await
+        .expect("list profile revisions")
+        .into_iter()
+        .map(|revision| revision.revision)
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_profile_revisions_outlive_the_profile() {
+    use api::{AgentProfileInput, ProfileDocument, ProfileId};
+
+    let store = live_store("profile-revisions", 1024).await;
+    let profile_id = ProfileId::new("coder");
+    let input = |name: &str| AgentProfileInput {
+        profile_id: profile_id.clone(),
+        display_name: Some(name.to_owned()),
+        description: None,
+        document: ProfileDocument::default(),
+    };
+    let put = async |name: &str, now_ms| {
+        store
+            .put_agent_profile(input(name), None, now_ms)
+            .await
+            .expect("save the profile")
+    };
+    let first = put("One", 10).await.profile;
+    let second = put("Two", 20).await.profile;
+
+    let read = async |revision| {
+        store
+            .read_agent_profile_revision(&profile_id, revision)
+            .await
+    };
+    assert_eq!(read(1).await.expect("read the first revision"), first);
+    assert_eq!(read(2).await.expect("read the second revision"), second);
+    assert!(matches!(
+        read(3).await,
+        Err(ProfileError::RevisionNotFound { revision: 3, .. })
+    ));
+    assert!(matches!(
+        store
+            .read_agent_profile_revision(&ProfileId::new("unknown"), 1)
+            .await,
+        Err(ProfileError::NotFound { .. })
+    ));
+    assert_eq!(profile_revisions(&store, &profile_id, None, 1).await, [2]);
+    assert_eq!(
+        profile_revisions(&store, &profile_id, Some(2), 10).await,
+        [1]
+    );
+    assert!(
+        profile_revisions(&store, &profile_id, Some(1), 10)
+            .await
+            .is_empty()
+    );
+    assert!(matches!(
+        store
+            .list_agent_profile_revisions(&ProfileId::new("unknown"), None, 10)
+            .await,
+        Err(ProfileError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.create_agent_profile(input("Two"), 30).await,
+        Err(ProfileError::AlreadyExists { .. })
+    ));
+
+    // A deleted profile is gone, but its revisions are not.
+    let access = store_pg::PgAccessStore::new(store.pool().clone());
+    let resource = api::ResourceRef::Profile("coder".to_owned());
+    let universe = store.config().universe_id;
+    assert!(access.resource_exists(universe, &resource).await.unwrap());
+    let deleted = store
+        .delete_agent_profile(&profile_id, 30)
+        .await
+        .expect("delete the profile");
+    assert_eq!(deleted, second);
+    assert!(!access.resource_exists(universe, &resource).await.unwrap());
+    assert!(matches!(
+        store.read_agent_profile(&profile_id).await,
+        Err(ProfileError::NotFound { .. })
+    ));
+    assert!(matches!(
+        store.delete_agent_profile(&profile_id, 40).await,
+        Err(ProfileError::NotFound { .. })
+    ));
+    assert!(store.list_agent_profiles().await.unwrap().is_empty());
+    assert_eq!(read(2).await.expect("read a deleted profile"), second);
+
+    // The ID continues its numbering, also if the document is the last one again.
+    let third = put("Two", 50).await;
+    assert!(third.added);
+    assert_eq!(third.profile.revision, 3);
+    assert_eq!(third.profile.created_at_ms, 10);
+    store
+        .delete_agent_profile(&profile_id, 60)
+        .await
+        .expect("delete the profile again");
+    let fourth = store
+        .create_agent_profile(input("Four"), 70)
+        .await
+        .expect("create under a deleted ID");
+    assert_eq!(fourth.revision, 4);
+    assert_eq!(
+        store.list_agent_profiles().await.unwrap(),
+        [fourth.summary()]
+    );
+    assert_eq!(
+        profile_revisions(&store, &profile_id, None, 10).await,
+        [4, 3, 2, 1]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_profile_savers_take_turns() {
+    use api::{AgentProfileInput, ProfileDocument, ProfileId};
+
+    let store = live_store("profile-turns", 1024).await;
+    let profile_id = ProfileId::new("busy");
+    let saves = (0..8).map(|index| {
+        let input = AgentProfileInput {
+            profile_id: profile_id.clone(),
+            display_name: Some(format!("Name {index}")),
+            description: None,
+            document: ProfileDocument::default(),
+        };
+        store.put_agent_profile(input, None, 10)
+    });
+    let mut revisions = futures_util::future::try_join_all(saves)
+        .await
+        .expect("every save succeeds")
+        .into_iter()
+        .map(|saved| saved.profile.revision)
+        .collect::<Vec<_>>();
+    revisions.sort_unstable();
+    assert_eq!(revisions, (1..=8).collect::<Vec<_>>());
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3992,11 +4309,214 @@ fn create_oauth_client_record(client_id: &OAuthClientId) -> CreateOAuthClientRec
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres env"]
-async fn pg_live_environment_credentials_round_trip() {
+async fn pg_live_environment_network_and_plain_variables_round_trip() {
     use environments::{
-        EnvironmentCredentialSource, EnvironmentCredentialStore, ListEnvironmentCredentials,
-        PutEnvironmentCredential,
+        ChangeEnvironmentNetwork, DestinationName, EnvironmentDestinationDraft,
+        EnvironmentNetworkDraft, EnvironmentNetworkStore, EnvironmentVariableDelivery,
+        EnvironmentVariableDraft, EnvironmentVariableSource, EnvironmentVariableStore,
+        NetworkAccess, NetworkHost, NetworkObservation, ObservedTarget, OpenEnvironment,
+        PutEnvironmentVariables, RecordTargetObservation, ScheduleNetworkAttempt, TargetPhase,
     };
+
+    let store = live_store("environment-network", 1024).await;
+    let provider_id = bound_test_provider(&store, "network-provider").await;
+    let environment_id = EnvironmentId::new("network-env");
+    let destination = |name: &str, host: &str, ports: &[u16]| {
+        (
+            DestinationName::new(name).unwrap(),
+            EnvironmentDestinationDraft {
+                host: NetworkHost::new(host).unwrap(),
+                ports: ports.to_vec(),
+                description: Some("Ledger, read only".to_owned()),
+                metadata: [("portal".to_owned(), "ledger".to_owned())].into(),
+            },
+        )
+    };
+    let plain = |value: &str| EnvironmentVariableDraft {
+        source: EnvironmentVariableSource::Value {
+            value: value.to_owned(),
+        },
+        delivery: EnvironmentVariableDelivery::File,
+        description: Some("Where the client looks for its settings".to_owned()),
+        metadata: [("portal".to_owned(), "ledger".to_owned())].into(),
+    };
+    let request = CreateEnvironment {
+        variables: [("TNS_NAMES".to_owned(), plain("LEDGER = (...)"))].into(),
+        network: Some(EnvironmentNetworkDraft {
+            access: NetworkAccess::Restricted,
+            destinations: [destination("ledger", "ledger-db.internal", &[1521, 1522])].into(),
+        }),
+        ..create_environment(&provider_id, "network-request", "network-env", 3)
+    };
+    store
+        .create_environment(request.clone())
+        .await
+        .expect("create environment");
+
+    // Both are there with the environment, and a retry leaves them alone.
+    let variables = store
+        .list_variables(&environment_id)
+        .await
+        .expect("variables");
+    assert_eq!(variables, request.variable_records().unwrap());
+    let network = store.read_network(&environment_id).await.expect("network");
+    assert_eq!(network, request.network_record().unwrap().unwrap());
+    store
+        .put_variables(PutEnvironmentVariables {
+            environment_id: environment_id.clone(),
+            variables: [("TNS_NAMES".to_owned(), plain("changed"))].into(),
+            create_only: false,
+            at_ms: 4,
+        })
+        .await
+        .expect("change variable");
+    store.create_environment(request).await.expect("retry");
+    assert_eq!(
+        store.list_variables(&environment_id).await.unwrap()[0].source,
+        plain("changed").source
+    );
+
+    // Creating a name that exists is refused and writes nothing.
+    assert!(matches!(
+        store
+            .put_variables(PutEnvironmentVariables {
+                environment_id: environment_id.clone(),
+                variables: [
+                    ("A_NEW_ONE".to_owned(), plain("x")),
+                    ("TNS_NAMES".to_owned(), plain("x")),
+                ]
+                .into(),
+                create_only: true,
+                at_ms: 5,
+            })
+            .await,
+        Err(EnvironmentRegistryError::AlreadyExists { .. })
+    ));
+    assert_eq!(
+        store.list_variables(&environment_id).await.unwrap().len(),
+        1
+    );
+
+    // The creation of the machine carries the network until it is open.
+    assert!(store.list_network_work(1_000, 10).await.unwrap().is_empty());
+    let observe = |revision: Option<u64>, at_ms: i64| RecordTargetObservation {
+        environment_id: environment_id.clone(),
+        provider_target_id: Some(ProviderTargetId::new("network-pod").unwrap()),
+        observed: ObservedTarget {
+            phase: TargetPhase::Active,
+            power: None,
+            message: None,
+            mounts: Vec::new(),
+            network: revision.map(|revision| NetworkObservation {
+                revision,
+                access: NetworkAccess::Restricted,
+                destinations: Vec::new(),
+            }),
+            observed_at_ms: at_ms,
+        },
+        public_endpoint: None,
+        ingress_access: None,
+        observed_at_ms: at_ms,
+    };
+    store
+        .record_target_observation(observe(None, 10))
+        .await
+        .expect("observe");
+    store
+        .open_environment(OpenEnvironment {
+            environment_id: environment_id.clone(),
+            daemon_build: test_build("0.5.0"),
+            at_ms: 11,
+        })
+        .await
+        .expect("open");
+    let work = store.list_network_work(1_000, 10).await.unwrap();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].daemon_build, Some(test_build("0.5.0")));
+    assert!(
+        store_pg::list_universes_with_environment_work(store.pool(), 1_000)
+            .await
+            .unwrap()
+            .contains(&store.config().universe_id)
+    );
+    store
+        .schedule_network_attempt(ScheduleNetworkAttempt {
+            environment_id: environment_id.clone(),
+            revision: 1,
+            next_attempt_at_ms: Some(2_000),
+            attempts: 3,
+            message: Some("the provider did not answer".to_owned()),
+        })
+        .await
+        .expect("schedule");
+    assert!(store.list_network_work(1_000, 10).await.unwrap().is_empty());
+    let settled = store
+        .record_target_observation(observe(Some(1), 12))
+        .await
+        .expect("report");
+    assert_eq!(settled.reported_network().unwrap().revision, 1);
+    let network = store.read_network(&environment_id).await.unwrap();
+    assert_eq!(
+        (
+            network.next_attempt_at_ms,
+            network.attempts,
+            network.message
+        ),
+        (None, 0, None)
+    );
+
+    // A change replaces, adds and removes by name.
+    let change = |at_ms| ChangeEnvironmentNetwork {
+        environment_id: environment_id.clone(),
+        access: None,
+        put: Default::default(),
+        create_only: false,
+        remove: Default::default(),
+        at_ms,
+    };
+    store
+        .change_network(ChangeEnvironmentNetwork {
+            put: [
+                destination("ledger", "ledger-db.internal", &[1521]),
+                destination("office", "10.20.0.0/16", &[]),
+            ]
+            .into(),
+            ..change(20)
+        })
+        .await
+        .expect("change");
+    let removed = store
+        .change_network(ChangeEnvironmentNetwork {
+            remove: [DestinationName::new("office").unwrap()].into(),
+            ..change(21)
+        })
+        .await
+        .expect("remove");
+    assert_eq!(removed, store.read_network(&environment_id).await.unwrap());
+    assert_eq!((removed.revision, removed.destinations.len()), (3, 1));
+    let ledger = &removed.destinations[&DestinationName::new("ledger").unwrap()];
+    assert_eq!((ledger.created_at_ms, ledger.updated_at_ms), (3, 20));
+    assert_eq!(ledger.ports, [1521]);
+
+    // An environment that is gone takes both with it, and refuses changes.
+    delete_fixture_universe(&store).await;
+    assert!(matches!(
+        store.read_network(&environment_id).await,
+        Err(EnvironmentRegistryError::NotFound { .. })
+    ));
+    assert!(
+        store
+            .list_variables(&environment_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn pg_live_environment_variables_round_trip() {
+    use environments::{EnvironmentVariableSource, EnvironmentVariableStore};
 
     let store = live_store("environment-credentials", 1024).await;
     let provider_id = bound_test_provider(&store, "cred-provider").await;
@@ -4049,85 +4569,72 @@ async fn pg_live_environment_credentials_round_trip() {
     }
 
     let bound = store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "REGISTRY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "REGISTRY_TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("cred_registry"),
                 vault_id: store.config().vault_id,
             },
-            created_at_ms: 5,
-        })
+            5,
+        ))
         .await
         .expect("bind registry credential");
     assert_eq!(
-        bound.source,
-        EnvironmentCredentialSource::Credential {
+        bound[0].source,
+        EnvironmentVariableSource::Credential {
             credential_id: CredentialId::new("cred_registry"),
             vault_id: store.config().vault_id,
         }
     );
     store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "DEPLOY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "DEPLOY_TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("cred_deploy"),
                 vault_id: store.config().vault_id,
             },
-            created_at_ms: 6,
-        })
+            6,
+        ))
         .await
         .expect("bind deploy credential");
 
     // Rebinding the same name replaces the source.
     let replaced = store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "REGISTRY_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "REGISTRY_TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("cred_deploy"),
                 vault_id: store.config().vault_id,
             },
-            created_at_ms: 7,
-        })
+            7,
+        ))
         .await
         .expect("rebind to another credential");
     assert_eq!(
-        replaced.source,
-        EnvironmentCredentialSource::Credential {
+        replaced[0].source,
+        EnvironmentVariableSource::Credential {
             credential_id: CredentialId::new("cred_deploy"),
             vault_id: store.config().vault_id,
         }
     );
 
-    let listed = EnvironmentCredentialStore::list_credentials(
-        &store,
-        ListEnvironmentCredentials {
-            environment_id: environment_id.clone(),
-        },
-    )
-    .await
-    .expect("list credentials");
+    let listed = EnvironmentVariableStore::list_variables(&store, &environment_id)
+        .await
+        .expect("list credentials");
     assert_eq!(
-        listed
-            .iter()
-            .map(|c| c.env_name.as_str())
-            .collect::<Vec<_>>(),
+        listed.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec!["DEPLOY_TOKEN", "REGISTRY_TOKEN"]
     );
 
     // A source must be in the vault it names, and the vault must be one of
     // the universe's.
-    let refused = |source| PutEnvironmentCredential {
-        environment_id: environment_id.clone(),
-        env_name: "REFUSED".to_owned(),
-        source,
-        created_at_ms: 8,
-    };
+    let refused = |source| secret_variable(environment_id.clone(), "REFUSED", source, 8);
     assert!(matches!(
         store
-            .bind_credential(refused(EnvironmentCredentialSource::Credential {
+            .put_variables(refused(EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("cred_missing"),
                 vault_id: store.config().vault_id,
             }))
@@ -4140,7 +4647,7 @@ async fn pg_live_environment_credentials_round_trip() {
     retrievable_credential(&other, "cred_registry").await;
     assert!(matches!(
         store
-            .bind_credential(refused(EnvironmentCredentialSource::Credential {
+            .put_variables(refused(EnvironmentVariableSource::Credential {
                 credential_id: CredentialId::new("cred_registry"),
                 vault_id: other.config().vault_id,
             }))
@@ -4150,28 +4657,25 @@ async fn pg_live_environment_credentials_round_trip() {
     delete_fixture_universe(&other).await;
 
     store
-        .unbind_credential(&environment_id, "REGISTRY_TOKEN")
+        .delete_variable(&environment_id, "REGISTRY_TOKEN")
         .await
         .expect("unbind");
     assert_eq!(
-        EnvironmentCredentialStore::list_credentials(
-            &store,
-            ListEnvironmentCredentials { environment_id }
-        )
-        .await
-        .expect("list after unbind")
-        .len(),
+        EnvironmentVariableStore::list_variables(&store, &environment_id)
+            .await
+            .expect("list after unbind")
+            .len(),
         1
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres env"]
-async fn pg_live_universe_delete_removes_registered_environments_and_credential_bindings() {
+async fn pg_live_universe_delete_removes_registered_environments_and_their_variables() {
     use environments::{
-        CreateEnvironmentRegistrationKey, CreateRegisteredEnvironment, EnvironmentCredentialSource,
-        EnvironmentCredentialStore, EnvironmentRegistrationKeyId, EnvironmentRegistrationKeyStore,
-        PutEnvironmentCredential, RegisteredIdentityMode, RegistrationKeyPolicy,
+        CreateEnvironmentRegistrationKey, CreateRegisteredEnvironment,
+        EnvironmentRegistrationKeyId, EnvironmentRegistrationKeyStore, EnvironmentVariableSource,
+        EnvironmentVariableStore, RegisteredIdentityMode, RegistrationKeyPolicy,
         mint_registration_key,
     };
 
@@ -4245,28 +4749,28 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         .await
         .expect("create credential");
     store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "POD_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "POD_TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: credential_id.clone(),
                 vault_id: store.config().vault_id,
             },
-            created_at_ms: 4,
-        })
+            4,
+        ))
         .await
         .expect("bind credential");
     let provider_id = model_api_key_provider(&store, "model:openai", None).await;
     store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "OPENAI_API_KEY".to_owned(),
-            source: EnvironmentCredentialSource::ProviderKey {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "OPENAI_API_KEY",
+            EnvironmentVariableSource::ProviderKey {
                 provider_id,
                 vault_id: store.config().vault_id,
             },
-            created_at_ms: 4,
-        })
+            4,
+        ))
         .await
         .expect("bind provider key");
     // An MCP server holds the same credential as its bearer and in a header.
@@ -4294,15 +4798,15 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         .expect("attach shared vault");
     let shared_credential = retrievable_credential(&shared, "cred_shared_pod").await;
     store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: environment_id.clone(),
-            env_name: "SHARED_TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            environment_id.clone(),
+            "SHARED_TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: shared_credential.clone(),
                 vault_id: shared.config().vault_id,
             },
-            created_at_ms: 4,
-        })
+            4,
+        ))
         .await
         .expect("bind shared credential");
 
@@ -4337,7 +4841,7 @@ async fn pg_live_universe_delete_removes_registered_environments_and_credential_
         "environments",
         "environment_registration_keys",
         "environment_registration_key_secrets",
-        "environment_credentials",
+        "environment_variables",
         "mcp_servers",
         "mcp_server_headers",
         "credentials_universe_vaults",
@@ -4640,11 +5144,11 @@ async fn blob_layout(store: &PgStore, blob_ref: &BlobRef) -> BlobLayoutRow {
         r#"
         SELECT storage_kind, inline_bytes IS NOT NULL AS has_inline_bytes, object_key
         FROM cas_blobs
-        WHERE universe_id = $1 AND blob_ref = $2
+        WHERE universe_id = $1 AND digest = $2
         "#,
     )
     .bind(store.config().universe_id)
-    .bind(blob_ref.as_str())
+    .bind(blob_ref.as_str().trim_start_matches("sha256:"))
     .fetch_one(store.pool())
     .await
     .expect("load blob layout row");
@@ -4975,45 +5479,6 @@ async fn pg_live_sweep_leadership_is_exclusive_and_released_on_drop() {
     .expect("leadership must be released on drop");
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires Postgres + MinIO"]
-async fn pg_live_profile_refs_are_borrowed_and_do_not_prevent_collection() {
-    let store = live_store("profile-borrowed", 1024).await;
-    let blob_ref = put_blob(&store, "borrowed profile instructions").await;
-    let id = api::ProfileId::new("borrowed");
-    store
-        .put_agent_profile(
-            api::AgentProfileInput {
-                profile_id: id.clone(),
-                display_name: None,
-                description: None,
-                document: api::ProfileDocument {
-                    instructions: Some(api::ProfileInstructions::TextRef {
-                        blob_ref: blob_ref.to_string(),
-                    }),
-                    ..Default::default()
-                },
-            },
-            None,
-            1,
-        )
-        .await
-        .expect("create profile");
-    age_all_blobs(&store, 1_000).await;
-    assert_eq!(
-        store
-            .delete_dead_blobs(&[blob_ref], 2_000, &[])
-            .await
-            .expect("sweep")
-            .len(),
-        1
-    );
-    store
-        .read_agent_profile(&id)
-        .await
-        .expect("profile still exists");
-}
-
 async fn session_root_count(store: &PgStore, session_id: &SessionId) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM cas_session_roots WHERE universe_id = $1 AND session_id = $2",
@@ -5189,7 +5654,34 @@ fn create_environment(
         idle: None,
         display_name: None,
         metadata: Default::default(),
+        variables: Default::default(),
+        network: None,
+        workspaces: std::collections::BTreeMap::new(),
         created_at_ms,
+    }
+}
+
+/// One variable whose secret comes from `source`.
+fn secret_variable(
+    environment_id: EnvironmentId,
+    name: &str,
+    source: environments::EnvironmentVariableSource,
+    at_ms: i64,
+) -> environments::PutEnvironmentVariables {
+    environments::PutEnvironmentVariables {
+        environment_id,
+        variables: [(
+            name.to_owned(),
+            environments::EnvironmentVariableDraft {
+                source,
+                delivery: environments::EnvironmentVariableDelivery::Value,
+                description: None,
+                metadata: Default::default(),
+            },
+        )]
+        .into(),
+        create_only: false,
+        at_ms,
     }
 }
 
@@ -5198,6 +5690,8 @@ fn test_build(version: &str) -> DaemonBuild {
         version: Some(version.to_owned()),
         git_sha: None,
         protocol_version: environment_protocol::ENVD_PROTOCOL_VERSION,
+        protocol_revision: 2,
+        os: Some(environments::DaemonOs::Windows),
     }
 }
 
@@ -5595,6 +6089,8 @@ async fn pg_live_provisioned_environment_lifecycle_follows_the_domain_rules() {
             phase,
             power,
             message: None,
+            mounts: Vec::new(),
+            network: None,
             observed_at_ms: 0,
         },
         public_endpoint: Some("https://a.example.test".to_owned()),
@@ -7207,6 +7703,84 @@ async fn pg_live_concurrent_provider_replacements_never_merge_disjoint_sets() {
     store.delete_provider(&b).await.unwrap();
 }
 
+/// Gateways end the routes of a machine when its environment changes. Taking a provider
+/// away changes no environment, so it has to say which ones it concerns.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
+async fn pg_live_taking_a_provider_away_announces_its_open_environments() {
+    use environments::OpenEnvironment;
+    use store_pg::changes::ChangeKind;
+
+    let store = live_store("provider-taken-away", 1024).await;
+    let universe_id = store.config().universe_id;
+    let taken = bound_test_provider(&store, "taken").await;
+    let kept = bound_test_provider(&store, "kept").await;
+    let mut announced = Vec::new();
+    for (name, provider_id, opens) in [
+        ("first", &taken, true),
+        ("second", &taken, true),
+        ("unopened", &taken, false),
+        ("other", &kept, true),
+    ] {
+        let created = store
+            .create_environment(create_environment(provider_id, name, name, 100))
+            .await
+            .unwrap();
+        if opens {
+            store
+                .open_environment(OpenEnvironment {
+                    environment_id: created.environment_id,
+                    daemon_build: test_build("1.0.0"),
+                    at_ms: 101,
+                })
+                .await
+                .unwrap();
+        }
+        announced.push((
+            store
+                .changes()
+                .subscribe(universe_id, ChangeKind::Environment, name),
+            opens && provider_id == &taken,
+        ));
+    }
+    let mut check = |case: &str, taken_away: bool| {
+        for (changes, concerned) in &mut announced {
+            assert_eq!(
+                changes.has_changed().unwrap(),
+                taken_away && *concerned,
+                "{case}"
+            );
+            changes.mark_unchanged();
+        }
+    };
+    let both = || std::collections::BTreeSet::from([taken.clone(), kept.clone()]);
+
+    store
+        .delete_provider_binding(universe_id, &taken)
+        .await
+        .unwrap();
+    check("deleted", true);
+    store
+        .replace_provider_bindings(universe_id, both(), 102)
+        .await
+        .unwrap();
+    check("given back", false);
+    store
+        .replace_provider_bindings(universe_id, both(), 103)
+        .await
+        .unwrap();
+    check("the same", false);
+    store
+        .replace_provider_bindings(universe_id, [kept.clone()].into(), 104)
+        .await
+        .unwrap();
+    check("left out", true);
+
+    delete_fixture_universe(&store).await;
+    store.delete_provider(&taken).await.unwrap();
+    store.delete_provider(&kept).await.unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_application_routes_require_one_open_target_and_a_bound_credential() {
@@ -7231,6 +7805,8 @@ async fn pg_live_application_routes_require_one_open_target_and_a_bound_credenti
                     phase: TargetPhase::Active,
                     power: None,
                     message: None,
+                    mounts: Vec::new(),
+                    network: None,
                     observed_at_ms: 101,
                 },
                 public_endpoint: Some(origin.clone()),
@@ -7396,6 +7972,8 @@ async fn pg_live_environment_deployment_queries_find_work_and_revoked_routes() {
                 phase: TargetPhase::Active,
                 power: None,
                 message: None,
+                mounts: Vec::new(),
+                network: None,
                 observed_at_ms: 0,
             },
             public_endpoint: None,
@@ -7965,9 +8543,7 @@ async fn pg_live_a_vault_attached_while_its_delete_waits_is_reported_attached() 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Postgres + MinIO env"]
 async fn pg_live_a_vault_still_named_by_a_record_is_not_detached() {
-    use environments::{
-        EnvironmentCredentialSource, EnvironmentCredentialStore, PutEnvironmentCredential,
-    };
+    use environments::{EnvironmentVariableSource, EnvironmentVariableStore};
     use store_pg::PgStoreError;
 
     let store = live_store("vault-references", 1024).await;
@@ -8024,15 +8600,15 @@ async fn pg_live_a_vault_still_named_by_a_record_is_not_detached() {
         .await
         .expect("create environment");
     store
-        .bind_credential(PutEnvironmentCredential {
-            environment_id: EnvironmentId::new("e1"),
-            env_name: "TOKEN".to_owned(),
-            source: EnvironmentCredentialSource::Credential {
+        .put_variables(secret_variable(
+            EnvironmentId::new("e1"),
+            "TOKEN",
+            EnvironmentVariableSource::Credential {
                 credential_id: credential_id.clone(),
                 vault_id,
             },
-            created_at_ms: 4,
-        })
+            4,
+        ))
         .await
         .expect("bind a shared credential");
 
@@ -8089,7 +8665,7 @@ async fn pg_live_a_vault_still_named_by_a_record_is_not_detached() {
 
     // Once the records move off it, the vault detaches.
     store
-        .unbind_credential(&EnvironmentId::new("e1"), "TOKEN")
+        .delete_variable(&EnvironmentId::new("e1"), "TOKEN")
         .await
         .expect("unbind");
     store

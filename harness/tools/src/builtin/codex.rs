@@ -4,7 +4,7 @@
 //! Codex CLI's `exec_command` and `write_stdin` as of Codex `728cb12fe5`:
 //! names, argument names, defaults, the `Wall time` / `Process …` /
 //! `Output:` header, Ctrl-C as interrupt, and stdin only under a PTY. What
-//! would change the substrate is refused: session ids stay handle strings,
+//! would change the substrate is refused: a session id is the command's promise,
 //! there is no 64-session LRU kill, no structured output schema, and the
 //! yield cap is the deployment's 30 minutes rather than Codex's 30 seconds.
 
@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::{
     environment::{
-        process::ProcessSignal,
+        process::{ProcessHandle, ProcessSignal},
         tools::{ContinueProcessArgs, RunProcessArgs, invoke_continue_process, invoke_run_process},
     },
     error::ToolResult,
@@ -24,9 +24,10 @@ use crate::{
 
 use super::{
     BuiltinTool, BuiltinToolContext, BuiltinToolOperation, canonical,
-    process_output::encode_process_output,
+    process_output::encode_command_output,
     shared::{
-        ProcessPresentation, nullable_integer, nullable_string, object, optional_boolean, string,
+        ProcessPresentation, SAME_TIME_SENTENCE, command_error, nullable_integer, nullable_string,
+        object, optional_boolean, running_process, string,
     },
 };
 
@@ -52,13 +53,13 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> String {
             description
         }
         BuiltinToolOperation::RunProcess if tool.one_shot() => {
-            "Runs command text in the selected environment shell to completion and returns its output. The process is terminated on timeout or cancellation and cannot be resumed.".to_owned()
+            format!("Runs command text in the selected environment shell to completion and returns its output. The process is terminated on timeout or cancellation and cannot be resumed. {SAME_TIME_SENTENCE}")
         }
         BuiltinToolOperation::RunProcess => {
-            "Runs command text in the selected environment shell (a PTY when `tty` is true), returning output or a session ID for ongoing interaction. A command may leave services running for later calls; they keep running until stopped or the environment closes.".to_owned()
+            format!("Runs command text in the selected environment shell (a PTY when `tty` is true). A command that is still running after `yield_time_ms` returns its output so far and a promise: read on with write_stdin, or await it, alone or with other promises. It ends with this run unless you detach it. {SAME_TIME_SENTENCE}")
         }
         BuiltinToolOperation::ContinueProcess => {
-            "Writes characters to an existing unified exec session and returns recent output. Empty `chars` polls without writing; Ctrl-C (\\u0003) interrupts the session.".to_owned()
+            "Writes characters to a running command and returns its recent output. Empty `chars` polls without writing; Ctrl-C (\\u0003) interrupts the command.".to_owned()
         }
         _ => canonical::description(tool, scoped_paths),
     }
@@ -126,7 +127,7 @@ pub(super) fn input_schema(tool: BuiltinTool) -> Value {
                 (
                     "yield_time_ms",
                     nullable_integer(
-                        "Wait before yielding output. Defaults to 10000 ms; effective range is 250-1800000 ms.",
+                        "Wait before yielding output. Defaults to 10000 ms, at most 1800000 ms. 0 returns at once and leaves the command running.",
                     ),
                 ),
                 (
@@ -145,8 +146,8 @@ pub(super) fn input_schema(tool: BuiltinTool) -> Value {
         BuiltinToolOperation::ContinueProcess => object(
             [
                 (
-                    "session_id",
-                    string("Identifier of the running session, from `exec_command`."),
+                    "promise",
+                    string("The running command, from `exec_command`, e.g. promise_7."),
                 ),
                 (
                     "chars",
@@ -165,7 +166,7 @@ pub(super) fn input_schema(tool: BuiltinTool) -> Value {
                     nullable_integer("Output token budget. Defaults to 10000 tokens."),
                 ),
             ],
-            ["session_id"],
+            ["promise"],
         ),
         _ => canonical::input_schema(tool),
     }
@@ -177,33 +178,60 @@ pub(super) async fn invoke_json(
     arguments: Value,
 ) -> ToolResult<ToolInvocationOutput> {
     match tool.operation() {
+        BuiltinToolOperation::RunProcess | BuiltinToolOperation::ContinueProcess => {
+            invoke_command(tool, ctx, arguments).await
+        }
+        _ => canonical::invoke_json(tool, ctx, arguments).await,
+    }
+}
+
+pub(super) async fn invoke_command(
+    tool: BuiltinTool,
+    ctx: BuiltinToolContext<'_>,
+    arguments: Value,
+) -> ToolResult<ToolInvocationOutput> {
+    match tool.operation() {
         BuiltinToolOperation::RunProcess => {
             let args: CodexExecCommandArgs = decode_args(arguments)?;
             let env_ctx = ctx.environment()?;
+            let command = args.cmd.clone();
             let request = args.into_run_process_args(tool.one_shot(), env_ctx)?;
             let started = Instant::now();
             let result = invoke_run_process(env_ctx, request).await?;
-            encode_process_output(
+            encode_command_output(
+                env_ctx,
+                tool.operation(),
+                &command,
                 result,
                 ProcessPresentation::Codex {
                     wall_time: started.elapsed(),
+                    started: true,
                 },
             )
         }
         BuiltinToolOperation::ContinueProcess => {
             let args: CodexWriteStdinArgs = decode_args(arguments)?;
+            let promise = args.promise.clone();
             let env_ctx = ctx.environment()?;
             let started = Instant::now();
-            let result =
-                invoke_continue_process(env_ctx, args.into_continue_process_args()).await?;
-            encode_process_output(
+            let request = args.into_continue_process_args(running_process(env_ctx, &promise));
+            let result = invoke_continue_process(env_ctx, request)
+                .await
+                .map_err(|error| command_error(env_ctx, error))?;
+            encode_command_output(
+                env_ctx,
+                tool.operation(),
+                "",
                 result,
                 ProcessPresentation::Codex {
                     wall_time: started.elapsed(),
+                    started: false,
                 },
             )
         }
-        _ => canonical::invoke_json(tool, ctx, arguments).await,
+        _ => Err(crate::error::ToolError::UnsupportedCapability {
+            message: format!("{} is not a command tool", tool.name_str()),
+        }),
     }
 }
 
@@ -243,11 +271,10 @@ impl CodexExecCommandArgs {
             )
         } else {
             (
-                Some(
-                    self.yield_time_ms
-                        .unwrap_or(EXEC_DEFAULT_YIELD_MS)
-                        .clamp(EXEC_MIN_YIELD_MS, EXEC_MAX_YIELD_MS),
-                ),
+                Some(match self.yield_time_ms.unwrap_or(EXEC_DEFAULT_YIELD_MS) {
+                    0 => 0,
+                    wait => wait.clamp(EXEC_MIN_YIELD_MS, EXEC_MAX_YIELD_MS),
+                }),
                 self.timeout_ms,
             )
         };
@@ -266,17 +293,16 @@ impl CodexExecCommandArgs {
 
 #[derive(Debug, Deserialize)]
 struct CodexWriteStdinArgs {
-    session_id: String,
+    promise: String,
     chars: Option<String>,
     yield_time_ms: Option<u64>,
     max_output_tokens: Option<u64>,
 }
 
 impl CodexWriteStdinArgs {
-    fn into_continue_process_args(self) -> ContinueProcessArgs {
+    fn into_continue_process_args(self, handle: ProcessHandle) -> ContinueProcessArgs {
         let chars = self.chars.unwrap_or_default();
         let max_output_bytes = Some(output_bytes_for_tokens(self.max_output_tokens));
-        let handle = crate::environment::process::ProcessHandle::new(self.session_id);
         if chars.is_empty() {
             return ContinueProcessArgs {
                 handle,
@@ -385,6 +411,12 @@ mod tests {
             .into_run_process_args(false, &context(&limits))
             .expect("args");
         assert_eq!(args.yield_ms, Some(EXEC_MAX_YIELD_MS));
+
+        let args = exec_args(json!({ "cmd": "npm test", "yield_time_ms": 0 }))
+            .into_run_process_args(false, &context(&limits))
+            .expect("args");
+        assert_eq!(args.yield_ms, Some(0), "0 is no wait, not a short one");
+        assert_eq!(args.timeout_ms, None);
     }
 
     #[test]
@@ -404,35 +436,41 @@ mod tests {
 
     #[test]
     fn write_stdin_maps_polls_input_and_ctrl_c() {
-        let poll = write_args(json!({ "session_id": "proc-1" })).into_continue_process_args();
-        assert_eq!(poll.handle.as_str(), "proc-1");
+        let handle = || ProcessHandle::new("cmd-1");
+        let poll =
+            write_args(json!({ "promise": "promise_7" })).into_continue_process_args(handle());
+        assert_eq!(
+            poll.handle.as_str(),
+            "cmd-1",
+            "the machine's name, not the ID the model gave"
+        );
         assert_eq!(poll.input, None);
         assert_eq!(poll.signal, None);
         assert_eq!(poll.wait_ms, Some(POLL_DEFAULT_YIELD_MS));
 
         let long_poll = write_args(json!({
-            "session_id": "proc-1",
+            "promise": "promise_7",
             "chars": "",
             "yield_time_ms": 9_999_999
         }))
-        .into_continue_process_args();
+        .into_continue_process_args(handle());
         assert_eq!(long_poll.wait_ms, Some(POLL_MAX_YIELD_MS));
 
-        let input = write_args(json!({ "session_id": "proc-1", "chars": "y\n" }))
-            .into_continue_process_args();
+        let input = write_args(json!({ "promise": "promise_7", "chars": "y\n" }))
+            .into_continue_process_args(handle());
         assert_eq!(input.input, Some("y\n".to_owned()));
         assert_eq!(input.wait_ms, Some(WRITE_DEFAULT_YIELD_MS));
 
         let capped = write_args(json!({
-            "session_id": "proc-1",
+            "promise": "promise_7",
             "chars": "y\n",
             "yield_time_ms": 90_000
         }))
-        .into_continue_process_args();
+        .into_continue_process_args(handle());
         assert_eq!(capped.wait_ms, Some(WRITE_MAX_YIELD_MS));
 
-        let interrupt = write_args(json!({ "session_id": "proc-1", "chars": "\u{3}" }))
-            .into_continue_process_args();
+        let interrupt = write_args(json!({ "promise": "promise_7", "chars": "\u{3}" }))
+            .into_continue_process_args(handle());
         assert_eq!(interrupt.input, None);
         assert_eq!(interrupt.signal, Some(ProcessSignal::Interrupt));
     }

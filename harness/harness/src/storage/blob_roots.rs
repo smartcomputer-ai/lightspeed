@@ -465,6 +465,7 @@ mod tests {
             submission_id: Some(crate::SubmissionId::new(digest(b"retry token").to_string())),
             source: crate::RunSource::Input { input: Vec::new() },
             model_facts: Default::default(),
+            prepare_at_start: false,
             run_config: Default::default(),
             config_revision: 0,
             notify_on_terminal: Vec::new(),

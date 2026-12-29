@@ -18,10 +18,7 @@ pub const BLUE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jA
 
 pub const PDF_NUMBER: &str = "4711";
 
-/// Which assets the tool result hands over. Claude Opus 5's refusal
-/// classifier rejects a PDF document that arrives after a tool round-trip
-/// (other Anthropic models and both OpenAI APIs read it), so the Anthropic
-/// suite covers images and PDFs on different models.
+/// Which assets the tool result hands over. DeepSeek reads images and no PDFs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolMediaSet {
     ImagesAndPdf,

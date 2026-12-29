@@ -342,6 +342,26 @@ async fn an_idle_restorable_process_is_not_polled_and_retires_after_its_grace() 
 
 use api::ExternalAgentDiagnosticView as Diagnostic;
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local PostgreSQL, Temporal, and python3"]
+async fn a_message_restarts_a_session_that_temporal_does_not_know() -> anyhow::Result<()> {
+    trial(recovery_peer("resumable"), Trial::Normal, async |ctx| {
+        let api = ctx.api.as_ref();
+        let held = hold_then_terminate(ctx).await?;
+        forget_live_session(&ctx.client, &ctx.id).await?;
+        let recall = start_text_run(api, &ctx.id, "recall").await?;
+        let recalled = wait_for_terminal_run(api, &ctx.id, &recall.id).await?;
+        ensure!(recalled.status == api::RunStatus::Completed, "{recalled:?}");
+        let interrupted = wait_for_terminal_run(api, &ctx.id, &held.id).await?;
+        ensure!(
+            interrupted.status == api::RunStatus::Failed,
+            "{interrupted:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
 /// Start a run whose prompt the agent never answers, then stop the
 /// session's controller the way an operator or a lost worker would.
 async fn hold_then_terminate(ctx: &TrialContext) -> anyhow::Result<api::RunSummaryView> {

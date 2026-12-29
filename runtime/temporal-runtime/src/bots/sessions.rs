@@ -11,14 +11,14 @@
 use std::collections::BTreeMap;
 
 use api::{
-    AgentApiError, AgentApiErrorKind, AgentApiService as _, AgentProfile, ContextAppendEntry,
-    ContextAppendParams, ContextAppendResponse, ContextAppendStatus, EventCursor,
-    InlineAgentProfile, InputItem, ProfileApplyParams, ProfileDocument, ProfileInstructions,
-    ProfileSource, RunStartParams, RunStartSource, RunStatus, RunSteerParams,
-    RunTerminalNotificationInput, SessionCloseParams, SessionEventKindView, SessionEventView,
-    SessionEventsReadParams, SessionIntegrationInput, SessionLifecycleStatus, SessionListParams,
-    SessionMutationView, SessionReadParams, SessionRenameParams, SessionStartParams,
-    SessionSummaryView, SessionView, WorkflowEndpointInput, WorkflowToolDeclarationInput,
+    AgentApiError, AgentApiErrorKind, AgentApiService as _, AgentConfig, AgentProfile,
+    ContextAppendEntry, ContextAppendParams, ContextAppendResponse, ContextAppendStatus,
+    EventCursor, InputItem, RunStartParams, RunStartSource, RunStatus, RunSteerParams,
+    RunTerminalNotificationInput, SessionCloseParams, SessionConfigPutParams, SessionEnvironment,
+    SessionEventKindView, SessionEventView, SessionEventsReadParams, SessionIntegrationInput,
+    SessionLifecycleStatus, SessionListParams, SessionMutationView, SessionReadParams,
+    SessionRenameParams, SessionStartParams, SessionSummaryView, SessionView,
+    WorkflowEndpointInput,
 };
 use bots::{
     ids::{appended_event_context_key, delivery_submission_id},
@@ -99,8 +99,8 @@ fn is_declaration_mismatch(error: &AgentApiError) -> bool {
             || error.message.contains("session integration conflicts"))
 }
 
-/// The harness refused the profile's config for this session in a way no retry
-/// fixes. Admission classifies that refusal; a busy session stays `rejected`.
+/// The profile does not fit this session in a way no retry fixes, such as another model
+/// provider.
 fn is_profile_unapplicable(error: &AgentApiError) -> bool {
     error.kind == AgentApiErrorKind::InvalidRequest
 }
@@ -291,70 +291,29 @@ async fn list_descendants(
 
 // ── ensure_session ──────────────────────────────────────────────────────────
 
-/// The profile's base instructions: inline text, or the CAS blob it points
-/// at; a profile without instructions contributes nothing.
-async fn read_profile_instructions(
-    blobs: &dyn BlobStore,
-    profile: &AgentProfile,
-) -> Result<String, ActivityError> {
-    match &profile.document.instructions {
-        None => Ok(String::new()),
-        Some(ProfileInstructions::Text { text }) => Ok(text.clone()),
-        Some(ProfileInstructions::TextRef { blob_ref }) => {
-            let bytes = read_blob(blobs, blob_ref).await?;
-            String::from_utf8(bytes).map_err(|error| {
-                non_retryable(format!(
-                    "profile {} instructions are not UTF-8: {error}",
-                    profile.profile_id
-                ))
-            })
-        }
-    }
-}
-
 /// Descriptive metadata every bot-created session carries (routed ones
-/// included), so a `bot=<id>` filter finds a bot's sessions.
-fn bot_session_metadata(bot_id: &bots::BotId) -> BTreeMap<String, String> {
-    BTreeMap::from([
-        ("source".to_owned(), "bot".to_owned()),
-        ("bot".to_owned(), bot_id.to_string()),
-    ])
+/// included), so a `bot=<id>` filter finds a bot's sessions. The profile's own is kept.
+fn bot_session_metadata(bot_id: &bots::BotId, profile: &AgentProfile) -> BTreeMap<String, String> {
+    let mut metadata = profile.document.metadata.clone();
+    metadata.insert("source".to_owned(), "bot".to_owned());
+    metadata.insert("bot".to_owned(), bot_id.to_string());
+    metadata
 }
 
-/// The profile the bot's session runs: the catalog profile's creation defaults
-/// and environment, with the composed (profile + bot) instructions inline so
-/// the session pins exactly what the controller resolved.
-fn resolve_bot_profile(profile: &AgentProfile, instructions: String) -> InlineAgentProfile {
-    InlineAgentProfile {
-        display_name: profile.display_name.clone(),
-        description: profile.description.clone(),
-        document: ProfileDocument {
-            metadata: profile.document.metadata.clone(),
-            retention: profile.document.retention.clone(),
-            config: profile.document.config.clone(),
-            instructions: Some(ProfileInstructions::Text { text: instructions }),
-        },
+/// The configuration of a bot's session: its profile, with the bot's own instructions added.
+fn bot_config(profile: &AgentProfile, instructions: String) -> AgentConfig {
+    AgentConfig {
+        instructions: Some(instructions),
+        ..profile.document.config.clone()
     }
 }
 
-fn proposed_provider_route(profile: &InlineAgentProfile) -> Option<(&str, &str)> {
+fn bot_environment(profile: &AgentProfile) -> Option<SessionEnvironment> {
     profile
         .document
-        .config
-        .as_ref()?
-        .model
-        .as_ref()
-        .map(|model| (model.provider_id.as_str(), model.api_kind.as_str()))
-}
-
-fn pinned_provider_route(session: &SessionView) -> Option<(&str, &str)> {
-    session
-        .config
-        .as_ref()?
-        .as_core()?
-        .model
-        .as_ref()
-        .map(|model| (model.provider_id.as_str(), model.api_kind.as_str()))
+        .environment
+        .clone()
+        .filter(|_| profile.document.config.environment_use.is_some())
 }
 
 /// Every tool asset the declarations reference, as the bytes stored in the
@@ -413,36 +372,6 @@ async fn put_tool_assets(blobs: &dyn BlobStore) -> Result<ToolAssetRefs, Activit
     Ok(refs)
 }
 
-fn bot_session_start_params(
-    request: &BotEnsureSessionRequest,
-    profile: InlineAgentProfile,
-    controller: WorkflowEndpointInput,
-    tools: Vec<WorkflowToolDeclarationInput>,
-) -> SessionStartParams {
-    SessionStartParams {
-        engine: None,
-        access: None,
-        session_id: Some(request.session_id.clone()),
-        display_name: request.display_name.clone(),
-        metadata: bot_session_metadata(&request.bot_id),
-        config: None,
-        profile: Some(ProfileSource::Inline {
-            profile: Box::new(profile),
-        }),
-        // Bot conversations deliberately do not inherit a profile's deletion
-        // schedule. Operators can write profiles while session retention is
-        // admin only, and this start runs under controller authority, which
-        // skips that check. Inheriting would let a profile edit schedule the
-        // deletion of bot conversations.
-        delete_after_close_ms: Some(None),
-        integration: Some(SessionIntegrationInput {
-            version: DECLARED_TOOLS_VERSION,
-            lifecycle_controller: Some(controller),
-            tools,
-        }),
-    }
-}
-
 pub async fn ensure_session(
     api: &GatewayAgentApi,
     request: BotEnsureSessionRequest,
@@ -454,9 +383,13 @@ pub async fn ensure_session(
         Err(error) => return Err(retryable(error)),
     };
     let blobs: &dyn BlobStore = store.as_ref();
-    let base_instructions = read_profile_instructions(blobs, &profile).await?;
     let instructions = compose_instructions(
-        &base_instructions,
+        profile
+            .document
+            .config
+            .instructions
+            .as_deref()
+            .unwrap_or(""),
         &bot_instructions(
             &request.bot_id,
             BotSessionInstructions {
@@ -468,7 +401,8 @@ pub async fn ensure_session(
             request.emit,
         ),
     );
-    let resolved = resolve_bot_profile(&profile, instructions);
+    let config = bot_config(&profile, instructions);
+    let environment = bot_environment(&profile);
 
     let controller = WorkflowEndpointInput {
         workflow_id: request.controller.workflow_id.clone(),
@@ -486,12 +420,21 @@ pub async fn ensure_session(
     // The display name rides on creation only: an existing session keeps
     // its label (renames are a separate, label-only operation).
     let started = api
-        .start_session(bot_session_start_params(
-            &request,
-            resolved.clone(),
-            controller,
-            tools,
-        ))
+        .start_session(SessionStartParams {
+            access: None,
+            session_id: Some(request.session_id.clone()),
+            display_name: request.display_name.clone(),
+            metadata: bot_session_metadata(&request.bot_id, &profile),
+            profile: None,
+            config: Some(config.clone()),
+            environment: environment.clone(),
+            delete_after_close_ms: None,
+            integration: Some(SessionIntegrationInput {
+                version: DECLARED_TOOLS_VERSION,
+                lifecycle_controller: Some(controller),
+                tools,
+            }),
+        })
         .await;
     if let Some(dead) = started
         .as_ref()
@@ -521,50 +464,26 @@ pub async fn ensure_session(
         return Err(activity_error("start integrated session", error));
     }
 
-    if request.applied_profile_revision != Some(profile.revision) {
-        // A session's provider identity and API kind are pinned for its lifetime.
-        // A profile that moved to another provider or kind is valid for a fresh session
-        // but not for this one: report that as unapplicable so the
-        // controller rotates, rather than retrying into a degraded bot.
-        // Checked structurally first; the harness's rejection is the backstop.
-        if let Some(proposed) = proposed_provider_route(&resolved) {
-            let current = read_session_view(api, &request.session_id)
-                .await
-                .map_err(|error| activity_error("read session", error))?;
-            if let Some(pinned) = pinned_provider_route(&current)
-                && pinned != proposed
-            {
-                return Ok(BotEnsureSessionResult::ProfileUnapplicable {
-                    message: format!(
-                        "session {} is pinned to provider route {pinned:?}; profile revision {} needs {proposed:?}",
-                        request.session_id, profile.revision
-                    ),
-                });
-            }
-        }
-        if let Err(error) = api
-            .apply_profile(ProfileApplyParams {
+    if request.applied_profile_revision != Some(profile.revision)
+        && let Err(error) = api
+            .put_session_config(SessionConfigPutParams {
                 session_id: request.session_id.clone(),
-                profile: ProfileSource::Inline {
-                    profile: Box::new(resolved),
-                },
+                profile: None,
+                config: Some(config),
+                environment: Some(environment),
                 expected_config_revision: None,
-                expected_tools_revision: None,
             })
             .await
-        {
-            if is_profile_unapplicable(&error) {
-                return Ok(BotEnsureSessionResult::ProfileUnapplicable {
-                    message: format!(
-                        "session {} cannot take profile revision {}: {}",
-                        request.session_id, profile.revision, error.message
-                    ),
-                });
-            }
-            // A busy session (`rejected`: no run may be active) is transient
-            // and stays retryable.
-            return Err(activity_error("apply profile", error));
+    {
+        if is_profile_unapplicable(&error) {
+            return Ok(BotEnsureSessionResult::ProfileUnapplicable {
+                message: format!(
+                    "session {} cannot take profile revision {}: {}",
+                    request.session_id, profile.revision, error.message
+                ),
+            });
         }
+        return Err(activity_error("put session config", error));
     }
 
     Ok(BotEnsureSessionResult::Ready {
@@ -573,7 +492,7 @@ pub async fn ensure_session(
 }
 
 /// A retried start answers with the closed session it found. That is no session to
-/// run on, and applying a profile to it could only fail with no way forward, so the
+/// run on, and changing its configuration could only fail with no way forward, so the
 /// controller hears it as dead like one whose workflow stopped.
 fn closed_session_dead(session: &SessionMutationView) -> Option<BotEnsureSessionResult> {
     (session.lifecycle_status == SessionLifecycleStatus::Closed).then(|| {
@@ -968,9 +887,7 @@ mod tests {
             .find(|run| matches!(run.status, RunStatus::Running | RunStatus::Parked))
             .cloned();
         SessionView {
-            engine: api::SessionEngine::Core,
-            external_agent_id: None,
-            external_cwd: None,
+            external: None,
             supports_steering: true,
             execution_failure: None,
             access: api::ResourceAccessSummary {
@@ -985,7 +902,12 @@ mod tests {
             activity,
             lifecycle_controlled: true,
             config_revision: 1,
+            profile: None,
             config: None,
+            environment: None,
+            start_model: None,
+            config_status: None,
+            active_config: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             closed_at_ms: None,
@@ -999,7 +921,6 @@ mod tests {
             pending_interactions: Vec::new(),
             active_context: Default::default(),
             active_tools: Default::default(),
-            active_environment_id: None,
             integration: None,
             origin: None,
         }
@@ -1258,23 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn profile_unapplicable_follows_the_rejection_kind_and_not_its_text() {
-        use harness::{CommandRejection, CommandRejectionKind};
-        let classified = |kind| {
-            is_profile_unapplicable(&temporal_workflow::command_rejection_to_api_error(
-                &CommandRejection::new(kind, "tool_choice references missing active tool x"),
-            ))
-        };
-        assert!(classified(CommandRejectionKind::Invalid));
-        assert!(classified(CommandRejectionKind::ProviderCompatibility));
-        assert!(!classified(CommandRejectionKind::ActiveWork));
-        assert!(!classified(CommandRejectionKind::RevisionConflict));
-        assert!(!is_profile_unapplicable(&AgentApiError::rejected(
-            "ProviderCompatibility: a message cannot change the classification"
-        )));
-    }
-
-    #[test]
     fn declaration_mismatch_is_a_fingerprint_conflict() {
         assert!(is_declaration_mismatch(&AgentApiError::conflict(
             "session integration conflicts with durable creation state: its controller, a receiver or a tool differs"
@@ -1417,66 +1321,36 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_session_keeps_its_tree_whatever_deletion_schedule_its_profile_sets() {
-        let profile = InlineAgentProfile {
+    fn a_bot_works_on_its_profiles_machine_with_its_own_instructions() {
+        let mut profile = AgentProfile {
+            profile_id: api::ProfileId::new("triager"),
             display_name: None,
             description: None,
-            document: ProfileDocument {
-                metadata: Default::default(),
-                retention: Some(api::ProfileSessionRetention {
-                    delete_after_close_ms: 86_400_000,
-                }),
-                config: None,
-                instructions: None,
-            },
+            revision: 1,
+            document: Default::default(),
+            created_at_ms: 1,
+            updated_at_ms: 1,
         };
-        let request = BotEnsureSessionRequest {
-            universe_id: uuid::Uuid::from_u128(3),
-            bot_id: bots::BotId::new("triage"),
-            session_id: "bot:v1:triage".to_owned(),
-            session_key: None,
-            session_label: None,
-            display_name: None,
-            profile_id: api::ProfileId::new("triager"),
-            brief: None,
-            self_config: false,
-            emit: false,
-            applied_profile_revision: None,
-            controller: harness::WorkflowEndpointRef {
-                workflow_id: "u/bot-triage".to_owned(),
-                workflow_kind: "BotControllerWorkflow".to_owned(),
-            },
-        };
-        let controller = WorkflowEndpointInput {
-            workflow_id: "u/bot-triage".to_owned(),
-            workflow_kind: "BotControllerWorkflow".to_owned(),
-        };
-        let params = bot_session_start_params(&request, profile, controller, Vec::new());
-        assert_eq!(
-            params.delete_after_close_ms,
-            Some(None),
-            "an explicit null beats the profile default"
-        );
-    }
-
-    #[test]
-    fn pinned_provider_route_comes_from_the_session_config() {
-        let mut session = session_view(SessionLifecycleStatus::Open, Vec::new());
-        assert_eq!(pinned_provider_route(&session), None);
-        session.config = Some(
-            api::SessionConfig {
-                model: Some(api::ModelConfig {
-                    provider_id: "anthropic".to_owned(),
-                    api_kind: "anthropic:messages".to_owned(),
-                    model: "claude-opus-5".to_owned(),
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        assert_eq!(
-            pinned_provider_route(&session),
-            Some(("anthropic", "anthropic:messages"))
-        );
+        profile.document.config.mcp_servers = vec!["wiki".to_owned()];
+        profile.document.metadata = BTreeMap::from([("team".to_owned(), "shop".to_owned())]);
+        profile.document.environment = Some(SessionEnvironment {
+            environment_id: Some("build".to_owned()),
+            directory: None,
+        });
+        let config = bot_config(&profile, "Triage.".to_owned());
+        assert_eq!(config.instructions.as_deref(), Some("Triage."));
+        assert_eq!(config.mcp_servers, ["wiki"]);
+        assert_eq!(bot_environment(&profile), None, "the profile uses none");
+        profile.document.config.environment_use = Some(api::EnvironmentUse {
+            access: api::EnvironmentAccess::Exec,
+            instructions: false,
+            skills: false,
+            mcp_servers: false,
+            agents: false,
+        });
+        assert_eq!(bot_environment(&profile), profile.document.environment);
+        let metadata = bot_session_metadata(&bots::BotId::new("triage"), &profile);
+        assert_eq!(metadata["bot"], "triage");
+        assert_eq!(metadata["team"], "shop");
     }
 }

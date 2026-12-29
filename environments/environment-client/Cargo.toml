@@ -22,4 +22,4 @@ uuid = { version = "1", features = ["v4"], optional = true }
 
 [dev-dependencies]
 environment-client = { path = ".", features = ["conformance"] }
-tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "rt", "test-util", "time"] }

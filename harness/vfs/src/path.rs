@@ -66,6 +66,43 @@ impl VfsPath {
             self.0.trim_start_matches('/').split('/').collect()
         }
     }
+
+    /// The last component, or `None` for the root.
+    pub fn name(&self) -> Option<&str> {
+        self.0.rsplit('/').next().filter(|name| !name.is_empty())
+    }
+
+    /// The folder that contains this path, or `None` for the root.
+    pub fn parent(&self) -> Option<Self> {
+        if self.is_root() {
+            return None;
+        }
+        Some(match self.0.rfind('/') {
+            Some(0) | None => Self::root(),
+            Some(end) => Self(self.0[..end].to_owned()),
+        })
+    }
+
+    /// The path of the entry `name` in this folder.
+    pub fn join(&self, name: &str) -> Result<Self, VfsPathError> {
+        if name.is_empty() || name.contains('/') {
+            return Err(VfsPathError::InvalidComponent {
+                path: self.0.clone(),
+                component: name.to_owned(),
+            });
+        }
+        // Parsing refuses what no component may be, such as `..`.
+        Self::parse(format!("{}/{name}", self.0.trim_end_matches('/')))
+    }
+
+    /// Whether this is `folder` or below it.
+    pub fn starts_with(&self, folder: &Self) -> bool {
+        folder.is_root()
+            || self
+                .0
+                .strip_prefix(&folder.0)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    }
 }
 
 impl fmt::Display for VfsPath {
@@ -115,6 +152,29 @@ mod tests {
             VfsPath::parse("foo bar/baz.txt").unwrap().as_str(),
             "/foo bar/baz.txt"
         );
+    }
+
+    #[test]
+    fn vfs_path_knows_its_folder_and_name() {
+        let path = VfsPath::parse("/a/b.txt").unwrap();
+        assert_eq!(path.name(), Some("b.txt"));
+        assert_eq!(path.parent(), Some(VfsPath::parse("/a").unwrap()));
+        assert_eq!(
+            path.parent().unwrap().parent().as_ref(),
+            Some(&VfsPath::root())
+        );
+        assert_eq!(VfsPath::root().parent(), None);
+        assert_eq!(VfsPath::root().name(), None);
+        assert_eq!(path.parent().unwrap().join("b.txt").unwrap(), path);
+        assert_eq!(VfsPath::root().join("a").unwrap().as_str(), "/a");
+        for name in ["", ".", "..", "x/y", "x\0"] {
+            assert!(VfsPath::root().join(name).is_err(), "{name:?}");
+        }
+
+        assert!(path.starts_with(&VfsPath::root()));
+        assert!(path.starts_with(&path));
+        assert!(path.starts_with(&VfsPath::parse("/a").unwrap()));
+        assert!(!path.starts_with(&VfsPath::parse("/a/b").unwrap()));
     }
 
     #[test]

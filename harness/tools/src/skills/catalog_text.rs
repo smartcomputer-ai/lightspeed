@@ -5,12 +5,12 @@ use crate::skills::{SkillCatalogSnapshot, SkillLocation, SkillMetadata, parser::
 pub(crate) fn skill_catalog_text(catalog: &SkillCatalogSnapshot) -> String {
     let mut text = String::new();
     if catalog.skills.is_empty() {
-        text.push_str("No VFS skills are currently available.");
+        text.push_str("No skills are currently available.");
         return text;
     }
 
     text.push_str(
-        "When a skill is relevant, read its SKILL.md through the appropriate VFS file tool before following it. VFS skill paths are not environment paths.\n\n",
+        "When a skill is relevant, read its SKILL.md with your file tool before following it.\n\n",
     );
     let mut skills: Vec<_> = catalog.skills.iter().collect();
     skills.sort_by_key(|skill| skill_doc_path(&skill.location));

@@ -48,6 +48,7 @@ async fn temporal_live_detached_results_survive_restart_and_history_replay() -> 
                 promise_id: first.clone(),
                 resolution: PromiseResolution::Failed {
                     error_ref: Some(error_ref.clone()),
+                    summary: None,
                 },
             };
             let settlement = harness::admit_command(&stopped, resolution.clone(), now)?;
@@ -201,7 +202,7 @@ fn assert_followup_history(entries: &[harness::CoreAgentEntry]) -> anyhow::Resul
                 run_id,
                 input,
                 model_facts,
-            } => {
+            } if accepted.iter().any(|(_, id)| id == run_id) => {
                 let active = state.runs.active.as_ref().expect("preparing active run");
                 assert_eq!(active.run_id, *run_id);
                 assert!(!input.is_empty());
@@ -229,6 +230,9 @@ fn timer(number: u64, fire_at_ms: u64) -> CoreAgentEventProposal {
         payload_ref: None,
         error_ref: None,
         deadline_at_ms: None,
+        delivered: false,
+        notify: true,
+        summary: None,
     };
     CoreAgentEventProposal::new(
         Default::default(),
@@ -332,9 +336,8 @@ async fn temporal_live_detached_materialization_failure_after_restart() -> anyho
             let mut open = harness::admit_command(
                 &state,
                 CoreAgentCommand::OpenSession {
-                    config: temporal_workflow::default_session_config(
-                        support::live::openai_live_model(),
-                    ),
+                    config: harness::SessionConfig::new(support::live::openai_live_model()),
+                    origin: Default::default(),
                 },
                 now,
             )?;
@@ -346,6 +349,7 @@ async fn temporal_live_detached_materialization_failure_after_restart() -> anyho
                     promise_id: PromiseId::from_number(1),
                     resolution: PromiseResolution::Resolved {
                         payload_ref: Some(result),
+                        summary: None,
                     },
                 },
                 now,

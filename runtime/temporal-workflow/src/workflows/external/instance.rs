@@ -54,7 +54,7 @@ async fn transport_to(
     args: &ExternalSessionArgs,
     instance_id: &str,
     operation: Operation,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::ExternalStartReport>> {
     let request = ExternalTransportRequest {
         environment_id: args.environment_id.clone(),
         instance_id: instance_id.to_owned(),
@@ -80,7 +80,9 @@ async fn transport(
         .live_instance()
         .ok_or_else(|| generation_error("missing live agent instance"))?
         .to_owned();
-    transport_to(ctx, args, &instance_id, operation).await
+    transport_to(ctx, args, &instance_id, operation)
+        .await
+        .map(drop)
 }
 
 /// Continue a controller started for a session with history. It never resumes
@@ -205,7 +207,7 @@ pub(super) async fn begin(
         // before launching its successor; failing that, the environment's
         // read lease stops it.
         match transport_to(ctx, args, &abandoned.id, Operation::Stop).await {
-            Ok(()) => {
+            Ok(_) => {
                 append(
                     ctx,
                     args,
@@ -244,7 +246,8 @@ pub(super) async fn begin(
     s.restoring = false;
     s.driver = AcpDriver::default();
     s.interactions.clear();
-    transport_to(
+    s.start_note = None;
+    let report = transport_to(
         ctx,
         args,
         &instance_id,
@@ -254,6 +257,10 @@ pub(super) async fn begin(
         },
     )
     .await?;
+    if let Some(note) = report.and_then(|report| report.note()) {
+        s.warning = Some(note.clone());
+        s.start_note = Some(note);
+    }
     let command = s.driver.initialize().map_err(generation_error)?;
     send(ctx, args, s, command, None, None, None).await
 }
@@ -305,8 +312,10 @@ pub(super) async fn prompt(
         .active
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("external prompt without an active run"))?;
+    let run_id = run.id;
     let mut source = run.source.clone();
-    let command = s.driver.prompt().map_err(generation_error)?;
+    let mut driver = s.driver.clone();
+    let command = driver.prompt().map_err(generation_error)?;
     let mut dispatch = None;
     // Older histories scheduled preparation only for pending agent messages.
     if ctx.patched("external-prompt-identity-v1")
@@ -329,6 +338,12 @@ pub(super) async fn prompt(
             )
             .await
             .map_err(|e| generation_error(super::super::session::activity_failure_message(&e)))?;
+        if let Some(reason) = prepared.not_ready {
+            // Nothing is wrong with the agent, so it keeps its process and its
+            // conversation for the next run.
+            let reason = format!("the turn did not start: {reason}");
+            return finish(ctx, args, s, run_id, Terminal::Failed(reason)).await;
+        }
         let RunSource::Input { input } = &mut source else {
             return Err(generation_error(
                 "external prompt requires a prepared input",
@@ -356,6 +371,7 @@ pub(super) async fn prompt(
             }
         }
     }
+    s.driver = driver;
     s.progress.prompted = true;
     send(ctx, args, s, command, Some(source), dispatch, None).await
 }
@@ -798,6 +814,7 @@ async fn act(
             stop_reason,
             cancelled,
         } => {
+            s.start_note = None;
             let outcome = if cancelled {
                 Terminal::Cancelled
             } else {
@@ -823,11 +840,15 @@ async fn act(
                         .await?;
                 }
                 AcpMethod::Prompt if s.log.active.is_some() => {
+                    let reason = s.explained(reason);
                     steering::finish_prompt(ctx, args, s, Terminal::Failed(reason)).await?;
                 }
                 // Whatever the reason, a conversation that does not load is
-                // never silently replaced by a fresh one.
-                AcpMethod::LoadSession => return Err(conversation_lost_error(reason)),
+                // never silently replaced by a fresh one. An agent that went
+                // without its login may load it once it has that again.
+                AcpMethod::LoadSession if s.start_note.is_none() => {
+                    return Err(conversation_lost_error(reason));
+                }
                 _ => return Err(generation_error(reason)),
             }
         }
@@ -1064,7 +1085,9 @@ pub(super) async fn stop_process(
         .instance
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("no recorded agent instance"))?;
-    transport_to(ctx, args, &instance.id, Operation::Stop).await
+    transport_to(ctx, args, &instance.id, Operation::Stop)
+        .await
+        .map(drop)
 }
 
 /// Stop the recorded process, import what it wrote while stopping, and record
@@ -1099,6 +1122,7 @@ fn forget_process(s: &mut Snapshot) {
     s.interactions.clear();
     s.cursor = 0;
     s.restoring = false;
+    s.start_note = None;
 }
 
 /// [`stop`], tolerating an environment that does not answer: the process is
@@ -1412,6 +1436,44 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert!(fence(&mut rolled, "retry").1.is_none());
         assert_eq!(rolled.log.conversation.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn starts_recorded_without_a_report_still_replay() {
+        use temporalio_common::data_converters::{
+            GenericPayloadConverter as _, PayloadConverter, SerializationContext,
+            SerializationContextData,
+        };
+        let converter = PayloadConverter::default();
+        let data = SerializationContextData::None;
+        let context = SerializationContext::new(&data, &converter);
+        // The activity used to return nothing.
+        let recorded = converter.to_payload(&context, &()).unwrap();
+        let report: Option<crate::ExternalStartReport> =
+            converter.from_payload(&context, recorded).unwrap();
+        assert_eq!(report, None);
+    }
+
+    #[test]
+    fn a_failure_names_what_the_agent_was_started_without() {
+        let mut s = outstanding();
+        assert_eq!(s.explained("it ended".into()), "it ended");
+        let stored = serde_json::to_value(&s).unwrap();
+        assert!(stored.get("start_note").is_none());
+        let report = crate::ExternalStartReport::new([
+            ("CLAUDE_TOKEN", "credential claude has expired"),
+            ("KEY", "credential key was revoked"),
+        ]);
+        s.start_note = report.note();
+        assert_eq!(
+            s.explained("it ended".into()),
+            "it ended (the agent was started without CLAUDE_TOKEN: credential claude has \
+             expired; KEY: credential key was revoked)"
+        );
+        // Another process may get them.
+        forget_process(&mut s);
+        assert_eq!(s.explained("it ended".into()), "it ended");
+        assert_eq!(crate::ExternalStartReport::new([]).note(), None);
     }
 
     #[test]

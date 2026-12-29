@@ -71,6 +71,15 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
     if crate::core::components::run::latest_turn_is_terminal_run_outcome(state, active_run)? {
         return Ok(Vec::new());
     }
+    let finished = crate::core::components::running_command::finished_proposals(state, active_run)?;
+    if !finished.is_empty() {
+        return Ok(finished);
+    }
+    let reminder =
+        crate::core::components::running_command::answer_again_proposals(state, active_run)?;
+    if !reminder.is_empty() {
+        return Ok(reminder);
+    }
 
     let next_turn_id = state
         .id_cursors
@@ -524,6 +533,9 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
                 TurnOutcome::Cancelled => TurnStatus::Cancelled,
             };
             active_run.active_turn_id = None;
+            if *outcome == TurnOutcome::ToolCallsQueued {
+                crate::core::components::running_command::note_queued_calls(active_run, *turn_id);
+            }
             if outcome.delivers_carried_input() {
                 crate::core::components::run::mark_carried_input_delivered(active_run);
             }

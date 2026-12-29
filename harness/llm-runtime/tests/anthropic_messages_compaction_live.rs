@@ -7,10 +7,10 @@ use std::sync::Arc;
 
 use harness::{
     ANTHROPIC_MESSAGES_COMPACTION_PROVIDER_KIND, BlobRef, CompactionPolicy,
-    ContextCompactionStatus, ContextCompactionTrigger, ContextConfig, ContextEntryInput,
-    ContextEntryKey, ContextEntryKind, ContextMessageRole, ContextRemovalReason, CoreAgentCommand,
-    CoreAgentEvent, ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig,
-    SessionId, TokenEstimate, TokenEstimateQuality,
+    ContextCompactionStatus, ContextCompactionTrigger, ContextEntryInput, ContextEntryKey,
+    ContextEntryKind, ContextMessageRole, ContextRemovalReason, CoreAgentCommand, CoreAgentEvent,
+    ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig, SessionId, TokenEstimate,
+    TokenEstimateQuality,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
 use llm_runtime::{
@@ -37,15 +37,18 @@ async fn anthropic_messages_live_harness_prunes_and_reuses_provider_compaction()
     let (runner, blobs) = live_runner(&session_id).await;
     let model = live_model_selection();
     let mut config = standalone_session_config(model.clone(), None);
-    config.context.compaction = Some(CompactionPolicy::ProviderTriggered {
+    config.options.compaction = Some(CompactionPolicy::ProviderTriggered {
         compact_threshold_tokens: Some(50_000),
     });
-    config.generation.max_output_tokens = Some(4096);
+    config.options.max_output_tokens = Some(4096);
     let opened = runner
         .drive_command(DriveCommand {
             session_id: session_id.clone(),
             observed_at_ms: 10,
-            command: CoreAgentCommand::OpenSession { config },
+            command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config,
+            },
             max_steps: Some(64),
         })
         .await
@@ -186,6 +189,7 @@ fn provider_compaction_run(content_ref: BlobRef) -> CoreAgentCommand {
         },
         run_config: run_config(),
         model_facts: Default::default(),
+        prepare_at_start: false,
     })
 }
 
@@ -200,6 +204,7 @@ async fn anthropic_messages_live_manual_standalone_compaction_preserves_marker()
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: standalone_session_config(live_model_selection(), None),
             },
             max_steps: Some(64),
@@ -323,6 +328,7 @@ async fn anthropic_messages_live_manual_standalone_compaction_preserves_marker()
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(128),
         })
@@ -354,6 +360,7 @@ async fn anthropic_messages_live_high_watermark_standalone_compaction() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: standalone_session_config(live_model_selection(), Some(10)),
             },
             max_steps: Some(64),
@@ -472,23 +479,15 @@ fn standalone_session_config(
     compact_threshold_tokens: Option<u32>,
 ) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(2048),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
-        },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
             compaction: Some(CompactionPolicy::ProviderStandalone {
                 compact_threshold_tokens,
                 target_tokens: Some(256),
             }),
+            ..Default::default()
         },
-        features: Default::default(),
+        ..SessionConfig::new(model)
     }
 }
 
@@ -654,16 +653,19 @@ async fn anthropic_messages_live_chunked_compaction_keeps_tail_and_transitions_t
     let session_id = SessionId::new("anthropic-chunked-tail");
     let (runner, blobs) = live_runner(&session_id).await;
     let mut config = standalone_session_config(live_model_selection(), None);
-    config.context.compaction = Some(CompactionPolicy::ProviderTriggered {
+    config.options.compaction = Some(CompactionPolicy::ProviderTriggered {
         compact_threshold_tokens: None,
     });
-    config.context.input_limit_tokens = Some(6_000);
-    config.generation.reasoning_effort = Some("low".into());
+    config.options.input_limit_tokens = Some(6_000);
+    config.options.reasoning_effort = Some("low".into());
     let opened = runner
         .drive_command(DriveCommand {
             session_id: session_id.clone(),
             observed_at_ms: 10,
-            command: CoreAgentCommand::OpenSession { config },
+            command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config,
+            },
             max_steps: Some(64),
         })
         .await
@@ -779,7 +781,7 @@ async fn anthropic_messages_live_chunked_compaction_keeps_tail_and_transitions_t
                 .config
                 .as_ref()
                 .unwrap()
-                .context
+                .options
                 .compaction,
             Some(CompactionPolicy::ProviderTriggered { .. })
         ),

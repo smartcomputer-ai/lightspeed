@@ -1,10 +1,9 @@
-//! Owned process-tree lifecycle shared by job and process execution.
+//! Owned process-tree lifecycle of what a command runs.
 //!
 //! On Unix every command starts as the leader of its own process group, so the
-//! descendants a script leaves behind can be signalled as a unit. Jobs
-//! sweep the group when the root exits; processes signal it only on
-//! timeout or an explicit terminate or kill, and otherwise let leftovers
-//! live with the environment. A descendant can still escape the group
+//! descendants a script leaves behind can be signalled as a unit. That
+//! happens only on timeout or an explicit terminate or kill; otherwise
+//! leftovers live with the environment. A descendant can still escape the group
 //! (`setsid`), so completion never depends on the group being empty. Windows
 //! uses a non-breakaway, kill-on-close Job Object attached atomically at spawn;
 //! its handle, never a persisted PID, grants authority over its members.
@@ -236,40 +235,45 @@ pub(crate) fn interrupt_foreground(pgid: u32) -> bool {
 }
 
 /// This boot of the machine, so spawn records of an earlier boot are never
-/// mistaken for live groups: Linux's boot id, macOS's boot time.
+/// mistaken for live groups.
 pub(crate) fn boot_id() -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|id| id.trim().to_owned())
-            .filter(|id| !id.is_empty())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut boot = libc::timeval {
-            tv_sec: 0,
-            tv_usec: 0,
-        };
-        let mut size = std::mem::size_of::<libc::timeval>();
-        // SAFETY: the name is NUL-terminated and the buffer is a timeval of
-        // the size passed.
-        let status = unsafe {
-            libc::sysctlbyname(
-                c"kern.boottime".as_ptr(),
-                (&mut boot as *mut libc::timeval).cast(),
-                &mut size,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        (status == 0 && boot.tv_sec > 0)
-            .then(|| format!("boottime:{}.{:06}", boot.tv_sec, boot.tv_usec))
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
+    static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(read_boot_id).clone()
+}
+
+#[cfg(target_os = "linux")]
+fn read_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+}
+
+/// The boot session, not the boot time: that one moves with the clock.
+#[cfg(target_os = "macos")]
+fn read_boot_id() -> Option<String> {
+    let mut id = [0u8; 64];
+    let mut size = id.len();
+    // SAFETY: the name is NUL-terminated and the buffer has the size passed.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            id.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let id = std::ffi::CStr::from_bytes_until_nul(&id)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (status == 0 && !id.is_empty()).then(|| id.to_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_boot_id() -> Option<String> {
+    None
 }
 
 /// When process `pid` started, in a platform unit that only needs to be
@@ -303,6 +307,33 @@ pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
         let _ = pid;
         None
     }
+}
+
+/// The session of process `pid`.
+#[cfg(not(windows))]
+pub(crate) fn session_id(pid: u32) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        let session = rustix::process::getsid(Some(group_pid(pid)?)).ok()?;
+        u32::try_from(session.as_raw_nonzero().get()).ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Collects the exit of `pid` if it is a child of this process that has
+/// exited. Only for children that no async task waits for.
+#[cfg(not(windows))]
+pub(crate) fn reap_child(pid: u32) {
+    #[cfg(unix)]
+    if let Some(pid) = group_pid(pid) {
+        let _ = rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG);
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// Live, non-zombie members of a process group with their command lines,

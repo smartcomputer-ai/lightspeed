@@ -20,19 +20,17 @@ pub struct GetIdleParams {}
 /// `env/getIdle` response.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct GetIdleResponse {
-    /// Milliseconds since the last `use` request, or since running work
-    /// last ended, whichever is later. Zero while any process, job, or server instance runs
+    /// Milliseconds since the last `use` request was answered, or since
+    /// running work last ended, whichever is later. Zero while a `use`
+    /// request is being answered, any process or server instance runs
     /// or any leftover process group has live members; the clock restarts
-    /// when the last of them ends.
+    /// when the last of them ends. Open connections do not count.
     pub idle_for_ms: u64,
     /// Processes started with `process/start` whose root has not exited.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub running_process_count: u32,
-    /// Jobs that are `running`.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub running_job_count: u32,
     /// Running `server/start` instances, including those waiting for input.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub running_server_count: u32,

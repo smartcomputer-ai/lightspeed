@@ -121,38 +121,14 @@ async fn run_model_scenario(
     model: &harness::ModelSelection,
 ) -> anyhow::Result<()> {
     api.start_session(api::SessionStartParams {
-        engine: None,
         session_id: Some(session_id.to_string()),
         display_name: None,
         access: None,
         metadata: Default::default(),
         profile: None,
+        environment: None,
         delete_after_close_ms: None,
-        config: Some(
-            api::SessionConfig {
-                model: Some(model_to_api(model)),
-                generation: Some(api::GenerationConfig {
-                    max_output_tokens: Some(2048),
-                    reasoning_effort: Some("low".into()),
-                    ..Default::default()
-                }),
-                features: Some(api::FeaturesConfig {
-                    code_mode: Some(api::CodeModeFeature {
-                        allowed_tools: Some(vec![
-                            "concurrency.sleep".into(),
-                            "concurrency.await".into(),
-                        ]),
-                        ..Default::default()
-                    }),
-                    timers: Some(api::TimersFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ),
+        config: Some(code_config(model, true)),
         integration: None,
     })
     .await?;
@@ -218,6 +194,7 @@ async fn run_model_scenario(
     assert_eq!(snapshot.phase, CodeExecutionPhase::Resolved);
     let Some(PromiseResolution::Resolved {
         payload_ref: Some(reference),
+        ..
     }) = snapshot.resolution
     else {
         anyhow::bail!("code workflow did not return a report: {snapshot:?}")
@@ -289,29 +266,7 @@ async fn run_media_model_scenario(
     let image_ref = store.put_bytes(image).await?;
     api.start_session(api::SessionStartParams {
         session_id: Some(session_id.to_string()),
-        config: Some(
-            api::SessionConfig {
-                model: Some(model_to_api(model)),
-                generation: Some(api::GenerationConfig {
-                    max_output_tokens: Some(2048),
-                    reasoning_effort: Some("low".into()),
-                    ..Default::default()
-                }),
-                features: Some(api::FeaturesConfig {
-                    code_mode: Some(api::CodeModeFeature {
-                        allowed_tools: Some(vec![
-                            "blob.info".into(),
-                            "blob.read".into(),
-                            "blob.put".into(),
-                        ]),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-            .into(),
-        ),
+        config: Some(code_config(model, false)),
         ..Default::default()
     })
     .await?;
@@ -389,6 +344,7 @@ async fn run_media_model_scenario(
         .await?;
     let Some(PromiseResolution::Resolved {
         payload_ref: Some(reference),
+        ..
     }) = snapshot.resolution
     else {
         anyhow::bail!("code workflow did not resolve: {snapshot:?}")
@@ -430,5 +386,20 @@ async fn read_state(
             return Ok(reduced.core_state);
         }
         after = page.next_after;
+    }
+}
+
+fn code_config(model: &harness::ModelSelection, timers: bool) -> api::AgentConfig {
+    let mut model = api::AgentModel::from(model_to_api(model));
+    model.options.max_output_tokens = Some(2048);
+    model.options.reasoning_effort = Some("low".into());
+    api::AgentConfig {
+        model: Some(model),
+        tools: api::Tools {
+            timers,
+            code_mode: Some(Default::default()),
+            ..Default::default()
+        },
+        ..Default::default()
     }
 }

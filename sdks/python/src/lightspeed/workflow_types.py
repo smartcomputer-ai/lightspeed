@@ -268,6 +268,11 @@ class PromiseResolutionResolved(TypedDict):
 
     kind: Literal['resolved']
     payload_ref: NotRequired[str | None]
+    summary: NotRequired[str | None]
+    """
+    How the work ended, in a few words that follow its name, such as "finished
+    with exit code 1".
+    """
 
 
 class PromiseResolutionFailed(TypedDict):
@@ -279,6 +284,7 @@ class PromiseResolutionFailed(TypedDict):
 
     error_ref: NotRequired[str | None]
     kind: Literal['failed']
+    summary: NotRequired[str | None]
 
 
 class PromiseResolutionCancelled(TypedDict):

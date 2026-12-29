@@ -183,7 +183,7 @@ pub async fn skill_catalog_context_input(
 ) -> Result<ContextEntryInput, BlobStoreError> {
     let mut entry = catalog_context_input(
         blobs,
-        "VFS skill catalog",
+        "Skills",
         super::catalog_text::skill_catalog_text(catalog),
         catalog_ref,
     )
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(
             entry.kind,
             harness::ContextEntryKind::Catalog {
-                title: "VFS skill catalog".to_owned()
+                title: "Skills".to_owned()
             }
         );
         assert_eq!(
@@ -992,7 +992,7 @@ mod tests {
         );
         assert_eq!(
             blobs.read_bytes(&entry.content.content_ref).await.unwrap(),
-            b"When a skill is relevant, read its SKILL.md through the appropriate VFS file tool before following it. VFS skill paths are not environment paths.\n\n- review\n  description: Use when reviewing.\n  path: /skills/review/SKILL.md\n".to_vec()
+            b"When a skill is relevant, read its SKILL.md with your file tool before following it.\n\n- review\n  description: Use when reviewing.\n  path: /skills/review/SKILL.md\n".to_vec()
         );
         assert_eq!(
             serde_json::from_slice::<SkillCatalogSnapshot>(

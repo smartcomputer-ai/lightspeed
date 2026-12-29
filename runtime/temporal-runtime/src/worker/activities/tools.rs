@@ -311,6 +311,10 @@ async fn store_runtime_mcp_result(
     })
 }
 
+fn completed(result: ToolInvocationResult) -> ToolInvokeCallActivityResult {
+    ToolInvokeCallActivityResult::Completed { result }
+}
+
 /// Execute one call of an admitted tool batch under its class operation
 /// deadline. Tool-level failures and an elapsed operation deadline return an
 /// ordinary terminal failed result. Explicitly transient errors on retry-safe
@@ -320,6 +324,15 @@ async fn store_runtime_mcp_result(
 pub(super) async fn invoke_call(
     deps: &ToolActivityDeps,
     request: crate::worker::ToolInvokeCallActivityRequest,
+) -> Result<ToolInvokeCallActivityResult, ActivityError> {
+    execute_call(deps, request, true).await
+}
+
+/// `for_model` is false for a script, which does not see the text of the result.
+async fn execute_call(
+    deps: &ToolActivityDeps,
+    request: crate::worker::ToolInvokeCallActivityRequest,
+    for_model: bool,
 ) -> Result<ToolInvokeCallActivityResult, ActivityError> {
     let request = request.request;
     // Before routing, so no tool, server or approval sees a call whose
@@ -332,14 +345,12 @@ pub(super) async fn invoke_call(
     {
         return super::common::failed_tool_call_result(deps.blobs.as_ref(), &request, message)
             .await
-            .map(|result| ToolInvokeCallActivityResult::Completed { result })
+            .map(completed)
             .map_err(activity_error);
     }
     if request.call.remote_mcp.is_some() {
         return Ok(match invoke_runtime_mcp_call(deps, &request).await? {
-            RuntimeMcpCallOutcome::Completed(result) => {
-                ToolInvokeCallActivityResult::Completed { result }
-            }
+            RuntimeMcpCallOutcome::Completed(result) => completed(result),
             RuntimeMcpCallOutcome::NeedsApproval { subject } => {
                 ToolInvokeCallActivityResult::NeedsApproval { subject }
             }
@@ -348,7 +359,8 @@ pub(super) async fn invoke_call(
     let deadline = temporal_workflow::tool_call_operation_timeout(request.execution.class);
     let execution = async {
         match deps.hosted.as_ref() {
-            Some(hosted) => hosted.invoke_call_execution(request.clone()).await,
+            Some(hosted) if for_model => hosted.invoke_call_execution(request.clone()).await,
+            Some(hosted) => hosted.invoke_scripted_call_execution(request.clone()).await,
             None => deps
                 .tools
                 .invoke_call(request.clone())
@@ -362,11 +374,7 @@ pub(super) async fn invoke_call(
         result
     };
     match tokio::time::timeout(deadline, execution).await {
-        Ok(Ok(ToolCallExecution::Completed(result))) => {
-            Ok(ToolInvokeCallActivityResult::Completed {
-                result: stamp(result),
-            })
-        }
+        Ok(Ok(ToolCallExecution::Completed(result))) => Ok(completed(stamp(result))),
         Ok(Ok(ToolCallExecution::EnvironmentNotReady { environment_id, .. })) => {
             Ok(ToolInvokeCallActivityResult::EnvironmentNotReady { environment_id })
         }
@@ -389,9 +397,7 @@ pub(super) async fn invoke_call(
         Ok(Err(error)) => {
             super::common::failed_tool_call_result(deps.blobs.as_ref(), &request, error.to_string())
                 .await
-                .map(|result| ToolInvokeCallActivityResult::Completed {
-                    result: stamp(result),
-                })
+                .map(|result| completed(stamp(result)))
                 .map_err(activity_error)
         }
         Err(_elapsed) => super::common::failed_tool_call_result(
@@ -403,9 +409,7 @@ pub(super) async fn invoke_call(
             ),
         )
         .await
-        .map(|result| ToolInvokeCallActivityResult::Completed {
-            result: stamp(result),
-        })
+        .map(|result| completed(stamp(result)))
         .map_err(activity_error),
     }
 }
@@ -451,11 +455,12 @@ pub(super) async fn invoke_code_tool(
             .is_some_and(|id| id.as_str() == harness::AWAIT_TOOL_ID);
     if !special || request.call.remote_mcp.is_some() {
         return Ok(
-            match invoke_call(
+            match execute_call(
                 deps,
                 crate::worker::ToolInvokeCallActivityRequest {
                     request: request.clone(),
                 },
+                false,
             )
             .await?
             {
@@ -556,7 +561,37 @@ fn validate_code_tool_presentation(call: &harness::ToolInvocationRequest) -> Res
     Ok(())
 }
 
-/// Wait, heartbeating on every poll, until the session's active environment
+/// Wait for commands on one machine. Failures of the runtime itself are retried for as
+/// long as the commands are wanted, because nothing else would notice their end.
+pub(super) async fn watch_commands(
+    deps: &ToolActivityDeps,
+    request: temporal_workflow::WatchCommandsActivityRequest,
+) -> Result<temporal_workflow::WatchCommandsActivityResult, ActivityError> {
+    commands_host(deps)?
+        .watch_commands(request, temporal_workflow::COMMAND_WATCH_WINDOW)
+        .await
+        .map_err(activity_error)
+}
+
+pub(super) async fn stop_command(
+    deps: &ToolActivityDeps,
+    request: temporal_workflow::StopCommandActivityRequest,
+) -> Result<(), ActivityError> {
+    commands_host(deps)?
+        .stop_command(request)
+        .await
+        .map_err(activity_error)
+}
+
+fn commands_host(
+    deps: &ToolActivityDeps,
+) -> Result<&crate::worker::session_tools::SessionTools, ActivityError> {
+    deps.hosted
+        .as_deref()
+        .ok_or_else(|| activity_error(anyhow::anyhow!("this worker has no environments")))
+}
+
+/// Wait, heartbeating on every poll, until the session's machine
 /// is reachable, terminally unusable, or the bounded readiness window
 /// elapses. Runs as its own activity so tool classes keep their deadlines.
 pub(super) async fn await_environment_ready(
@@ -730,6 +765,7 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
@@ -768,20 +804,20 @@ mod tests {
                 remote_tool_name: ECHO_REMOTE.into(),
                 approval_decision,
             }),
+            commands: Vec::new(),
         }
     }
 
     fn batch(calls: Vec<ToolInvocationRequest>) -> ToolInvokeBatchActivityRequest {
         ToolInvokeBatchActivityRequest {
             request: ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session-mixed"),
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 workspace_attachments: Vec::new(),
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 promise_id_base: 7,
@@ -985,7 +1021,7 @@ mod tests {
                 .request
                 .call_request(0, Default::default())
                 .unwrap();
-            let ToolInvokeCallActivityResult::Completed { result } = invoke_call(
+            let ToolInvokeCallActivityResult::Completed { result, .. } = invoke_call(
                 &deps,
                 crate::worker::ToolInvokeCallActivityRequest {
                     request: request.clone(),
@@ -996,7 +1032,7 @@ mod tests {
                 panic!("direct call did not finish")
             };
             assert_eq!(result.status, ToolCallStatus::Succeeded);
-            let temporal_workflow::CodeToolInvokeActivityResult::Completed { result } =
+            let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } =
                 invoke_code_tool(
                     &deps,
                     temporal_workflow::CodeToolInvokeActivityRequest { request },
@@ -1038,7 +1074,7 @@ mod tests {
             )
             .await
             .expect("code tool activity");
-            let temporal_workflow::CodeToolInvokeActivityResult::Completed { result } = outcome
+            let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } = outcome
             else {
                 panic!("approval must produce a terminal code tool failure");
             };
@@ -1077,7 +1113,8 @@ mod tests {
         )
         .await
         .expect("code tool activity");
-        let temporal_workflow::CodeToolInvokeActivityResult::Completed { result } = outcome else {
+        let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } = outcome
+        else {
             panic!("ordinary call completes");
         };
         assert_eq!(result.status, ToolCallStatus::Succeeded);
@@ -1161,7 +1198,8 @@ mod tests {
         )
         .await
         .expect("code tool activity");
-        let temporal_workflow::CodeToolInvokeActivityResult::Completed { result } = outcome else {
+        let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } = outcome
+        else {
             panic!("invalid name must fail");
         };
         assert_eq!(result.status, ToolCallStatus::Failed);
@@ -1186,7 +1224,7 @@ mod tests {
 
         let received = tools.received.lock().expect("recording lock");
         assert_eq!(received.as_slice(), std::slice::from_ref(&request.request));
-        let ToolBatchOutcome::Completed { result } = outcome else {
+        let ToolBatchOutcome::Completed { result, .. } = outcome else {
             panic!("expected a completed batch, got {outcome:?}");
         };
         assert_eq!(call_ids(&result.results), vec!["call_a", "call_b"]);
@@ -1203,7 +1241,7 @@ mod tests {
 
         let outcome = invoke_batch(&deps, request).await.expect("batch");
 
-        let ToolBatchOutcome::Completed { result } = outcome else {
+        let ToolBatchOutcome::Completed { result, .. } = outcome else {
             panic!("expected a completed batch, got {outcome:?}");
         };
         assert_eq!(call_ids(&result.results), vec!["call_a", "call_b"]);
@@ -1238,7 +1276,7 @@ mod tests {
                 assert!(result.is_err());
             } else {
                 assert!(
-                    matches!(result, Ok(ToolInvokeCallActivityResult::Completed { result }) if result.status == ToolCallStatus::Failed)
+                    matches!(result, Ok(ToolInvokeCallActivityResult::Completed { result, .. }) if result.status == ToolCallStatus::Failed)
                 );
             }
         }
@@ -1286,7 +1324,7 @@ mod tests {
                 )
                 .await
                 .expect("call activity");
-                let ToolInvokeCallActivityResult::Completed { result } = outcome else {
+                let ToolInvokeCallActivityResult::Completed { result, .. } = outcome else {
                     panic!("expected a failed result, got {outcome:?}");
                 };
                 assert_eq!(result.status, ToolCallStatus::Failed);
@@ -1360,7 +1398,7 @@ mod tests {
         );
 
         let rejected = invoke_runtime_call(&deps, blobs.as_ref(), Some(false)).await;
-        let ToolInvokeCallActivityResult::Completed { result } = rejected else {
+        let ToolInvokeCallActivityResult::Completed { result, .. } = rejected else {
             panic!("expected a completed call, got {rejected:?}");
         };
         assert_eq!(result.status, ToolCallStatus::Failed);
@@ -1373,7 +1411,7 @@ mod tests {
         // The approved call reached the executor and failed there (no such
         // server record); it never fell through to the inline runtime.
         let approved = invoke_runtime_call(&deps, blobs.as_ref(), Some(true)).await;
-        let ToolInvokeCallActivityResult::Completed { result } = approved else {
+        let ToolInvokeCallActivityResult::Completed { result, .. } = approved else {
             panic!("expected a completed call, got {approved:?}");
         };
         assert_eq!(result.status, ToolCallStatus::Failed);
@@ -1537,7 +1575,7 @@ mod tests {
 
         let outcome = invoke_runtime_call(&deps, blobs.as_ref(), None).await;
 
-        let ToolInvokeCallActivityResult::Completed { result } = outcome else {
+        let ToolInvokeCallActivityResult::Completed { result, .. } = outcome else {
             panic!("expected a completed call, got {outcome:?}");
         };
         assert_eq!(result.status, ToolCallStatus::Failed);
@@ -1546,5 +1584,28 @@ mod tests {
                 .await
                 .contains("runtime MCP execution is unavailable on this worker")
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_script_that_reads_a_file_leaves_the_news_to_the_agent() {
+        let reader = crate::worker::session_tools::FileReader::new().await;
+        reader.text().await;
+        reader.replace_a_file().await;
+        let (mut deps, _) = deps(RuntimeScript::Complete, reader.blobs.clone(), None);
+        deps.hosted = Some(reader.tools.clone().into());
+        let outcome = invoke_code_tool(
+            &deps,
+            temporal_workflow::CodeToolInvokeActivityRequest {
+                request: reader.read.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } = outcome
+        else {
+            panic!("the script reads the file: {outcome:?}");
+        };
+        assert_eq!(result.status, ToolCallStatus::Succeeded);
+        assert!(reader.text().await.contains("guide.md\" was replaced"));
     }
 }

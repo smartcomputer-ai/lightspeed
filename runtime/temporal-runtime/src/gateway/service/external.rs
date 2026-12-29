@@ -20,29 +20,48 @@ fn log_error(error: crate::external_log::ExternalLogError) -> AgentApiError {
     }
 }
 
-pub(super) fn config_engine_mismatch() -> AgentApiError {
-    AgentApiError::new(
-        AgentApiErrorKind::SessionCapabilityUnavailable,
-        "configuration document does not match the session engine",
-    )
+/// What an external session is bound to for its whole life.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalBinding {
+    environment_id: String,
+    agent_id: String,
+    /// As it was asked for, or, once the session is open, as an absolute path.
+    directory: Option<String>,
 }
 
-pub(super) fn parse_config(
-    config: ExternalSessionConfig,
+impl ExternalBinding {
+    pub(super) fn of(args: &temporal_workflow::ExternalSessionArgs) -> Self {
+        Self {
+            environment_id: args.environment_id.to_string(),
+            agent_id: args.agent_id.clone(),
+            directory: args.working_directory.clone(),
+        }
+    }
+
+    /// Whether a start that asks for `self` can have opened `opened`.
+    fn may_have_opened(&self, opened: &Self) -> bool {
+        self.environment_id == opened.environment_id
+            && self.agent_id == opened.agent_id
+            && crate::environments::may_be_directory(
+                self.directory.as_deref(),
+                opened.directory.as_deref(),
+            )
+    }
+}
+
+fn parse_options(
+    options: BTreeMap<String, ExternalOptionValue>,
 ) -> Result<BTreeMap<String, ExternalConfigValue>, AgentApiError> {
-    // This document is retained in Temporal input and in the read projection.
+    // They are kept in Temporal input and in the read projection.
     // A selection cannot use more space than the advertised menu.
-    if serde_json::to_vec(&config.options)
+    if serde_json::to_vec(&options)
         .map_err(|e| AgentApiError::internal(e.to_string()))?
         .len()
         > acp::MAX_CONFIG_BYTES
     {
-        return Err(AgentApiError::invalid_request(
-            "external settings exceed 128 KiB",
-        ));
+        return Err(AgentApiError::invalid_request("the options exceed 128 KiB"));
     }
-    config
-        .options
+    options
         .into_iter()
         .map(|(id, value)| {
             if id.trim().is_empty() {
@@ -61,20 +80,25 @@ pub(super) fn parse_config(
         .collect()
 }
 
-fn external_config_view(options: BTreeMap<String, ExternalConfigValue>) -> ExternalSessionConfig {
-    ExternalSessionConfig {
-        kind: ExternalSessionConfigKind::External,
-        options: options
-            .into_iter()
-            .map(|(id, value)| {
-                let value = match value {
-                    ExternalConfigValue::String(value) => ExternalOptionValue::String(value),
-                    ExternalConfigValue::Boolean(value) => ExternalOptionValue::Boolean(value),
-                };
-                (id, value)
-            })
-            .collect(),
-    }
+fn options_view(
+    options: BTreeMap<String, ExternalConfigValue>,
+) -> BTreeMap<String, ExternalOptionValue> {
+    options
+        .into_iter()
+        .map(|(id, value)| {
+            let value = match value {
+                ExternalConfigValue::String(value) => ExternalOptionValue::String(value),
+                ExternalConfigValue::Boolean(value) => ExternalOptionValue::Boolean(value),
+            };
+            (id, value)
+        })
+        .collect()
+}
+
+fn not_external_conflict(session_id: &SessionId) -> AgentApiError {
+    AgentApiError::conflict(format!(
+        "session {session_id} exists and belongs to Lightspeed's own agent, not to an external one"
+    ))
 }
 
 fn require_open(record: &SessionRecord) -> Result<(), AgentApiError> {
@@ -85,13 +109,6 @@ fn require_open(record: &SessionRecord) -> Result<(), AgentApiError> {
             "session is not open: {}",
             record.session_id
         )))
-    }
-}
-
-pub(super) fn engine_view(engine: StoredEngine) -> api::SessionEngine {
-    match engine {
-        StoredEngine::External => api::SessionEngine::External,
-        StoredEngine::Core => api::SessionEngine::Core,
     }
 }
 
@@ -198,30 +215,107 @@ fn queued_dispatch_failure(
 }
 
 impl GatewayAgentApi {
-    pub(super) async fn put_external_config(
+    pub(super) async fn start_external_session_record(
         &self,
-        record: &SessionRecord,
-        config: ExternalSessionConfig,
-        expected_revision: Option<u64>,
-    ) -> Result<SessionConfigPutResponse, AgentApiError> {
-        require_open(record)?;
+        params: ExternalSessionStartParams,
+        stopped: StoppedExecution,
+    ) -> Result<SessionStartResponse, AgentApiError> {
+        let ExternalSessionStartParams {
+            session_id,
+            display_name,
+            metadata,
+            delete_after_close_ms,
+            access,
+            environment_id,
+            agent_id,
+            directory,
+            options,
+        } = params;
+        validate_caller_metadata(&metadata)?;
+        if let Some(display_name) = &display_name {
+            input::reject_nul("displayName", display_name)?;
+        }
+        if let Some(directory) = &directory {
+            input::reject_nul("directory", directory)?;
+            if directory.trim().is_empty() {
+                return Err(AgentApiError::invalid_request(
+                    "directory must not be empty",
+                ));
+            }
+        }
+        let environment_id = harness::EnvironmentId::try_new(environment_id)
+            .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+        let (session_id, existing) = self
+            .admit_session_start(session_id, "session_ext_", METHOD_SESSION_EXTERNAL_PUT)
+            .await?;
+        let mut args = temporal_workflow::ExternalSessionArgs::new(
+            self.universe_id(),
+            session_id,
+            environment_id,
+            agent_id,
+            directory,
+        );
+        let visibility = access.and_then(|access| access.visibility);
+        if let Some(record) = existing {
+            if record.engine != StoredEngine::External {
+                return Err(not_external_conflict(&record.session_id));
+            }
+            return self
+                .retry_external_session(&record, &ExternalBinding::of(&args), visibility, stopped)
+                .await;
+        }
+        validate_delete_after_close_ms(delete_after_close_ms)?;
+        args.options = parse_options(options)?;
+        args.display_name_source = authorization::session_name_source(display_name.as_deref());
+        args.display_name = display_name;
+        args.metadata = metadata;
+        args.delete_after_close_ms = delete_after_close_ms;
+        self.create_external_session(args, visibility, stopped)
+            .await
+    }
+
+    /// For the methods that are only for external sessions.
+    async fn open_external_record(
+        &self,
+        session_id: String,
+    ) -> Result<SessionRecord, AgentApiError> {
+        let session_id = SessionId::try_new(session_id).map_err(|error| {
+            AgentApiError::invalid_request(format!("invalid session id: {error}"))
+        })?;
+        let record = self.load_session_record(&session_id).await?;
+        if record.engine != StoredEngine::External {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::SessionCapabilityUnavailable,
+                "this is a session of Lightspeed's own agent: read it with session/read, and \
+                 change it with session/config/put or session/environment/put",
+            ));
+        }
+        require_open(&record)?;
+        Ok(record)
+    }
+
+    pub(super) async fn put_external_options(
+        &self,
+        params: ExternalSessionPutParams,
+    ) -> Result<ExternalSessionPutResponse, AgentApiError> {
+        let record = self.open_external_record(params.session_id).await?;
         self.prepare_session_operation(
             &record.session_id,
             temporal_workflow::SessionOperation::ConfigureExternal {
-                options: parse_config(config)?,
-                expected_revision,
+                options: parse_options(params.options)?,
+                expected_revision: params.expected_revision,
             },
         )
         .await?;
         let session = self.session_mutation_view_by_id(&record.session_id).await?;
-        Ok(SessionConfigPutResponse { session })
+        Ok(ExternalSessionPutResponse { session })
     }
 
-    pub(super) async fn discover_external_options(
+    pub(super) async fn read_external_options(
         &self,
-        record: &SessionRecord,
-    ) -> Result<SessionConfigOptionsResponse, AgentApiError> {
-        require_open(record)?;
+        params: ExternalSessionReadParams,
+    ) -> Result<ExternalSessionReadResponse, AgentApiError> {
+        let record = self.open_external_record(params.session_id).await?;
         self.prepare_session_operation(
             &record.session_id,
             temporal_workflow::SessionOperation::DiscoverExternalOptions,
@@ -240,14 +334,14 @@ impl GatewayAgentApi {
             .await
             .map_err(map_workflow_query_error)?;
         // The driver and public API use the same wire shape for supported controls.
-        let options = serde_json::to_value(snapshot.options)
+        let available = serde_json::to_value(snapshot.options)
             .and_then(serde_json::from_value)
             .map_err(|e| AgentApiError::internal(e.to_string()))?;
-        Ok(SessionConfigOptionsResponse {
-            config_revision: snapshot.revision,
-            config: external_config_view(snapshot.overrides),
+        Ok(ExternalSessionReadResponse {
+            revision: snapshot.revision,
+            options: options_view(snapshot.overrides),
             requires_confirmation: snapshot.requires_confirmation,
-            options,
+            available,
         })
     }
 
@@ -270,11 +364,10 @@ impl GatewayAgentApi {
         stopped: StoppedExecution,
     ) -> Result<SessionStartResponse, AgentApiError> {
         let id = args.session_id.clone();
-        let environment_id = args.environment_id.to_string();
         if !self
             .permitted(
                 MethodAccess::Universe(UniverseAction::UseResource),
-                Some(&ResourceRef::Environment(environment_id.clone())),
+                Some(&ResourceRef::Environment(args.environment_id.to_string())),
             )
             .await?
         {
@@ -282,15 +375,7 @@ impl GatewayAgentApi {
         }
         environment_protocol::ids::ServerName::new(&args.agent_id)
             .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
-        if let Some(cwd) = &args.working_directory {
-            environment_protocol::paths::EnvironmentPath::new(cwd)
-                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
-        }
-        let selection = SessionEngineInput::External {
-            environment_id,
-            agent_id: args.agent_id.clone(),
-            cwd: args.working_directory.clone(),
-        };
+        let requested = ExternalBinding::of(&args);
         let start = self
             .client
             .start_workflow(
@@ -323,13 +408,11 @@ impl GatewayAgentApi {
                 .map_err(map_session_store_error)?
             {
                 if record.engine != StoredEngine::External {
-                    return Err(AgentApiError::conflict(
-                        "session already uses the core engine",
-                    ));
+                    return Err(not_external_conflict(&id));
                 }
                 if record.head.is_some() {
                     return self
-                        .retry_external_session(&record, Some(&selection), visibility, stopped)
+                        .retry_external_session(&record, &requested, visibility, stopped)
                         .await;
                 }
             }
@@ -350,10 +433,7 @@ impl GatewayAgentApi {
     }
 
     /// The binding the session's log opened with.
-    async fn opened_binding(
-        &self,
-        id: &SessionId,
-    ) -> Result<(String, String, Option<String>), AgentApiError> {
+    async fn opened_binding(&self, id: &SessionId) -> Result<ExternalBinding, AgentApiError> {
         let page = self
             .store
             .read_after(ReadSessionEvents {
@@ -376,7 +456,11 @@ impl GatewayAgentApi {
                 agent_id,
                 cwd,
                 ..
-            } => Ok((environment_id, agent_id, cwd)),
+            } => Ok(ExternalBinding {
+                environment_id,
+                agent_id,
+                directory: cwd,
+            }),
             _ => Err(AgentApiError::internal(
                 "external session has no opening event",
             )),
@@ -386,27 +470,15 @@ impl GatewayAgentApi {
     pub(super) async fn retry_external_session(
         &self,
         record: &SessionRecord,
-        selection: Option<&SessionEngineInput>,
+        requested: &ExternalBinding,
         visibility: Option<Visibility>,
         stopped: StoppedExecution,
     ) -> Result<SessionStartResponse, AgentApiError> {
-        if let Some(requested) = selection {
-            let (environment_id, agent_id, cwd) = self.opened_binding(&record.session_id).await?;
-            let same_binding = matches!(
-                requested,
-                SessionEngineInput::External {
-                    environment_id: requested_env,
-                    agent_id: requested_agent,
-                    cwd: requested_cwd,
-                } if requested_env == &environment_id
-                    && requested_agent == &agent_id
-                    && (requested_cwd.is_none() || requested_cwd == &cwd)
-            );
-            if !same_binding {
-                return Err(AgentApiError::conflict(
-                    "session already uses a different engine, agent or working directory",
-                ));
-            }
+        let opened = self.opened_binding(&record.session_id).await?;
+        if !requested.may_have_opened(&opened) {
+            return Err(AgentApiError::conflict(
+                "session already uses a different environment, agent or directory",
+            ));
         }
         if record.lifecycle_status == harness::storage::SessionLifecycleStatus::New {
             return Err(AgentApiError::operation_pending(
@@ -478,7 +550,11 @@ impl GatewayAgentApi {
         record: &SessionRecord,
     ) -> Result<SessionRecord, AgentApiError> {
         let id = &record.session_id;
-        let (environment_id, agent_id, cwd) = self.opened_binding(id).await?;
+        let ExternalBinding {
+            environment_id,
+            agent_id,
+            directory,
+        } = self.opened_binding(id).await?;
         let environment = harness::EnvironmentId::try_new(environment_id)
             .map_err(|e| AgentApiError::internal(e.to_string()))?;
         // The row exists, so name, metadata and retention are the stored ones,
@@ -488,7 +564,7 @@ impl GatewayAgentApi {
             id.clone(),
             environment,
             agent_id,
-            cwd,
+            directory,
         );
         args.parent_session_id = record
             .origin
@@ -631,9 +707,18 @@ impl GatewayAgentApi {
         };
         let pending_interactions = self.external_open_interactions(&record).await?;
         let view = SessionView {
-            engine: api::SessionEngine::External,
-            external_agent_id: record.summary.external_agent_id,
-            external_cwd: record.summary.external_cwd,
+            external: record
+                .summary
+                .external_agent_id
+                .zip(record.summary.environment_id)
+                .map(|(agent_id, environment_id)| api::ExternalSessionView {
+                    agent_id,
+                    environment_id,
+                    directory: record.summary.external_cwd,
+                    options: options_view(
+                        record.summary.external_config.unwrap_or_default().options,
+                    ),
+                }),
             supports_steering: record.summary.external_supports_steering,
             id: mutation.id,
             display_name: record.display_name,
@@ -649,10 +734,12 @@ impl GatewayAgentApi {
             access,
             lifecycle_controlled: record.lifecycle_controlled,
             config_revision: mutation.config_revision,
-            config: Some(
-                external_config_view(record.summary.external_config.unwrap_or_default().options)
-                    .into(),
-            ),
+            profile: None,
+            config: None,
+            environment: None,
+            start_model: None,
+            config_status: None,
+            active_config: None,
             created_at_ms: record.created_at_ms,
             updated_at_ms: record.updated_at_ms,
             runs: page.runs,
@@ -660,7 +747,6 @@ impl GatewayAgentApi {
             pending_interactions,
             active_context: Default::default(),
             active_tools: Default::default(),
-            active_environment_id: record.summary.active_environment_id,
             integration: None,
             origin: record
                 .origin
@@ -678,12 +764,17 @@ impl GatewayAgentApi {
         origin: &harness::storage::SessionOrigin,
     ) -> Result<(), AgentApiError> {
         let parent = self.load_session_state(&origin.parent_session_id).await?;
-        let features = parent.state.lifecycle.config.as_ref().map(|c| &c.features);
+        let grant = parent
+            .state
+            .lifecycle
+            .config
+            .as_ref()
+            .and_then(SessionConfig::delegation);
         if parent.state.lifecycle.status == CoreAgentStatus::Open
-            && features.is_some_and(|f| {
-                f.subagents
-                    .as_ref()
-                    .is_some_and(|grant| origin.agent.permitted_by(grant, f.environments.as_ref()))
+            && grant.is_some_and(|grant| {
+                origin
+                    .agent
+                    .permitted_by(&grant, parent.state.environment())
             })
         {
             Ok(())
@@ -706,7 +797,7 @@ impl GatewayAgentApi {
         if config.is_some() {
             return Err(AgentApiError::new(
                 AgentApiErrorKind::SessionCapabilityUnavailable,
-                "run configuration overrides require the core engine",
+                "a run of an external agent takes no config",
             ));
         }
         let RunStartSource::Input { items } = source;
@@ -727,6 +818,7 @@ impl GatewayAgentApi {
             source,
             run_config: RunConfig::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             notify_on_terminal: notify,
             requested_by: self.requested_by()?,
         };
@@ -967,6 +1059,7 @@ impl GatewayAgentApi {
                         ..Default::default()
                     },
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     notify_on_terminal: vec![],
                     requested_by: self.requested_by()?,
                 };
@@ -1464,7 +1557,7 @@ mod tests {
             kind: AgentAdmissionFailureKind::RejectedCommand,
             message: error.message.clone(),
             rejection: None,
-            preparation_error: Some(error),
+            preparation_error: Some(Box::new(error)),
         };
         let refused = AgentApiError::rejected("the agent declined the injection");
         let mut unrelated = failure(AgentApiError::rejected("target no longer active"));
@@ -1494,17 +1587,17 @@ mod tests {
             {"type":"boolean","id":"x-agent/hints","name":"Hints","currentValue":false}
         ]);
         let driver: Vec<acp::ConfigOption> = serde_json::from_value(menu.clone()).unwrap();
-        let public: Vec<SessionConfigOption> =
+        let public: Vec<ExternalOption> =
             serde_json::from_value(serde_json::to_value(driver).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(public).unwrap(), menu);
     }
 
     #[test]
-    fn config_overrides_round_trip_without_coercion_and_reject_invalid_storage_input() {
-        let document = json!({"type": "external", "options": {"a/β": "false", "b": false}});
-        let parsed = parse_config(serde_json::from_value(document.clone()).unwrap()).unwrap();
+    fn options_round_trip_without_coercion_and_reject_invalid_storage_input() {
+        let document = json!({"a/β": "false", "b": false});
+        let parsed = parse_options(serde_json::from_value(document.clone()).unwrap()).unwrap();
         assert_eq!(
-            serde_json::to_value(external_config_view(parsed)).unwrap(),
+            serde_json::to_value(options_view(parsed)).unwrap(),
             document
         );
 
@@ -1514,10 +1607,9 @@ mod tests {
             json!({"field": "\0"}),
             json!({"field": "x".repeat(acp::MAX_CONFIG_BYTES)}),
         ] {
-            let config =
-                serde_json::from_value(json!({"type": "external", "options": options})).unwrap();
+            let options = serde_json::from_value(options).unwrap();
             assert_eq!(
-                parse_config(config).unwrap_err().kind,
+                parse_options(options).unwrap_err().kind,
                 AgentApiErrorKind::InvalidRequest
             );
         }

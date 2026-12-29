@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use api::{
-    AgentApiError, AgentApiService, AgentProfile, InlineAgentProfile, InputItem, ProfileId,
-    ProfileSource, SessionCloseParams, SessionReadParams,
+    AgentApiError, AgentApiService, AgentProfile, InputItem, ProfileId, SessionCloseParams,
+    SessionEnvironment, SessionProfile, SessionReadParams,
 };
 use async_trait::async_trait;
 use harness::{
@@ -17,10 +17,11 @@ use harness::{
     media::MediaDescriptor,
     storage::{
         BlobGraphStore, BlobStore, CreateSession, DisplayNameSource, SessionEngine, SessionOrigin,
-        SessionOriginKind, SessionOriginLimit, SessionStore, SessionStoreError,
+        SessionOriginKind, SessionOriginLimit, SessionRecord, SessionStore, SessionStoreError,
         SubagentOriginAgent,
     },
 };
+use profiles::{NewSessionConfig, SessionConfigStore as _};
 use temporal_workflow::{
     SubagentChildRef, SubagentLivenessActivityResult, SubagentPrepareActivityResult,
     SubagentTerminal, SubagentWaitPolicy, WorkflowToolStartArgs,
@@ -52,11 +53,26 @@ pub trait SubagentChildRuntime: Send + Sync {
 
     async fn read_profile(&self, profile_id: ProfileId) -> Result<AgentProfile, AgentApiError>;
 
-    async fn start_session(
+    /// The configuration that a child starts with. An error of the caller means that the profile
+    /// cannot be used.
+    async fn new_config(
         &self,
-        session_id: &SessionId,
-        profile: ProfileSource,
-    ) -> Result<(), AgentApiError>;
+        profile: SessionProfile,
+        environment: Option<SessionEnvironment>,
+    ) -> Result<NewSessionConfig, AgentApiError>;
+
+    /// Creates the child with its configuration, unless it exists.
+    async fn reserve_assignment(
+        &self,
+        execution_id: &str,
+        child: CreateSession,
+        engine: SessionEngine,
+        existing: bool,
+        config: Option<NewSessionConfig>,
+    ) -> Result<SessionRecord, SessionStoreError>;
+
+    /// Opens a child with the configuration that it was reserved with.
+    async fn start_session(&self, session_id: &SessionId) -> Result<(), AgentApiError>;
 
     async fn start_external_session(
         &self,
@@ -95,11 +111,15 @@ pub trait SubagentChildRuntime: Send + Sync {
 }
 
 /// A deleted profile can stay listed in a grant, so a missing one is the ordinary
-/// rejected delegation `prepare` turns it into, not an outage to retry.
+/// rejected delegation `prepare` turns it into, not an outage to retry. One that cannot
+/// be read counts as missing, as in the catalog.
 fn profile_read_error(error: profiles::ProfileError) -> AgentApiError {
     match error {
         profiles::ProfileError::NotFound { profile_id } => {
             AgentApiError::not_found(format!("agent profile not found: {profile_id}"))
+        }
+        error @ profiles::ProfileError::Unreadable { .. } => {
+            AgentApiError::not_found(error.to_string())
         }
         error => AgentApiError::internal(error.to_string()),
     }
@@ -136,16 +156,41 @@ impl SubagentChildRuntime for AgentApiSubagentRuntime {
             .map_err(profile_read_error)
     }
 
-    async fn start_session(
+    async fn new_config(
         &self,
-        session_id: &SessionId,
-        profile: ProfileSource,
-    ) -> Result<(), AgentApiError> {
+        profile: SessionProfile,
+        environment: Option<SessionEnvironment>,
+    ) -> Result<NewSessionConfig, AgentApiError> {
+        self.api
+            .new_session_config(Some(profile), None, environment)
+            .await
+    }
+
+    async fn reserve_assignment(
+        &self,
+        execution_id: &str,
+        child: CreateSession,
+        engine: SessionEngine,
+        existing: bool,
+        config: Option<NewSessionConfig>,
+    ) -> Result<SessionRecord, SessionStoreError> {
+        self.api
+            .store()
+            .reserve_subagent_assignment_with_config(
+                execution_id,
+                &temporal_workflow::subagent_submission_id(execution_id),
+                child,
+                engine,
+                existing,
+                config,
+            )
+            .await
+    }
+
+    async fn start_session(&self, session_id: &SessionId) -> Result<(), AgentApiError> {
         let authority = self.api.delegated_session_authority(session_id).await?;
         crate::gateway::service::authorization::with_controller_authority(authority, async {
-            self.api
-                .start_session_for_subagent(session_id, profile)
-                .await
+            self.api.start_session_for_subagent(session_id).await
         })
         .await
     }
@@ -359,10 +404,9 @@ impl SubagentService {
                 .agent
                 .as_ref()
                 .is_some_and(|name| context.external.is_some() || name != &context.agent_profile_id)
-            || args
-                .environment_agent
-                .as_ref()
-                .is_some_and(|target| context.external.as_ref() != Some(target))
+            || args.environment_agent.as_ref().is_some_and(|name| {
+                context.external.as_ref().map(|target| &target.agent_id) != Some(name)
+            })
             || context
                 .external
                 .as_ref()
@@ -515,16 +559,34 @@ impl SubagentService {
             delete_after_close_ms: None,
             created_at_ms: now_ms,
         };
+        // The child stays on the revision that is pinned on its origin.
+        let config = match &profile {
+            Some(profile) => {
+                let source = SessionProfile {
+                    profile_id: profile.profile_id.clone(),
+                    revision: Some(profile.revision),
+                    follow: false,
+                };
+                let environment =
+                    inherited_environment(&profile.document, context.parent_environment.as_ref());
+                match self.runtime.new_config(source, environment).await {
+                    Ok(config) => Some(config),
+                    // A profile that cannot be used (a missing server, ...) is a rejected
+                    // delegation the parent must see, not an activity retry.
+                    Err(error) if is_caller_error(&error) => {
+                        return self
+                            .rejected(format!("agent {delegate} could not be started: {error}"))
+                            .await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            None => None,
+        };
         let submission_id = temporal_workflow::subagent_submission_id(&start.execution_id);
         match self
-            .sessions
-            .reserve_subagent_assignment(
-                &start.execution_id,
-                &submission_id,
-                create,
-                engine,
-                existing,
-            )
+            .runtime
+            .reserve_assignment(&start.execution_id, create, engine, existing, config)
             .await
         {
             Ok(record) => {
@@ -565,13 +627,6 @@ impl SubagentService {
             }
             Err(error) => return Err(api_projection::map_session_store_error(error)),
         }
-        // The profile is applied inline so the child runs the revision that
-        // was pinned on its origin, not whatever the registry holds later,
-        // with any `inherit` attachment resolved against the parent
-        // environment captured at admission. A profile that cannot be
-        // applied (a missing binding, ...) is a rejected delegation the
-        // parent must see, not an activity retry: a retried start finds the
-        // child workflow already running and would skip the profile.
         let opened = if !open_child {
             Ok(())
         } else if let Some(target) = &context.external {
@@ -579,29 +634,15 @@ impl SubagentService {
                 .start_external_session(
                     &child_session_id,
                     target,
-                    context.external_working_directory.as_deref(),
-                )
-                .await
-        } else if let Some(profile) = profile {
-            self.runtime
-                .start_session(
-                    &child_session_id,
-                    ProfileSource::Inline {
-                        profile: Box::new(InlineAgentProfile {
-                            display_name: profile.display_name,
-                            description: profile.description,
-                            document: resolve_inherited_environment(
-                                profile.document,
-                                context.parent_active_environment_id.as_deref(),
-                            ),
-                        }),
-                    },
+                    context
+                        .parent_environment
+                        .as_ref()
+                        .filter(|parent| parent.environment_id == target.environment_id)
+                        .and_then(|parent| parent.directory.as_deref()),
                 )
                 .await
         } else {
-            return Err(AgentApiError::internal(
-                "new core child is missing its profile",
-            ));
+            self.runtime.start_session(&child_session_id).await
         };
         if let Err(error) = opened {
             if is_caller_error(&error) {
@@ -836,11 +877,13 @@ impl SubagentService {
         Ok(match status {
             SubagentResultStatus::Completed => PromiseResolution::Resolved {
                 payload_ref: Some(payload_ref),
+                summary: None,
             },
             SubagentResultStatus::Failed
             | SubagentResultStatus::Cancelled
             | SubagentResultStatus::Deadline => PromiseResolution::Failed {
                 error_ref: Some(payload_ref),
+                summary: None,
             },
         })
     }
@@ -1225,46 +1268,22 @@ fn is_already_closed(error: &AgentApiError) -> bool {
     matches!(error.kind, api::AgentApiErrorKind::Rejected) && error.to_string().contains("closed")
 }
 
-/// Resolve an `inherit` attachment against the parent's active environment
-/// captured at admission, so the child's stored configuration names a
-/// concrete machine. An explicit attachment for the same machine wins and
-/// the inherit attachment is dropped; without a parent environment it is
-/// dropped as well, and a `default` on it activates nothing.
-pub(crate) fn resolve_inherited_environment(
-    mut document: api::ProfileDocument,
-    parent_environment_id: Option<&str>,
-) -> api::ProfileDocument {
-    let Some(environments) = document
-        .config
-        .as_mut()
-        .and_then(|config| config.features.as_mut())
-        .and_then(|features| features.environments.as_mut())
-    else {
-        return document;
-    };
-    let Some(index) = environments
-        .environments
-        .iter()
-        .position(|attachment| attachment.inherit)
-    else {
-        return document;
-    };
-    match parent_environment_id {
-        Some(parent)
-            if !environments
-                .environments
-                .iter()
-                .any(|attachment| attachment.environment_id.as_deref() == Some(parent)) =>
-        {
-            let attachment = &mut environments.environments[index];
-            attachment.inherit = false;
-            attachment.environment_id = Some(parent.to_owned());
-        }
-        _ => {
-            environments.environments.remove(index);
-        }
+/// A child works where its parent does, if its profile may use a machine and names none.
+fn inherited_environment(
+    profile: &api::ProfileDocument,
+    parent: Option<&harness::SessionEnvironment>,
+) -> Option<SessionEnvironment> {
+    let has_machine = profile
+        .environment
+        .as_ref()
+        .is_some_and(|environment| environment.environment_id.is_some());
+    if profile.config.environment_use.is_none() || has_machine {
+        return None;
     }
-    document
+    parent.map(|parent| SessionEnvironment {
+        environment_id: Some(parent.environment_id.clone()),
+        directory: parent.directory.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -1310,7 +1329,8 @@ mod tests {
         cancelled: Mutex<Vec<(SessionId, SubmissionId)>>,
         liveness_error: Mutex<Option<AgentApiError>>,
         stopped_reason: Mutex<Option<String>>,
-        started_sessions: Mutex<Vec<(String, ProfileSource)>>,
+        reserved: Mutex<Vec<Option<NewSessionConfig>>>,
+        started_sessions: Mutex<Vec<String>>,
         started_runs: Mutex<Vec<StartedRun>>,
         closed: Mutex<Vec<(String, bool)>>,
         media: Mutex<Vec<MediaDescriptor>>,
@@ -1327,12 +1347,7 @@ mod tests {
                     display_name: Some("Reviewer".to_owned()),
                     description: Some("Reviews things".to_owned()),
                     revision,
-                    document: ProfileDocument {
-                        metadata: Default::default(),
-                        retention: None,
-                        config: None,
-                        instructions: None,
-                    },
+                    document: ProfileDocument::default(),
                     created_at_ms: 1,
                     updated_at_ms: 1,
                 },
@@ -1361,18 +1376,54 @@ mod tests {
                 .ok_or_else(|| AgentApiError::not_found(format!("profile {profile_id}")))
         }
 
-        async fn start_session(
+        async fn new_config(
             &self,
-            session_id: &SessionId,
-            profile: ProfileSource,
-        ) -> Result<(), AgentApiError> {
+            profile: SessionProfile,
+            environment: Option<SessionEnvironment>,
+        ) -> Result<NewSessionConfig, AgentApiError> {
+            Ok(NewSessionConfig {
+                source: profiles::SessionSource::Profile {
+                    profile_id: profile.profile_id,
+                    revision: profile.revision,
+                },
+                environment,
+                model: api::ModelConfig {
+                    provider_id: "openai".to_owned(),
+                    api_kind: "openai:responses".to_owned(),
+                    model: "test-model".to_owned(),
+                },
+            })
+        }
+
+        async fn reserve_assignment(
+            &self,
+            execution_id: &str,
+            child: CreateSession,
+            engine: SessionEngine,
+            existing: bool,
+            config: Option<NewSessionConfig>,
+        ) -> Result<SessionRecord, SessionStoreError> {
+            self.reserved.lock().unwrap().push(config);
+            let sessions = self.sessions.lock().unwrap().clone().unwrap();
+            sessions
+                .reserve_subagent_assignment(
+                    execution_id,
+                    &temporal_workflow::subagent_submission_id(execution_id),
+                    child,
+                    engine,
+                    existing,
+                )
+                .await
+        }
+
+        async fn start_session(&self, session_id: &SessionId) -> Result<(), AgentApiError> {
             if let Some(error) = self.start_session_error.lock().unwrap().clone() {
                 return Err(error);
             }
             self.started_sessions
                 .lock()
                 .unwrap()
-                .push((session_id.as_str().to_owned(), profile));
+                .push(session_id.as_str().to_owned());
             Ok(())
         }
 
@@ -1546,7 +1597,10 @@ mod tests {
                     3,
                     admitted_agent.to_owned(),
                     limits,
-                    Some("environment-parent".to_owned()),
+                    Some(harness::SessionEnvironment {
+                        environment_id: "environment-parent".to_owned(),
+                        directory: Some("shop".to_owned()),
+                    }),
                 ))
                 .unwrap(),
             )
@@ -1589,7 +1643,8 @@ mod tests {
 
     fn opened_event() -> harness::CoreAgentEvent {
         harness::CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Opened {
-            config: temporal_workflow::default_session_config(harness::ModelSelection {
+            origin: Default::default(),
+            config: harness::SessionConfig::new(harness::ModelSelection {
                 api_kind: harness::ProviderApiKind::OpenAiResponses,
                 provider_id: "openai".to_owned(),
                 model: "test-model".to_owned(),
@@ -1847,90 +1902,32 @@ mod tests {
     }
 
     #[test]
-    fn inherit_attachment_resolves_against_the_captured_parent_environment() {
-        fn document(attachments: Vec<api::EnvironmentAttachment>) -> ProfileDocument {
-            ProfileDocument {
-                config: Some(api::SessionConfig {
-                    features: Some(api::FeaturesConfig {
-                        environments: Some(api::EnvironmentsFeature {
-                            version: api::CURRENT_FEATURE_VERSION,
-                            selection: false,
-                            prompts: None,
-                            skills: None,
-                            environments: attachments,
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }
-        }
-        fn attachment(
-            id: Option<&str>,
-            inherit: bool,
-            default: bool,
-        ) -> api::EnvironmentAttachment {
-            api::EnvironmentAttachment {
-                environment_id: id.map(str::to_owned),
-                inherit,
-                default,
-                access: api::EnvironmentAccess::Exec,
-                working_directory: None,
-            }
-        }
-        fn attachments(document: &ProfileDocument) -> &[api::EnvironmentAttachment] {
-            &document
-                .config
-                .as_ref()
-                .unwrap()
-                .features
-                .as_ref()
-                .unwrap()
-                .environments
-                .as_ref()
-                .unwrap()
-                .environments
-        }
-
-        // Concrete: the inherit attachment becomes the parent's machine.
-        let resolved = resolve_inherited_environment(
-            document(vec![attachment(None, true, true)]),
-            Some("env_parent"),
-        );
-        let resolved = attachments(&resolved);
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].environment_id.as_deref(), Some("env_parent"));
-        assert!(!resolved[0].inherit);
-        assert!(resolved[0].default);
-
-        // The explicit attachment for the same machine wins.
-        let explicit = resolve_inherited_environment(
-            document(vec![
-                attachment(Some("env_parent"), false, false),
-                attachment(None, true, true),
-            ]),
-            Some("env_parent"),
-        );
-        let explicit = attachments(&explicit);
-        assert_eq!(explicit.len(), 1);
-        assert_eq!(explicit[0].environment_id.as_deref(), Some("env_parent"));
-        assert!(!explicit[0].default);
-
-        // No parent environment: the inherit attachment is dropped.
-        let dropped = resolve_inherited_environment(
-            document(vec![
-                attachment(Some("env_other"), false, false),
-                attachment(None, true, true),
-            ]),
-            None,
-        );
-        assert_eq!(attachments(&dropped).len(), 1);
-        assert!(attachments(&dropped)[0].environment_id.as_deref() == Some("env_other"));
-
-        // Nothing to resolve leaves the document untouched.
-        let untouched = resolve_inherited_environment(ProfileDocument::default(), Some("x"));
-        assert_eq!(untouched, ProfileDocument::default());
+    fn a_child_works_where_its_parent_does_unless_its_profile_names_a_machine() {
+        let parent = harness::SessionEnvironment {
+            environment_id: "parent".to_owned(),
+            directory: Some("shop".to_owned()),
+        };
+        let place = |id: Option<&str>, directory: Option<&str>| SessionEnvironment {
+            environment_id: id.map(str::to_owned),
+            directory: directory.map(str::to_owned),
+        };
+        let mut profile = ProfileDocument::default();
+        assert_eq!(inherited_environment(&profile, Some(&parent)), None);
+        profile.config.environment_use = Some(api::EnvironmentUse {
+            access: api::EnvironmentAccess::Read,
+            instructions: false,
+            skills: false,
+            mcp_servers: false,
+            agents: false,
+        });
+        assert_eq!(inherited_environment(&profile, None), None);
+        let inherited = Some(place(Some("parent"), Some("shop")));
+        assert_eq!(inherited_environment(&profile, Some(&parent)), inherited);
+        // A directory alone is no machine.
+        profile.environment = Some(place(None, Some("docs")));
+        assert_eq!(inherited_environment(&profile, Some(&parent)), inherited);
+        profile.environment = Some(place(Some("own"), None));
+        assert_eq!(inherited_environment(&profile, Some(&parent)), None);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1983,8 +1980,18 @@ mod tests {
 
         let started = h.runtime.started_sessions.lock().unwrap().clone();
         assert_eq!(started.len(), 1);
-        assert_eq!(started[0].0, child.session_id);
-        assert!(matches!(started[0].1, ProfileSource::Inline { .. }));
+        assert_eq!(started[0], child.session_id);
+        let config = h.runtime.reserved.lock().unwrap()[0]
+            .clone()
+            .expect("config");
+        assert_eq!(
+            config.source,
+            profiles::SessionSource::Profile {
+                profile_id: ProfileId::new("reviewer"),
+                revision: Some(4),
+            }
+        );
+        assert_eq!(config.environment, None, "this profile uses no machine");
         let runs = h.runtime.started_runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].0, child.session_id);
@@ -2054,7 +2061,7 @@ mod tests {
             args.label = None;
         } else if let Some(external) = &context.external {
             args.agent = None;
-            args.environment_agent = Some(external.clone());
+            args.environment_agent = Some(external.agent_id.clone());
         }
         start.invocation.arguments_ref = h
             .blobs
@@ -2484,9 +2491,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_turns_a_caller_error_on_child_start_into_a_rejection_and_closes_the_child() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
-        *runtime.start_session_error.lock().unwrap() = Some(AgentApiError::rejected(
-            "inherit requires a parent environment",
-        ));
+        *runtime.start_session_error.lock().unwrap() =
+            Some(AgentApiError::rejected("MCP server wiki does not exist"));
         let h = harness(runtime).await;
         let start = start_args(
             &h.blobs,
@@ -2502,7 +2508,7 @@ mod tests {
         let message = rejection_message(&h.blobs, result).await;
         assert!(message.contains("could not be started"), "{message}");
         assert!(
-            message.contains("inherit requires a parent environment"),
+            message.contains("MCP server wiki does not exist"),
             "{message}"
         );
         assert_eq!(
@@ -2608,9 +2614,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_rejected_delegation_leaves_the_root_tree_deletable() {
         let runtime = FakeChildRuntime::with_profile("reviewer", 1);
-        *runtime.start_session_error.lock().unwrap() = Some(AgentApiError::rejected(
-            "inherit requires a parent environment",
-        ));
+        *runtime.start_session_error.lock().unwrap() =
+            Some(AgentApiError::rejected("MCP server wiki does not exist"));
         let h = harness(runtime).await;
         let start = start_args(
             &h.blobs,
@@ -2678,8 +2683,8 @@ mod tests {
         resolution: &PromiseResolution,
     ) -> SubagentResultEnvelope {
         let payload_ref = match resolution {
-            PromiseResolution::Resolved { payload_ref } => payload_ref.clone(),
-            PromiseResolution::Failed { error_ref } => error_ref.clone(),
+            PromiseResolution::Resolved { payload_ref, .. } => payload_ref.clone(),
+            PromiseResolution::Failed { error_ref, .. } => error_ref.clone(),
             other => panic!("unexpected resolution {other:?}"),
         }
         .expect("payload ref");
@@ -2876,6 +2881,7 @@ mod tests {
         );
         let PromiseResolution::Resolved {
             payload_ref: Some(payload),
+            ..
         } = resolution
         else {
             panic!("resolved payload");
@@ -3086,6 +3092,15 @@ mod tests {
         assert_eq!(
             profile_read_error(profiles::ProfileError::NotFound {
                 profile_id: ProfileId::new("reviewer"),
+            })
+            .kind,
+            AgentApiErrorKind::NotFound
+        );
+        assert_eq!(
+            profile_read_error(profiles::ProfileError::Unreadable {
+                profile_id: ProfileId::new("reviewer"),
+                revision: 2,
+                message: "unknown field".to_owned(),
             })
             .kind,
             AgentApiErrorKind::NotFound

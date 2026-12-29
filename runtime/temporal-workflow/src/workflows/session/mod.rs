@@ -4,11 +4,10 @@ mod awaits;
 mod bootstrap;
 mod clock;
 mod code_tools;
+mod command_watch;
 mod control;
-mod detached;
 mod drive;
 mod errors;
-mod identity;
 mod observability;
 mod preparation;
 mod preparation_candidate;
@@ -16,6 +15,7 @@ mod promise_sources;
 use preparation::SessionAdmission;
 mod receipts;
 mod restart;
+mod run_preparation;
 mod session_state;
 #[cfg(test)]
 mod tests;
@@ -23,6 +23,7 @@ mod tool_batches;
 mod wait_loop;
 mod watchdog;
 mod workflow_starts;
+mod workspace_syncs;
 
 pub(crate) use errors::{
     StoreDataRejection, activity_failure_has_type, activity_failure_message, append_failure,
@@ -67,8 +68,8 @@ use activity_calls::{call_context_compact, call_llm_generate, call_tool_prepare_
 use bootstrap::initialize;
 use clock::workflow_time_ms;
 use drive::{
-    CommandAdmissionResult, DriveOutcome, admit_and_append_command, append_command,
-    drive_from_state, drive_past_refusals, drive_until_idle, process_pending_tool_batch_unparks,
+    CommandAdmissionResult, DriveOutcome, admit_and_append_command, drive_from_state,
+    drive_past_refusals, drive_until_idle, process_pending_tool_batch_unparks,
 };
 use errors::{fatal, record_admission_failure, record_bootstrap_error, record_warning};
 use session_state::flush_pending_emissions;
@@ -89,8 +90,6 @@ pub struct AgentSessionWorkflow {
     setup_requested: bool,
     setup_error: Option<api::AgentApiError>,
     operation_outcomes: crate::SessionOperationReceipts,
-    pending_toolsets: Vec<preparation::PendingToolset>,
-    run_preparation: Option<preparation::PendingRunPreparation>,
     pending_tool_batch_unparks: Vec<PendingToolBatchUnpark>,
     pending_emissions: Vec<PendingEmission>,
     pending_source_resolutions: Vec<PendingSourceResolution>,
@@ -98,10 +97,19 @@ pub struct AgentSessionWorkflow {
     workflow_start_backoffs: BTreeMap<String, (u32, u64)>,
     pending_execution_cancels: BTreeSet<String>,
     pending_promise_cancellations: Vec<PendingPromiseCancellation>,
+    /// Commands to stop, by process id, and the machine each runs on.
+    pending_command_stops: BTreeMap<String, crate::PendingCommandStop>,
+    workspace_syncs_enabled: bool,
+    /// Up to here, what the run changed on machines is in their connected workspaces.
+    workspaces_saved_at: Option<SessionPosition>,
+    /// Work beside the session loop left its trace in the history, so an idle loop has
+    /// to look whether it is time to roll over.
+    history_grew: bool,
+    /// Commands whose end is known and waits to be admitted.
+    settled_commands: BTreeSet<harness::PromiseId>,
     promise_source_polls: BTreeMap<String, PromiseSourcePoll>,
     cancelling_watchdog: Option<CancellingWatchdog>,
     admission_failures: Vec<AgentAdmissionFailure>,
-    identity_refresh_enabled: bool,
     execution_has_rollover_checkpoint: bool,
     rollover_delay_logged: bool,
     fatal_error: Option<String>,
@@ -122,8 +130,6 @@ impl Default for AgentSessionWorkflow {
             setup_requested: true,
             setup_error: None,
             operation_outcomes: crate::SessionOperationReceipts::default(),
-            pending_toolsets: Vec::new(),
-            run_preparation: None,
             pending_tool_batch_unparks: Vec::new(),
             pending_emissions: Vec::new(),
             pending_source_resolutions: Vec::new(),
@@ -131,10 +137,14 @@ impl Default for AgentSessionWorkflow {
             workflow_start_backoffs: BTreeMap::new(),
             pending_execution_cancels: BTreeSet::new(),
             pending_promise_cancellations: Vec::new(),
+            pending_command_stops: BTreeMap::new(),
+            workspace_syncs_enabled: false,
+            workspaces_saved_at: None,
+            history_grew: false,
+            settled_commands: BTreeSet::new(),
             promise_source_polls: BTreeMap::new(),
             cancelling_watchdog: None,
             admission_failures: Vec::new(),
-            identity_refresh_enabled: false,
             execution_has_rollover_checkpoint: false,
             rollover_delay_logged: false,
             fatal_error: None,
@@ -162,10 +172,9 @@ impl AgentSessionWorkflow {
                 .map_err(|error| fatal(ctx, error, "restart"))?;
         }
 
-        let preparation_ctx = ctx.clone();
-        let preparation = preparation::run_preparation_loop(preparation_ctx).fuse();
         let dispatch_ctx = ctx.clone();
         let code_tool_dispatch = code_tools::run_dispatch_loop(ctx.clone()).fuse();
+        let command_watch = command_watch::run_watch_loop(ctx.clone()).fuse();
         let session = async {
             let mut stall_guard = wait_loop::StallGuard::default();
             // Auto-reject and close on terminal run only when the drive reaches Idle.
@@ -181,7 +190,7 @@ impl AgentSessionWorkflow {
                     observability::log_loop_stalled(ctx);
                     let _ = ctx.timer_with_manual_cancellation(STALLED_LOOP_WAIT).await;
                 }
-                preparation::prepare_initial_session(ctx, &args)
+                preparation::prepare_initial_session(ctx)
                     .await
                     .map_err(|error| fatal(ctx, error, "session_setup"))?;
                 if workflow_state_should_complete(ctx) {
@@ -272,7 +281,7 @@ impl AgentSessionWorkflow {
             }
         }
         .fuse();
-        pin_mut!(session, preparation, code_tool_dispatch);
+        pin_mut!(session, code_tool_dispatch, command_watch);
         select_biased! {
             result = session => result,
             result = code_tool_dispatch => {
@@ -281,7 +290,7 @@ impl AgentSessionWorkflow {
                     .unwrap_or_else(|| anyhow::anyhow!("code tool dispatcher stopped"));
                 Err(fatal(&dispatch_ctx, error, "code_tool_dispatch").into())
             }
-            _ = preparation => unreachable!()
+            _ = command_watch => unreachable!()
         }
     }
 
@@ -398,12 +407,16 @@ fn continuation_args(
     args: &AgentSessionArgs,
 ) -> AgentSessionArgs {
     let mut next = args.clone();
+    // The log and the database have them.
+    next.chosen_config = None;
+    next.instructions = None;
     next.continuation_state = Some(ctx.state(|state| AgentSessionContinuationState {
         version: AgentSessionContinuationState::VERSION,
         ready: state.ready,
         operation_outcomes: state.operation_outcomes.clone(),
         admission_failures: state.admission_failures.clone(),
         pending_execution_cancels: state.pending_execution_cancels.clone(),
+        pending_command_stops: state.pending_command_stops.clone(),
     }));
     next
 }

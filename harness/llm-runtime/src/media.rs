@@ -86,15 +86,13 @@ pub fn binary_media_type(entry: &ContextEntry) -> Option<&str> {
     })
 }
 
-/// Whether `current_run` brought `entry`, as input or as steering. A request
-/// that belongs to no run brought nothing.
+/// Whether `entry` is input that `current_run` started with. A request that
+/// belongs to no run brought nothing. Steering does not count: the run has
+/// something else to do, so an attachment that cannot be read is left out and
+/// never fails it.
 fn brought_by_run(entry: &ContextEntry, current_run: Option<RunId>) -> bool {
-    let brought_by = match &entry.source {
-        ContextEntrySource::RunInput { run_id, .. }
-        | ContextEntrySource::Steering { run_id, .. } => *run_id,
-        _ => return false,
-    };
-    current_run == Some(brought_by)
+    matches!(&entry.source, ContextEntrySource::RunInput { run_id, .. }
+        if current_run == Some(*run_id))
 }
 
 /// The binary media a route takes besides text.
@@ -179,9 +177,9 @@ pub enum MediaRoute<'a> {
     },
 }
 
-/// What a request does with media its current run did not bring as input or
-/// steering: anything a tool produced (a child agent's attachments
-/// included), earlier runs' input and steering, and edits.
+/// What a request does with media its current run did not bring as input:
+/// anything a tool produced (a child agent's attachments included), steering,
+/// earlier runs' input, and edits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HistoryMedia {
     /// Sent as the request's route decides.
@@ -246,10 +244,10 @@ impl<'a> MediaRoute<'a> {
     }
 
     /// A limited route refuses media it does not take when the current run
-    /// brought it, as input or as steering, so whoever sent it learns it was
-    /// not read. All other media it does not take (earlier runs' input and
-    /// steering, anything a tool produced, edits) is omitted: refusing it
-    /// would refuse every later request of the session too. A withholding
+    /// brought it as input, so whoever sent it learns it was not read. All
+    /// other media it does not take (steering, earlier runs' input, anything a
+    /// tool produced, edits) is omitted: refusing it would fail a run that was
+    /// asked something else, or every later request of the session. A withholding
     /// route also omits that other media when it would take it.
     pub fn treatment(self, entry: &ContextEntry) -> MediaTreatment {
         let (accepts, current_run, withholding) = match self {
@@ -1062,8 +1060,9 @@ mod tests {
         for (entry, expected) in [
             (image(run_input(2)), MediaTreatment::Reject),
             (pdf(run_input(2)), MediaTreatment::Reject),
-            (image(steering(2)), MediaTreatment::Reject),
-            (pdf(steering(2)), MediaTreatment::Reject),
+            // Steering never takes down the run that it joins.
+            (image(steering(2)), MediaTreatment::Omit),
+            (pdf(steering(2)), MediaTreatment::Omit),
             (image(run_input(1)), MediaTreatment::Omit),
             (pdf(run_input(1)), MediaTreatment::Omit),
             (image(steering(1)), MediaTreatment::Omit),
@@ -1113,7 +1112,7 @@ mod tests {
         let history = media_entry(1, run_input(1), "image/png", "[image]");
         let image = media_entry(2, run_input(2), "image/png", "[image]");
         let second_image = media_entry(3, run_input(2), "image/png", "[image]");
-        let pdf = media_entry(4, steering(2), "application/pdf", "[document: a.pdf]");
+        let pdf = media_entry(4, run_input(2), "application/pdf", "[document: a.pdf]");
 
         assert!(
             TEXT_ONLY
@@ -1180,7 +1179,7 @@ mod tests {
             (image(run_input(1)), MediaTreatment::Lower),
             (image(tool(2)), MediaTreatment::Lower),
             (pdf(run_input(2)), MediaTreatment::Reject),
-            (pdf(steering(2)), MediaTreatment::Reject),
+            (pdf(steering(2)), MediaTreatment::Omit),
             (pdf(run_input(1)), MediaTreatment::Omit),
             (pdf(steering(1)), MediaTreatment::Omit),
             (pdf(tool(2)), MediaTreatment::Omit),
@@ -1213,7 +1212,7 @@ mod tests {
     fn a_route_without_pdfs_names_what_it_does_not_take() {
         let image = media_entry(1, run_input(2), "image/png", "[image]");
         let pdf = media_entry(2, run_input(2), "application/pdf", "[document: a.pdf]");
-        let second_pdf = media_entry(3, steering(2), "application/pdf", "[document: b.pdf]");
+        let second_pdf = media_entry(3, run_input(2), "application/pdf", "[document: b.pdf]");
 
         match IMAGES_ONLY.reject_current_run_media(&[image.clone(), pdf.clone()]) {
             Err(LlmAdapterError::InputRejected { entry_ids, message }) => {
@@ -1351,11 +1350,16 @@ mod tests {
                 MediaTreatment::Lower,
             ),
             (
-                pdf(steering(2)),
+                pdf(run_input(2)),
                 MediaTreatment::Lower,
                 MediaTreatment::Reject,
             ),
-            // Everything else is withheld.
+            // Everything else is withheld, also what steered it.
+            (
+                image(steering(2)),
+                MediaTreatment::Omit,
+                MediaTreatment::Omit,
+            ),
             (image(tool(2)), MediaTreatment::Omit, MediaTreatment::Omit),
             (
                 image(run_input(1)),

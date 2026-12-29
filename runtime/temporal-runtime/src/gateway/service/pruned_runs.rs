@@ -79,7 +79,7 @@ mod tests {
         AppendSessionEvents, BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore,
     };
     use harness::{
-        BlobRef, CompactionPolicy, ContentRef, ContextConfig, ContextEntryInput, ContextEntryKind,
+        BlobRef, CompactionPolicy, ContentRef, ContextEntryInput, ContextEntryKind,
         ContextMessageRole, CoreAgentAction, CoreAgentCommand, CoreAgentDrive, CoreAgentState,
         LlmFinish, LlmGenerationFacts, LlmGenerationResult, LlmGenerationStatus, ModelSelection,
         ProviderApiKind, RunConfig, RunRequestCommand, RunRequestSource, RunStatus, SessionConfig,
@@ -120,19 +120,17 @@ mod tests {
             session
                 .admit(CoreAgentCommand::OpenSession {
                     config: SessionConfig {
-                        model: ModelSelection {
+                        options: harness::ModelOptions {
+                            compaction: Some(CompactionPolicy::Disabled),
+                            ..Default::default()
+                        },
+                        ..SessionConfig::new(ModelSelection {
                             api_kind: ProviderApiKind::OpenAiResponses,
                             provider_id: "openai".to_owned(),
                             model: "gpt-test".to_owned(),
-                        },
-                        generation: Default::default(),
-                        limits: Default::default(),
-                        context: ContextConfig {
-                            input_limit_tokens: None,
-                            compaction: Some(CompactionPolicy::Disabled),
-                        },
-                        features: Default::default(),
+                        })
                     },
+                    origin: Default::default(),
                 })
                 .await;
             session
@@ -194,6 +192,7 @@ mod tests {
                 },
                 run_config: RunConfig::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }))
             .await;
             loop {
@@ -338,6 +337,7 @@ mod tests {
                 },
                 run_config: RunConfig::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             })
         };
         session.admit(request(1)).await;

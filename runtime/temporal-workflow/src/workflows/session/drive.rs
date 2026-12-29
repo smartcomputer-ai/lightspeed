@@ -34,31 +34,13 @@ pub(super) async fn admit_and_append_command(
     correlation_token: Option<String>,
 ) -> anyhow::Result<CommandAdmissionResult> {
     if let Some(result) =
-        receipts::check(ctx, drive, &command, correlation_token.as_deref(), false).await?
+        receipts::check(ctx, drive, &command, correlation_token.as_deref()).await?
     {
         return Ok(result);
     }
     let interaction = matches!(command, CoreAgentCommand::RespondInteraction(_));
     let submission_id = command_submission_id(&command);
     let reissued = reissued_from_state(&command);
-    if environment_prompt_publication_is_obsolete(drive.state(), &command)
-        || environment_catalog_publication_is_obsolete(drive.state(), &command)
-        || environment_attachment_catalog_publication_is_obsolete(drive.state(), &command)
-        || vfs_skill_catalog_publication_is_obsolete(drive.state(), &command)
-    {
-        let rejection = harness::CommandRejection::new(
-            harness::CommandRejectionKind::Conflict,
-            "context observation no longer matches the configured source",
-        );
-        return Ok(CommandAdmissionResult::Rejected(AgentAdmissionFailure {
-            preparation_error: None,
-            submission_id,
-            correlation_token,
-            kind: AgentAdmissionFailureKind::RejectedCommand,
-            message: rejection.to_string(),
-            rejection: Some(rejection),
-        }));
-    }
     let action = match drive.admit_command(command, workflow_time_ms(ctx)) {
         Ok(action) => action,
         Err(CoreAgentDriveError::Command(CommandError::Rejected(rejection))) => {
@@ -188,14 +170,23 @@ pub(super) async fn process_pending_tool_batch_unparks(
     drive_until_idle(ctx, args, &mut drive).await
 }
 
+/// What a run fails with when its preparation fails: nothing here is a defect of the
+/// harness unless looking something up broke.
+fn failure_kind(error: &anyhow::Error) -> harness::RunFailureKind {
+    match error.downcast_ref::<run_preparation::PreparationFailure>() {
+        Some(failure) if failure.refused => harness::RunFailureKind::RequestRejected,
+        _ => harness::RunFailureKind::Internal,
+    }
+}
+
 /// A preparation failure or a refused step can fail the current work.
 /// A store outage, lost head or unreadable log stays fatal.
 pub(super) fn work_refusal_message(error: &anyhow::Error) -> Option<&str> {
     if let Some(error) = error.downcast_ref::<CoreAgentDriveError>() {
         return error.refusal_message();
     }
-    if let Some(error) = error.downcast_ref::<detached::PreparationFailure>() {
-        return Some(&error.0);
+    if let Some(error) = error.downcast_ref::<run_preparation::PreparationFailure>() {
+        return Some(&error.message);
     }
     if let Some(error) = error.downcast_ref::<errors::StoreDataRejection>() {
         return Some(&error.message);
@@ -239,11 +230,15 @@ async fn fail_refused_work(
     if run_id.is_none() && !drive.state().context.compaction.is_pending() {
         return Err(error);
     }
-    observability::log_step_refused(ctx, &message);
+    let kind = failure_kind(&error);
+    if kind == harness::RunFailureKind::Internal {
+        observability::log_step_refused(ctx, &message);
+    }
     let message_ref = activity_calls::put_refusal_blob(ctx, &message).await;
     if let Some(run_id) = run_id {
         let command = CoreAgentCommand::FailRun {
             run_id,
+            kind,
             message_ref,
         };
         match admit_and_append_command(ctx, &mut drive, command, None)
@@ -292,16 +287,12 @@ pub(super) async fn drive_until_idle(
     if let Some(outcome) = history_boundary_outcome(ctx, args) {
         return Ok(outcome);
     }
-    if drive.state().lifecycle.status == CoreAgentStatus::Closed {
-        ctx.state_mut(preparation::abandon_pending_run);
-    }
     loop {
         // Drain controls before planning, including at a restored Started
-        // boundary. A cancelled run never needs its detached input prepared.
-        preparation::publish_pending_tools(ctx, drive).await?;
+        // boundary. A cancelled run is never prepared.
         admissions::drain_pending_admissions(ctx, drive).await?;
-        if let Some((run_id, result)) = detached::pending_input(drive.state()) {
-            detached::prepare(ctx, drive, run_id, result).await?;
+        if run_preparation::is_due(drive.state()) {
+            run_preparation::prepare(ctx, drive).await?;
             if let Some(outcome) = drive_boundary_after_commit(ctx, args) {
                 return Ok(outcome);
             }
@@ -312,18 +303,21 @@ pub(super) async fn drive_until_idle(
                 expected_head,
                 events,
             } => {
-                if identity::starts_run(&events) && identity::enabled(ctx, expected_head.as_ref()) {
-                    identity::start(ctx, drive, events).await?;
-                } else {
-                    append_events(ctx, drive, expected_head, events).await?;
+                if workspace_syncs::before_run_end(ctx, drive, &events).await? {
+                    continue;
                 }
+                let step = CoreAgentAction::AppendEvents {
+                    expected_head,
+                    events,
+                };
+                commit_with_follow_ups(ctx, drive, step).await?;
             }
             CoreAgentAction::GenerateLlm { request } => {
                 if let control::Raced::Completed(result) =
                     call_llm_generate(ctx, drive, request).await?
                 {
                     let resume = drive.resume_generation(result, workflow_time_ms(ctx))?;
-                    commit_resume(ctx, drive, resume).await?;
+                    commit_with_follow_ups(ctx, drive, resume).await?;
                 }
             }
             CoreAgentAction::CompactContext { request } => {
@@ -331,7 +325,7 @@ pub(super) async fn drive_until_idle(
                     call_context_compact(ctx, drive, request).await?
                 {
                     let resume = drive.resume_context_compaction(result, workflow_time_ms(ctx))?;
-                    commit_resume(ctx, drive, resume).await?;
+                    commit_with_follow_ups(ctx, drive, resume).await?;
                 }
             }
             CoreAgentAction::InvokeTools { request } => {
@@ -362,26 +356,48 @@ pub(super) async fn drive_until_idle(
     }
 }
 
-/// Store the append a resume returned, the only copy of an activity's result.
-/// A resume that proposes nothing has nothing to keep, and the next plan decides.
-pub(super) async fn commit_resume(
+/// Store a step together with everything that follows from it, up to the next model
+/// call, tool call or wait. So a call is stored as started before it runs and its
+/// result before a model sees it, each with one trip to the store. The step may be the
+/// only copy of an activity's result. One that proposes nothing has nothing to keep,
+/// and the next plan decides.
+pub(super) async fn commit_with_follow_ups(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
     drive: &mut CoreAgentDrive,
-    resume: CoreAgentAction,
+    step: CoreAgentAction,
 ) -> anyhow::Result<()> {
+    // Also what a compaction or a generation held back: it goes before the next one.
+    let waiting = ctx.state(|state| !state.pending_admissions.is_empty());
+    let holds_run_end = workspace_syncs::holds_run_end(ctx, drive);
+    let step = drive.follow_up(step, workflow_time_ms(ctx), |state, next| {
+        // A stop or a steer counts from here on, and a context entry that has lost its
+        // source goes before the next request.
+        holds_run_end(next) || waiting || next_cleanup_command(state).is_some()
+    })?;
     if let CoreAgentAction::AppendEvents {
         expected_head,
         events,
-    } = resume
+    } = step
     {
         append_events(ctx, drive, expected_head, events).await?;
     }
     Ok(())
 }
 
+/// Context entries whose source is gone, one at a time. This uses only recorded source
+/// identity and performs no discovery, including when selection changed in a tool
+/// result during an active run.
+fn next_cleanup_command(state: &CoreAgentState) -> Option<CoreAgentCommand> {
+    invalid_environment_prompt_command(state)
+        .or_else(|| retired_environment_platform_catalog_command(state))
+        .or_else(|| invalid_environment_catalog_command(state))
+        .or_else(|| invalid_environment_attachment_catalog_command(state))
+        .or_else(|| invalid_vfs_skill_catalog_command(state))
+}
+
 /// What the drive does after each arm's commit, before it plans again: roll over if
 /// that is due, or hand over to the outer loop so transport work goes out now. A
-/// spawned job or sub-agent starts before the next generation instead of when the
+/// spawned sub-agent starts before the next generation instead of when the
 /// run next parks. Only a commit or a pre-empting admission gets here, so a yield
 /// always follows real progress.
 fn drive_boundary_after_commit(
@@ -528,10 +544,7 @@ pub(super) fn should_close_on_terminal(args: &AgentSessionArgs, state: &CoreAgen
         && state.runs.active.is_none()
         && state.runs.queued.is_empty()
         && !state.context.compaction.is_pending()
-        && !state
-            .promises
-            .pending()
-            .any(|promise| promise.scope == harness::PromiseScope::Session)
+        && state.promises.pending_followups().next().is_none()
 }
 
 pub(super) async fn append_events(
@@ -566,28 +579,11 @@ pub(super) async fn append_events(
         }
         state.queue_emissions_for_entries(&entries)?;
         state.execution_has_rollover_checkpoint = true;
-        if state.core_state.lifecycle.status == CoreAgentStatus::Closed {
-            preparation::abandon_pending_run(state);
-            state.pending_toolsets.clear();
-        }
         Ok(())
     })
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    // Invalidation uses only recorded source identity. It performs no discovery,
-    // including when selection changed in a tool result during an active run.
-    if let Some(command) = invalid_environment_prompt_command(drive.state()) {
-        Box::pin(append_command(ctx, drive, command)).await?;
-    }
-    if let Some(command) = retired_environment_platform_catalog_command(drive.state()) {
-        Box::pin(append_command(ctx, drive, command)).await?;
-    }
-    if let Some(command) = invalid_environment_catalog_command(drive.state()) {
-        Box::pin(append_command(ctx, drive, command)).await?;
-    }
-    if let Some(command) = invalid_environment_attachment_catalog_command(drive.state()) {
-        Box::pin(append_command(ctx, drive, command)).await?;
-    }
-    if let Some(command) = invalid_vfs_skill_catalog_command(drive.state()) {
+    // Each cleanup looks for the next one itself once it is stored.
+    if let Some(command) = next_cleanup_command(drive.state()) {
         Box::pin(append_command(ctx, drive, command)).await?;
     }
     Ok(entries)
@@ -616,111 +612,85 @@ pub(super) fn drive_from_state(
     Ok(CoreAgentDrive::from_replayed(session_id, core_state))
 }
 
-fn vfs_skill_discovery_enabled(state: &CoreAgentState) -> bool {
-    state
-        .lifecycle
-        .config
-        .as_ref()
-        .and_then(|config| config.features.vfs.as_ref())
-        .and_then(|feature| feature.skills.as_ref())
-        .is_some()
-}
-
+/// Skills of attached workspaces, once the configuration looks for none.
 pub(super) fn invalid_vfs_skill_catalog_command(
     state: &CoreAgentState,
 ) -> Option<CoreAgentCommand> {
-    let key = ContextEntryKey::new("runtime.catalog.skills.vfs");
-    let entry = harness::current_context_entry(state, &key)?;
-    (state.lifecycle.status == CoreAgentStatus::Open
-        && entry.origin.as_deref() == Some("runtime.vfs.skills")
-        && !vfs_skill_discovery_enabled(state))
-    .then_some(CoreAgentCommand::RemoveContext {
-        expected_revision: None,
-        key,
+    let config = state.lifecycle.config.as_ref();
+    let enabled = config
+        .and_then(|config| config.workspaces.as_ref())
+        .is_some_and(|workspaces| workspaces.skills);
+    remove_entry(state, "runtime.catalog.skills.vfs", |origin| {
+        origin == "runtime.vfs.skills" && !enabled
     })
-}
-
-pub(super) fn vfs_skill_catalog_publication_is_obsolete(
-    state: &CoreAgentState,
-    command: &CoreAgentCommand,
-) -> bool {
-    let CoreAgentCommand::UpsertContext { key, entry, .. } = command else {
-        return false;
-    };
-    key.as_str() == "runtime.catalog.skills.vfs"
-        && entry.origin.as_deref() == Some("runtime.vfs.skills")
-        && (state.runs.active.is_some()
-            || !state.runs.queued.is_empty()
-            || !vfs_skill_discovery_enabled(state))
 }
 
 const ENVIRONMENT_PROMPT_KEY: &str = "instructions.110.environment";
 
+/// Instructions of a machine that the session has left, or may not read them from.
 pub(super) fn invalid_environment_prompt_command(
     state: &CoreAgentState,
 ) -> Option<CoreAgentCommand> {
-    let key = ContextEntryKey::new(ENVIRONMENT_PROMPT_KEY);
-    let entry = harness::current_context_entry(state, &key)?;
-    let source = entry
-        .origin
-        .as_deref()?
-        .strip_prefix("runtime.environment:")?;
-    let enabled = state
-        .lifecycle
-        .config
-        .as_ref()
-        .and_then(|config| config.features.environments.as_ref())
-        .is_some_and(|feature| feature.prompts.is_some());
-    (state.lifecycle.status == CoreAgentStatus::Open
-        && (!enabled
-            || state
-                .environment
-                .active_environment_id
-                .as_ref()
-                .map(|id| id.as_str())
-                != Some(source)))
-    .then_some(CoreAgentCommand::RemoveContext {
-        expected_revision: None,
-        key,
+    remove_entry(state, ENVIRONMENT_PROMPT_KEY, |origin| {
+        is_from_other_machine(state, origin, |environment_use| {
+            environment_use.instructions
+        })
     })
 }
 
-pub(super) fn environment_prompt_publication_is_obsolete(
+/// Skills of a machine that the session has left, or may not read them from.
+pub(super) fn invalid_environment_catalog_command(
     state: &CoreAgentState,
-    command: &CoreAgentCommand,
-) -> bool {
-    let CoreAgentCommand::ReplaceContextPrefix { entries, .. } = command else {
-        return false;
-    };
-    let Some(entry) = entries.get(&ContextEntryKey::new(ENVIRONMENT_PROMPT_KEY)) else {
-        return false;
-    };
-    let Some(source) = entry
-        .origin
-        .as_deref()
-        .and_then(|origin| origin.strip_prefix("runtime.environment:"))
-    else {
-        return false;
-    };
-    let enabled = state
-        .lifecycle
-        .config
-        .as_ref()
-        .and_then(|config| config.features.environments.as_ref())
-        .is_some_and(|feature| feature.prompts.is_some());
-    !enabled
-        || state
-            .environment
-            .active_environment_id
-            .as_ref()
-            .map(|id| id.as_str())
-            != Some(source)
-        || ((state.runs.active.is_some() || !state.runs.queued.is_empty())
-            && harness::current_context_entry(state, &ContextEntryKey::new(ENVIRONMENT_PROMPT_KEY))
-                .is_none_or(|current| current.content != entry.content))
+) -> Option<CoreAgentCommand> {
+    remove_entry(state, "runtime.catalog.skills.environment", |origin| {
+        is_from_other_machine(state, origin, |environment_use| environment_use.skills)
+    })
 }
 
-const ENVIRONMENT_ATTACHMENT_CATALOG_KEY: &str = "runtime.catalog.environments";
+/// What the session is told about its machine, once it has none. After a move, the next
+/// refresh replaces it and says so.
+pub(super) fn invalid_environment_attachment_catalog_command(
+    state: &CoreAgentState,
+) -> Option<CoreAgentCommand> {
+    remove_entry(state, "runtime.catalog.environments", |_| {
+        state.environment().is_none()
+    })
+}
+
+fn is_from_other_machine(
+    state: &CoreAgentState,
+    origin: &str,
+    enabled: impl Fn(&harness::EnvironmentUse) -> bool,
+) -> bool {
+    origin
+        .strip_prefix("runtime.environment:")
+        .is_some_and(|source| {
+            !state
+                .environment()
+                .is_some_and(|(environment, environment_use)| {
+                    environment.environment_id == source && enabled(environment_use)
+                })
+        })
+}
+
+/// Remove a published entry if `is_gone` says so of its origin. Uses recorded facts only,
+/// and looks nothing up.
+fn remove_entry(
+    state: &CoreAgentState,
+    key: &str,
+    is_gone: impl Fn(&str) -> bool,
+) -> Option<CoreAgentCommand> {
+    let key = ContextEntryKey::new(key);
+    let entry = harness::current_context_entry(state, &key)?;
+    let gone = entry.origin.as_deref().is_some_and(is_gone);
+    (state.lifecycle.status == CoreAgentStatus::Open && gone).then_some(
+        CoreAgentCommand::RemoveContext {
+            expected_revision: None,
+            key,
+        },
+    )
+}
+
 pub(super) const RETIRED_ENVIRONMENT_PLATFORM_CATALOG_KEY: &str =
     "runtime.catalog.active_environment";
 
@@ -735,97 +705,6 @@ pub(super) fn retired_environment_platform_catalog_command(
             expected_revision: None,
             key,
         })
-}
-
-fn environment_attachment_catalog_matches(state: &CoreAgentState, origin: Option<&str>) -> bool {
-    state
-        .lifecycle
-        .config
-        .as_ref()
-        .is_some_and(|config| config.features.environments.is_some())
-        && origin == Some("runtime.environments")
-}
-
-/// The directory belongs to the attachment feature, independently of selection.
-/// It is removed when that feature is off, until the next refresh.
-pub(super) fn invalid_environment_attachment_catalog_command(
-    state: &CoreAgentState,
-) -> Option<CoreAgentCommand> {
-    let key = ContextEntryKey::new(ENVIRONMENT_ATTACHMENT_CATALOG_KEY);
-    let entry = harness::current_context_entry(state, &key)?;
-    (state.lifecycle.status == CoreAgentStatus::Open
-        && !environment_attachment_catalog_matches(state, entry.origin.as_deref()))
-    .then_some(CoreAgentCommand::RemoveContext {
-        expected_revision: None,
-        key,
-    })
-}
-
-pub(super) fn environment_attachment_catalog_publication_is_obsolete(
-    state: &CoreAgentState,
-    command: &CoreAgentCommand,
-) -> bool {
-    matches!(command, CoreAgentCommand::UpsertContext { key, entry, .. }
-        if key.as_str() == ENVIRONMENT_ATTACHMENT_CATALOG_KEY
-            && !environment_attachment_catalog_matches(state, entry.origin.as_deref()))
-}
-
-pub(super) fn invalid_environment_catalog_command(
-    state: &CoreAgentState,
-) -> Option<CoreAgentCommand> {
-    let key = ContextEntryKey::new("runtime.catalog.skills.environment");
-    let entry = harness::current_context_entry(state, &key)?;
-    let source = entry
-        .origin
-        .as_deref()?
-        .strip_prefix("runtime.environment:")?;
-    let enabled = state
-        .lifecycle
-        .config
-        .as_ref()
-        .and_then(|config| config.features.environments.as_ref())
-        .is_some_and(|feature| feature.skills.is_some());
-    (state.lifecycle.status == CoreAgentStatus::Open
-        && (!enabled
-            || state
-                .environment
-                .active_environment_id
-                .as_ref()
-                .map(|id| id.as_str())
-                != Some(source)))
-    .then_some(CoreAgentCommand::RemoveContext {
-        expected_revision: None,
-        key,
-    })
-}
-
-pub(super) fn environment_catalog_publication_is_obsolete(
-    state: &CoreAgentState,
-    command: &CoreAgentCommand,
-) -> bool {
-    let CoreAgentCommand::UpsertContext { key, entry, .. } = command else {
-        return false;
-    };
-    if key.as_str() != "runtime.catalog.skills.environment" {
-        return false;
-    }
-    state.runs.active.is_some()
-        || !state.runs.queued.is_empty()
-        || !state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.environments.as_ref())
-            .is_some_and(|feature| feature.skills.is_some())
-        || entry
-            .origin
-            .as_deref()
-            .and_then(|origin| origin.strip_prefix("runtime.environment:"))
-            != state
-                .environment
-                .active_environment_id
-                .as_ref()
-                .map(|id| id.as_str())
 }
 
 #[cfg(test)]
@@ -875,6 +754,7 @@ mod tests {
         assert!(reissued_from_state(&CoreAgentCommand::FailRun {
             run_id: harness::RunId::new(1),
             message_ref: BlobRef::from_bytes(b"the reason"),
+            kind: harness::RunFailureKind::Internal,
         }));
     }
 }

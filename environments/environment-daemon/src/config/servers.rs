@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail, ensure};
 use environment_protocol::{
     data::{
         exec::{CommandSpec, ExecInput},
-        server::{SERVER_KEY_ENV, ServerCapabilities, ServerDescriptor, ServerLimits},
+        server::{ServerCapabilities, ServerDescriptor, ServerLimits},
     },
     ids::{ServerDriverId, ServerName},
     metadata::DisplayName,
@@ -42,7 +42,7 @@ const MAX_IDLE_STOP: Duration = READ_LEASE;
 /// caller's retry to find its reply, short enough to hold little output.
 const TIMED_RETENTION: Duration = Duration::from_secs(5 * 60);
 /// How long a terminal, fully consumed instance keeps its record, journal
-/// tail and send receipts, matching the job record retention.
+/// tail and send receipts.
 const RECORD_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How long a terminal instance nobody read to its end keeps the same. An
 /// abandoned journal may hold `maxUnacknowledgedBytes`, so it cannot stay
@@ -56,6 +56,8 @@ const SECTIONS: [(&str, &str); 2] = [("agentServers", "acp"), ("mcpServers", "mc
 pub(crate) struct ServerLaunch {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// Variable of the server, to the variable of the environment it reads.
+    pub env_from: BTreeMap<String, String>,
 }
 
 pub(crate) struct ServerSettings {
@@ -64,8 +66,8 @@ pub(crate) struct ServerSettings {
     pub limits: ServerLimits,
 }
 
-/// One server in the standard MCP stdio shape. `displayName` is the only
-/// addition. Unknown members are refused: ignoring one, such as another
+/// One server in the standard MCP stdio shape. `displayName` and `envFrom` are
+/// the only additions. Unknown members are refused: ignoring one, such as another
 /// client's `disabled`, would run a server its operator switched off.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -75,6 +77,8 @@ struct LaunchDefinition {
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
+    #[serde(default)]
+    env_from: BTreeMap<String, String>,
     #[serde(default, rename = "type")]
     transport: Option<String>,
     #[serde(default)]
@@ -190,17 +194,37 @@ fn server(
         cwd: None,
         env: definition.env,
         secret_env: BTreeMap::new(),
+        secret_files: None,
         input: ExecInput::Pipe {},
         timeout_ms: None,
+        folders: Vec::new(),
     };
     crate::exec::validate_command(&spec, "server")?;
+    for name in definition
+        .env_from
+        .iter()
+        .flat_map(|(name, source)| [name, source])
+    {
+        crate::exec::validate_env_name(name, "envFrom")?;
+    }
     ensure!(
         !spec
             .env
             .keys()
-            .any(|name| super::is_scrubbed_env_name(name) || same_env_name(name, SERVER_KEY_ENV)),
-        "sets a daemon-reserved environment variable"
+            .chain(definition.env_from.keys())
+            .chain(definition.env_from.values())
+            .any(|name| crate::servers::is_reserved(name)),
+        "uses a daemon-reserved environment variable"
     );
+    let names: Vec<_> = spec.env.keys().chain(definition.env_from.keys()).collect();
+    for (index, name) in names.iter().enumerate() {
+        ensure!(
+            !names[..index]
+                .iter()
+                .any(|other| same_env_name(name, other)),
+            "sets {name} twice; use either env or envFrom"
+        );
+    }
     // Resolve before accepting any caller-selected cwd.
     let path = spec
         .env
@@ -224,6 +248,7 @@ fn server(
         ServerLaunch {
             argv: spec.argv,
             env: spec.env,
+            env_from: definition.env_from,
         },
     ))
 }
@@ -390,6 +415,12 @@ mod tests {
         // envd alone says which key a process serves.
         let mut keyed = definition();
         keyed["env"] = json!({"LIGHTSPEED_SERVER_KEY": "someone-else"});
+        let mut renamed_reserved = definition();
+        renamed_reserved["envFrom"] = json!({"LIGHTSPEED_SERVER_KEY": "KEY"});
+        let mut from_reserved = definition();
+        from_reserved["envFrom"] = json!({"KEY": "LIGHTSPEED_ENVD_REGISTRATION_KEY"});
+        let mut twice = definition();
+        twice["envFrom"] = json!({"LOCAL_SETTING": "OTHER"});
         let mut commandless = definition();
         commandless.as_object_mut().unwrap().remove("command");
         for value in [
@@ -397,6 +428,9 @@ mod tests {
             json!({"agentServers": {"one": missing}}),
             json!({"mcpServers": {"one": reserved}}),
             json!({"mcpServers": {"one": keyed}}),
+            json!({"mcpServers": {"one": renamed_reserved}}),
+            json!({"mcpServers": {"one": from_reserved}}),
+            json!({"mcpServers": {"one": twice}}),
             json!({"mcpServers": {"one": commandless}}),
             json!({"mcpServers": {"not a name": definition()}}),
             json!({"agents": []}),

@@ -702,7 +702,7 @@ mod tests {
     async fn arbitrary_joined_workflow_does_not_inherit_substrate_output_schema() {
         let blobs = InMemoryBlobStore::new();
         let target = ToolTarget::api_kind(ProviderApiKind::OpenAiResponses);
-        let tool = builtin("env.job_run");
+        let tool = builtin("env.run_process");
         let ordinary = resolve(&blobs, &target, std::slice::from_ref(&tool))
             .await
             .unwrap()

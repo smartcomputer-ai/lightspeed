@@ -125,7 +125,7 @@ of work:
 | --- | --- |
 | `npm run check` | The generated SDK, the OpenAPI document, the builds of the SDK and the CLI, and the next three rows. |
 | `npm run typecheck` and `npm run test` | All TypeScript packages. |
-| `npm run check:dev` | The launcher and its shell scripts. |
+| `npm run check:dev` | The launcher and its shell scripts, and the scripts of the benchmark. |
 | `npm run test:scripts` | The scripts of CI and the release. These tests also need Cargo. |
 | `npm run check:docs` | That every relative link in the Markdown files leads to a file. `npm run check` does not run it. |
 
@@ -191,28 +191,26 @@ cargo test -p tools --test daemon_round_trip --locked model_tools_with_powershel
 
 The live suite covers shared data conformance against the real executable,
 installed shell selection, direct argv and binary pipe reconnection, ConPTY
-input/interruption, read-only capabilities, daemon death and durable job
-recovery, interrupted transfers at three phases, concurrent publishers on
-independent sockets, and receipt replay after restart. Tests use separate
+input/interruption, read-only capabilities, files in parts, and daemon death. Tests use separate
 temporary workspaces/state and own their daemon processes, so they may run in
 parallel. The additional model-tool test exercises edit, build, and test through
 the shell adapters. Neither suite covers service installation or upgrades.
 
-VFS transfer coverage uses real Temporal, PostgreSQL, MinIO, and an envd that
+The tests for large files use real Temporal, PostgreSQL, MinIO, and an envd that
 registers with a temporary local gateway. Its scripted model exercises each
 provider's tool presentation without a model key. On Linux or macOS, run:
 
 ```bash
 source scripts/dev/env.sh
-cargo test -p temporal-runtime --test vfs_transfer_live -- --ignored --test-threads=1
+cargo test -p temporal-runtime --test file_contents_live -- --ignored --test-threads=1
 cargo test -p store-pg --test store_pg_live \
   pg_live_streamed_blobs_verify_ranges_reuse_and_reject_corruption \
   -- --ignored --test-threads=1
 ```
 
-These tests cover the permissions of a profile, transfers of many and of large
-binary files, replacement, reuse of stored content, executable flags, and the
-integrity of streamed blobs.
+These tests cover the permissions of a profile, large binary files from a machine into
+the store and back, prompts and skills from both places, and the integrity of streamed
+blobs.
 
 Temporal live tests share the local Temporal and PostgreSQL state. Always use
 `--test-threads=1`, including filtered runs, and don't run these suites
@@ -257,6 +255,21 @@ cargo test -p temporal-runtime --test subagents_live \
   external::parent_discovers_and_reuses_an_installed_environment_reviewer \
   -- --ignored --test-threads=1
 ```
+
+## Measure the speed
+
+Two [benchmarks](../../scripts/bench/README.md) use real services and a scripted model.
+One measures the time that the runtime adds to an agent's command, the other connected
+workspaces with 50,000 files. Run them before and after a change to one of these paths,
+on the same computer:
+
+```bash
+cargo build --release -p temporal-runtime -p environment-daemon
+node scripts/bench/commands.mjs
+node scripts/bench/workspaces.mjs
+```
+
+They need no model key, and remove everything that they start.
 
 ## Evaluate model and tool behavior
 

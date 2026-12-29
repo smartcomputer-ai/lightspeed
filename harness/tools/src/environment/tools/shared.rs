@@ -16,12 +16,6 @@ pub(crate) fn unsupported_capability(message: impl Into<String>) -> ToolError {
 
 pub(crate) fn unsupported_process_capability() -> ToolError {
     unsupported_capability(
-        "environment_process_unavailable: the active environment does not expose process execution",
-    )
-}
-
-pub(crate) fn unsupported_job_capability() -> ToolError {
-    unsupported_capability(
-        "environment_jobs_unavailable: the active environment does not expose durable jobs",
+        "environment_process_unavailable: this session's environment does not expose process execution",
     )
 }

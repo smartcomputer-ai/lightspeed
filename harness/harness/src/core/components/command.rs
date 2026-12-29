@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    BlobRef, ContextEntryInput, ContextEntryKey, DeclaredSessionWorkflowTools, EnvironmentId,
+    BlobRef, ConfigOrigin, ContextEntryInput, ContextEntryKey, DeclaredSessionWorkflowTools,
     InteractionResponseCommand, PromiseId, PromiseResolution, RunId, RunRequestCommand,
     SessionConfig, SubmissionId, ToolId, ToolPatch, ToolSpec, UnparkToolBatchCommand,
     WorkflowToolDeclaration, WorkflowToolInvocationId,
@@ -24,12 +24,14 @@ pub fn queued_steering_submission_id(queued_run_id: RunId) -> SubmissionId {
 pub enum CoreAgentCommand {
     OpenSession {
         config: SessionConfig,
+        origin: ConfigOrigin,
     },
     /// Trusted declared-session creation path. The lifecycle controller and
     /// independently addressed workflow tools are admitted once, atomically
     /// with the lifecycle open event.
     OpenDeclaredSession {
         config: SessionConfig,
+        origin: ConfigOrigin,
         session_universe_id: Uuid,
         workflow_tools: DeclaredSessionWorkflowTools,
     },
@@ -44,13 +46,19 @@ pub enum CoreAgentCommand {
     /// Replace the session config with a complete document. The previous
     /// config is not consulted beyond validation (provider and API-kind pinning) and the
     /// revision guard; anything omitted from the document reverts to
-    /// defaults. Putting an identical document on an open, idle session at the
-    /// expected revision is an idempotent no-op; a busy session refuses it like
-    /// any other replacement.
+    /// defaults. An identical document of the same origin is an idempotent no-op,
+    /// and one of another origin is recorded. A busy session refuses either.
     ReplaceSessionConfig {
         #[serde(default)]
         expected_revision: Option<u64>,
         config: SessionConfig,
+        origin: ConfigOrigin,
+    },
+    /// Record that a newer configuration does not fit. The session keeps the one it
+    /// has. Allowed whenever a replacement would be.
+    RefuseSessionConfig {
+        origin: ConfigOrigin,
+        message: String,
     },
     ReplaceTools {
         #[serde(default)]
@@ -62,10 +70,6 @@ pub enum CoreAgentCommand {
         expected_revision: Option<u64>,
         patch: ToolPatch,
     },
-    SetActiveEnvironment {
-        environment_id: EnvironmentId,
-    },
-    ClearActiveEnvironment,
     UpsertContext {
         #[serde(default)]
         expected_revision: Option<u64>,
@@ -134,6 +138,7 @@ pub enum CoreAgentCommand {
     /// this an idempotent no-op.
     FailRun {
         run_id: RunId,
+        kind: crate::RunFailureKind,
         message_ref: BlobRef,
     },
     UnparkToolBatch(UnparkToolBatchCommand),
@@ -144,9 +149,10 @@ pub enum CoreAgentCommand {
         promise_id: PromiseId,
         resolution: PromiseResolution,
     },
-    /// Materialize the active detached result before its first turn.
-    PrepareDetachedRun {
+    /// The host has looked up what the active run needs, so its first turn can start.
+    PrepareRun {
         run_id: RunId,
+        /// As on [`crate::RunEvent::Prepared`].
         input: Vec<ContextEntryInput>,
         model_facts: crate::RunModelFacts,
     },
@@ -185,6 +191,9 @@ pub enum CoreAgentCommand {
         origin: crate::CodeToolOrigin,
         result: crate::ToolInvocationResult,
         claim_observed_at_ms: u64,
+        /// As on [`crate::ToolBatchUnparkOutput::AwaitTool`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delivered: Vec<crate::PromiseId>,
     },
     CloseCodeToolScope {
         execution_id: String,

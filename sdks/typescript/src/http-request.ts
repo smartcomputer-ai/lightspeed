@@ -65,7 +65,7 @@ export function prepareHttpRequest<M extends OperationId>(
     switch (parameter["x-lightspeed-encoding"]) {
       case "repeated":
         if (!Array.isArray(value)) throw new LightspeedParameterError(`${parameter.name} must be an array`);
-        for (const item of value) url.searchParams.append(parameter.name, String(item));
+        for (const item of value) url.searchParams.append(parameter.name, typeof item === "object" ? JSON.stringify(item) : String(item));
         break;
       case "json": url.searchParams.set(parameter.name, JSON.stringify(value)); break;
       default: url.searchParams.set(parameter.name, String(value));

@@ -172,12 +172,10 @@ pub(super) fn validate_mcp_server_credential(
     }
 }
 
-/// Resolve one declared config attachment against its catalog record and credential
-/// into the remote MCP tool spec. Shared by put-time validation and toolset
-/// reconciliation, so what refuses a newly named attachment is what leaves an
-/// already attached one out of a later run.
-pub(super) fn mcp_tool_from_config_attachment(
-    attachment: &harness::McpServerAttachment,
+/// The tool spec of a server from its catalog record and credential. The record alone says
+/// which tools it offers and how they are called. What refuses a server that somebody names
+/// is what leaves it out of a later run.
+pub(super) fn mcp_tool_from_record(
     record: &mcp::McpServerRecord,
     credential: Option<&credentials::CredentialRecord>,
 ) -> Result<harness::ToolSpec, AgentApiError> {
@@ -197,20 +195,6 @@ pub(super) fn mcp_tool_from_config_attachment(
         mcp::McpServerStatus::Active | mcp::McpServerStatus::Unverified => {}
     }
 
-    let allowed_tools = match &attachment.tools {
-        Some(tools) => {
-            if let Some(allowed) = &record.allowed_tools
-                && let Some(tool) = tools.iter().find(|tool| !allowed.contains(tool))
-            {
-                return Err(AgentApiError::invalid_request(format!(
-                    "MCP tool {tool} is outside the allowlist for server {}",
-                    record.server_id
-                )));
-            }
-            Some(tools.clone())
-        }
-        None => record.allowed_tools.clone(),
-    };
     let tool_id = default_mcp_tool_id(&record.default_server_label)?;
     validate_server_auth(record, credential)?;
     Ok(harness::ToolSpec {
@@ -225,7 +209,7 @@ pub(super) fn mcp_tool_from_config_attachment(
             record_revision: record.revision,
             server_label: record.default_server_label.clone(),
             description_ref: None,
-            allowed_tools,
+            allowed_tools: record.allowed_tools.clone(),
             execution: harness_execution(record.execution),
             exposure: harness_exposure(record.exposure),
             approval: harness_approval(api_approval(record.approval)),
@@ -235,14 +219,11 @@ pub(super) fn mcp_tool_from_config_attachment(
     })
 }
 
-/// The one tool spec that stands for the MCP servers of the session's active
-/// environment. Nothing is resolved here: which environment is active, which
-/// servers it advertises and whether the session may run them are decided
-/// when a request is built or a call is dispatched, so preparing a toolset
-/// never wakes an environment.
-fn environment_mcp_tool(
-    environment: &harness::EnvironmentMcpConfig,
-) -> Result<harness::ToolSpec, AgentApiError> {
+/// The one tool spec that stands for the MCP servers of the session's machine. They are
+/// always found by searching, so the list of tools doesn't depend on the machine. Which
+/// ones it has is decided when a request is built or a call is dispatched, so preparing a
+/// toolset never wakes it.
+fn environment_mcp_tool() -> Result<harness::ToolSpec, AgentApiError> {
     Ok(harness::ToolSpec {
         id: default_mcp_tool_id(harness::ENVIRONMENT_MCP_SERVER_ID)?,
         execution: harness::ToolExecutionSpec::new(
@@ -256,13 +237,10 @@ fn environment_mcp_tool(
             description_ref: None,
             allowed_tools: None,
             execution: harness::RemoteMcpExecution::Runtime,
-            exposure: environment.exposure,
-            approval: environment.approval.clone(),
+            exposure: harness::RemoteMcpExposure::Search,
+            approval: harness::RemoteMcpApprovalPolicy::Never,
             defer_loading: None,
-            environment: Some(harness::RemoteMcpEnvironment {
-                servers: environment.servers.clone(),
-                active: None,
-            }),
+            environment: Some(harness::RemoteMcpEnvironment::default()),
         }),
         parallelism: harness::ToolParallelism::ParallelSafe,
     })
@@ -276,7 +254,7 @@ pub(crate) struct McpInventory {
 }
 
 pub(crate) struct UnavailableMcpServer {
-    pub(crate) attachment: harness::McpServerAttachment,
+    pub(crate) server_id: String,
     pub(crate) error: AgentApiError,
 }
 
@@ -334,32 +312,39 @@ fn mcp_catalog_text(unavailable: &[UnavailableMcpServer]) -> String {
     for server in unavailable {
         text.push_str(&format!(
             "- {}: {}\n",
-            server.attachment.server_id, server.error.message
+            server.server_id, server.error.message
         ));
     }
     text
 }
 
-impl super::session_preparation::SessionPreparationService {
-    async fn resolve_mcp_attachment(
+/// The servers that a configuration attaches and their credentials, as they are now.
+struct McpRecords {
+    servers: BTreeMap<String, mcp::McpServerRecord>,
+    credentials: BTreeMap<(uuid::Uuid, credentials::CredentialId), credentials::CredentialRecord>,
+}
+
+impl McpRecords {
+    fn resolve(
         &self,
-        attachment: &harness::McpServerAttachment,
-    ) -> Result<(harness::ToolSpec, mcp::McpServerRecord), AgentApiError> {
-        let server_id = parse_mcp_server_id(attachment.server_id.clone())?;
+        server_id: &str,
+    ) -> Result<(harness::ToolSpec, &mcp::McpServerRecord), AgentApiError> {
+        let server_id = parse_mcp_server_id(server_id.to_owned())?;
         let record = self
-            .store
-            .read_server(&server_id)
-            .await
-            .map_err(map_mcp_error)?;
-        // The credential is read from the vault the server names, which may be
-        // one of the universe's shared vaults.
+            .servers
+            .get(server_id.as_str())
+            .ok_or_else(|| map_mcp_error(mcp::McpRegistryError::NotFound { server_id }))?;
         let credential = match (&record.credential_id, record.credential_vault_id) {
             (Some(credential_id), Some(vault_id)) => Some(
-                self.store
-                    .for_vault(vault_id)
-                    .read_credential(credential_id)
-                    .await
-                    .map_err(map_credential_error)?,
+                self.credentials
+                    .get(&(vault_id, credential_id.clone()))
+                    .ok_or_else(|| {
+                        map_credential_error(
+                            credentials::CredentialRegistryError::CredentialNotFound {
+                                credential_id: credential_id.clone(),
+                            },
+                        )
+                    })?,
             ),
             (Some(credential_id), None) => {
                 return Err(AgentApiError::internal(format!(
@@ -369,8 +354,42 @@ impl super::session_preparation::SessionPreparationService {
             }
             (None, _) => None,
         };
-        let tool = mcp_tool_from_config_attachment(attachment, &record, credential.as_ref())?;
+        let tool = mcp_tool_from_record(record, credential)?;
         Ok((tool, record))
+    }
+}
+
+impl super::session_preparation::SessionPreparationService {
+    /// Two queries, however many servers there are.
+    async fn mcp_records(&self, server_ids: &[String]) -> Result<McpRecords, AgentApiError> {
+        // An ID that is none is reported with the others that don't resolve.
+        let server_ids = server_ids
+            .iter()
+            .filter_map(|server_id| mcp::McpServerId::try_new(server_id.clone()).ok())
+            .collect::<Vec<_>>();
+        let servers = self
+            .store
+            .read_servers(&server_ids)
+            .await
+            .map_err(map_mcp_error)?;
+        // A credential is in the vault that its server names, which may be one of the
+        // universe's shared vaults.
+        let credentials = servers
+            .iter()
+            .filter_map(|server| Some((server.credential_vault_id?, server.credential_id.clone()?)))
+            .collect::<Vec<_>>();
+        let credentials = self
+            .store
+            .read_vault_credentials(&credentials)
+            .await
+            .map_err(map_credential_error)?;
+        Ok(McpRecords {
+            servers: servers
+                .into_iter()
+                .map(|server| (server.server_id.as_str().to_owned(), server))
+                .collect(),
+            credentials,
+        })
     }
 
     /// Resolve the config's declared MCP attachments against the catalog as it is
@@ -379,20 +398,18 @@ impl super::session_preparation::SessionPreparationService {
     /// it for the first time should hear no.
     pub(crate) async fn mcp_inventory(
         &self,
-        features: &harness::FeaturesConfig,
+        config: &SessionConfig,
     ) -> Result<McpInventory, AgentApiError> {
         let mut tools = BTreeMap::new();
         let mut unavailable = Vec::new();
-        let Some(mcp) = features.mcp.as_ref() else {
-            return Ok(McpInventory { tools, unavailable });
-        };
+        let records = self.mcp_records(&config.mcp_servers).await?;
         let mut search_descriptions = Vec::new();
-        for attachment in &mcp.servers {
-            let (tool, record) = match self.resolve_mcp_attachment(attachment).await {
+        for server_id in &config.mcp_servers {
+            let (tool, record) = match records.resolve(server_id) {
                 Ok(resolved) => resolved,
                 Err(error) if mcp_attachment_is_unavailable(&error) => {
                     unavailable.push(UnavailableMcpServer {
-                        attachment: attachment.clone(),
+                        server_id: server_id.clone(),
                         error,
                     });
                     continue;
@@ -415,28 +432,29 @@ impl super::session_preparation::SessionPreparationService {
                 )));
             }
         }
-        if let Some(environment) = &mcp.environment {
-            let tool = environment_mcp_tool(environment)?;
-            if mcp
-                .servers
+        if config
+            .machine()
+            .is_some_and(|(_, environment_use)| environment_use.mcp_servers)
+        {
+            let tool = environment_mcp_tool()?;
+            if config
+                .mcp_servers
                 .iter()
-                .any(|attachment| attachment.server_id == harness::ENVIRONMENT_MCP_SERVER_ID)
+                .any(|server_id| server_id == harness::ENVIRONMENT_MCP_SERVER_ID)
                 || tools.insert(tool.id.clone(), tool).is_some()
             {
                 return Err(AgentApiError::invalid_request(format!(
-                    "an attached MCP server is named like the environment's servers ({}); \
-                     rename its label or detach it to use environment MCP servers",
+                    "an MCP server is named like the servers of the machine ({}); \
+                     rename its label or leave it out",
                     harness::ENVIRONMENT_MCP_SERVER_ID
                 )));
             }
-            if environment.exposure == harness::RemoteMcpExposure::Search {
-                search_descriptions.push(format!(
-                    "{}: MCP servers installed on the active environment; a tool is named \
-                     <server>{}<tool>, and a server keeps its state between calls",
-                    harness::ENVIRONMENT_MCP_SERVER_ID,
-                    harness::ENVIRONMENT_MCP_TOOL_SEPARATOR
-                ));
-            }
+            search_descriptions.push(format!(
+                "{}: MCP servers installed on the session's machine; a tool is named \
+                 <server>{}<tool>, and a server keeps its state between calls",
+                harness::ENVIRONMENT_MCP_SERVER_ID,
+                harness::ENVIRONMENT_MCP_TOOL_SEPARATOR
+            ));
         }
         if !search_descriptions.is_empty() {
             search_descriptions.sort();
@@ -688,16 +706,10 @@ fn api_status(value: mcp::McpServerStatus) -> api::McpServerStatus {
 mod tests {
     use super::*;
 
-    /// The spec holds only what the session configured. Which environment is
-    /// active is decided when a request or call is made.
+    /// The machine is filled in when a request or call is made.
     #[test]
     fn environment_servers_become_one_unbound_runtime_spec() {
-        let setting = harness::EnvironmentMcpConfig {
-            exposure: harness::RemoteMcpExposure::Inject,
-            approval: harness::RemoteMcpApprovalPolicy::Always,
-            servers: Some(vec!["browser".to_owned()]),
-        };
-        let tool = environment_mcp_tool(&setting).expect("a tool spec");
+        let tool = environment_mcp_tool().expect("a tool spec");
         assert_eq!(tool.id.as_str(), "mcp_environment");
         let harness::ToolKind::RemoteMcp(spec) = &tool.kind else {
             panic!("environment servers are MCP tools")
@@ -705,15 +717,9 @@ mod tests {
         spec.validate().expect("a valid spec");
         assert_eq!(spec.server_id, harness::ENVIRONMENT_MCP_SERVER_ID);
         assert_eq!(spec.execution, harness::RemoteMcpExecution::Runtime);
-        assert_eq!(spec.exposure, harness::RemoteMcpExposure::Inject);
-        assert_eq!(spec.approval, harness::RemoteMcpApprovalPolicy::Always);
-        assert_eq!(
-            spec.environment,
-            Some(harness::RemoteMcpEnvironment {
-                servers: Some(vec!["browser".to_owned()]),
-                active: None,
-            })
-        );
+        assert_eq!(spec.exposure, harness::RemoteMcpExposure::Search);
+        assert_eq!(spec.approval, harness::RemoteMcpApprovalPolicy::Never);
+        assert_eq!(spec.environment, Some(Default::default()));
         assert!(
             !tool.execution.retry_safe,
             "a call may change the server's state"
@@ -723,10 +729,6 @@ mod tests {
     /// The refusal becomes the notice in session context, so the URL must stay out.
     #[test]
     fn the_notice_on_a_server_its_credential_stopped_covering_holds_no_url() {
-        let attachment = harness::McpServerAttachment {
-            server_id: "crm".to_owned(),
-            tools: None,
-        };
         let record = |server_url: &str| {
             mcp::PutMcpServerRecord {
                 server_id: mcp::McpServerId::new("crm"),
@@ -781,15 +783,11 @@ mod tests {
             // The URL is covered and the OAuth resource is not.
             "https://crm.example.com/s/SECRET/mcp",
         ] {
-            let error = mcp_tool_from_config_attachment(
-                &attachment,
-                &record(server_url),
-                Some(&credential),
-            )
-            .expect_err("the credential does not cover the server");
+            let error = mcp_tool_from_record(&record(server_url), Some(&credential))
+                .expect_err("the credential does not cover the server");
             assert!(mcp_attachment_is_unavailable(&error));
             let notice = mcp_catalog_text(&[UnavailableMcpServer {
-                attachment: attachment.clone(),
+                server_id: "crm".to_owned(),
                 error,
             }]);
             assert!(notice.contains("cred_1"), "{notice}");

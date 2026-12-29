@@ -220,14 +220,17 @@ async fn killed_code_worker_recovers_on_another_process_without_replaying_javasc
                 .with_task_queue(session_queue.clone()).with_code_task_queue(code_queue.clone()).build();
             let mut original = CodeProcess::start(&session_queue, &code_queue)?;
             api.start_session(api::SessionStartParams {
-                engine: None,
                 session_id: Some(session_id.to_string()), display_name: None, access: None,
                 metadata: Default::default(), profile: None, delete_after_close_ms: None,
-                config: Some(api::SessionConfig { features: Some(api::FeaturesConfig {
-                    code_mode: Some(api::CodeModeFeature { timeout_ms: 90_000, ..Default::default() }),
-                    timers: Some(api::TimersFeature { version: api::CURRENT_FEATURE_VERSION }),
+                environment: None,
+                config: Some(api::AgentConfig {
+                    tools: api::Tools {
+                        timers: true,
+                        code_mode: Some(api::CodeMode { timeout_ms: Some(90_000), max_tool_calls: None }),
+                        ..Default::default()
+                    },
                     ..Default::default()
-                }), ..Default::default() }.into()),
+                }),
                 integration: None,
             }).await?;
             let result = async {
@@ -260,7 +263,7 @@ async fn killed_code_worker_recovers_on_another_process_without_replaying_javasc
                     }).await?;
                     let handle = client.get_workflow_handle::<CodeExecutionWorkflow>(temporal_workflow::compose_workflow_tool_execution_id(store.config().universe_id, &execution_id));
                     let snapshot = handle.query(CodeExecutionWorkflow::snapshot, (), WorkflowQueryOptions::default()).await?;
-                    let Some(PromiseResolution::Resolved { payload_ref: Some(reference) }) = snapshot.resolution else {
+                    let Some(PromiseResolution::Resolved { payload_ref: Some(reference), .. }) = snapshot.resolution else {
                         anyhow::bail!("replacement worker did not publish a recovery report")
                     };
                     let model: Value = serde_json::from_slice(&store.read_bytes(&reference).await?)?;

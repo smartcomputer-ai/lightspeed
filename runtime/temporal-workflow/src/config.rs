@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use harness::{ModelSelection, RunConfig, SessionConfig, ToolExecutionClass, ToolExecutionSpec};
+use harness::{RunConfig, ToolExecutionClass, ToolExecutionSpec};
 use temporalio_common::protos::temporal::api::common::v1::RetryPolicy;
 use temporalio_sdk::{ActivityCancellationType, ActivityCloseTimeouts, ActivityOptions};
 
@@ -24,18 +24,6 @@ pub const FAKE_TOOL_NAME: &str = "agent_echo";
 
 pub fn default_run_config() -> RunConfig {
     RunConfig::default()
-}
-
-/// The secure-by-default session config: a model that can process runs and
-/// nothing else. Every capability is an explicitly granted feature.
-pub fn default_session_config(model: ModelSelection) -> SessionConfig {
-    SessionConfig {
-        model,
-        generation: Default::default(),
-        limits: Default::default(),
-        context: Default::default(),
-        features: Default::default(),
-    }
 }
 
 pub fn default_instructions() -> &'static str {
@@ -105,7 +93,7 @@ pub const TOOL_INTERACTIVE_START_TO_CLOSE: Duration = Duration::from_secs(120);
 pub const TOOL_INTERACTIVE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(600);
 
 /// Worker-enforced operation deadline for bounded network-shaped calls (web,
-/// environment jobs).
+/// agents).
 pub const TOOL_REMOTE_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TOOL_REMOTE_START_TO_CLOSE: Duration = Duration::from_secs(150);
 pub const TOOL_REMOTE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(600);
@@ -349,14 +337,13 @@ pub fn tool_call_activity_options(execution: ToolExecutionSpec) -> ActivityOptio
         }
         ToolExecutionClass::Process => {
             let start_to_close = PROCESS_TIMEOUT_CEILING + TOOL_PROCESS_GRACE * 2;
-            (start_to_close, start_to_close + TOOL_PROCESS_GRACE * 2)
+            (
+                start_to_close,
+                start_to_close * TOOL_RETRY_SAFE_MAX_ATTEMPTS as u32,
+            )
         }
     };
-    let max_attempts = if execution.retry_safe
-        && !matches!(
-            execution.class,
-            ToolExecutionClass::Process | ToolExecutionClass::Bulk
-        ) {
+    let max_attempts = if execution.retry_safe && execution.class != ToolExecutionClass::Bulk {
         TOOL_RETRY_SAFE_MAX_ATTEMPTS
     } else {
         1
@@ -384,6 +371,84 @@ pub fn environment_ready_activity_options() -> ActivityOptions {
     .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
     .retry_policy(tool_retry_policy(TOOL_RETRY_SAFE_MAX_ATTEMPTS))
     .build()
+}
+
+/// How long a command, or the end of a run, waits for a sync of connected workspaces.
+pub const WORKSPACE_SYNC_WAIT: Duration = Duration::from_secs(10);
+
+/// Once: the end of the run waits for it, and the syncs go on without it.
+pub fn sync_workspaces_activity_options() -> ActivityOptions {
+    ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+        start_to_close: WORKSPACE_SYNC_WAIT + Duration::from_secs(10),
+        schedule_to_close: WORKSPACE_SYNC_WAIT + Duration::from_secs(30),
+    })
+    .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
+    .retry_policy(tool_retry_policy(1))
+    .build()
+}
+
+/// How long one request waits for the commands on a machine to end. It is made again
+/// for as long as they run, so this only decides how often a long wait shows up in the
+/// history of the session.
+pub const COMMAND_WATCH_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// The queue for requests that only wait for commands. They hold their slot for as
+/// long as a command runs, so they must never compete with model and tool calls.
+pub fn command_watch_task_queue(sessions_queue: &str) -> String {
+    format!("{sessions_queue}-watch")
+}
+
+/// Asking again never does harm, so only the end of the commands ends this.
+pub fn watch_commands_activity_options(sessions_queue: &str) -> ActivityOptions {
+    ActivityOptions::with_start_to_close_timeout(COMMAND_WATCH_WINDOW + TOOL_PROCESS_GRACE)
+        .task_queue(command_watch_task_queue(sessions_queue))
+        .heartbeat_timeout(ACTIVITY_CANCELLATION_HEARTBEAT_TIMEOUT)
+        .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
+        .retry_policy(patient_retry_policy())
+        .build()
+}
+
+/// How long a closed session still tries to reach a machine to stop a command on it.
+pub const CLOSED_SESSION_STOPS_FOR: Duration = Duration::from_secs(10 * 60);
+
+/// Longest pause between attempts to stop a command. Its machine may be away for days.
+const STOP_COMMAND_MAX_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
+/// The session has said that the command was stopped, so it tries for as long as it is
+/// open. A closed one has to end at some point.
+pub fn stop_command_activity_options(sessions_queue: &str, open: bool) -> ActivityOptions {
+    let options = if open {
+        ActivityOptions::with_start_to_close_timeout(TOOL_REMOTE_START_TO_CLOSE)
+    } else {
+        ActivityOptions::with_close_timeouts(ActivityCloseTimeouts::ScheduleAndStartToClose {
+            start_to_close: TOOL_REMOTE_START_TO_CLOSE,
+            schedule_to_close: CLOSED_SESSION_STOPS_FOR,
+        })
+    };
+    options
+        .task_queue(command_watch_task_queue(sessions_queue))
+        .cancellation_token(temporalio_sdk::WorkflowCancellationToken::new())
+        .retry_policy(RetryPolicy {
+            maximum_interval: Some(
+                STOP_COMMAND_MAX_INTERVAL
+                    .try_into()
+                    .expect("static duration fits the proto range"),
+            ),
+            ..patient_retry_policy()
+        })
+        .build()
+}
+
+fn patient_retry_policy() -> RetryPolicy {
+    RetryPolicy {
+        maximum_interval: Some(
+            Duration::from_secs(60)
+                .try_into()
+                .expect("static duration fits the proto range"),
+        ),
+        maximum_attempts: 0,
+        ..tool_retry_policy(1)
+    }
 }
 
 /// Temporal options for the batch tool activity, which runs a batch's `await` and
@@ -502,11 +567,7 @@ mod tests {
             let retry = tool_call_activity_options(execution)
                 .retry_policy
                 .expect("tool call options declare a retry policy");
-            let expected = if execution.retry_safe
-                && !matches!(
-                    execution.class,
-                    ToolExecutionClass::Process | ToolExecutionClass::Bulk
-                ) {
+            let expected = if execution.retry_safe && execution.class != ToolExecutionClass::Bulk {
                 TOOL_RETRY_SAFE_MAX_ATTEMPTS
             } else {
                 1
@@ -527,6 +588,32 @@ mod tests {
         assert!(matches!(
             boundary_error_blob_activity_options().close_timeouts,
             ActivityCloseTimeouts::ScheduleAndStartToClose { .. }
+        ));
+    }
+
+    #[test]
+    fn waiting_for_commands_has_a_queue_of_its_own_and_never_gives_up() {
+        let watch = watch_commands_activity_options("sessions");
+        assert_eq!(watch.task_queue.as_deref(), Some("sessions-watch"));
+        assert_eq!(watch.retry_policy.unwrap().raw().maximum_attempts, 0);
+        assert!(matches!(
+            watch.close_timeouts,
+            ActivityCloseTimeouts::StartToClose(limit) if limit > COMMAND_WATCH_WINDOW
+        ));
+        // An open session keeps trying to stop a command, and a closed one has to end.
+        let stop = stop_command_activity_options("sessions", true);
+        assert_eq!(stop.task_queue.as_deref(), Some("sessions-watch"));
+        assert_eq!(stop.retry_policy.unwrap().raw().maximum_attempts, 0);
+        assert!(matches!(
+            stop.close_timeouts,
+            ActivityCloseTimeouts::StartToClose(_)
+        ));
+        assert!(matches!(
+            stop_command_activity_options("sessions", false).close_timeouts,
+            ActivityCloseTimeouts::ScheduleAndStartToClose {
+                schedule_to_close: CLOSED_SESSION_STOPS_FOR,
+                ..
+            }
         ));
     }
 

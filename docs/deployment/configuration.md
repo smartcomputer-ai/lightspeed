@@ -91,6 +91,73 @@ Always set `LIGHTSPEED_ENVIRONMENT_GATEWAY_URL` together with a public environme
 address. Without it, workers would use the public address, where the private worker
 routes are closed.
 
+## Set up the Temporal server
+
+**If you run your own Temporal server, change two of its settings.** With the defaults,
+tool calls are slow, even when the server has almost nothing to do:
+
+```yaml
+history.transferProcessorMaxPollRPS:
+  - value: 1000
+    constraints: {}
+system.enableActivityEagerExecution:
+  - value: true
+    constraints: {}
+```
+
+- **The first setting** is how many times per second the server takes up new work for each
+  of its shards. The default is 20. A single tool call has several steps, so a session
+  soon uses this up. From then on, every step waits for 50 ms.
+- **The second setting** lets the server hand the next activity directly to the worker, so
+  that the worker does not have to ask for it. It is off by default before server
+  version 1.32.
+
+In a test with server 1.29 and steps that work for 5 ms, each step took 101 ms with the
+defaults and 14 ms with both settings.
+
+Where you set them depends on how you run the server:
+
+- **Temporal CLI, development server.** Add two arguments. `./dev.sh` already does this.
+
+  ```bash
+  temporal server start-dev \
+    --dynamic-config-value history.transferProcessorMaxPollRPS=1000 \
+    --dynamic-config-value system.enableActivityEagerExecution=true
+  ```
+
+- **Docker, with the image `temporalio/auto-setup` or `temporalio/server`.** Write the YAML
+  above to a file, here `dynamicconfig/temporal.yaml`, and add these options to the
+  container. If `DYNAMIC_CONFIG_FILE_PATH` is already set, add the YAML to that file
+  instead. The server reads the file again every minute, so later changes need no restart.
+
+  ```bash
+  --volume "$PWD/dynamicconfig:/etc/temporal/lightspeed:ro" \
+  --env DYNAMIC_CONFIG_FILE_PATH=/etc/temporal/lightspeed/temporal.yaml
+  ```
+
+- **Kubernetes, with Temporal's Helm chart.** Put the YAML under `server.dynamicConfig` in
+  your values and run `helm upgrade`.
+- **A managed Temporal service.** You cannot change these settings yourself. If the check
+  below shows the waits, ask the provider.
+
+To check the result, let an agent make several tool calls in one run. Then list when the
+steps of its session started:
+
+```bash
+temporal workflow show --address temporal.internal.example:7233 --namespace lightspeed \
+  --workflow-id "<universe-uuid>/<session-id>" --output json |
+  jq -r '.events[] | select(.eventType | endswith("TASK_STARTED")) | "\(.eventTime) \(.eventType)"'
+```
+
+**Steps that start exactly 50 ms apart, one after the other, are the sign that the first
+setting is missing.** With eager execution, an activity follows its workflow task at once,
+and the workflow tasks start 50 ms apart. The first steps after a quiet second do not wait,
+so look at the later ones too. With both settings, a short step takes between a few
+milliseconds and a few tens of milliseconds.
+
+With the higher limit, the server asks its database more often when many sessions are
+busy. Watch the load of that database after the change.
+
 ## Secure the Temporal connection
 
 Each runtime process opens its own connection to Temporal. Workflow inputs
@@ -228,6 +295,14 @@ not put a SAS token in an endpoint URL.
 Create the bucket or container first. The identity must be able to read, write, list,
 and delete objects in it.
 
+Large files are uploaded in parts. If the runtime is killed during such an upload, the
+parts stay in the bucket: they cost storage, and a normal listing does not show them. Give
+an S3 bucket a
+[lifecycle rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)
+that ends incomplete multipart uploads after a few days. Azure removes such parts by
+itself after a week. Do not let a rule delete finished objects: the runtime does that
+when nothing uses them any more.
+
 One variable of this group is enough to turn object storage on, even with an empty
 value. The runtime then refuses to start until the settings are complete. To
 store blobs only in PostgreSQL, remove the whole group.
@@ -325,7 +400,7 @@ providers:
     models:
       deepseek-v4-pro:
         limits: { context: 128000, output: 32000 }
-      claude-opus-5-5:
+      claude-opus-5-6:
         input: [text, image]   # this proxy drops PDFs
   openrouter:
     deny: ["*:free"]

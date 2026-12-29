@@ -1,5 +1,4 @@
 use api::BlobPutItem;
-use harness::ToolName;
 
 use super::*;
 use tools::prompts::active_prompt_instruction_entries as active_prompt_context_entries;
@@ -28,12 +27,15 @@ async fn summaries_follow_name_writes_without_inheriting_creator_or_branch_sourc
         .unwrap();
     let summary = |record: harness::storage::SessionRecord| {
         session_summary_view(
-            record.clone(),
-            &record,
-            ResourceAccessSummary {
-                visibility: Visibility::Universe,
-                created_by: Some(Attribution::Actor { id: "alice".into() }),
+            store_pg::ListedSession {
+                record: record.clone(),
+                access: ResourceAccessSummary {
+                    visibility: Visibility::Universe,
+                    created_by: Some(Attribution::Actor { id: "alice".into() }),
+                },
+                profile: None,
             },
+            &record,
         )
     };
     let initial = summary(parent);
@@ -549,25 +551,6 @@ fn skill_list_response_exposes_readable_locations() {
 }
 
 #[test]
-fn environment_activation_lowers_to_active_environment_command() {
-    let environment_id = harness::EnvironmentId::new("local");
-    let command = super::environments::activate_environment_command(environment_id.clone());
-
-    assert!(matches!(
-        command,
-        CoreAgentCommand::SetActiveEnvironment { environment_id: actual }
-            if actual == environment_id
-    ));
-}
-
-#[test]
-fn environment_deactivation_lowers_to_clear_active_environment_command() {
-    let command = super::environments::deactivate_environment_command();
-
-    assert!(matches!(command, CoreAgentCommand::ClearActiveEnvironment));
-}
-
-#[test]
 fn declared_mcp_attachment_materializes_remote_tool() {
     let tool_id = ToolId::new("mcp_crm");
     let active = BTreeMap::new();
@@ -576,13 +559,8 @@ fn declared_mcp_attachment_materializes_remote_tool() {
     record.allowed_tools = Some(vec!["lookup_customer".to_owned()]);
     record.approval = mcp::McpApprovalPolicy::Never;
     record.defer_loading = Some(true);
-    let attachment = harness::McpServerAttachment {
-        server_id: "durable-crm-server".to_owned(),
-        tools: None,
-    };
 
-    let tool = mcp_api::mcp_tool_from_config_attachment(&attachment, &record, None)
-        .expect("materialize MCP tool from config attachment");
+    let tool = mcp_api::mcp_tool_from_record(&record, None).expect("materialize MCP tool");
     let desired = BTreeMap::from([(tool.id.clone(), tool)]);
     let patch = temporal_workflow::session_toolset_patch(&active, &desired);
     let tools = patch.apply_to(&active).expect("apply MCP patch");
@@ -602,50 +580,6 @@ fn declared_mcp_attachment_materializes_remote_tool() {
         tool.execution,
         harness::ToolExecutionSpec::new(harness::ToolExecutionClass::RemoteInteractive, false)
     );
-}
-
-#[test]
-fn mcp_attachment_subsets_constrain_every_execution_and_exposure_mode() {
-    for (execution, exposure) in [
-        (mcp::McpExecution::Provider, mcp::McpExposure::Inject),
-        (mcp::McpExecution::Runtime, mcp::McpExposure::Inject),
-        (mcp::McpExecution::Runtime, mcp::McpExposure::Search),
-    ] {
-        let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
-        record.execution = execution;
-        record.exposure = exposure;
-        record.allowed_tools = Some(vec!["search".into(), "delete_customer".into()]);
-        let attachment = harness::McpServerAttachment {
-            server_id: "crm".into(),
-            tools: Some(vec!["search".into()]),
-        };
-        for allowlist in [record.allowed_tools.clone(), None] {
-            record.allowed_tools = allowlist;
-            let tool =
-                mcp_api::mcp_tool_from_config_attachment(&attachment, &record, None).unwrap();
-            let harness::ToolKind::RemoteMcp(spec) = tool.kind else {
-                panic!("expected remote MCP tool");
-            };
-            assert_eq!(spec.allowed_tools, Some(vec!["search".into()]));
-        }
-        // Record edits must not let a retained session attachment restore revoked tools.
-        record.allowed_tools = Some(vec!["delete_customer".into()]);
-        let error =
-            mcp_api::mcp_tool_from_config_attachment(&attachment, &record, None).unwrap_err();
-        assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-
-        let unrestricted_attachment = harness::McpServerAttachment {
-            tools: None,
-            ..attachment
-        };
-        let tool =
-            mcp_api::mcp_tool_from_config_attachment(&unrestricted_attachment, &record, None)
-                .unwrap();
-        let harness::ToolKind::RemoteMcp(spec) = tool.kind else {
-            panic!("expected remote MCP tool");
-        };
-        assert_eq!(spec.allowed_tools, record.allowed_tools);
-    }
 }
 
 fn test_credential_record(
@@ -702,13 +636,6 @@ fn a_lease_of_a_credential_without_a_value_is_rejected_with_why() {
         error.message,
         "credential tracker-token has no value yet; set it under Credentials or with lightspeed credential replace"
     );
-}
-
-fn mcp_config_attachment() -> harness::McpServerAttachment {
-    harness::McpServerAttachment {
-        server_id: "crm".to_owned(),
-        tools: None,
-    }
 }
 
 #[test]
@@ -1591,12 +1518,8 @@ fn mcp_attachment_leaves_url_and_credential_out_of_durable_state() {
         Some("https://crm.example.com"),
     );
 
-    let tool = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect("materialize MCP tool with credential");
+    let tool = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect("materialize MCP tool with credential");
 
     let durable = serde_json::to_value(&tool).expect("durable spec");
     let spec = &durable["kind"]["remote_mcp"];
@@ -1624,12 +1547,8 @@ fn mcp_attachment_rejects_revoked_credential() {
         None,
     );
 
-    let error = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect_err("revoked credential must be rejected");
+    let error = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect_err("revoked credential must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1651,12 +1570,8 @@ fn mcp_attachment_rejects_credential_kind_incompatible_with_auth_policy() {
         None,
     );
 
-    let error = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect_err("bearer credential must not satisfy OAuth policy");
+    let error = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect_err("bearer credential must not satisfy OAuth policy");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1673,12 +1588,8 @@ fn mcp_attachment_rejects_credential_audience_that_does_not_cover_server() {
         Some("https://other.example.com"),
     );
 
-    let error = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect_err("audience mismatch must be rejected");
+    let error = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect_err("audience mismatch must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1700,12 +1611,8 @@ fn mcp_server_rejects_credential_audience_that_does_not_cover_oauth_resource() {
         Some("https://crm.example.com"),
     );
 
-    let error = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect_err("credential audience must cover the OAuth resource as well as the server URL");
+    let error = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect_err("credential audience must cover the OAuth resource as well as the server URL");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
 }
@@ -1734,19 +1641,9 @@ fn two_server_ids_can_share_an_endpoint_with_distinct_credentials() {
         Some("https://crm.example.com"),
     );
 
-    let mut work_attachment = mcp_config_attachment();
-    work_attachment.server_id = "crm_work".to_owned();
-    let mut personal_attachment = mcp_config_attachment();
-    personal_attachment.server_id = "crm_personal".to_owned();
-    let work_tool =
-        mcp_api::mcp_tool_from_config_attachment(&work_attachment, &work, Some(&work_credential))
-            .expect("work");
-    let personal_tool = mcp_api::mcp_tool_from_config_attachment(
-        &personal_attachment,
-        &personal,
-        Some(&personal_credential),
-    )
-    .expect("personal");
+    let work_tool = mcp_api::mcp_tool_from_record(&work, Some(&work_credential)).expect("work");
+    let personal_tool =
+        mcp_api::mcp_tool_from_record(&personal, Some(&personal_credential)).expect("personal");
     let desired = BTreeMap::from([
         (work_tool.id.clone(), work_tool),
         (personal_tool.id.clone(), personal_tool),
@@ -1768,12 +1665,8 @@ fn mcp_attachment_rejects_credential_for_no_auth_server() {
         None,
     );
 
-    let error = mcp_api::mcp_tool_from_config_attachment(
-        &mcp_config_attachment(),
-        &record,
-        Some(&credential),
-    )
-    .expect_err("credential on no-auth server must be rejected");
+    let error = mcp_api::mcp_tool_from_record(&record, Some(&credential))
+        .expect_err("credential on no-auth server must be rejected");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::InvalidRequest);
 }
@@ -1783,7 +1676,7 @@ fn mcp_attachment_requires_credential_for_required_auth_server() {
     let mut record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
     record.auth_policy = mcp::McpServerAuthPolicy::RequiredBearer;
 
-    let error = mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, None)
+    let error = mcp_api::mcp_tool_from_record(&record, None)
         .expect_err("missing credential must be rejected for required auth");
 
     assert_eq!(error.kind, api::AgentApiErrorKind::Rejected);
@@ -1822,134 +1715,151 @@ fn prompt_report_ref_reads_prompt_provider_metadata() {
     assert_eq!(active_entries[0].provenance_ref.as_ref(), Some(&report_ref));
 }
 
-#[test]
-fn session_start_config_maps_reasoning_and_max_output_tokens() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: Some(2048),
-                reasoning_effort: Some("high".to_owned()),
-                tool_choice: None,
-                parallel_tool_use: None,
-                processing_tier: None,
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
+/// The configuration that `config` comes to in a session with `model`.
+fn configured_with(
+    config: serde_json::Value,
+    model: &ModelSelection,
+) -> Result<SessionConfig, AgentApiError> {
+    let config: api::AgentConfig = serde_json::from_value(config).expect("a config");
+    let machine = api::SessionEnvironment {
+        environment_id: Some("env_a".to_owned()),
+        directory: Some("srv".to_owned()),
+    };
+    let resolved = ::profiles::resolve_config(
+        &config,
+        None,
+        config.environment_use.is_some().then_some(&machine),
+        &api_projection::model_to_api(model),
     )
-    .expect("map config");
+    .map_err(super::profiles::map_profile_error)?;
+    session_config_from_api(resolved.config)
+}
 
-    assert_eq!(config.generation.max_output_tokens, Some(2048));
-    assert_eq!(config.generation.reasoning_effort.as_deref(), Some("high"));
+fn configured(config: serde_json::Value) -> SessionConfig {
+    let config = configured_with(config, &openai_model()).expect("a configuration");
+    config.validate().expect("a valid configuration");
+    config
 }
 
 #[test]
-fn session_start_config_rejects_unknown_reasoning_effort() {
-    let error = harness_session_config_from_api(
-        api::SessionConfig {
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: None,
-                reasoning_effort: Some("hyper".to_owned()),
-                tool_choice: None,
-                parallel_tool_use: None,
-                processing_tier: None,
-            }),
-            ..api::SessionConfig::default()
+fn every_setting_reaches_the_configuration_and_can_be_read_back() {
+    let set = serde_json::json!({
+        "model": {
+            "providerId": "openai", "apiKind": "openai:responses", "model": "gpt-6.2-sol",
+            "options": {
+                "reasoningEffort": "high", "maxOutputTokens": 2048, "processingTier": "fast",
+                "parallelToolUse": false, "inputLimitTokens": 200_000,
+                "compaction": {
+                    "mode": "providerStandalone", "compactThresholdTokens": 120_000,
+                    "targetTokens": 80_000
+                }
+            }
         },
-        openai_model(),
-    )
-    .expect_err("unknown reasoning effort must be rejected");
-
-    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-}
-
-#[test]
-fn session_start_config_maps_tool_choice_and_parallel_tool_use() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: None,
-                reasoning_effort: None,
-                tool_choice: Some(api::ToolChoice::Specific {
-                    tool_id: "web_fetch".to_owned(),
-                }),
-                parallel_tool_use: Some(false),
-                processing_tier: None,
-            }),
-            ..api::SessionConfig::default()
+        "environmentUse": {
+            "access": "exec", "instructions": true, "skills": true, "mcpServers": true,
+            "agents": true
         },
-        openai_model(),
-    )
-    .expect("map config");
-
+        "mcpServers": ["crm"],
+        "subagents": {"agents": ["reviewer"], "maxDepth": 1},
+        "tools": {
+            "webFetch": true, "webSearch": {"allowedDomains": ["docs.example.com"]},
+            "timers": true, "codeMode": {"timeoutMs": 45}
+        }
+    });
+    let config = configured(set.clone());
+    let options = &config.options;
+    assert_eq!(options.reasoning_effort.as_deref(), Some("high"));
     assert_eq!(
-        config.generation.tool_choice,
-        Some(harness::ToolChoice::Specific {
-            tool_id: ToolId::new("web_fetch")
-        })
-    );
-    assert_eq!(config.generation.parallel_tool_use, Some(false));
-}
-
-#[test]
-fn session_start_config_maps_provider_triggered_compaction() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            context: Some(api::ContextConfig {
-                input_limit_tokens: None,
-                compaction: Some(api::CompactionPolicy::ProviderTriggered {
-                    compact_threshold_tokens: Some(120_000),
-                }),
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("map config");
-
-    assert_eq!(
-        config.context.compaction,
-        Some(CompactionPolicy::ProviderTriggered {
-            compact_threshold_tokens: Some(120_000)
-        })
-    );
-}
-
-#[test]
-fn session_start_config_maps_provider_standalone_compaction() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            context: Some(api::ContextConfig {
-                input_limit_tokens: None,
-                compaction: Some(api::CompactionPolicy::ProviderStandalone {
-                    compact_threshold_tokens: Some(120_000),
-                    target_tokens: Some(80_000),
-                }),
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("map config");
-
-    assert_eq!(
-        config.context.compaction,
+        options.compaction,
         Some(CompactionPolicy::ProviderStandalone {
             compact_threshold_tokens: Some(120_000),
             target_tokens: Some(80_000),
         })
     );
+    let (environment, environment_use) = config.machine().expect("a machine");
+    assert_eq!(environment.environment_id, "env_a");
+    assert_eq!(environment.directory.as_deref(), Some("srv"));
+    assert_eq!(environment_use.access, harness::EnvironmentAccess::Exec);
+    assert_eq!(config.subagents.as_ref().unwrap().limits.max_concurrent, 8);
+    assert_eq!(config.tools.code_mode.unwrap().max_tool_calls, 128);
+
+    // Reading it shows everything that was set, and the defaults.
+    let read = serde_json::to_value(api_projection::active_config_to_api(&config)).unwrap();
+    for (section, value) in set.as_object().unwrap() {
+        contains(&read[section], value, section);
+    }
+    assert_eq!(read["environment"]["environmentId"], "env_a");
+    assert_eq!(read["subagents"]["maxConcurrent"], 8);
+}
+
+fn contains(read: &serde_json::Value, set: &serde_json::Value, path: &str) {
+    match set.as_object() {
+        Some(fields) => {
+            for (name, value) in fields {
+                contains(&read[name], value, &format!("{path}.{name}"));
+            }
+        }
+        None => assert_eq!(read, set, "{path}"),
+    }
 }
 
 #[test]
-fn run_start_config_maps_model_and_generation_overrides() {
-    let session_config =
-        harness_session_config_from_api(api::SessionConfig::default(), openai_model())
-            .expect("session config");
-    let mut run_config = RunConfig::default();
+fn a_setting_that_the_model_cannot_have_is_refused() {
+    let route = |provider: &str, kind: ProviderApiKind| ModelSelection {
+        provider_id: provider.to_owned(),
+        api_kind: kind,
+        model: "test".to_owned(),
+    };
+    let options = |provider: &str, kind: &str, options: serde_json::Value| {
+        serde_json::json!({"model": {
+            "providerId": provider, "apiKind": kind, "model": "test", "options": options
+        }})
+    };
+    let unknown_effort = configured_with(
+        options(
+            "openai",
+            "openai:responses",
+            serde_json::json!({"reasoningEffort": "hyper"}),
+        ),
+        &route("openai", ProviderApiKind::OpenAiResponses),
+    );
+    let tier_of_another_provider = configured_with(
+        options(
+            "deepseek",
+            "openai:completions",
+            serde_json::json!({"processingTier": "fast"}),
+        ),
+        &route("deepseek", ProviderApiKind::OpenAiCompletions),
+    );
+    for refused in [unknown_effort, tier_of_another_provider] {
+        assert_eq!(refused.unwrap_err().kind, AgentApiErrorKind::InvalidRequest);
+    }
+    let search = serde_json::json!({"tools": {"webSearch": {}}});
+    for (kind, allowed) in [
+        (ProviderApiKind::AnthropicMessages, true),
+        (ProviderApiKind::OpenAiCompletions, false),
+    ] {
+        let works = configured_with(search.clone(), &route("any", kind))
+            .and_then(|config| {
+                config
+                    .validate()
+                    .map_err(|error| AgentApiError::invalid_request(error.message()))
+            })
+            .is_ok();
+        assert_eq!(works, allowed);
+    }
+}
 
-    apply_run_start_config(
-        &mut run_config,
+#[test]
+fn run_start_config_takes_only_what_the_run_sets() {
+    let mut session_config = configured(serde_json::json!({}));
+    assert_eq!(
+        run_config_for_start(&session_config, None).expect("run config"),
+        RunConfig::default()
+    );
+    session_config.options.max_output_tokens = Some(4096);
+    session_config.options.processing_tier = Some(harness::ModelProcessingTier::Standard);
+    let run_config = run_config_for_start(
         &session_config,
         Some(RunStartConfig {
             model: Some(ModelConfig {
@@ -1957,18 +1867,15 @@ fn run_start_config_maps_model_and_generation_overrides() {
                 api_kind: "openai:responses".to_owned(),
                 model: "gpt-6.1-terra".to_owned(),
             }),
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: Some(1024),
+            options: Some(api::RunModelOptions {
                 reasoning_effort: Some("medium".to_owned()),
-                tool_choice: None,
-                parallel_tool_use: None,
-                processing_tier: None,
+                processing_tier: Some(api::ModelProcessingTier::Fast),
+                ..Default::default()
             }),
-            limits: None,
+            limits: Some(api::RunLimitsConfig { max_turns: Some(4) }),
         }),
     )
-    .expect("apply run config");
-
+    .expect("run config");
     assert_eq!(
         run_config
             .model_override
@@ -1976,156 +1883,13 @@ fn run_start_config_maps_model_and_generation_overrides() {
             .map(|model| model.model.as_str()),
         Some("gpt-6.1-terra")
     );
-    assert_eq!(run_config.max_output_tokens, Some(1024));
     assert_eq!(run_config.reasoning_effort.as_deref(), Some("medium"));
-    assert!(run_config.tool_choice.is_none());
-}
-
-#[test]
-fn run_start_config_maps_tool_choice() {
-    let session_config =
-        harness_session_config_from_api(api::SessionConfig::default(), openai_model())
-            .expect("session config");
-    let mut run_config = RunConfig::default();
-
-    apply_run_start_config(
-        &mut run_config,
-        &session_config,
-        Some(RunStartConfig {
-            model: None,
-            generation: Some(api::GenerationConfig {
-                max_output_tokens: None,
-                reasoning_effort: None,
-                tool_choice: Some(api::ToolChoice::RequiredAny),
-                parallel_tool_use: None,
-                processing_tier: None,
-            }),
-            limits: None,
-        }),
-    )
-    .expect("apply run config");
-
-    assert_eq!(
-        run_config.tool_choice.expect("tool choice"),
-        harness::ToolChoice::RequiredAny
-    );
-}
-
-#[test]
-fn run_start_without_overrides_keeps_session_defaults_out_of_run_config() {
-    let mut session_config =
-        harness_session_config_from_api(api::SessionConfig::default(), openai_model())
-            .expect("session config");
-    session_config.generation.max_output_tokens = Some(4096);
-    session_config.generation.reasoning_effort = Some("high".to_owned());
-    session_config.limits.max_turns = Some(12);
-
-    let run_config = run_config_for_start(&session_config, None).expect("run config");
-
-    assert_eq!(run_config, RunConfig::default());
-}
-
-#[test]
-fn session_processing_tier_maps_all_openai_tiers() {
-    for (tier, expected) in [
-        (
-            api::ModelProcessingTier::Standard,
-            harness::ModelProcessingTier::Standard,
-        ),
-        (
-            api::ModelProcessingTier::Fast,
-            harness::ModelProcessingTier::Fast,
-        ),
-        (
-            api::ModelProcessingTier::Flex,
-            harness::ModelProcessingTier::Flex,
-        ),
-    ] {
-        let config = harness_session_config_from_api(
-            api::SessionConfig {
-                generation: Some(api::GenerationConfig {
-                    processing_tier: Some(tier),
-                    ..api::GenerationConfig::default()
-                }),
-                ..api::SessionConfig::default()
-            },
-            openai_model(),
-        )
-        .expect("OpenAI session processing tier");
-        assert_eq!(config.generation.processing_tier, Some(expected));
-    }
-}
-
-#[test]
-fn run_processing_tier_overrides_the_session_default() {
-    let session_config = harness_session_config_from_api(
-        api::SessionConfig {
-            generation: Some(api::GenerationConfig {
-                processing_tier: Some(api::ModelProcessingTier::Standard),
-                ..api::GenerationConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("session config");
-
-    let run_config = run_config_for_start(
-        &session_config,
-        Some(RunStartConfig {
-            generation: Some(api::GenerationConfig {
-                processing_tier: Some(api::ModelProcessingTier::Fast),
-                ..api::GenerationConfig::default()
-            }),
-            ..RunStartConfig::default()
-        }),
-    )
-    .expect("run processing tier override");
-
     assert_eq!(
         run_config.processing_tier,
         Some(harness::ModelProcessingTier::Fast)
     );
-}
-
-#[test]
-fn session_processing_tier_rejects_compatible_custom_providers() {
-    let mut model = openai_model();
-    model.provider_id = "deepseek".to_owned();
-    model.api_kind = ProviderApiKind::OpenAiCompletions;
-    let error = harness_session_config_from_api(
-        api::SessionConfig {
-            generation: Some(api::GenerationConfig {
-                processing_tier: Some(api::ModelProcessingTier::Fast),
-                ..api::GenerationConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        model,
-    )
-    .expect_err("custom providers must not inherit OpenAI billing tiers");
-
-    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-}
-
-#[test]
-fn run_start_records_only_explicit_limit_overrides() {
-    let mut session_config =
-        harness_session_config_from_api(api::SessionConfig::default(), openai_model())
-            .expect("session config");
-    session_config.limits.max_turns = Some(12);
-
-    let run_config = run_config_for_start(
-        &session_config,
-        Some(RunStartConfig {
-            model: None,
-            generation: None,
-            limits: Some(api::RunLimitsConfig { max_turns: Some(4) }),
-        }),
-    )
-    .expect("run config");
-
     assert_eq!(run_config.max_turns, Some(4));
+    assert_eq!(run_config.max_output_tokens, None);
 }
 
 #[test]
@@ -2138,7 +1902,8 @@ fn materialized_detached_input_is_not_a_caller_submission() {
     let mut state = harness::CoreAgentState::new();
     let events = [
         CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Opened {
-            config: temporal_workflow::default_session_config(openai_model()),
+            config: harness::SessionConfig::new(openai_model()),
+            origin: Default::default(),
         }),
         CoreAgentEvent::Run(RunEvent::Accepted(harness::AcceptedRunEvent {
             run_id,
@@ -2151,6 +1916,7 @@ fn materialized_detached_input_is_not_a_caller_submission() {
             },
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             config_revision: 0,
             notify_on_terminal: vec![],
             requested_by: None,
@@ -2246,321 +2012,13 @@ fn existing_run_submission_rejects_completed_duplicate_with_different_input() {
 }
 
 #[test]
-fn features_default_off_for_sessions() {
-    // Secure by default: an empty config document grants nothing — no web
-    // tools, no filesystem tools, no Fleet/timers.
-    let config = harness_session_config_from_api(api::SessionConfig::default(), openai_model())
-        .expect("map config");
-
-    assert_eq!(config.features, harness::FeaturesConfig::default());
-    assert!(config.features.web.is_none());
-    assert!(config.features.vfs.is_none());
-}
-
-fn environments_feature(attachments: Vec<api::EnvironmentAttachment>) -> api::EnvironmentsFeature {
-    api::EnvironmentsFeature {
-        version: api::CURRENT_FEATURE_VERSION,
-        selection: true,
-        prompts: None,
-        skills: None,
-        environments: attachments,
-    }
-}
-
-fn environment_attachment(id: Option<&str>, inherit: bool) -> api::EnvironmentAttachment {
-    api::EnvironmentAttachment {
-        environment_id: id.map(str::to_owned),
-        inherit,
-        default: false,
-        access: api::EnvironmentAccess::Jobs,
-        working_directory: Some("/srv".to_owned()),
-    }
-}
-
-#[test]
-fn environment_attachments_map_to_grants_and_reject_inherit_in_session_config() {
-    let default_feature: api::EnvironmentsFeature =
-        serde_json::from_value(serde_json::json!({})).expect("empty environment feature");
-    assert!(!default_feature.selection);
-    assert!(default_feature.environments.is_empty());
-
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                environments: Some(environments_feature(vec![environment_attachment(
-                    Some("env_a"),
-                    false,
-                )])),
-                ..api::FeaturesConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("map environment attachment");
-    let environments = config.features.environments.expect("environment feature");
-    assert!(environments.selection);
+fn an_empty_config_grants_nothing() {
+    let config = configured(serde_json::json!({}));
+    assert_eq!(config, SessionConfig::new(openai_model()));
     assert_eq!(
-        environments.tool_access(),
-        Some(harness::EnvironmentAccess::Jobs)
+        installed(&config).into_keys().collect::<Vec<_>>(),
+        ALWAYS_INSTALLED.map(ToolId::new)
     );
-    assert_eq!(
-        environments
-            .attachment("env_a")
-            .unwrap()
-            .working_directory
-            .as_deref(),
-        Some("/srv")
-    );
-
-    for attachment in [
-        environment_attachment(None, true),
-        environment_attachment(Some("env_a"), true),
-        environment_attachment(None, false),
-    ] {
-        let error = harness_session_config_from_api(
-            api::SessionConfig {
-                features: Some(api::FeaturesConfig {
-                    environments: Some(environments_feature(vec![attachment])),
-                    ..api::FeaturesConfig::default()
-                }),
-                ..api::SessionConfig::default()
-            },
-            openai_model(),
-        )
-        .expect_err("inherit and malformed attachments are rejected in session config");
-        assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-    }
-}
-
-#[test]
-fn web_feature_grant_maps_search_and_fetch() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                web: Some(api::WebFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    fetch: Some(api::WebFetchFeature {}),
-                    search: Some(api::WebSearchFeature {
-                        allowed_domains: None,
-                        blocked_domains: Vec::new(),
-                    }),
-                }),
-                ..api::FeaturesConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("map config");
-    config.validate().expect("valid web grant for OpenAI");
-
-    let web = config.features.web.expect("web feature");
-    assert!(web.search.is_some());
-    assert!(web.fetch.is_some());
-}
-
-#[test]
-fn web_search_rejects_explicit_enable_for_unsupported_api_kind() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                web: Some(api::WebFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    fetch: None,
-                    search: Some(api::WebSearchFeature {
-                        allowed_domains: None,
-                        blocked_domains: Vec::new(),
-                    }),
-                }),
-                ..api::FeaturesConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        ModelSelection {
-            api_kind: ProviderApiKind::OpenAiCompletions,
-            provider_id: "openai".to_owned(),
-            model: "gpt-test".to_owned(),
-        },
-    )
-    .expect("map config");
-
-    let error = config
-        .validate()
-        .expect_err("web search must reject OpenAI Completions");
-    assert!(matches!(
-        error,
-        harness::DomainError::ProviderCompatibility(_)
-    ));
-}
-
-#[test]
-fn web_search_accepts_anthropic_messages() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                web: Some(api::WebFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    fetch: Some(api::WebFetchFeature {}),
-                    search: Some(api::WebSearchFeature {
-                        allowed_domains: Some(vec!["docs.anthropic.com".to_owned()]),
-                        blocked_domains: Vec::new(),
-                    }),
-                }),
-                ..api::FeaturesConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        },
-        ModelSelection {
-            api_kind: ProviderApiKind::AnthropicMessages,
-            provider_id: "anthropic".to_owned(),
-            model: "claude-test".to_owned(),
-        },
-    )
-    .expect("map config");
-
-    config
-        .validate()
-        .expect("Anthropic web tools are supported");
-}
-
-#[test]
-fn vfs_attachments_derive_the_tool_surface() {
-    fn vfs(workspaces: Vec<api::WorkspaceAttachment>) -> api::SessionConfig {
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                vfs: Some(api::VfsFeature {
-                    working_directory: None,
-                    version: api::CURRENT_FEATURE_VERSION,
-                    workspaces,
-                    prompts: None,
-                    skills: None,
-                }),
-                ..api::FeaturesConfig::default()
-            }),
-            ..api::SessionConfig::default()
-        }
-    }
-    fn attachment(path: &str, access: api::WorkspaceAccess) -> api::WorkspaceAttachment {
-        api::WorkspaceAttachment {
-            path: path.to_owned(),
-            workspace_id: Some("ws_1".to_owned()),
-            snapshot_ref: None,
-            access,
-        }
-    }
-    for (workspaces, expected) in [
-        (vec![], None),
-        (
-            vec![attachment("/ref", api::WorkspaceAccess::Read)],
-            Some(harness::WorkspaceAccess::Read),
-        ),
-        (
-            vec![
-                attachment("/ref", api::WorkspaceAccess::Read),
-                attachment("/workspace", api::WorkspaceAccess::Edit),
-            ],
-            Some(harness::WorkspaceAccess::Edit),
-        ),
-    ] {
-        let config =
-            harness_session_config_from_api(vfs(workspaces), openai_model()).expect("map config");
-        assert_eq!(
-            config.features.vfs.expect("vfs feature").tool_access(),
-            expected
-        );
-    }
-
-    let both = api::WorkspaceAttachment {
-        snapshot_ref: Some(format!("sha256:{}", "a".repeat(64))),
-        ..attachment("/both", api::WorkspaceAccess::Read)
-    };
-    let neither = api::WorkspaceAttachment {
-        workspace_id: None,
-        ..attachment("/neither", api::WorkspaceAccess::Read)
-    };
-    for invalid in [both, neither] {
-        let error = harness_session_config_from_api(vfs(vec![invalid]), openai_model())
-            .expect_err("an attachment names exactly one resource");
-        assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
-    }
-}
-
-#[test]
-fn profile_and_session_grants_derive_vfs_transfer_tools() {
-    for environments in [false, true] {
-        for surface in [None, Some("none"), Some("read"), Some("edit")] {
-            let mut features = serde_json::json!({});
-            if let Some(surface) = surface {
-                features["vfs"] = serde_json::json!({});
-                if surface != "none" {
-                    features["vfs"]["workspaces"] = serde_json::json!([
-                        {"path":"/workspace","workspaceId":"ws_1","access":surface}
-                    ]);
-                }
-            }
-            if environments {
-                // Selection and jobs are independent of transfer availability.
-                features["environments"] = serde_json::json!({
-                    "environments":[{"environmentId":"env_a","access":"edit"}]
-                });
-            }
-            let profile: api::ProfileDocument =
-                serde_json::from_value(serde_json::json!({"config": {"features": features}}))
-                    .unwrap();
-            let config =
-                harness_session_config_from_api(profile.config.unwrap(), openai_model()).unwrap();
-            let toolset_config =
-                GatewayAgentApi::session_toolset_config(&config, environments, false);
-            let registered = tools::toolset::register_toolset(&toolset_config).unwrap();
-            for (id, expected) in [
-                (
-                    "vfs.materialize",
-                    environments && matches!(surface, Some("read" | "edit")),
-                ),
-                ("vfs.capture", environments && surface == Some("edit")),
-            ] {
-                assert_eq!(
-                    registered.tools.contains_key(&ToolId::new(id)),
-                    expected,
-                    "surface={surface:?}, environments={environments}, tool={id}"
-                );
-            }
-            assert!(
-                !registered
-                    .tools
-                    .contains_key(&ToolId::new("env.vfs_materialize"))
-            );
-            assert!(
-                !registered
-                    .tools
-                    .contains_key(&ToolId::new("env.vfs_capture"))
-            );
-            for api_kind in [
-                ProviderApiKind::OpenAiResponses,
-                ProviderApiKind::AnthropicMessages,
-                ProviderApiKind::OpenAiCompletions,
-            ] {
-                let visible = tools::runtime::ToolCatalog::from_registrations(
-                    &registered.tools,
-                    &tools::runtime::ToolTarget::api_kind(api_kind),
-                )
-                .unwrap();
-                for (name, id) in [
-                    ("vfs_materialize", "vfs.materialize"),
-                    ("vfs_capture", "vfs.capture"),
-                ] {
-                    assert_eq!(
-                        visible.get(&ToolName::new(name)).is_some(),
-                        registered.tools.contains_key(&ToolId::new(id))
-                    );
-                    if let Some(binding) = visible.get(&ToolName::new(name)) {
-                        assert_eq!(binding.logical_id, id);
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -2975,17 +2433,9 @@ async fn run_input_from_api_stores_text_and_preserves_refs() {
 }
 
 fn config_with_limit(input_limit_tokens: Option<u32>) -> harness::SessionConfig {
-    harness_session_config_from_api(
-        api::SessionConfig {
-            context: Some(api::ContextConfig {
-                input_limit_tokens,
-                compaction: None,
-            }),
-            ..api::SessionConfig::default()
-        },
-        openai_model(),
-    )
-    .expect("map config")
+    let mut config = harness::SessionConfig::new(openai_model());
+    config.options.input_limit_tokens = input_limit_tokens;
+    config
 }
 
 /// Input whose entries carry the given text sizes, as admission stored them.
@@ -3169,7 +2619,10 @@ async fn vfs_snapshot_api_helpers_commit_and_read_manifest() {
     )
     .await
     .expect("create snapshot");
-    let manifest = serde_json::to_value(snapshot.manifest).expect("manifest json");
+    let manifest = vfs::read_snapshot_manifest(&store, &snapshot.snapshot_ref)
+        .await
+        .expect("read manifest");
+    let manifest = serde_json::to_value(manifest).expect("manifest json");
 
     let committed = commit_vfs_snapshot(
         &store,
@@ -3192,6 +2645,99 @@ async fn vfs_snapshot_api_helpers_commit_and_read_manifest() {
     .await
     .expect("read snapshot");
     assert_eq!(read.manifest, manifest);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_workspace_lists_its_revisions_and_goes_back_to_one() {
+    use vfs::VfsWorkspaceStore as _;
+
+    let blobs = harness::storage::InMemoryBlobStore::new();
+    let workspaces = vfs::InMemoryWorkspaceStore::new();
+    let author = vfs::RevisionAuthor::Principal { id: "ada".into() };
+    let mut trees = Vec::new();
+    for content in ["zero", "one", "two"] {
+        trees.push(
+            vfs::create_inline_snapshot(
+                &blobs,
+                None,
+                vfs::CreateInlineSnapshotRequest::new(vec![
+                    vfs::InlineFile::new("notes.md", content.as_bytes().to_vec()).unwrap(),
+                ]),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let workspace_id = VfsWorkspaceId::new("docs");
+    workspaces
+        .create_workspace(CreateVfsWorkspaceRecord {
+            workspace_id: workspace_id.clone(),
+            display_name: None,
+            base_snapshot_ref: None,
+            head_snapshot_ref: trees[0].snapshot_ref.clone(),
+            head_totals: trees[0].totals,
+            author: author.clone(),
+            created_at_ms: 1,
+        })
+        .await
+        .unwrap();
+    for tree in &trees[1..] {
+        workspaces
+            .commit_workspace(CommitWorkspace {
+                workspace_id: workspace_id.clone(),
+                expected_revision: None,
+                display_name: None,
+                revisions: vec![vfs::NewRevision::change(
+                    tree.clone(),
+                    vfs::RevisionAuthor::Session { id: "s".into() },
+                )],
+                updated_at_ms: 2,
+            })
+            .await
+            .unwrap();
+    }
+
+    let restore = |revision, expected_revision| {
+        restore_vfs_workspace_revision(
+            &blobs,
+            &workspaces,
+            author.clone(),
+            VfsWorkspaceRevisionRestoreParams {
+                workspace_id: "docs".into(),
+                revision,
+                expected_revision,
+            },
+        )
+    };
+    let stale = restore(0, Some(1)).await.unwrap_err();
+    assert_eq!(stale.kind, AgentApiErrorKind::Conflict);
+    let missing = restore(9, None).await.unwrap_err();
+    assert_eq!(missing.kind, AgentApiErrorKind::NotFound);
+    let restored = restore(0, Some(2)).await.unwrap();
+    assert_eq!(restored.revision, 3);
+    assert_eq!(restored.head_snapshot_ref, trees[0].snapshot_ref);
+
+    let list = |before, limit| {
+        list_vfs_workspace_revisions(
+            &workspaces,
+            VfsWorkspaceRevisionListParams {
+                workspace_id: "docs".into(),
+                before,
+                limit,
+            },
+        )
+    };
+    let first = list(None, Some(2)).await.unwrap();
+    assert_eq!(first.next_before, Some(2));
+    assert_eq!(
+        serde_json::to_value(&first.revisions[0]).unwrap()["author"],
+        serde_json::json!({"kind": "principal", "id": "ada"})
+    );
+    assert_eq!(first.revisions[0].kind, VfsWorkspaceRevisionKind::Restore);
+    assert_eq!(first.revisions[0].source_revision, Some(0));
+    let rest = list(first.next_before, Some(2)).await.unwrap();
+    let numbers: Vec<u64> = rest.revisions.iter().map(|view| view.revision).collect();
+    assert_eq!((numbers, rest.next_before), (vec![1, 0], None));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -4084,13 +3630,26 @@ async fn skill_list_reads_latest_structured_provenance() {
             .catalogs
             .is_empty()
     );
-    let mut config =
-        harness_session_config_from_api(api::SessionConfig::default(), openai_model()).unwrap();
-    config.features.vfs = Some(harness::VfsFeature {
-        skills: Some(harness::VfsSkillsConfig::default()),
+    let mut config = harness::SessionConfig::new(openai_model());
+    config.workspaces = Some(harness::WorkspacesConfig {
+        skills: true,
         ..Default::default()
     });
     state.lifecycle.config = Some(config);
+    let machine = |state: &mut harness::CoreAgentState, id: Option<&str>| {
+        let config = state.lifecycle.config.as_mut().unwrap();
+        config.environment = id.map(|id| harness::SessionEnvironment {
+            environment_id: id.to_owned(),
+            directory: None,
+        });
+        config.environment_use = Some(harness::EnvironmentUse {
+            access: harness::EnvironmentAccess::Read,
+            instructions: false,
+            skills: true,
+            mcp_servers: false,
+            agents: false,
+        });
+    };
     let response = super::skills::skill_list_from_context(&blobs, &state)
         .await
         .unwrap();
@@ -4129,7 +3688,7 @@ async fn skill_list_reads_latest_structured_provenance() {
     entry.supersedes = None;
     entry.provenance_ref = Some(reference.clone());
     state.context.entries.push(entry);
-    state.environment.active_environment_id = Some(harness::EnvironmentId::new("machine"));
+    machine(&mut state, Some("machine"));
     let response = super::skills::skill_list_from_context(&blobs, &state)
         .await
         .unwrap();
@@ -4154,8 +3713,8 @@ async fn skill_list_reads_latest_structured_provenance() {
             .get("environmentId")
             .is_none()
     );
-    for selection in [Some(harness::EnvironmentId::new("other")), None] {
-        state.environment.active_environment_id = selection;
+    for other in [Some("other"), None] {
+        machine(&mut state, other);
         assert_eq!(
             super::skills::skill_list_from_context(&blobs, &state)
                 .await
@@ -4164,17 +3723,8 @@ async fn skill_list_reads_latest_structured_provenance() {
             vec![vfs.clone()]
         );
     }
-    state.environment.active_environment_id = Some(harness::EnvironmentId::new("machine"));
-    state
-        .lifecycle
-        .config
-        .as_mut()
-        .unwrap()
-        .features
-        .vfs
-        .as_mut()
-        .unwrap()
-        .skills = None;
+    machine(&mut state, Some("machine"));
+    state.lifecycle.config.as_mut().unwrap().workspaces = None;
     let disabled = super::skills::skill_list_from_context(&blobs, &state)
         .await
         .unwrap();
@@ -4207,75 +3757,89 @@ async fn skill_list_reads_latest_structured_provenance() {
     );
 }
 
-#[test]
-fn environment_access_ladder_derives_the_union_tool_surface() {
-    fn config_for(attachments: serde_json::Value) -> harness::SessionConfig {
-        let features = serde_json::json!({
-            "vfs":{"workspaces":[{"path":"/workspace","workspaceId":"ws_1","access":"edit"}]},
-            "environments":{"skills":{},"prompts":{},"environments":attachments}
-        });
-        harness_session_config_from_api(
-            serde_json::from_value(serde_json::json!({"features":features})).unwrap(),
-            openai_model(),
-        )
+/// What was left out of a long tool result can always be read.
+const ALWAYS_INSTALLED: [&str; 1] = ["blob.read"];
+
+fn installed(config: &SessionConfig) -> BTreeMap<ToolId, harness::ToolSpec> {
+    tools::toolset::register_toolset(&GatewayAgentApi::session_toolset_config(config))
         .unwrap()
-    }
-    fn assert_surface(config: &harness::SessionConfig, access: Option<harness::EnvironmentAccess>) {
-        let registered = tools::toolset::register_toolset(
-            &GatewayAgentApi::session_toolset_config(config, true, false),
-        )
-        .unwrap();
-        let edit = access.is_some_and(|access| access.allows_edit());
-        let exec = access.is_some_and(|access| access.allows_exec());
+        .tools
+}
+
+#[test]
+fn a_session_works_on_a_machine_or_in_attached_workspaces() {
+    let workspaces = |access: &str| {
+        serde_json::json!({"attached": [
+            {"path": "/docs", "workspaceId": "docs", "access": "read"},
+            {"path": "/notes", "workspaceId": "notes", "access": access}
+        ]})
+    };
+    let error = configured_with(
+        serde_json::json!({
+            "workspaces": workspaces("edit"),
+            "environmentUse": {"access": "read"}
+        }),
+        &openai_model(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind, AgentApiErrorKind::InvalidRequest);
+
+    let attached = |access| {
+        installed(&configured(
+            serde_json::json!({"workspaces": workspaces(access)}),
+        ))
+    };
+    let on_machine = installed(&configured(
+        serde_json::json!({"environmentUse": {"access": "read"}}),
+    ));
+    let has = |tools: &BTreeMap<ToolId, harness::ToolSpec>, id: &str| {
+        tools.contains_key(&ToolId::new(id))
+    };
+    assert!(has(&attached("read"), "vfs.read_file") && !has(&attached("read"), "env.read_file"));
+    assert!(!has(&attached("read"), "vfs.write_file") && has(&attached("edit"), "vfs.write_file"));
+    assert!(has(&on_machine, "env.read_file") && !has(&on_machine, "vfs.read_file"));
+}
+
+#[test]
+fn the_access_to_a_machine_decides_its_tools() {
+    for (access, edit, exec) in [
+        ("read", false, false),
+        ("edit", true, false),
+        ("exec", true, true),
+    ] {
+        let mut config = configured(serde_json::json!({"environmentUse": {"access": access}}));
+        let tools = installed(&config);
         for (id, granted) in [
-            ("env.read_file", access.is_some()),
-            ("env.grep", access.is_some()),
-            ("env.glob", access.is_some()),
-            ("env.list_dir", access.is_some()),
+            ("env.read_file", true),
+            ("env.reference", true),
+            ("env.grep", true),
+            ("env.glob", true),
+            ("env.list_dir", true),
             ("env.write_file", edit),
             ("env.edit_file", edit),
             ("env.apply_patch", edit),
             ("env.run_process", exec),
             ("env.continue_process", exec),
-            ("vfs.materialize", edit),
-            ("vfs.capture", access.is_some()),
+            // A command may still be running when its call returns.
+            (harness::AWAIT_TOOL_ID, exec),
+            (harness::CANCEL_TOOL_ID, exec),
+            (harness::DETACH_TOOL_ID, exec),
+            (harness::SLEEP_TOOL_ID, false),
         ] {
             assert_eq!(
-                registered.tools.contains_key(&ToolId::new(id)),
+                tools.contains_key(&ToolId::new(id)),
                 granted,
-                "{id} under {access:?}"
+                "{id} under {access}"
             );
         }
-        let absent = tools::toolset::register_toolset(&GatewayAgentApi::session_toolset_config(
-            config, false, false,
-        ))
-        .unwrap();
-        assert!(!absent.tools.contains_key(&ToolId::new("env.read_file")));
-        assert!(!absent.tools.contains_key(&ToolId::new("env.run_process")));
-    }
-
-    // No attachment: the feature is granted but installs no machine tools.
-    assert_surface(&config_for(serde_json::json!([])), None);
-    for (access, level) in [
-        ("read", harness::EnvironmentAccess::Read),
-        ("edit", harness::EnvironmentAccess::Edit),
-        ("exec", harness::EnvironmentAccess::Exec),
-        ("jobs", harness::EnvironmentAccess::Jobs),
-    ] {
-        assert_surface(
-            &config_for(serde_json::json!([{"environmentId":"env_a","access":access}])),
-            Some(level),
+        // Without a machine, the same use grants nothing.
+        config.environment = None;
+        assert_eq!(
+            installed(&config).into_keys().collect::<Vec<_>>(),
+            ALWAYS_INSTALLED.map(ToolId::new),
+            "{access}"
         );
     }
-    // Two attachments install the union; the narrower one is enforced at
-    // execution, not by hiding tools.
-    assert_surface(
-        &config_for(serde_json::json!([
-            {"environmentId":"env_a","access":"read"},
-            {"environmentId":"env_b","access":"exec"}
-        ])),
-        Some(harness::EnvironmentAccess::Exec),
-    );
 }
 
 #[test]
@@ -4383,33 +3947,8 @@ async fn text_input_provenance_requires_an_existing_source_blob() {
 }
 
 #[test]
-fn code_mode_api_grant_round_trips_and_keeps_binding_deadline_immutable() {
-    let config = harness_session_config_from_api(
-        api::SessionConfig {
-            features: Some(api::FeaturesConfig {
-                code_mode: Some(api::CodeModeFeature {
-                    timeout_ms: 45,
-                    allowed_tools: Some(vec![]),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        openai_model(),
-    )
-    .unwrap();
-    config.validate().unwrap();
-    let feature = config.features.code_mode.as_ref().unwrap();
-    assert_eq!(feature.allowed_tools, Some(vec![]));
-    assert_eq!(feature.limits.timeout_ms, 45);
-    assert_eq!(feature.limits.max_tool_calls, 128);
-    let projected = api_projection::session_config_to_api(&config).unwrap();
-    assert_eq!(
-        projected.features.unwrap().code_mode.unwrap().timeout_ms,
-        45
-    );
-
+fn the_time_of_a_script_has_to_fit_the_binding_of_the_session() {
+    let mut config = configured(serde_json::json!({"tools": {"codeMode": {"timeoutMs": 45}}}));
     let mut state = harness::CoreAgentState::new();
     let tool_id = WorkflowToolId::new(tools::code::CODE_EXECUTE_WORKFLOW_TOOL_ID);
     let binding = harness::WorkflowToolBinding::admit(
@@ -4439,10 +3978,9 @@ fn code_mode_api_grant_round_trips_and_keeps_binding_deadline_immutable() {
     )
     .unwrap();
     state.workflow_tools.bindings.insert(tool_id, binding);
-    assert!(validate_code_deadline_for_existing_bindings(&state, &config.features).is_err());
-    let mut features = config.features;
-    features.code_mode.as_mut().unwrap().limits.timeout_ms = 44;
-    validate_code_deadline_for_existing_bindings(&state, &features).unwrap();
+    assert!(validate_code_deadline_for_existing_bindings(&state, &config).is_err());
+    config.tools.code_mode.as_mut().unwrap().timeout_ms = 44;
+    validate_code_deadline_for_existing_bindings(&state, &config).unwrap();
 }
 
 #[test]
@@ -4453,17 +3991,14 @@ fn prepared_toolsets_refuse_what_every_turn_would_refuse() {
             provider_id: "provider".to_owned(),
             model: "model".to_owned(),
         },
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             tool_choice,
             ..Default::default()
         },
-        limits: Default::default(),
-        context: Default::default(),
-        features: Default::default(),
+        ..harness::SessionConfig::new(openai_model())
     };
     let record = test_mcp_server_record("crm", mcp::McpServerStatus::Active);
-    let tool = mcp_api::mcp_tool_from_config_attachment(&mcp_config_attachment(), &record, None)
-        .expect("provider-executed tool");
+    let tool = mcp_api::mcp_tool_from_record(&record, None).expect("provider-executed tool");
     let tools = BTreeMap::from([(tool.id.clone(), tool.clone())]);
 
     let refused = session_preparation::validate_prepared_toolset(
@@ -4511,147 +4046,50 @@ fn prepared_toolsets_refuse_what_every_turn_would_refuse() {
 }
 
 #[test]
-fn only_the_timers_grant_installs_sleep() {
-    let surface = |features: harness::FeaturesConfig| {
-        let mut config = session_config_for_toolset();
-        config.features = features;
-        tools::toolset::register_toolset(&GatewayAgentApi::session_toolset_config(
-            &config, false, false,
-        ))
-        .unwrap()
-        .tools
-    };
-    let timers = || Some(harness::TimersFeature::default());
-    let subagents = || Some(harness::SubagentsFeature::default());
-
-    let spawn_only = surface(harness::FeaturesConfig {
-        subagents: subagents(),
-        ..Default::default()
-    });
+fn only_timers_install_sleep() {
+    let delegating = installed(&configured(
+        serde_json::json!({"subagents": {"agents": ["writer"]}}),
+    ));
     for tool in [
         harness::AWAIT_TOOL_ID,
         harness::CANCEL_TOOL_ID,
         harness::DETACH_TOOL_ID,
     ] {
-        assert!(spawn_only.contains_key(&ToolId::new(tool)), "{tool}");
+        assert!(delegating.contains_key(&ToolId::new(tool)), "{tool}");
     }
-    assert!(!spawn_only.contains_key(&ToolId::new(harness::SLEEP_TOOL_ID)));
-
-    for features in [
-        harness::FeaturesConfig {
-            timers: timers(),
-            ..Default::default()
-        },
-        harness::FeaturesConfig {
-            timers: timers(),
-            subagents: subagents(),
-            ..Default::default()
-        },
+    let sleep = ToolId::new(harness::SLEEP_TOOL_ID);
+    assert!(!delegating.contains_key(&sleep));
+    for config in [
+        serde_json::json!({"tools": {"timers": true}}),
+        serde_json::json!({"tools": {"timers": true}, "subagents": {"agents": ["writer"]}}),
     ] {
-        assert!(surface(features).contains_key(&ToolId::new(harness::SLEEP_TOOL_ID)));
+        assert!(installed(&configured(config)).contains_key(&sleep));
     }
 }
 
 #[test]
 fn a_root_can_list_and_message_native_or_external_delegates() {
-    let mut config = session_config_for_toolset();
-    let visible = |config: &harness::SessionConfig| {
-        GatewayAgentApi::session_toolset_config(config, false, false).agent_message
-    };
-    assert!(!visible(&config));
-    config.features.subagents = Some(harness::SubagentsFeature::default());
-    assert!(!visible(&config));
-    config
-        .features
-        .subagents
-        .as_mut()
-        .unwrap()
-        .allow_environment_agents = true;
-    assert!(visible(&config));
-    config
-        .features
-        .subagents
-        .as_mut()
-        .unwrap()
-        .allow_environment_agents = false;
-    config
-        .features
-        .subagents
-        .as_mut()
-        .unwrap()
-        .agents
-        .push(harness::SubagentAgentConfig {
-            profile_id: "writer".into(),
-        });
-    assert!(visible(&config));
-}
-
-fn session_config_for_toolset() -> harness::SessionConfig {
-    harness_session_config_from_api(api::SessionConfig::default(), openai_model()).unwrap()
-}
-
-fn attachment_to(server_id: &str, tools: Option<&[&str]>) -> harness::McpServerAttachment {
-    harness::McpServerAttachment {
-        server_id: server_id.to_owned(),
-        tools: tools.map(|tools| tools.iter().map(|tool| (*tool).to_owned()).collect()),
-    }
-}
-
-fn features_attaching(servers: Vec<harness::McpServerAttachment>) -> harness::FeaturesConfig {
-    harness::FeaturesConfig {
-        mcp: Some(harness::McpFeature {
-            servers,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
-#[test]
-fn a_request_only_answers_for_the_attachments_it_adds() {
-    let crm = attachment_to("crm", None);
-    let held = features_attaching(vec![crm.clone()]);
-    let docs = attachment_to("docs", None);
-    let document = features_attaching(vec![crm.clone(), docs.clone()]);
-
-    // Creation names everything, a put only what the session does not hold.
-    assert_eq!(
-        api_config::NewlyNamed::in_document(&document, None).mcp(),
-        [crm.clone(), docs.clone()]
-    );
-    assert_eq!(
-        api_config::NewlyNamed::in_document(&document, Some(&held)).mcp(),
-        [docs]
-    );
-    assert!(
-        api_config::NewlyNamed::in_document(&held, Some(&held))
-            .mcp()
-            .is_empty()
-    );
-
-    // Narrowing a held server's tools is a new request of that server.
-    let narrowed = attachment_to("crm", Some(&["search"]));
-    assert_eq!(
-        api_config::NewlyNamed::in_document(
-            &features_attaching(vec![narrowed.clone()]),
-            Some(&held)
-        )
-        .mcp(),
-        [narrowed]
-    );
+    let messages =
+        |config| GatewayAgentApi::session_toolset_config(&configured(config)).agent_message;
+    assert!(!messages(serde_json::json!({})));
+    assert!(!messages(serde_json::json!({"subagents": {}})));
+    assert!(messages(
+        serde_json::json!({"environmentUse": {"access": "exec", "agents": true}})
+    ));
+    assert!(messages(
+        serde_json::json!({"subagents": {"agents": ["writer"]}})
+    ));
 }
 
 #[test]
 fn a_catalog_action_makes_an_attachment_unavailable_and_an_outage_does_not() {
     for error in [
-        mcp_api::mcp_tool_from_config_attachment(
-            &mcp_config_attachment(),
+        mcp_api::mcp_tool_from_record(
             &test_mcp_server_record("crm", mcp::McpServerStatus::Disabled),
             None,
         )
         .unwrap_err(),
-        mcp_api::mcp_tool_from_config_attachment(
-            &mcp_config_attachment(),
+        mcp_api::mcp_tool_from_record(
             &test_mcp_server_record("crm", mcp::McpServerStatus::NeedsAuthConfig),
             None,
         )
@@ -4677,7 +4115,7 @@ async fn the_model_is_told_which_servers_it_cannot_use_and_why() {
     assert_eq!(mcp_api::mcp_catalog_entry(&blobs, &[]).await.unwrap(), None);
 
     let unavailable = |server: &str, error: AgentApiError| mcp_api::UnavailableMcpServer {
-        attachment: attachment_to(server, None),
+        server_id: server.to_owned(),
         error,
     };
     let entry = mcp_api::mcp_catalog_entry(
@@ -4710,39 +4148,6 @@ async fn the_model_is_told_which_servers_it_cannot_use_and_why() {
         text.contains("- docs: MCP server not found: docs\n"),
         "{text}"
     );
-}
-
-#[test]
-fn a_request_only_answers_for_a_default_it_changes() {
-    fn attached(id: &str, default: bool) -> harness::EnvironmentAttachment {
-        harness::EnvironmentAttachment {
-            environment_id: id.to_owned(),
-            default,
-            access: harness::EnvironmentAccess::Read,
-            working_directory: None,
-        }
-    }
-    let features = |attachments: Vec<harness::EnvironmentAttachment>| harness::FeaturesConfig {
-        environments: Some(harness::EnvironmentsFeature {
-            environments: attachments,
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let on_a = features(vec![attached("a", true), attached("b", false)]);
-    let named = |document: &harness::FeaturesConfig, current| {
-        api_config::NewlyNamed::in_document(document, current)
-            .default_environment()
-            .map(str::to_owned)
-    };
-
-    assert_eq!(named(&on_a, None).as_deref(), Some("a"));
-    // Saving other settings beside a default that has since closed still works.
-    assert_eq!(named(&on_a, Some(&on_a)), None);
-    let on_b = features(vec![attached("a", false), attached("b", true)]);
-    assert_eq!(named(&on_b, Some(&on_a)).as_deref(), Some("b"));
-    let no_default = features(vec![attached("a", false)]);
-    assert_eq!(named(&no_default, Some(&on_a)), None);
 }
 
 fn compose_params(target: &[u8], parts: &[&[u8]]) -> api::BlobComposeParams {

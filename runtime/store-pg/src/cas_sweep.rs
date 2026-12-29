@@ -68,6 +68,14 @@ const DEAD_BLOB_PREDICATE: &str = r#"
           AND (w.head_snapshot_digest = b.digest OR w.base_snapshot_digest = b.digest)
     )
     AND NOT EXISTS (
+        SELECT 1 FROM vfs_workspace_revisions AS v
+        WHERE v.universe_id = b.universe_id AND v.snapshot_digest = b.digest
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM environment_workspaces AS e
+        WHERE e.universe_id = b.universe_id AND e.synced_digest = b.digest
+    )
+    AND NOT EXISTS (
         SELECT 1 FROM cas_bot_event_roots AS r
         WHERE r.universe_id = b.universe_id AND r.digest = b.digest
     )
@@ -151,7 +159,8 @@ impl PgStore {
             WITH page AS MATERIALIZED (
                 SELECT universe_id, digest, byte_len, object_key, touched_at_ms
                 FROM cas_blobs
-                WHERE universe_id = $1 AND touched_at_ms < $2
+                -- Written like this for its index, cas_blobs_sweep_idx.
+                WHERE universe_id::text = $1::uuid::text AND touched_at_ms < $2
                   AND (touched_at_ms, digest) > ($5, $6)
                 ORDER BY touched_at_ms, digest LIMIT $4
             )

@@ -23,6 +23,8 @@ mod codex;
 mod process_output;
 mod shared;
 
+pub use process_output::{command_payload, command_payload_text, command_summary};
+
 #[cfg(test)]
 mod output_schema_tests;
 
@@ -52,8 +54,7 @@ pub fn read_file_media_sentence(images: bool, pdfs: bool) -> &'static str {
 }
 
 pub use crate::environment::tools::{
-    ContinueProcessArgs, RunProcessArgs, invoke_continue_process, invoke_job_read,
-    invoke_job_submit, invoke_run_process,
+    ContinueProcessArgs, RunProcessArgs, invoke_continue_process, invoke_run_process,
 };
 pub use crate::fs::tools::{
     ApplyPatchArgs, ApplyPatchResult, EditFileArgs, EditFileResult, GlobArgs, GlobResult, GrepArgs,
@@ -74,11 +75,6 @@ pub enum BuiltinToolOperation {
     ListDir,
     RunProcess,
     ContinueProcess,
-    JobSubmit,
-    JobRun,
-    JobRead,
-    Materialize,
-    Capture,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -94,9 +90,12 @@ pub enum BuiltinToolDomain {
     Environment,
 }
 
-/// Resources used by a built-in call, independent of its catalog family.
-/// Job reads resolve their explicit handles through the job adapter and do not
-/// depend on the selected environment.
+/// Where the file tools work, at the end of each of their descriptions.
+const MACHINE_FILES_SENTENCE: &str = " Works on the files of this session's environment.";
+const WORKSPACE_FILES_SENTENCE: &str = " Works on the files of the workspaces attached to this session. They are not on a machine, so commands cannot be run on them.";
+
+/// Resources used by a built-in call, independent of its catalog family. A call that
+/// continues a command goes to the machine the command runs on, also after the session moved.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct BuiltinToolRequirements {
     pub vfs: bool,
@@ -138,11 +137,6 @@ pub enum BuiltinToolContext<'a> {
         attachments: &'a [vfs::ResolvedWorkspaceAttachment],
     },
     Environment(&'a EnvironmentToolContext),
-    Transfer {
-        vfs: &'a FsToolContext,
-        environment: &'a EnvironmentToolContext,
-        operation_id: Option<&'a str>,
-    },
 }
 
 impl<'a> BuiltinToolContext<'a> {
@@ -158,42 +152,12 @@ impl<'a> BuiltinToolContext<'a> {
                         message: "environment_filesystem_unavailable".to_owned(),
                     })
             }
-            Self::Transfer { .. } => Err(ToolError::InvalidRequest {
-                message: "transfer paths must identify their filesystem domain".into(),
-            }),
-        }
-    }
-
-    pub fn vfs(self) -> ToolResult<&'a FsToolContext> {
-        match self {
-            Self::Vfs {
-                filesystem: vfs, ..
-            }
-            | Self::Transfer { vfs, .. } => Ok(vfs),
-            Self::Environment(_) => Err(ToolError::InvalidRequest {
-                message: "no_vfs_workspace_attachments".into(),
-            }),
-        }
-    }
-
-    pub fn workspace_attachments(self) -> &'a [vfs::ResolvedWorkspaceAttachment] {
-        match self {
-            Self::Vfs { attachments, .. } => attachments,
-            _ => &[],
-        }
-    }
-
-    pub fn transfer_operation_id(self) -> Option<&'a str> {
-        match self {
-            Self::Transfer { operation_id, .. } => operation_id,
-            _ => None,
         }
     }
 
     pub fn environment(self) -> ToolResult<&'a EnvironmentToolContext> {
         match self {
             Self::Environment(ctx) => Ok(ctx),
-            Self::Transfer { environment, .. } => Ok(environment),
             Self::Vfs { .. } => Err(ToolError::InvalidRequest {
                 message: "environment tool cannot use a VFS context".to_owned(),
             }),
@@ -205,7 +169,6 @@ impl<'a> BuiltinToolContext<'a> {
             Self::Vfs {
                 filesystem: ctx, ..
             } => &ctx.blobs,
-            Self::Transfer { vfs, .. } => &vfs.blobs,
             Self::Environment(ctx) => &ctx.blobs,
         }
     }
@@ -215,7 +178,6 @@ impl<'a> BuiltinToolContext<'a> {
             Self::Vfs {
                 filesystem: ctx, ..
             } => ctx.limits,
-            Self::Transfer { vfs, .. } => vfs.limits,
             Self::Environment(ctx) => ctx.limits,
         }
     }
@@ -229,13 +191,6 @@ impl<'a> BuiltinToolContext<'a> {
                 .filesystem
                 .as_ref()
                 .map_or_else(Vec::new, |ctx| ctx.fs.drain_tool_effects()),
-            Self::Transfer {
-                vfs, environment, ..
-            } => {
-                let mut effects = vfs.fs.drain_tool_effects();
-                effects.extend(Self::Environment(environment).drain_tool_effects());
-                effects
-            }
         }
     }
 }
@@ -251,10 +206,6 @@ impl BuiltinTool {
         self
     }
     pub const fn environment(operation: BuiltinToolOperation, surface: BuiltinToolSurface) -> Self {
-        assert!(!matches!(
-            operation,
-            BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture
-        ));
         Self {
             domain: BuiltinToolDomain::Environment,
             operation,
@@ -279,8 +230,6 @@ impl BuiltinTool {
                 | BuiltinToolOperation::Grep
                 | BuiltinToolOperation::Glob
                 | BuiltinToolOperation::ListDir
-                | BuiltinToolOperation::Materialize
-                | BuiltinToolOperation::Capture
         ));
         Self {
             domain: BuiltinToolDomain::Vfs,
@@ -335,20 +284,11 @@ impl BuiltinTool {
     }
 
     pub const fn requirements(self) -> BuiltinToolRequirements {
-        let transfer = self.is_transfer();
         BuiltinToolRequirements {
             vfs: matches!(self.domain, BuiltinToolDomain::Vfs),
-            active_environment: transfer
-                || (matches!(self.domain, BuiltinToolDomain::Environment)
-                    && !matches!(self.operation, BuiltinToolOperation::JobRead)),
+            active_environment: matches!(self.domain, BuiltinToolDomain::Environment)
+                && !matches!(self.operation, BuiltinToolOperation::ContinueProcess),
         }
-    }
-
-    pub const fn is_transfer(self) -> bool {
-        matches!(
-            self.operation,
-            BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture
-        )
     }
 
     pub const fn variant(self) -> BuiltinToolVariant {
@@ -369,8 +309,6 @@ impl BuiltinTool {
             (BuiltinToolDomain::Vfs, BuiltinToolOperation::Grep) => "vfs.grep",
             (BuiltinToolDomain::Vfs, BuiltinToolOperation::Glob) => "vfs.glob",
             (BuiltinToolDomain::Vfs, BuiltinToolOperation::ListDir) => "vfs.list_dir",
-            (BuiltinToolDomain::Vfs, BuiltinToolOperation::Materialize) => "vfs.materialize",
-            (BuiltinToolDomain::Vfs, BuiltinToolOperation::Capture) => "vfs.capture",
             (BuiltinToolDomain::Environment, BuiltinToolOperation::ReadFile) => "env.read_file",
             (BuiltinToolDomain::Environment, BuiltinToolOperation::Reference) => "env.reference",
             (BuiltinToolDomain::Environment, BuiltinToolOperation::WriteFile) => "env.write_file",
@@ -379,83 +317,23 @@ impl BuiltinTool {
             (BuiltinToolDomain::Environment, BuiltinToolOperation::Grep) => "env.grep",
             (BuiltinToolDomain::Environment, BuiltinToolOperation::Glob) => "env.glob",
             (BuiltinToolDomain::Environment, BuiltinToolOperation::ListDir) => "env.list_dir",
-            (BuiltinToolDomain::Environment, BuiltinToolOperation::RunProcess) => "env.run_process",
-            (BuiltinToolDomain::Environment, BuiltinToolOperation::ContinueProcess) => {
-                "env.continue_process"
+            (BuiltinToolDomain::Environment, BuiltinToolOperation::RunProcess) => {
+                harness::RUN_PROCESS_TOOL_ID
             }
-            (BuiltinToolDomain::Environment, BuiltinToolOperation::JobSubmit) => "env.job_submit",
-            (BuiltinToolDomain::Environment, BuiltinToolOperation::JobRun) => "env.job_run",
-            (BuiltinToolDomain::Environment, BuiltinToolOperation::JobRead) => "env.job_read",
-            (
-                BuiltinToolDomain::Environment,
-                BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture,
-            ) => unreachable!(),
+            (BuiltinToolDomain::Environment, BuiltinToolOperation::ContinueProcess) => {
+                harness::CONTINUE_PROCESS_TOOL_ID
+            }
             (
                 BuiltinToolDomain::Vfs,
-                BuiltinToolOperation::RunProcess
-                | BuiltinToolOperation::ContinueProcess
-                | BuiltinToolOperation::JobSubmit
-                | BuiltinToolOperation::JobRun
-                | BuiltinToolOperation::JobRead,
+                BuiltinToolOperation::RunProcess | BuiltinToolOperation::ContinueProcess,
             ) => unreachable!(),
         }
     }
 
+    /// The same for a machine and for attached workspaces: a session has only one of them.
     pub fn name_str(self) -> &'static str {
-        if self.domain == BuiltinToolDomain::Vfs {
-            return match (self.surface, self.operation) {
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::ReadFile,
-                ) => "vfs_read_file",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::WriteFile,
-                ) => "vfs_write_file",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::EditFile,
-                ) => "vfs_edit_file",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::ApplyPatch,
-                ) => "vfs_apply_patch",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::Grep,
-                ) => "vfs_grep",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::Glob,
-                ) => "vfs_glob",
-                (
-                    BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
-                    BuiltinToolOperation::ListDir,
-                ) => "vfs_list_dir",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::ReadFile) => "VfsRead",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::WriteFile) => "VfsWrite",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::EditFile) => "VfsEdit",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::ApplyPatch) => {
-                    "VfsApplyPatch"
-                }
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::Grep) => "VfsGrep",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::Glob) => "VfsGlob",
-                (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::ListDir) => "VfsListDir",
-                (_, BuiltinToolOperation::Materialize) => "vfs_materialize",
-                (_, BuiltinToolOperation::Capture) => "vfs_capture",
-                (_, BuiltinToolOperation::Reference) => "vfs_reference",
-                (
-                    _,
-                    BuiltinToolOperation::RunProcess
-                    | BuiltinToolOperation::ContinueProcess
-                    | BuiltinToolOperation::JobSubmit
-                    | BuiltinToolOperation::JobRun
-                    | BuiltinToolOperation::JobRead,
-                ) => unreachable!(),
-            };
-        }
         match (self.surface, self.operation, self.variant) {
-            (_, BuiltinToolOperation::Reference, _) => "env_reference",
+            (_, BuiltinToolOperation::Reference, _) => "file_reference",
             (
                 BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
                 BuiltinToolOperation::ReadFile,
@@ -491,22 +369,18 @@ impl BuiltinTool {
                 BuiltinToolOperation::ListDir,
                 _,
             ) => "list_dir",
-            (BuiltinToolSurface::Canonical, BuiltinToolOperation::RunProcess, _) => "run_process",
-            (BuiltinToolSurface::Canonical, BuiltinToolOperation::ContinueProcess, _) => {
-                "continue_process"
-            }
-            (BuiltinToolSurface::CodexLike, BuiltinToolOperation::RunProcess, _) => "exec_command",
-            (BuiltinToolSurface::CodexLike, BuiltinToolOperation::ContinueProcess, _) => {
-                "write_stdin"
-            }
-            (_, BuiltinToolOperation::JobSubmit, _) => {
-                crate::environment::jobs::JOB_SUBMIT_TOOL_NAME
-            }
-            (_, BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture, _) => {
-                unreachable!()
-            }
-            (_, BuiltinToolOperation::JobRun, _) => crate::environment::jobs::JOB_RUN_TOOL_NAME,
-            (_, BuiltinToolOperation::JobRead, _) => crate::environment::jobs::JOB_READ_TOOL_NAME,
+            // There are two ways to present commands, and the neutral surface uses
+            // the one most models know.
+            (
+                BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
+                BuiltinToolOperation::RunProcess,
+                _,
+            ) => "exec_command",
+            (
+                BuiltinToolSurface::Canonical | BuiltinToolSurface::CodexLike,
+                BuiltinToolOperation::ContinueProcess,
+                _,
+            ) => "write_stdin",
             (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::ReadFile, _) => "Read",
             (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::WriteFile, _) => "Write",
             (BuiltinToolSurface::ClaudeCodeLike, BuiltinToolOperation::EditFile, _) => "Edit",
@@ -557,18 +431,10 @@ impl BuiltinTool {
             "vfs.list_dir" => {
                 Self::vfs(BuiltinToolOperation::ListDir, BuiltinToolSurface::Canonical)
             }
-            // Accept already-admitted identities from the initial transfer implementation.
-            "vfs.materialize" | "env.vfs_materialize" => Self::vfs(
-                BuiltinToolOperation::Materialize,
-                BuiltinToolSurface::Canonical,
-            ),
             "vfs.reference" => Self::vfs(
                 BuiltinToolOperation::Reference,
                 BuiltinToolSurface::Canonical,
             ),
-            "vfs.capture" | "env.vfs_capture" => {
-                Self::vfs(BuiltinToolOperation::Capture, BuiltinToolSurface::Canonical)
-            }
             "env.read_file" => Self::environment(
                 BuiltinToolOperation::ReadFile,
                 BuiltinToolSurface::Canonical,
@@ -598,24 +464,14 @@ impl BuiltinTool {
             "env.list_dir" => {
                 Self::environment(BuiltinToolOperation::ListDir, BuiltinToolSurface::Canonical)
             }
-            "env.run_process" => Self::environment(
+            harness::RUN_PROCESS_TOOL_ID => Self::environment(
                 BuiltinToolOperation::RunProcess,
                 BuiltinToolSurface::Canonical,
             ),
-            "env.continue_process" => Self::environment(
+            harness::CONTINUE_PROCESS_TOOL_ID => Self::environment(
                 BuiltinToolOperation::ContinueProcess,
                 BuiltinToolSurface::Canonical,
             ),
-            "env.job_submit" => Self::environment(
-                BuiltinToolOperation::JobSubmit,
-                BuiltinToolSurface::Canonical,
-            ),
-            "env.job_run" => {
-                Self::environment(BuiltinToolOperation::JobRun, BuiltinToolSurface::Canonical)
-            }
-            "env.job_read" => {
-                Self::environment(BuiltinToolOperation::JobRead, BuiltinToolSurface::Canonical)
-            }
             _ => return None,
         })
     }
@@ -676,17 +532,8 @@ impl BuiltinTool {
         )
     }
 
-    pub const fn requires_jobs(self) -> bool {
-        matches!(
-            self.operation,
-            BuiltinToolOperation::JobSubmit
-                | BuiltinToolOperation::JobRun
-                | BuiltinToolOperation::JobRead
-        )
-    }
-
     pub const fn is_filesystem_operation(self) -> bool {
-        !self.requires_process() && !self.requires_jobs() && !self.is_transfer()
+        !self.requires_process()
     }
 
     pub const fn parallelism(self) -> ToolParallelism {
@@ -695,17 +542,13 @@ impl BuiltinTool {
             | BuiltinToolOperation::ReadFile
             | BuiltinToolOperation::Grep
             | BuiltinToolOperation::Glob
-            | BuiltinToolOperation::ListDir => ToolParallelism::ParallelSafe,
+            | BuiltinToolOperation::ListDir
+            // Models put commands that depend on each other into one call.
+            | BuiltinToolOperation::RunProcess => ToolParallelism::ParallelSafe,
             BuiltinToolOperation::WriteFile
             | BuiltinToolOperation::EditFile
             | BuiltinToolOperation::ApplyPatch
-            | BuiltinToolOperation::RunProcess
-            | BuiltinToolOperation::ContinueProcess
-            | BuiltinToolOperation::JobSubmit
-            | BuiltinToolOperation::JobRun
-            | BuiltinToolOperation::Materialize
-            | BuiltinToolOperation::Capture => ToolParallelism::Exclusive,
-            BuiltinToolOperation::JobRead => ToolParallelism::ParallelSafe,
+            | BuiltinToolOperation::ContinueProcess => ToolParallelism::Exclusive,
         }
     }
 
@@ -716,9 +559,8 @@ impl BuiltinTool {
                 BuiltinToolOperation::Reference | BuiltinToolOperation::WriteFile
             )
         {
-            // Transfer guards abort incomplete work after a failed call. Only
-            // completed receipts can be redelivered; a fresh call is required
-            // after an earlier transfer failed before commit.
+            // Files can have any size, so these get more time than others. A call that
+            // failed is not repeated by itself; the next one goes on where it can.
             return ToolExecutionSpec {
                 class: ToolExecutionClass::Bulk,
                 retry_safe: false,
@@ -739,26 +581,14 @@ impl BuiltinTool {
                 class: ToolExecutionClass::Interactive,
                 retry_safe: false,
             },
+            // A repeated start finds the command it started before. Repeated input
+            // would be typed twice.
             BuiltinToolOperation::RunProcess | BuiltinToolOperation::ContinueProcess => {
                 ToolExecutionSpec {
                     class: ToolExecutionClass::Process,
-                    retry_safe: false,
+                    retry_safe: matches!(self.operation, BuiltinToolOperation::RunProcess),
                 }
             }
-            BuiltinToolOperation::JobSubmit | BuiltinToolOperation::JobRun => ToolExecutionSpec {
-                class: ToolExecutionClass::RemoteInteractive,
-                retry_safe: false,
-            },
-            BuiltinToolOperation::Materialize | BuiltinToolOperation::Capture => {
-                ToolExecutionSpec {
-                    class: ToolExecutionClass::Bulk,
-                    retry_safe: false,
-                }
-            }
-            BuiltinToolOperation::JobRead => ToolExecutionSpec {
-                class: ToolExecutionClass::RemoteInteractive,
-                retry_safe: true,
-            },
         }
     }
 
@@ -783,13 +613,9 @@ impl BuiltinTool {
     /// for a provider. Adapter-specific result variants remain explicit.
     pub fn output_schema(self) -> Value {
         use crate::definitions::output_schema_for;
-        use crate::environment::jobs;
         use crate::fs::tools::ListDirResult;
 
         match self.operation {
-            BuiltinToolOperation::Reference if self.domain == BuiltinToolDomain::Environment => {
-                output_schema_for::<crate::transfer::EnvironmentReferenceResult>()
-            }
             BuiltinToolOperation::Reference => {
                 output_schema_for::<crate::content::ContentDescriptor>()
             }
@@ -808,13 +634,6 @@ impl BuiltinTool {
             BuiltinToolOperation::RunProcess | BuiltinToolOperation::ContinueProcess => {
                 output_schema_for::<process_output::ProcessToolOutput>()
             }
-            BuiltinToolOperation::JobSubmit => output_schema_for::<jobs::JobSubmitResult>(),
-            BuiltinToolOperation::JobRun => output_schema_for::<jobs::ModelJobResult>(),
-            BuiltinToolOperation::JobRead => output_schema_for::<jobs::ModelJobResultSet>(),
-            BuiltinToolOperation::Materialize => {
-                output_schema_for::<crate::transfer::MaterializeResult>()
-            }
-            BuiltinToolOperation::Capture => output_schema_for::<crate::transfer::CaptureResult>(),
         }
     }
 
@@ -824,20 +643,19 @@ impl BuiltinTool {
             BuiltinToolSurface::CodexLike => Ok(codex::description(self, scoped_paths)),
             BuiltinToolSurface::ClaudeCodeLike => claude::description(self, scoped_paths),
         }?;
-        let boundary = if self.is_transfer() {
-            " Explicitly transfers between session-attached VFS paths and the selected environment. Both domains' access rules apply."
-        } else {
-            match self.domain {
-                BuiltinToolDomain::Vfs => {
-                    " Accesses only session-attached VFS workspaces and snapshots; these files are not visible to environment commands."
-                }
-                BuiltinToolDomain::Environment if self.is_filesystem_operation() => {
-                    " Accesses only the active environment filesystem; it does not read or modify attached VFS files."
-                }
-                BuiltinToolDomain::Environment => {
-                    " Operates only in the active environment; attached VFS files are not implicitly available."
-                }
+        let boundary = match self.domain {
+            BuiltinToolDomain::Vfs => WORKSPACE_FILES_SENTENCE,
+            BuiltinToolDomain::Environment if self.is_filesystem_operation() => {
+                MACHINE_FILES_SENTENCE
             }
+            // A running command is found by its promise, on whichever environment
+            // it was started.
+            BuiltinToolDomain::Environment
+                if self.operation == BuiltinToolOperation::ContinueProcess =>
+            {
+                " Reaches the command on the environment where it was started, also when another one is active."
+            }
+            BuiltinToolDomain::Environment => " Operates only in this session's environment.",
         };
         Ok(format!("{description}{boundary}"))
     }
@@ -876,11 +694,6 @@ impl BuiltinToolOperation {
             Self::ListDir => "list_dir",
             Self::RunProcess => "run_process",
             Self::ContinueProcess => "continue_process",
-            Self::JobSubmit => "job_submit",
-            Self::JobRun => "job_run",
-            Self::JobRead => "job_read",
-            Self::Materialize => "vfs_materialize",
-            Self::Capture => "vfs_capture",
         }
     }
 }
@@ -893,12 +706,18 @@ mod tests {
     use super::*;
     use crate::runtime::decode_args;
 
+    const SURFACES: [BuiltinToolSurface; 3] = [
+        BuiltinToolSurface::Canonical,
+        BuiltinToolSurface::CodexLike,
+        BuiltinToolSurface::ClaudeCodeLike,
+    ];
+
     fn target() -> ToolTarget {
         ToolTarget::api_kind(ProviderApiKind::OpenAiResponses)
     }
 
     #[test]
-    fn environment_content_transfers_do_not_retry_aborted_operations() {
+    fn tools_for_files_of_any_size_get_more_time() {
         for surface in [
             BuiltinToolSurface::Canonical,
             BuiltinToolSurface::CodexLike,
@@ -920,45 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_family_and_resource_requirements_are_independent() {
-        for (canonical_id, legacy_id, name) in [
-            ("vfs.materialize", "env.vfs_materialize", "vfs_materialize"),
-            ("vfs.capture", "env.vfs_capture", "vfs_capture"),
-        ] {
-            for id in [canonical_id, legacy_id] {
-                for surface in [
-                    BuiltinToolSurface::Canonical,
-                    BuiltinToolSurface::CodexLike,
-                    BuiltinToolSurface::ClaudeCodeLike,
-                ] {
-                    let tool = BuiltinTool::from_logical_id(id)
-                        .unwrap()
-                        .with_surface(surface);
-                    assert_eq!(tool.domain(), BuiltinToolDomain::Vfs);
-                    assert_eq!(tool.logical_id(), canonical_id);
-                    assert_eq!(tool.name_str(), name);
-                    assert_eq!(
-                        tool.requirements(),
-                        BuiltinToolRequirements {
-                            vfs: true,
-                            active_environment: true
-                        }
-                    );
-                    let binding = tool.binding(&target());
-                    assert_eq!(
-                        BuiltinTool::from_binding(
-                            id,
-                            binding.adapter_id.as_deref(),
-                            binding.tool_name.as_str(),
-                        ),
-                        Some(tool)
-                    );
-                    let description = tool.description(true).unwrap();
-                    assert!(description.contains("Both domains' access rules apply"));
-                    assert!(!description.contains("Accesses only session-attached"));
-                }
-            }
-        }
+    fn requirements_follow_the_place_a_tool_works_in() {
         assert_eq!(
             BuiltinToolRequirements::for_id(&ToolId::new("vfs.read_file")),
             BuiltinToolRequirements {
@@ -973,23 +754,12 @@ mod tests {
                 active_environment: true
             }
         );
-        assert_eq!(
-            BuiltinToolRequirements::for_id(&ToolId::new("env.job_read")),
-            BuiltinToolRequirements::default()
-        );
-    }
-
-    #[test]
-    fn materialize_explains_how_commands_can_reuse_large_files() {
-        for surface in [
-            BuiltinToolSurface::Canonical,
-            BuiltinToolSurface::CodexLike,
-            BuiltinToolSurface::ClaudeCodeLike,
-        ] {
-            let tool = BuiltinTool::vfs(BuiltinToolOperation::Materialize, surface);
-            let description = tool.description(false).unwrap();
-            assert!(description.contains("reuse the destination path across commands"));
-            assert!(description.contains("transfers only missing file content"));
+        // The machine of a running command need not be the one of the session.
+        for id in ["env.continue_process", "web.fetch"] {
+            assert_eq!(
+                BuiltinToolRequirements::for_id(&ToolId::new(id)),
+                BuiltinToolRequirements::default()
+            );
         }
     }
 
@@ -1013,6 +783,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_files_of_a_machine_can_be_read_as_of_a_revision() {
+        let target = ToolTarget::api_kind(harness::ProviderApiKind::OpenAiResponses);
+        for surface in [
+            BuiltinToolSurface::Canonical,
+            BuiltinToolSurface::CodexLike,
+            BuiltinToolSurface::ClaudeCodeLike,
+        ] {
+            let has_revision = |tool: BuiltinTool| {
+                let schema = tool.input_schema(&target).unwrap();
+                schema["properties"].get("revision").is_some()
+            };
+            let operation = BuiltinToolOperation::ReadFile;
+            assert!(has_revision(BuiltinTool::environment(operation, surface)));
+            assert!(!has_revision(BuiltinTool::vfs(operation, surface)));
         }
     }
 
@@ -1046,37 +834,88 @@ mod tests {
             BuiltinTool::environment_canonical(BuiltinToolOperation::ListDir),
             BuiltinTool::environment_canonical(BuiltinToolOperation::RunProcess),
             BuiltinTool::environment_canonical(BuiltinToolOperation::ContinueProcess),
-            BuiltinTool::environment_canonical(BuiltinToolOperation::JobSubmit),
-            BuiltinTool::environment_canonical(BuiltinToolOperation::JobRun),
         ] {
             assert_eq!(tool.name(&target()).as_str(), tool.name_str());
         }
     }
 
     #[test]
-    fn job_submit_replaces_job_start_without_an_alias() {
-        let tool = BuiltinTool::from_logical_id("env.job_submit").expect("job_submit logical id");
-
-        assert_eq!(tool.operation(), BuiltinToolOperation::JobSubmit);
-        assert_eq!(tool.name_str(), "job_submit");
-        assert!(BuiltinTool::from_logical_id("env.job_start").is_none());
-        assert!(BuiltinTool::from_logical_id("host.job_start").is_none());
+    fn commands_start_side_by_side_and_only_a_start_may_be_repeated() {
+        for surface in SURFACES {
+            let start = BuiltinTool::environment(BuiltinToolOperation::RunProcess, surface);
+            assert_eq!(start.parallelism(), ToolParallelism::ParallelSafe);
+            assert_eq!(
+                start.execution_spec(),
+                ToolExecutionSpec::new(ToolExecutionClass::Process, true)
+            );
+            for later in
+                BuiltinTool::environment(BuiltinToolOperation::ContinueProcess, surface).variants()
+            {
+                assert_eq!(later.parallelism(), ToolParallelism::Exclusive);
+                assert_eq!(
+                    later.execution_spec(),
+                    ToolExecutionSpec::new(ToolExecutionClass::Process, false)
+                );
+            }
+        }
     }
 
     #[test]
-    fn job_run_schema_is_flat_single_job_work() {
-        let schema = BuiltinTool::environment_canonical(BuiltinToolOperation::JobRun)
-            .input_schema(&target())
-            .expect("job_run schema");
+    fn command_descriptions_say_what_happens_to_a_running_command() {
+        for surface in SURFACES {
+            for one_shot in [false, true] {
+                let start = BuiltinTool::environment(BuiltinToolOperation::RunProcess, surface)
+                    .with_one_shot(one_shot);
+                let description = start.description(false).unwrap();
+                assert_eq!(
+                    description,
+                    start.description(true).unwrap(),
+                    "the scope of the file tools does not hold for commands"
+                );
+                assert!(
+                    description.contains(shared::SAME_TIME_SENTENCE),
+                    "{description}"
+                );
+                for word in ["promise", "detach"] {
+                    assert_eq!(
+                        description.contains(word),
+                        !one_shot,
+                        "{word}, one_shot={one_shot}: {description}"
+                    );
+                }
+                assert!(description.contains("Operates only in this session's environment"));
+            }
+            for later in
+                BuiltinTool::environment(BuiltinToolOperation::ContinueProcess, surface).variants()
+            {
+                let description = later.description(false).unwrap();
+                assert!(
+                    description.contains("on the environment where it was started"),
+                    "{description}"
+                );
+                assert!(!description.contains("Operates only"), "{description}");
+            }
+        }
+    }
 
-        assert_eq!(schema["required"], json!(["argv"]));
-        assert!(schema["properties"].get("jobs").is_none());
-        assert!(schema["properties"].get("job_id").is_none());
-        assert!(schema["properties"].get("depends_on").is_none());
-        assert_eq!(
-            schema["properties"]["timeout_ms"]["maximum"],
-            crate::environment::jobs::JOB_RUN_MAX_TIMEOUT_MS
-        );
+    #[test]
+    fn the_canonical_surface_presents_commands_like_codex() {
+        for operation in [
+            BuiltinToolOperation::RunProcess,
+            BuiltinToolOperation::ContinueProcess,
+        ] {
+            for one_shot in [false, true] {
+                let canonical =
+                    BuiltinTool::environment_canonical(operation).with_one_shot(one_shot);
+                assert_eq!(
+                    canonical.definition(&target(), false).unwrap(),
+                    canonical
+                        .with_surface(BuiltinToolSurface::CodexLike)
+                        .definition(&target(), false)
+                        .unwrap()
+                );
+            }
+        }
     }
 
     #[test]
@@ -1107,7 +946,9 @@ mod tests {
             let cont = BuiltinTool::environment(BuiltinToolOperation::ContinueProcess, surface);
             assert_eq!(cont.logical_id(), "env.continue_process");
         }
-        assert!(BuiltinTool::from_logical_id("env.write_process_stdin").is_none());
+        for retired in ["env.write_process_stdin", "env.job_submit", "env.job_run"] {
+            assert!(BuiltinTool::from_logical_id(retired).is_none(), "{retired}");
+        }
     }
 
     #[test]
@@ -1125,7 +966,7 @@ mod tests {
                 BuiltinToolSurface::Canonical
             )
             .name_str(),
-            "run_process"
+            "exec_command"
         );
         assert_eq!(
             BuiltinTool::environment(
@@ -1143,7 +984,7 @@ mod tests {
             .name_str(),
             "Bash"
         );
-        assert_eq!(names(BuiltinToolSurface::Canonical), ["continue_process"]);
+        assert_eq!(names(BuiltinToolSurface::Canonical), ["write_stdin"]);
         assert_eq!(names(BuiltinToolSurface::CodexLike), ["write_stdin"]);
         assert_eq!(
             names(BuiltinToolSurface::ClaudeCodeLike),
@@ -1211,7 +1052,7 @@ mod tests {
             BuiltinToolSurface::ClaudeCodeLike,
         );
 
-        assert_eq!(vfs_tool.name_str(), "VfsListDir");
+        assert_eq!(vfs_tool.name_str(), "ListDir");
         assert_eq!(environment_tool.name_str(), "ListDir");
         for tool in [vfs_tool, environment_tool] {
             let bundle = tool.definition(&target(), false).expect("spec bundle");
@@ -1222,14 +1063,8 @@ mod tests {
     #[test]
     fn patch_descriptions_follow_the_surface_and_preserve_schema_and_scope() {
         for (id, boundary) in [
-            (
-                "env.apply_patch",
-                " Accesses only the active environment filesystem; it does not read or modify attached VFS files.",
-            ),
-            (
-                "vfs.apply_patch",
-                " Accesses only session-attached VFS workspaces and snapshots; these files are not visible to environment commands.",
-            ),
+            ("env.apply_patch", MACHINE_FILES_SENTENCE),
+            ("vfs.apply_patch", WORKSPACE_FILES_SENTENCE),
         ] {
             let tool = BuiltinTool::from_logical_id(id).unwrap();
             for scoped_paths in [false, true] {
@@ -1286,18 +1121,5 @@ mod tests {
         }))
         .expect("edit args");
         assert!(!edit.replace_all);
-
-        let run: RunProcessArgs =
-            decode_args(json!({ "argv": ["cargo", "test"] })).expect("run args");
-        assert!(run.env.is_empty());
-        assert!(!run.tty);
-        assert_eq!(run.timeout_ms, None);
-
-        let cont: ContinueProcessArgs =
-            decode_args(json!({ "handle": "proc-1" })).expect("continue args");
-        assert_eq!(cont.handle.as_str(), "proc-1");
-        assert!(!cont.close_stdin);
-        assert_eq!(cont.input, None);
-        assert_eq!(cont.signal, None);
     }
 }

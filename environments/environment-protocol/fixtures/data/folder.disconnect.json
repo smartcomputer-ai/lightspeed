@@ -1,0 +1,15 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7
+  },
+  "response": {},
+  "error": {
+    "code": -32006,
+    "message": "this daemon does not serve connected folders",
+    "data": {
+      "kind": "capabilityUnavailable",
+      "capability": "folder"
+    }
+  }
+}

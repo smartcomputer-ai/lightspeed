@@ -1,25 +1,20 @@
 //! Live harness-loop test proving VFS prompt instructions flow into the
 //! Anthropic Messages request as the system prompt.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
-use async_trait::async_trait;
 use harness::{
-    ContextConfig, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
-    CoreAgentEvent, ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig,
-    SessionId, WorkspaceAccess, WorkspaceAttachment, WorkspaceAttachmentTarget,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand, CoreAgentEvent,
+    ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig, SessionId,
+    WorkspaceAccess, WorkspaceAttachment,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
 use llm_runtime::{AnthropicMessagesLlmAdapter, LlmAdapterRegistry, LlmRuntime};
 use test_support::{DriveCommand, RunnerQuiescence, RunnerStores, SessionRunner};
 use tools::prompts::{PROMPT_INSTRUCTIONS_CONTEXT_KEY_PREFIX, active_prompt_instruction_entries};
 use vfs::{
-    CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-    InlineFile, VfsCatalogError, VfsWorkspaceId, VfsWorkspaceRecord, VfsWorkspaceStore,
-    create_inline_snapshot,
+    CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord, InMemoryWorkspaceStore, InlineFile,
+    RevisionAuthor, VfsWorkspaceId, VfsWorkspaceStore, create_inline_snapshot,
 };
 
 mod support;
@@ -32,112 +27,12 @@ use support::retrying_anthropic_messages_client;
 
 const EXPECTED_CAPACITY: &str = "slots=12";
 
-#[derive(Default)]
-struct LiveVfsCatalog {
-    workspaces: Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-}
-
-#[async_trait]
-impl VfsWorkspaceStore for LiveVfsCatalog {
-    async fn create_workspace(
-        &self,
-        record: CreateVfsWorkspaceRecord,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        let workspace = VfsWorkspaceRecord {
-            workspace_id: record.workspace_id,
-            display_name: record.display_name,
-            base_snapshot_ref: record.base_snapshot_ref,
-            head_snapshot_ref: record.head_snapshot_ref,
-            head_totals: record.head_totals,
-            revision: 0,
-            created_at_ms: record.created_at_ms,
-            updated_at_ms: record.created_at_ms,
-        };
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .insert(workspace.workspace_id.clone(), workspace.clone());
-        Ok(workspace)
-    }
-
-    async fn read_workspace(
-        &self,
-        workspace_id: &VfsWorkspaceId,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .get(workspace_id)
-            .cloned()
-            .ok_or_else(|| VfsCatalogError::NotFound {
-                kind: "workspace",
-                id: workspace_id.to_string(),
-            })
-    }
-
-    async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-        Ok(self
-            .workspaces
-            .lock()
-            .expect("workspace lock")
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    async fn compare_and_set_head(
-        &self,
-        request: CompareAndSetVfsWorkspaceHead,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        let mut workspaces = self.workspaces.lock().expect("workspace lock");
-        let workspace =
-            workspaces
-                .get_mut(&request.workspace_id)
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                })?;
-        if request
-            .expected_revision
-            .is_some_and(|revision| revision != workspace.revision)
-        {
-            return Err(VfsCatalogError::RevisionConflict {
-                workspace_id: request.workspace_id,
-                expected_revision: request.expected_revision.unwrap_or_default(),
-                actual_revision: workspace.revision,
-            });
-        }
-        if let Some(display_name) = request.display_name {
-            workspace.display_name = Some(display_name);
-        }
-        workspace.head_snapshot_ref = request.new_head_snapshot_ref;
-        workspace.head_totals = request.new_head_totals;
-        workspace.revision += 1;
-        workspace.updated_at_ms = request.updated_at_ms;
-        Ok(workspace.clone())
-    }
-
-    async fn delete_workspace(
-        &self,
-        workspace_id: &VfsWorkspaceId,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .remove(workspace_id)
-            .ok_or_else(|| VfsCatalogError::NotFound {
-                kind: "workspace",
-                id: workspace_id.to_string(),
-            })
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ANTHROPIC_API_KEY (costs real money)"]
 async fn anthropic_messages_live_uses_vfs_prompt_instructions() {
     let sessions = Arc::new(InMemorySessionStore::new());
     let blobs = Arc::new(InMemoryBlobStore::new());
-    let vfs = Arc::new(LiveVfsCatalog::default());
+    let vfs = Arc::new(InMemoryWorkspaceStore::default());
     let session_id = SessionId::new("session-live-anthropic-prompts");
     sessions
         .create_session(CreateSession {
@@ -174,16 +69,15 @@ async fn anthropic_messages_live_uses_vfs_prompt_instructions() {
         display_name: None,
         base_snapshot_ref: Some(snapshot.snapshot_ref.clone()),
         head_snapshot_ref: snapshot.snapshot_ref,
-        head_totals: snapshot.manifest.totals.clone(),
+        head_totals: snapshot.totals,
+        author: RevisionAuthor::System,
         created_at_ms: 1,
     })
     .await
     .expect("create workspace");
     let workspace_attachments = vec![WorkspaceAttachment {
         path: "/workspace".to_owned(),
-        target: WorkspaceAttachmentTarget::Workspace {
-            workspace_id: workspace_id.to_string(),
-        },
+        workspace_id: workspace_id.to_string(),
         access: WorkspaceAccess::Edit,
     }];
 
@@ -212,6 +106,7 @@ async fn anthropic_messages_live_uses_vfs_prompt_instructions() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: session_config(model, workspace_attachments),
             },
             max_steps: None,
@@ -249,6 +144,7 @@ async fn anthropic_messages_live_uses_vfs_prompt_instructions() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(64),
         })
@@ -285,27 +181,16 @@ fn session_config(
     workspace_attachments: Vec<WorkspaceAttachment>,
 ) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(4096),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
+            ..Default::default()
         },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
-            compaction: None,
-        },
-        features: harness::FeaturesConfig {
-            vfs: Some(harness::VfsFeature {
-                workspaces: workspace_attachments,
-                prompts: Some(harness::VfsPromptsConfig::default()),
-                ..harness::VfsFeature::default()
-            }),
-            ..harness::FeaturesConfig::default()
-        },
+        workspaces: Some(harness::WorkspacesConfig {
+            attached: workspace_attachments,
+            instructions: true,
+            skills: false,
+        }),
+        ..SessionConfig::new(model)
     }
 }
 

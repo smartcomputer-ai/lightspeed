@@ -18,6 +18,8 @@ use environment_protocol::{
     routes::DataRouteRefusal,
 };
 
+use tokio_util::sync::CancellationToken;
+
 use crate::{Auth, relay};
 
 pub const MAX_HOLD: Duration = Duration::from_millis(MAX_DATA_ROUTE_HOLD_MS);
@@ -37,10 +39,24 @@ impl From<DataRouteRefusal> for DialRefusal {
     }
 }
 
-/// Keep any provider-specific lease alive until both sockets have closed.
 pub struct Connection<G> {
     pub guest: relay::GuestSocket,
+    /// Any provider-specific lease, kept until both sockets have closed.
     pub hold: G,
+    /// Cancelled when the provider ends the connection, such as before it
+    /// powers the target down.
+    pub end: CancellationToken,
+}
+
+impl<G> Connection<G> {
+    /// A connection that lasts as long as its sockets.
+    pub fn new(guest: relay::GuestSocket, hold: G) -> Self {
+        Self {
+            guest,
+            hold,
+            end: CancellationToken::new(),
+        }
+    }
 }
 
 #[async_trait]
@@ -84,10 +100,10 @@ async fn upgrade<D: Dialer>(
         return refuse(DataRouteRefusal::Gone {});
     };
     match dialer.dial(owner, id).await {
-        Ok(Connection { guest, hold }) => {
+        Ok(Connection { guest, hold, end }) => {
             crate::with_limits(upgrade).on_upgrade(move |socket| async move {
                 let _hold = hold;
-                relay::proxy(idle, socket, guest).await;
+                relay::proxy(idle, socket, guest, end).await;
             })
         }
         Err(DialRefusal::Refused(refusal)) => refuse(refusal),

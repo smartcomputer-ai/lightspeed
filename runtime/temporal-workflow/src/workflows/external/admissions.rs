@@ -11,7 +11,7 @@ pub(super) fn record_failure(
 ) {
     s.failures.push_back(AgentAdmissionFailure {
         message: error.message.clone(),
-        preparation_error: Some(error),
+        preparation_error: Some(Box::new(error)),
         submission_id,
         correlation_token,
         kind: AgentAdmissionFailureKind::RejectedCommand,
@@ -189,7 +189,7 @@ pub(super) async fn admit(
             None,
             api::AgentApiError::new(
                 api::AgentApiErrorKind::SessionCapabilityUnavailable,
-                "command requires the core session engine",
+                "an external agent does not support this",
             ),
         ),
     }
@@ -499,6 +499,7 @@ async fn respond_detached(
                     },
                     run_config: delivery.run_config,
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     notify_on_terminal: Vec::new(),
                     requested_by,
                 },

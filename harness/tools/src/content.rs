@@ -401,7 +401,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn mcp_job_envelopes_are_accepted_without_admitting_claimed_handles() {
+    async fn mcp_envelopes_are_accepted_without_admitting_claimed_handles() {
         let store = Arc::new(InMemoryBlobStore::new());
         let reference = store.put_bytes(b"data".to_vec()).await.unwrap();
         let resolver = ContentResolver::new(store);

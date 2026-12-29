@@ -14,7 +14,7 @@ use environment_client::{
     conformance::controller::{ControllerConformance, run},
 };
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION, ENVD_PROTOCOL_VERSION,
     bytes::ByteChunk,
     control::{handshake::ControllerInitializeResponse, target::TargetOwner},
     data::{
@@ -22,7 +22,7 @@ use environment_protocol::{
         fs::{WriteCondition, WriteFileParams},
         handshake::InitializeResponse,
         idle::{GetIdleParams, GetIdleResponse},
-        process::ReadProcessParams,
+        process::{FirstRead, ReadProcessParams, StartProcessParams},
     },
     error::{ProtocolError, ProtocolErrorKind},
     handshake::{ImplementationInfo, Plane},
@@ -158,6 +158,10 @@ where
         request.params["protocolVersion"],
         json!(ENVD_PROTOCOL_VERSION)
     );
+    assert_eq!(
+        request.params["protocolRevision"],
+        json!(ENVD_PROTOCOL_REVISION)
+    );
     send(socket, Response::success(request.id, &result)).await;
 }
 
@@ -174,6 +178,7 @@ fn read_params() -> ReadProcessParams {
         after: None,
         tail_bytes: None,
         ack: None,
+        series_id: None,
         max_bytes: 1024,
         wait_ms: 60_000,
         return_on: ReturnOn::AnyOutput,
@@ -418,6 +423,24 @@ async fn a_response_with_another_version_is_a_mismatch() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_daemon_of_a_later_revision_is_understood() {
+    let mut response = fixture("data");
+    response["protocolRevision"] = json!(ENVD_PROTOCOL_REVISION + 1);
+    response["capabilities"]["teleport"] = json!({"range": 3});
+    response["limits"]["process"]["maxTeleports"] = json!(1);
+    let url = server(move |mut socket| async move {
+        answer_initialize(&mut socket, response).await;
+        while socket.next().await.is_some() {}
+    })
+    .await;
+    let (client, initialize) = DataClient::connect_initialized(&url, options())
+        .await
+        .expect("a later revision works with this one");
+    assert_eq!(initialize.protocol_revision, ENVD_PROTOCOL_REVISION + 1);
+    assert_eq!(client.initialize_response(), &initialize);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_controller_answering_a_data_client_is_the_wrong_plane() {
     let url = server(|mut socket| async move {
         answer_initialize(&mut socket, fixture("controller")).await;
@@ -606,6 +629,7 @@ async fn a_deadline_cancels_an_abortable_call() {
         !client.is_closed(),
         "a deadline leaves the connection usable"
     );
+    assert!(client.is_overdue(), "but it is remembered");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -640,6 +664,80 @@ async fn a_dropped_abortable_call_is_cancelled() {
         .expect("cancel in time")
         .expect("cancel");
     assert!(matched, "the cancel names the dropped request");
+}
+
+/// Nothing else tells that a connection is dead: a read may wait for as long
+/// as it asked to.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_read_ends_half_a_minute_after_its_wait() {
+    let client = DataClient::in_process(
+        serde_json::from_value(fixture("data")).expect("initialize"),
+        |_| Box::pin(std::future::pending()),
+    );
+    let params = read_params();
+    let started = tokio::time::Instant::now();
+    let error = client.read_process(&params).await.expect_err("no answer");
+    assert!(
+        matches!(error, ClientError::DeadlineExceeded { .. }),
+        "{error:?}"
+    );
+    let waited = started.elapsed();
+    let expected = Duration::from_millis(params.wait_ms) + Duration::from_secs(30);
+    assert!(
+        (expected..expected + Duration::from_secs(1)).contains(&waited),
+        "{waited:?}"
+    );
+}
+
+/// An abandoned start must not hold its place on a shared connection until
+/// the command ends. One without a wait is answered anyway.
+#[tokio::test(flavor = "current_thread")]
+async fn a_dropped_start_ends_its_wait() {
+    let (seen, mut requests) = mpsc::unbounded_channel();
+    let endpoint = server(move |mut socket| async move {
+        answer_initialize(&mut socket, fixture("data")).await;
+        while let Some(Ok(message)) = socket.next().await {
+            if let Message::Text(text) = message {
+                let _ = seen.send(jsonrpc::parse(&text).expect("valid frame"));
+            }
+        }
+    })
+    .await;
+    let (client, _) = DataClient::connect_initialized(&endpoint, options())
+        .await
+        .expect("connect");
+    let start: StartProcessParams = {
+        let mut params: Value = serde_json::from_str::<Value>(include_str!(
+            "../../environment-protocol/fixtures/data/process.start.json"
+        ))
+        .expect("fixture")["params"]
+            .clone();
+        params.as_object_mut().expect("params").remove("read");
+        serde_json::from_value(params).expect("start params")
+    };
+    let read = FirstRead {
+        max_bytes: 1,
+        wait_ms: 60_000,
+        return_on: ReturnOn::Exit,
+    };
+    let short = Duration::from_millis(50);
+    let _ = tokio::time::timeout(short, client.start_process(&start)).await;
+    let _ = tokio::time::timeout(short, client.start_and_read_process(&start, read)).await;
+    let mut frames = Vec::new();
+    while frames.len() < 3 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), requests.recv());
+        frames.push(frame.await.expect("a frame in time").expect("open"));
+    }
+    let RpcMessage::Request(waiting) = &frames[1] else {
+        panic!("expected the second start, got {frames:?}");
+    };
+    assert_eq!(waiting.params["read"]["waitMs"], 60_000);
+    let RpcMessage::Notification(cancel) = &frames[2] else {
+        panic!("expected a cancellation, got {frames:?}");
+    };
+    assert_eq!(cancel.method, CancelRequest::NAME);
+    let cancelled: CancelRequestParams = cancel.params().expect("params");
+    assert_eq!(cancelled.id, waiting.id);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -712,6 +810,7 @@ async fn oversized_requests_fail_without_being_sent() {
         .write_file(&WriteFileParams {
             path: EnvironmentPath::new("/workspace/big").expect("path"),
             data: ByteChunk::new(vec![0_u8; MAX_MESSAGE_BYTES as usize]),
+            part: None,
             create: WriteCondition::default(),
             if_match: None,
             executable: false,

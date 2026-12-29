@@ -16,6 +16,9 @@
 //! that the route answers `initialize` only, as an envd with no capability
 //! families, which is enough for the runtime's open handshake. Tests change
 //! targets out of band the way a provider's own idle policy or TTL would.
+//!
+//! The network of a target is recorded and reported, never enforced. Tests
+//! make it slow, late or failing, or read what the controller was sent.
 
 use std::{
     collections::BTreeMap,
@@ -24,6 +27,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use axum::{
@@ -37,23 +41,28 @@ use axum::{
     routing::get,
 };
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION,
+    ENVD_PROTOCOL_VERSION,
     control::{
         handshake::{
             ControllerCapabilities, ControllerInitializeParams, ControllerInitializeResponse,
         },
         ingress::{EnsureIngressParams, IngressOrigin, RemoveIngressParams},
+        network::{
+            DestinationObservation, DestinationState, NetworkAccess, NetworkDestination,
+            NetworkHostKind, NetworkObservation, NetworkSupport, SetTargetNetworkParams,
+            TargetNetwork,
+        },
         target::{
-            CloseTargetParams, CreateTargetParams, GetTargetParams, IngressObservation, PowerState,
-            SetTargetPowerParams, TargetObservation, TargetOwner, TargetPhase, TargetRef,
-            TargetResponse,
+            CloseTargetParams, CreateTargetParams, GetTargetParams, IngressObservation,
+            MountAccess, PowerState, SetTargetPowerParams, TargetMount, TargetObservation,
+            TargetOwner, TargetPhase, TargetRef, TargetResponse,
         },
         template::{EnvironmentTemplate, ListTemplatesResponse, TemplateResources},
     },
     data::handshake::{
         DataCapabilities, DataLimits, FilesystemLimits, GlobCeilings, InitializeParams,
-        InitializeResponse, JobLimits, ProcessLimits, ScanCeilings, SearchCeilings,
-        TransferCeilings,
+        InitializeResponse, ProcessLimits, ScanCeilings, SearchCeilings,
     },
     error::{Capability, PreconditionReason, ProtocolError, ProtocolErrorKind},
     handshake::{ImplementationInfo, Plane},
@@ -62,7 +71,7 @@ use environment_protocol::{
     limits::{MAX_MESSAGE_BYTES, MIN_CONCURRENT_REQUESTS},
     manifest::{
         ControllerInitialize, IngressEnsure, IngressRemove, RequestMethod, TargetClose,
-        TargetCreate, TargetGet, TargetSetPower, TemplateList,
+        TargetCreate, TargetGet, TargetSetNetwork, TargetSetPower, TemplateList,
     },
     metadata::{DescriptiveText, DisplayName, Metadata},
     paths::EnvironmentPath,
@@ -78,6 +87,9 @@ pub const FAKE_TEMPLATE_ID: &str = "rust-v1";
 
 /// Public endpoint the fake controller reports for enabled ingress.
 pub const FAKE_INGRESS_ENDPOINT: &str = "https://fake.env.test";
+
+/// Where every target of the fake controller sees a folder of its host.
+pub const FAKE_MOUNT_PATH: &str = "/shared";
 
 /// Power states the fake controller supports when it offers power control.
 /// Suspended is included so the suspend path has coverage.
@@ -105,6 +117,21 @@ pub struct FakeControllerOptions {
     pub booting_dials: u32,
     /// The protocol version the fake envd behind every data route speaks.
     pub daemon_protocol_version: u32,
+    /// `capabilities.network`.
+    pub network: bool,
+    /// What the template says its targets can enforce.
+    pub network_support: Option<NetworkSupport>,
+    /// How often a target still reports the network before a change, counted
+    /// from the answer to the change itself.
+    pub network_lag: u32,
+    /// How often a target then reports its destinations as `pending`, also
+    /// right after its creation.
+    pub network_applying: u32,
+    /// How long `target/setNetwork` takes to answer.
+    pub network_delay: Duration,
+    /// Answer as a provider of a later protocol revision: with facts, an
+    /// ability and states that this runtime does not know.
+    pub later_revision: bool,
 }
 
 impl Default for FakeControllerOptions {
@@ -115,6 +142,12 @@ impl Default for FakeControllerOptions {
             credential: true,
             booting_dials: 0,
             daemon_protocol_version: ENVD_PROTOCOL_VERSION,
+            network: true,
+            network_support: Some(NetworkSupport::Addresses),
+            network_lag: 0,
+            network_applying: 0,
+            network_delay: Duration::ZERO,
+            later_revision: false,
         }
     }
 }
@@ -141,11 +174,13 @@ impl FakeController {
             .then(|| format!("fake-credential-{}", uuid::Uuid::new_v4().simple()));
         let initialize = ControllerInitializeResponse {
             protocol_version: CONTROLLER_PROTOCOL_VERSION,
+            protocol_revision: CONTROLLER_PROTOCOL_REVISION + u32::from(options.later_revision),
             plane: Plane::Controller,
             server_info: implementation("lightspeed-fake-controller"),
             capabilities: ControllerCapabilities {
                 power: options.power,
                 ingress: options.ingress,
+                network: options.network,
             },
         };
         let app = Arc::new(App {
@@ -153,6 +188,7 @@ impl FakeController {
             options,
             initialize,
             reachable: AtomicBool::new(true),
+            network_error: std::sync::Mutex::new(None),
             targets: Mutex::new(Targets::default()),
         });
         let router = Router::new()
@@ -188,6 +224,37 @@ impl FakeController {
     /// without upgrading, as a provider that is down would.
     pub fn set_reachable(&self, reachable: bool) {
         self.app.reachable.store(reachable, Ordering::SeqCst);
+    }
+
+    /// While set, `target/setNetwork` answers this error and changes
+    /// nothing.
+    pub fn fail_networks(&self, error: Option<ProtocolError>) {
+        *self.app.network_error.lock().expect("network error") = error;
+    }
+
+    /// The network the environment's target was last sent, applied or not.
+    pub async fn sent_network(&self, environment_id: &str) -> Option<TargetNetwork> {
+        let mut targets = self.app.targets.lock().await;
+        targets.find_mut(environment_id)?.network.clone()
+    }
+
+    /// How many `target/setNetwork` calls the controller accepted.
+    pub async fn network_calls(&self) -> usize {
+        self.app.targets.lock().await.network_calls
+    }
+
+    /// Put the environment's target back to `network`, as a provider that
+    /// was restored from a backup would.
+    pub async fn restore_network(&self, environment_id: &str, network: TargetNetwork) -> bool {
+        let mut targets = self.app.targets.lock().await;
+        match targets.find_mut(environment_id) {
+            Some(target) => {
+                target.network = Some(network);
+                target.network_before = None;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Move the environment's target to `power` out of band, as the
@@ -234,6 +301,7 @@ struct App {
     options: FakeControllerOptions,
     initialize: ControllerInitializeResponse,
     reachable: AtomicBool,
+    network_error: std::sync::Mutex<Option<ProtocolError>>,
     targets: Mutex<Targets>,
 }
 
@@ -241,6 +309,7 @@ struct App {
 struct Targets {
     by_id: BTreeMap<ProviderTargetId, FakeTarget>,
     by_owner: BTreeMap<TargetOwner, ProviderTargetId>,
+    network_calls: usize,
 }
 
 #[derive(Clone)]
@@ -250,9 +319,85 @@ struct FakeTarget {
     power: PowerState,
     ingress: Option<IngressOrigin>,
     booting_dials: u32,
+    /// What the template's targets can enforce.
+    support: Option<NetworkSupport>,
+    /// The network the target was last sent.
+    network: Option<TargetNetwork>,
+    /// The one before, reported this many times more.
+    network_before: Option<(NetworkObservation, u32)>,
+    /// Reports that still have pending destinations.
+    network_applying: u32,
+}
+
+/// The network of a target nobody sent one: open, before any change.
+fn no_network() -> TargetNetwork {
+    TargetNetwork {
+        revision: 0,
+        access: NetworkAccess::Open,
+        destinations: Vec::new(),
+    }
+}
+
+/// `network` as realized: addresses are active, and names only if the
+/// template knows them.
+fn realized(network: &TargetNetwork, support: NetworkSupport) -> NetworkObservation {
+    let destination = |destination: &NetworkDestination| {
+        let blocked = support != NetworkSupport::Names
+            && !matches!(destination.host.kind(), NetworkHostKind::Range(..));
+        DestinationObservation {
+            name: destination.name.clone(),
+            state: if blocked {
+                DestinationState::Blocked
+            } else {
+                DestinationState::Active
+            },
+            message: blocked
+                .then(|| DescriptiveText::lossy("this provider allows addresses, not names"))
+                .flatten(),
+        }
+    };
+    NetworkObservation {
+        revision: network.revision,
+        access: network.access,
+        destinations: match network.access {
+            NetworkAccess::Open => Vec::new(),
+            NetworkAccess::Restricted => network.destinations.iter().map(destination).collect(),
+        },
+    }
 }
 
 impl FakeTarget {
+    fn applied_network(&self) -> Option<NetworkObservation> {
+        let support = self.support?;
+        let network = self.network.clone().unwrap_or_else(no_network);
+        Some(realized(&network, support))
+    }
+
+    /// The observation of an answer, which counts as one report of a network
+    /// that is applied late.
+    fn report(&mut self) -> TargetObservation {
+        let network = match self.network_before.take() {
+            Some((before, reports)) if reports > 0 => {
+                self.network_before = Some((before.clone(), reports - 1));
+                Some(before)
+            }
+            _ => {
+                let mut network = self.applied_network();
+                if self.network_applying > 0 {
+                    self.network_applying -= 1;
+                    for destination in network.iter_mut().flat_map(|it| &mut it.destinations) {
+                        destination.state = DestinationState::Pending;
+                    }
+                }
+                network
+            }
+        };
+        TargetObservation {
+            network,
+            ..self.observation()
+        }
+    }
+
     fn observation(&self) -> TargetObservation {
         TargetObservation {
             target_id: Some(self.target_id.clone()),
@@ -264,6 +409,13 @@ impl FakeTarget {
                 ingress_origin,
                 endpoint: PublicUrl::new(FAKE_INGRESS_ENDPOINT).expect("valid fake endpoint"),
             }),
+            network: self.applied_network(),
+            mounts: vec![TargetMount {
+                guest_path: EnvironmentPath::new(FAKE_MOUNT_PATH).expect("valid fake path"),
+                access: MountAccess::ReadOnly,
+                share: DisplayName::new("downloads").ok(),
+                host_path: None,
+            }],
         }
     }
 }
@@ -478,9 +630,10 @@ fn initialize(app: &App, plane: Plane, initialized: &mut bool, request: &Request
         Plane::Controller => request
             .params::<ControllerInitializeParams>()
             .and_then(|_| encode(&app.initialize)),
-        _ => request
-            .params::<InitializeParams>()
-            .and_then(|_| encode(&data_initialize(expected))),
+        _ => request.params::<InitializeParams>().and_then(|_| {
+            let later = u32::from(app.options.later_revision);
+            encode(&data_initialize(expected, ENVD_PROTOCOL_REVISION + later))
+        }),
     };
     if result.is_ok() {
         *initialized = true;
@@ -490,9 +643,10 @@ fn initialize(app: &App, plane: Plane, initialized: &mut bool, request: &Request
 
 /// The fake envd's handshake: no capability families, so a client that
 /// needs one is refused before calling anything.
-fn data_initialize(protocol_version: u32) -> InitializeResponse {
+fn data_initialize(protocol_version: u32, protocol_revision: u32) -> InitializeResponse {
     InitializeResponse {
         protocol_version,
+        protocol_revision,
         plane: Plane::Data,
         daemon_instance_id: DaemonInstanceId::new(format!(
             "envd_{}",
@@ -508,6 +662,7 @@ fn data_initialize(protocol_version: u32) -> InitializeResponse {
             max_concurrent_requests: MIN_CONCURRENT_REQUESTS,
             max_wait_ms: 60_000,
             server: None,
+            folder: None,
             process: ProcessLimits {
                 max_read_bytes: 1 << 20,
                 max_retained_output_bytes: 1 << 20,
@@ -516,13 +671,6 @@ fn data_initialize(protocol_version: u32) -> InitializeResponse {
                 max_exited_retained_bytes: 1 << 20,
                 terminate_grace_ms: 1_000,
                 max_input_queue_bytes: 1 << 20,
-            },
-            job: JobLimits {
-                max_read_bytes: 1 << 20,
-                max_request_jobs: 1,
-                max_retained_output_bytes: 1 << 20,
-                record_retention_ms: 60_000,
-                cancel_grace_ms: 1_000,
             },
             filesystem: FilesystemLimits {
                 max_read_file_bytes: 1 << 20,
@@ -548,18 +696,6 @@ fn data_initialize(protocol_version: u32) -> InitializeResponse {
                     max_total_bytes: 1,
                     max_duration_ms: 1_000,
                 },
-                transfer: TransferCeilings {
-                    max_active_operations: 1,
-                    max_content_chunk_bytes: 1,
-                    max_inventory_page_entries: 1,
-                    receipt_retention_ms: 60_000,
-                    max_entries: 1,
-                    max_depth: 1,
-                    max_file_bytes: 1,
-                    max_total_bytes: 1,
-                    max_manifest_bytes: 1,
-                    max_duration_ms: 1_000,
-                },
             },
         },
         default_cwd: EnvironmentPath::new("/").expect("root path"),
@@ -579,6 +715,41 @@ where
 }
 
 async fn controller_call(app: &App, request: &Request) -> Result<Value, ProtocolError> {
+    let mut answer = answer(app, request).await?;
+    if app.options.later_revision {
+        add_later_facts(&mut answer);
+    }
+    Ok(answer)
+}
+
+/// What a provider of a later revision may add to an answer: a field, and a
+/// value where the protocol says how to read an unknown one.
+fn add_later_facts(answer: &mut Value) {
+    let later = |value: &mut Value| {
+        if let Some(fields) = value.as_object_mut() {
+            fields.insert("laterFact".to_owned(), serde_json::json!({"since": 1}));
+        }
+    };
+    if let Some(templates) = answer.pointer_mut("/templates") {
+        for template in templates.as_array_mut().into_iter().flatten() {
+            template["network"] = "applications".into();
+            later(template);
+        }
+    }
+    if let Some(target) = answer.pointer_mut("/target") {
+        later(target);
+    }
+    if let Some(network) = answer.pointer_mut("/target/network") {
+        later(network);
+        for destination in network["destinations"].as_array_mut().into_iter().flatten() {
+            destination["state"] = "throttled".into();
+            later(destination);
+        }
+    }
+    later(answer);
+}
+
+async fn answer(app: &App, request: &Request) -> Result<Value, ProtocolError> {
     let method = request.method.as_str();
     if method == TemplateList::NAME {
         params::<TemplateList>(request)?;
@@ -596,14 +767,24 @@ async fn controller_call(app: &App, request: &Request) -> Result<Value, Protocol
             "the fake controller was started without power control",
         ));
     }
+    if method == TargetSetNetwork::NAME {
+        if !app.options.network {
+            return Err(network_unavailable());
+        }
+        tokio::time::sleep(app.options.network_delay).await;
+        if let Some(error) = app.network_error.lock().expect("network error").clone() {
+            return Err(error);
+        }
+    }
     let mut targets = app.targets.lock().await;
     let observation = match method {
-        TargetCreate::NAME => {
-            targets.create(params::<TargetCreate>(request)?, app.options.booting_dials)?
-        }
+        TargetCreate::NAME => targets.create(params::<TargetCreate>(request)?, &app.options)?,
         TargetGet::NAME => {
             let GetTargetParams { target } = params::<TargetGet>(request)?;
-            targets.resolve(&target)?.observation()
+            targets.resolve_mut(&target)?.report()
+        }
+        TargetSetNetwork::NAME => {
+            targets.set_network(params::<TargetSetNetwork>(request)?, &app.options)?
         }
         TargetSetPower::NAME => targets.set_power(params::<TargetSetPower>(request)?)?,
         TargetClose::NAME => targets.close(params::<TargetClose>(request)?)?,
@@ -634,6 +815,8 @@ fn list_templates(options: &FakeControllerOptions) -> ListTemplatesResponse {
                 Vec::new()
             },
             public_ingress: options.ingress,
+            network: options.network_support.filter(|_| options.network),
+            hidden_secrets: false,
             idle: None,
             deprecated: false,
             resources: Some(TemplateResources {
@@ -650,6 +833,13 @@ fn owner_mismatch() -> ProtocolError {
     ProtocolError::failed_precondition(
         PreconditionReason::OwnerMismatch,
         "the target belongs to another owner",
+    )
+}
+
+fn network_unavailable() -> ProtocolError {
+    ProtocolError::capability_unavailable(
+        Capability::Network,
+        "the fake controller cannot enforce the network of its targets",
     )
 }
 
@@ -673,6 +863,11 @@ impl Targets {
         Ok(found)
     }
 
+    fn resolve_mut(&mut self, target: &TargetRef) -> Result<&mut FakeTarget, ProtocolError> {
+        let target_id = self.resolve(target)?.target_id.clone();
+        Ok(self.by_id.get_mut(&target_id).expect("resolved target"))
+    }
+
     fn find_mut(&mut self, environment_id: &str) -> Option<&mut FakeTarget> {
         self.by_id
             .values_mut()
@@ -688,8 +883,11 @@ impl Targets {
     fn create(
         &mut self,
         params: CreateTargetParams,
-        booting_dials: u32,
+        options: &FakeControllerOptions,
     ) -> Result<TargetObservation, ProtocolError> {
+        if params.network.is_some() && !options.network {
+            return Err(network_unavailable());
+        }
         if let Some(idle) = &params.idle {
             idle.validate()
                 .map_err(|error| ProtocolError::invalid_field("idle", error.to_string()))?;
@@ -703,18 +901,31 @@ impl Targets {
                 params.template_id
             )));
         }
+        let support = options.network_support.filter(|_| options.network);
+        if support.is_none()
+            && params
+                .network
+                .as_ref()
+                .is_some_and(|network| network.access == NetworkAccess::Restricted)
+        {
+            return Err(network_unavailable());
+        }
         let mut identity = DefaultHasher::new();
         params.owner.hash(&mut identity);
         let target_id = ProviderTargetId::new(format!("fake-{:016x}", identity.finish()))
             .expect("valid fake target id");
-        let target = FakeTarget {
+        let mut target = FakeTarget {
             target_id: target_id.clone(),
             owner: params.owner.clone(),
             power: PowerState::Running,
             ingress: None,
-            booting_dials,
+            booting_dials: options.booting_dials,
+            support,
+            network: params.network,
+            network_before: None,
+            network_applying: options.network_applying,
         };
-        let observation = target.observation();
+        let observation = target.report();
         self.by_owner.insert(params.owner, target_id.clone());
         self.by_id.insert(target_id, target);
         Ok(observation)
@@ -730,10 +941,34 @@ impl Targets {
                 format!("unsupported power state {}", params.power),
             ));
         }
-        let target_id = self.resolve(&params.target)?.target_id.clone();
-        let target = self.by_id.get_mut(&target_id).expect("resolved target");
+        let target = self.resolve_mut(&params.target)?;
         target.power = params.power;
         Ok(target.observation())
+    }
+
+    /// An older revision than the target has changes nothing.
+    fn set_network(
+        &mut self,
+        params: SetTargetNetworkParams,
+        options: &FakeControllerOptions,
+    ) -> Result<TargetObservation, ProtocolError> {
+        self.network_calls += 1;
+        let target = self.resolve_mut(&params.target)?;
+        if target.support.is_none() && params.network.access == NetworkAccess::Restricted {
+            return Err(network_unavailable());
+        }
+        let newer = target
+            .network
+            .as_ref()
+            .is_none_or(|network| network.revision < params.network.revision);
+        if newer {
+            target.network_before = target
+                .applied_network()
+                .map(|before| (before, options.network_lag));
+            target.network_applying = options.network_applying;
+            target.network = Some(params.network);
+        }
+        Ok(target.report())
     }
 
     fn close(&mut self, params: CloseTargetParams) -> Result<TargetObservation, ProtocolError> {
@@ -744,6 +979,8 @@ impl Targets {
             power: None,
             message: None,
             ingress: None,
+            network: None,
+            mounts: Vec::new(),
         };
         let target_id = match self.resolve(&params.target) {
             Ok(target) => target.target_id.clone(),
@@ -761,8 +998,7 @@ impl Targets {
         target: &TargetRef,
         origin: Option<IngressOrigin>,
     ) -> Result<TargetObservation, ProtocolError> {
-        let target_id = self.resolve(target)?.target_id.clone();
-        let target = self.by_id.get_mut(&target_id).expect("resolved target");
+        let target = self.resolve_mut(target)?;
         target.ingress = origin;
         Ok(target.observation())
     }
@@ -780,10 +1016,7 @@ mod tests {
         },
     };
     use environment_protocol::routes::{DataRouteBase, provider_data_route};
-    use std::{
-        sync::atomic::{AtomicU64, Ordering},
-        time::Duration,
-    };
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn owner_factory() -> Arc<dyn Fn() -> TargetOwner + Send + Sync> {
         let next = Arc::new(AtomicU64::new(0));
@@ -834,9 +1067,22 @@ mod tests {
         conformance(FakeControllerOptions {
             power: false,
             ingress: false,
+            network: false,
             ..FakeControllerOptions::default()
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_fake_controller_conforms_with_every_kind_of_network() {
+        for network_support in [None, Some(NetworkSupport::Names)] {
+            conformance(FakeControllerOptions {
+                network_support,
+                network_lag: 2,
+                ..FakeControllerOptions::default()
+            })
+            .await;
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -862,6 +1108,7 @@ mod tests {
                 template_id: TemplateId::new(FAKE_TEMPLATE_ID).unwrap(),
                 display_name: None,
                 idle: None,
+                network: None,
             })
             .await
             .expect("create")

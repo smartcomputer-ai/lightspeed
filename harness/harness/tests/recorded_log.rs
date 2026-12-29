@@ -51,6 +51,12 @@ fn a_log_recorded_by_an_earlier_build_still_decodes_and_reduces() {
         Some(&RunFailureKind::ModelFailure),
         "{WHAT_TO_DO}"
     );
+    let origin = state.lifecycle.origin.as_ref();
+    assert_eq!(
+        origin.and_then(|origin| origin.profile_revision),
+        Some(9),
+        "{WHAT_TO_DO}"
+    );
     assert!(
         state.tooling.tools.contains_key(&ToolId::new("read_file")),
         "{WHAT_TO_DO}"

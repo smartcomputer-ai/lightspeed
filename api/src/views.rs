@@ -3,16 +3,11 @@ use super::*;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionView {
-    #[serde(default)]
-    pub engine: SessionEngine,
-    /// Environment-defined agent ID selected when an external session opened.
+    /// The installed agent that this session talks to. Absent for a session of Lightspeed's own
+    /// agent, and there only is a profile or a configuration without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_agent_id: Option<String>,
-    /// Working directory an external session's agent was launched in. Absent
-    /// when the launch left it to the environment daemon.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_cwd: Option<String>,
-    /// Whether this engine can inject user input into its active run. External
+    pub external: Option<ExternalSessionView>,
+    /// Whether the agent takes user input during its active run. External
     /// sessions acquire this capability when the current agent negotiates it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_steering: bool,
@@ -45,12 +40,27 @@ pub struct SessionView {
     pub access: ResourceAccessSummary,
     /// True only when the session's integration names a lifecycle controller.
     pub lifecycle_controlled: bool,
+    /// Goes up with every change of the session's profile, configuration or environment, or of
+    /// an external agent's options. A new revision of the profile doesn't change it.
     pub config_revision: u64,
-    /// The stored sparse config document. Core sessions materialize the model
-    /// and feature versions at admission. External sessions carry only explicit
-    /// overrides. Discover their effective values with `session/config/options`.
+    /// What somebody chose, as given to `session/start` and `session/config/put`: a profile or
+    /// a configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub config: Option<SessionConfigDocument>,
+    pub profile: Option<SessionProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AgentConfig>,
+    /// What the session chose itself, if anything. Where it really works is in its active
+    /// configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<SessionEnvironment>,
+    /// The model that the session started with. A configuration without a model uses it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_model: Option<ModelConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_status: Option<SessionConfigStatus>,
+    /// What the session's runs really use, with all defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_config: Option<ActiveConfig>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     #[serde(default)]
@@ -68,9 +78,6 @@ pub struct SessionView {
     pub active_context: ContextView,
     #[serde(default)]
     pub active_tools: ActiveToolsView,
-    /// The universe environment selected by the session event log.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_environment_id: Option<EnvironmentId>,
     /// Immutable workflow integration. A lifecycle controller indicates external
     /// session ownership; a tools-only integration does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -247,8 +254,9 @@ pub enum SessionExecutionFailureView {
     Terminated,
     /// The execution ran past a Temporal timeout.
     TimedOut,
-    /// Temporal has no execution for this session, for example because a dead
-    /// one has passed namespace retention.
+    /// Temporal has no execution for this session, for example after a move to
+    /// another namespace, or because a dead one has passed namespace retention.
+    /// The next message restarts it, unless it has an integration or a parent.
     Missing,
 }
 
@@ -303,7 +311,7 @@ pub struct RunView {
     pub model_facts: Option<RunModelFactsView>,
 }
 
-/// Model facts a run recorded when it was accepted. Later catalog changes
+/// Model facts a run recorded when it started. Later catalog changes
 /// apply from the next run on.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

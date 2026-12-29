@@ -39,6 +39,10 @@ pub struct ExternalPromptNotesRequest {
 pub struct ExternalPromptNotes {
     pub dispatch: Option<harness::external::ExternalAgentMessageDispatch>,
     pub entries: Vec<harness::ContextEntryInput>,
+    /// Why the turn cannot start: a connected workspace was never complete on the
+    /// machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_ready: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,6 +129,50 @@ pub enum ExternalTransportOperation {
         prompt: Option<RunSource>,
     },
     Stop,
+}
+
+/// What is worth knowing about a start that worked. Every other operation, and
+/// a start with nothing to say, has none; so have the starts that were
+/// recorded when the activity returned nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalStartReport {
+    /// Variables of the environment that the agent was started without.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_variables: Vec<ExternalMissingVariable>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalMissingVariable {
+    pub name: String,
+    /// Why it is missing. Never holds a secret.
+    pub reason: String,
+}
+
+impl ExternalStartReport {
+    pub fn new<'a>(missing: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        Self {
+            missing_variables: missing
+                .into_iter()
+                .map(|(name, reason)| ExternalMissingVariable {
+                    name: name.to_owned(),
+                    reason: reason.to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    /// `the agent was started without JIRA_TOKEN: credential jira has expired`
+    pub(crate) fn note(&self) -> Option<String> {
+        (!self.missing_variables.is_empty()).then(|| {
+            let missing = self
+                .missing_variables
+                .iter()
+                .map(|variable| format!("{}: {}", variable.name, variable.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            format!("the agent was started without {missing}")
+        })
+    }
 }
 
 /// Import an instance's journal until a control frame, the instance's end,

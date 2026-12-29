@@ -10,12 +10,9 @@ const ENVIRONMENT_TOOLS = {
   "env.grep": ["grep", "Grep"],
   "env.glob": ["glob", "Glob"],
   "env.list_dir": ["list_dir", "ListDir"],
-  "env.reference": ["env_reference"],
+  "env.reference": ["file_reference", "env_reference"],
   "env.run_process": ["run_process", "exec_command", "Bash"],
   "env.continue_process": ["continue_process", "write_stdin", "BashOutput", "KillShell"],
-  "env.job_submit": ["job_submit"],
-  "env.job_run": ["job_run"],
-  "env.job_read": ["job_read"],
 };
 const ENVIRONMENT_TOOL_IDS = new Set(Object.keys(ENVIRONMENT_TOOLS));
 const ENVIRONMENT_TOOL_NAMES = new Set(Object.values(ENVIRONMENT_TOOLS).flat());

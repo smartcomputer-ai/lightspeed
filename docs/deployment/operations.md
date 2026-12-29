@@ -63,7 +63,7 @@ Log lines about sessions carry `universe_id`, `session_id`, `workflow_id`,
 | `event` | Meaning | What to do |
 | --- | --- | --- |
 | `session_workflow_failed` | A session's workflow ended with an error. | Read `error`, then [restart the session](upgrades-and-recovery.md#restart-a-stopped-session). |
-| `stale_active_projection` | A session has an active or queued run, but its workflow has stopped. Nothing restarts it automatically. | The same. Do not delete anything in Temporal before you know the cause. |
+| `stale_active_projection` | A session has an active or queued run, but its workflow has stopped. Only a message restarts it, and only if Temporal has no record of the workflow. | The same. Do not delete anything in Temporal before you know the cause. |
 | `session_rollover_delayed` | A session's workflow history is long, and work in progress keeps it from starting a fresh one. | Usually nothing. If it repeats for hours, look at the pending work in Temporal. |
 | `promise_repair_repeated` | A repair signal from five minutes ago has not taken effect. The workflow is busy or stuck. | Look at its pending workflow task in Temporal. |
 
@@ -76,6 +76,10 @@ errors.
 The workflow of a session has the ID `<universe-uuid>/<session-id>`. In Temporal's web
 interface or CLI, check its status, failed activities, and whether the task queue has
 pollers.
+
+The `sessions` role polls two task queues. The second one has `-watch` at the end of its
+name. It is for requests that wait until a command on a machine has ended, so an
+activity `watch_commands` that has been running for minutes is normal.
 
 `temporal_run_id` and `lightspeed_run_id` are different things. A long session
 continues in a new Temporal execution of the same workflow, and one Lightspeed run can

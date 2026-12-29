@@ -278,7 +278,7 @@ fn scope_request(
     OpenCodeToolScopeRequest {
         execution_id: start.execution_id.clone(),
         parent_invocation_id: start.invocation.invocation_id.clone(),
-        allowed_tools: context.allowed_tools.clone(),
+        allowed_tools: None,
         max_calls: context.limits.max_tool_calls,
         max_in_flight: context.limits.max_outstanding_tool_calls,
     }
@@ -545,6 +545,7 @@ async fn finalize(
             .map_err(retryable)?;
         return Ok(PromiseResolution::Failed {
             error_ref: Some(reference),
+            summary: None,
         });
     }
     let report_ref = store_report(api.store().as_ref(), &report).await?;
@@ -568,6 +569,7 @@ async fn finalize(
         .map_err(retryable)?;
     Ok(PromiseResolution::Resolved {
         payload_ref: Some(payload_ref),
+        summary: None,
     })
 }
 

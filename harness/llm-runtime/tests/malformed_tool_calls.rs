@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use harness::{
-    ContextConfig, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
-    ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig, SessionId,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand, ModelSelection,
+    ProviderApiKind, RunConfig, RunStatus, SessionConfig, SessionId,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
 use llm_clients::{
@@ -86,7 +86,7 @@ impl OpenAiCompletionsApi for StrictTemplateServer {
                 "tool_calls": [{
                     "id": "chatcmpl-tool-malformed",
                     "type": "function",
-                    "function": { "name": "blob_info", "arguments": MALFORMED }
+                    "function": { "name": "blob_read", "arguments": MALFORMED }
                 }]
             }),
             2 => json!({ "role": "assistant", "content": "I sent malformed arguments." }),
@@ -149,20 +149,12 @@ async fn run_continues_after_the_model_sends_arguments_that_are_not_an_object() 
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
-                config: SessionConfig {
-                    model: ModelSelection {
-                        api_kind: ProviderApiKind::OpenAiCompletions,
-                        provider_id: "openai".to_owned(),
-                        model: "qwen3-6-35b-a3b".to_owned(),
-                    },
-                    generation: Default::default(),
-                    limits: Default::default(),
-                    context: ContextConfig {
-                        input_limit_tokens: None,
-                        compaction: None,
-                    },
-                    features: Default::default(),
-                },
+                origin: Default::default(),
+                config: SessionConfig::new(ModelSelection {
+                    api_kind: ProviderApiKind::OpenAiCompletions,
+                    provider_id: "openai".to_owned(),
+                    model: "qwen3-6-35b-a3b".to_owned(),
+                }),
             },
             max_steps: None,
         })
@@ -209,6 +201,7 @@ async fn run_continues_after_the_model_sends_arguments_that_are_not_an_object() 
                 },
                 run_config: RunConfig::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(64),
         })

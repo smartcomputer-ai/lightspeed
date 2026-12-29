@@ -1,9 +1,7 @@
 //! The daemon's record database, `<state_dir>/envd.sqlite3`.
 //!
-//! Records live here: server instances with their journals and receipts,
-//! transfer operations and receipts, job records and process spawn records.
-//! Bytes live in files beside it: job output logs, transfer spools and
-//! staging. The identity key and `servers.json` stay files because an
+//! Records live here: server instances with their journals and receipts, and
+//! process spawn records. The identity key and `servers.json` stay files because an
 //! operator provisions and inspects them.
 //!
 //! Each subsystem holds its own connection and chooses whether its commits
@@ -12,9 +10,9 @@
 //! when another connection commits first.
 //!
 //! One daemon owns a state directory, which [`acquire`] enforces. The
-//! schema carries one version and has no migrations: [`acquire`] moves a
-//! database of another version, or one SQLite cannot read, aside and
-//! starts an empty one. A copy moved aside is deleted after
+//! schema carries one version. [`connect`] brings a database of the version
+//! before up to date; [`acquire`] moves one of any other version, or one
+//! SQLite cannot read, aside and starts an empty one. A copy moved aside is deleted after
 //! [`ANOMALY_RETENTION`].
 
 use std::{
@@ -31,8 +29,19 @@ const DATABASE: &str = "envd.sqlite3";
 const OWNER_LOCK: &str = "owner.lock";
 
 /// Bumped with every change to [`SCHEMA`] or to the encoding of a stored
-/// record.
-const SCHEMA_VERSION: i64 = 2;
+/// record, except for an optional member: a record without it still reads.
+const SCHEMA_VERSION: i64 = 3;
+
+/// Turns a database of the version before into one of [`SCHEMA_VERSION`].
+const MIGRATION: &str = "
+    DROP TABLE jobs;
+    DROP TABLE transfer_inventory;
+    DROP TABLE transfer_quarantine;
+    DROP TABLE transfers;
+";
+
+/// What version 2 still kept in files: the output of jobs, and files under way.
+const RETIRED_DIRECTORIES: [&str; 2] = ["jobs", "transfers"];
 
 /// How long a writer waits for another connection's transaction.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,21 +99,6 @@ const SCHEMA: &str = "
     CREATE TABLE server_expired (
         id TEXT PRIMARY KEY, expired_ms INTEGER NOT NULL
     ) WITHOUT ROWID;
-
-    CREATE TABLE transfers (
-        id TEXT PRIMARY KEY, record TEXT NOT NULL,
-        has_inventory INTEGER NOT NULL DEFAULT 0
-    ) WITHOUT ROWID;
-    CREATE TABLE transfer_inventory (
-        id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
-        position INTEGER NOT NULL, entry TEXT NOT NULL, PRIMARY KEY(id, position)
-    ) WITHOUT ROWID;
-    CREATE TABLE transfer_quarantine (
-        id TEXT NOT NULL, record TEXT NOT NULL, reason TEXT NOT NULL,
-        quarantined_ms INTEGER NOT NULL
-    );
-
-    CREATE TABLE jobs (id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
 
     CREATE TABLE processes (id TEXT PRIMARY KEY, spawn TEXT NOT NULL) WITHOUT ROWID;
 ";
@@ -177,10 +171,19 @@ pub(crate) fn acquire(state_dir: &Path) -> anyhow::Result<StateOwner> {
         }
         Err(error) => return Err(error).context("open the state database"),
     }
+    for name in RETIRED_DIRECTORIES {
+        match std::fs::remove_dir_all(state_dir.join(name)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("lightspeed-envd: could not remove the old directory {name}: {error}");
+            }
+            _ => {}
+        }
+    }
     Ok(StateOwner { _lock: lock })
 }
 
-/// Opens a connection, creating the schema in an empty database.
+/// Opens a connection, creating the schema in an empty database and bringing
+/// one of the version before up to date.
 pub(crate) fn connect(
     state_dir: &Path,
     durability: Durability,
@@ -198,11 +201,11 @@ pub(crate) fn connect(
          PRAGMA journal_size_limit = {WAL_SIZE_LIMIT_BYTES};
          PRAGMA foreign_keys = ON;"
     ))?;
-    if schema_version(&connection)? == 0 {
+    if change_to_current(schema_version(&connection)?).is_some() {
         let tx = connection.transaction()?;
-        // Another connection may have created it while this one waited.
-        if schema_version(&tx)? == 0 {
-            tx.execute_batch(SCHEMA)?;
+        // Another connection may have changed it while this one waited.
+        if let Some(change) = change_to_current(schema_version(&tx)?) {
+            tx.execute_batch(change)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         tx.commit()?;
@@ -210,6 +213,26 @@ pub(crate) fn connect(
     match schema_version(&connection)? {
         SCHEMA_VERSION => Ok(connection),
         found => Err(StateDbError::Schema { found }),
+    }
+}
+
+/// Copies the write-ahead log into the database. It waits for the disk and
+/// blocks no writer, so a subsystem whose commits must never wait turns the
+/// automatic checkpoints of its connection off and calls this now and then
+/// from a thread that may block.
+pub(crate) fn checkpoint(state_dir: &Path) -> Result<(), StateDbError> {
+    connect(state_dir, Durability::Buffered)?
+        .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+        .map_err(StateDbError::from)
+}
+
+/// What a database of version `found` needs to become a current one, if it can.
+fn change_to_current(found: i64) -> Option<&'static str> {
+    const PREVIOUS: i64 = SCHEMA_VERSION - 1;
+    match found {
+        0 => Some(SCHEMA),
+        PREVIOUS => Some(MIGRATION),
+        _ => None,
     }
 }
 
@@ -306,12 +329,52 @@ mod tests {
         };
         assert_eq!((level(&synced), level(&buffered)), (2, 1));
         synced
-            .execute("INSERT INTO jobs(id, record) VALUES ('a', '{}')", [])
+            .execute("INSERT INTO processes(id, spawn) VALUES ('a', '{}')", [])
             .unwrap();
         let seen: i64 = buffered
-            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM processes", [], |row| row.get(0))
             .unwrap();
         assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn a_database_of_the_version_before_loses_only_what_is_retired() {
+        let temp = tempfile::tempdir().unwrap();
+        let retired = RETIRED_DIRECTORIES.map(|name| temp.path().join(name));
+        for directory in &retired {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("old"), "content").unwrap();
+        }
+        let expected = {
+            let connection = connect(temp.path(), Durability::Synced).unwrap();
+            let expected = tables(&connection);
+            connection
+                .execute_batch(
+                    "INSERT INTO processes(id, spawn) VALUES ('kept', '{}');
+                     CREATE TABLE jobs (id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+                     INSERT INTO jobs(id, record) VALUES ('old', '{}');
+                     CREATE TABLE transfers (id TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID;
+                     CREATE TABLE transfer_inventory (
+                         id TEXT NOT NULL REFERENCES transfers(id) ON DELETE CASCADE,
+                         position INTEGER NOT NULL, PRIMARY KEY(id, position)
+                     ) WITHOUT ROWID;
+                     CREATE TABLE transfer_quarantine (id TEXT NOT NULL);
+                     INSERT INTO transfers(id, record) VALUES ('old', '{}');
+                     INSERT INTO transfer_inventory(id, position) VALUES ('old', 0);
+                     PRAGMA user_version = 2;",
+                )
+                .unwrap();
+            expected
+        };
+        let _owner = acquire(temp.path()).unwrap();
+        let connection = connect(temp.path(), Durability::Synced).unwrap();
+        assert_eq!(schema_version(&connection).unwrap(), SCHEMA_VERSION);
+        assert_eq!(tables(&connection), expected);
+        let kept: String = connection
+            .query_row("SELECT id FROM processes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "kept");
+        assert!(retired.iter().all(|directory| !directory.exists()));
     }
 
     #[test]
@@ -320,7 +383,7 @@ mod tests {
         {
             let connection = connect(temp.path(), Durability::Synced).unwrap();
             connection
-                .execute("INSERT INTO jobs(id, record) VALUES ('old', '{}')", [])
+                .execute("INSERT INTO processes(id, spawn) VALUES ('old', '{}')", [])
                 .unwrap();
             connection
                 .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
@@ -332,10 +395,10 @@ mod tests {
         ));
         let _owner = acquire(temp.path()).unwrap();
         let connection = connect(temp.path(), Durability::Synced).unwrap();
-        let jobs: i64 = connection
-            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+        let processes: i64 = connection
+            .query_row("SELECT COUNT(*) FROM processes", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(jobs, 0);
+        assert_eq!(processes, 0);
         assert!(tables(&connection) > 0);
         let aside = std::fs::read_dir(temp.path())
             .unwrap()

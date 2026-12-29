@@ -30,8 +30,8 @@ use harness::{
     CoreAgentJoins, CoreAgentLifecycleEvent, CoreAgentState, CoreAgentStatus, EventSeq,
     LlmGenerationStatus, ModelSelection, ObservedToolCall, ProviderApiKind, RunEvent, RunFailure,
     RunFailureKind, RunId, RunSource, RunStatus, SessionConfig, SessionId, SteeringId, ToolBatchId,
-    ToolCallStatus, ToolChoice, ToolConfigEvent, ToolEvent, ToolKind, ToolParallelism, ToolSpec,
-    TurnEvent, TurnId,
+    ToolCallStatus, ToolConfigEvent, ToolEvent, ToolKind, ToolParallelism, ToolSpec, TurnEvent,
+    TurnId,
     storage::{BlobStore, BlobStoreError, SessionRecord, SessionStoreError, StoredSessionEntry},
 };
 use llm_clients::content::{
@@ -79,8 +79,22 @@ pub struct ProjectSession<'a> {
     pub record: &'a SessionRecord,
     pub retention: &'a SessionRetentionView,
     pub access: &'a api::ResourceAccessSummary,
+    pub chosen: Option<ChosenConfig>,
     pub run_limit: usize,
     pub run_cursor: Option<RunId>,
+}
+
+/// What somebody chose for a session. It is in the database and not in the session's log, so
+/// the caller reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenConfig {
+    /// Goes up with every change of the choice.
+    pub revision: u64,
+    pub profile: Option<api::SessionProfile>,
+    pub config: Option<api::AgentConfig>,
+    pub environment: Option<api::SessionEnvironment>,
+    pub start_model: ModelConfig,
+    pub status: api::SessionConfigStatus,
 }
 
 pub struct ProjectRun<'a> {
@@ -134,15 +148,8 @@ impl<'a> CoreAgentProjector<'a> {
             .await?;
         let active_run = self.project_active_run_summary(params.state).await?;
 
-        let config = match params.state.lifecycle.config.as_ref() {
-            Some(config) => Some(self.project_session_config(config).await?.into()),
-            None => None,
-        };
-
-        let session = SessionView {
-            engine: api::SessionEngine::Core,
-            external_agent_id: None,
-            external_cwd: None,
+        let mut session = SessionView {
+            external: None,
             supports_steering: true,
             // Store facts only: session/read adds what Temporal says.
             execution_failure: None,
@@ -159,8 +166,18 @@ impl<'a> CoreAgentProjector<'a> {
             closed_at_ms: params.record.closed_at_ms,
             retention: params.retention.clone(),
             lifecycle_controlled: params.record.lifecycle_controlled,
-            config_revision: params.state.lifecycle.config_revision,
-            config,
+            config_revision: 0,
+            profile: None,
+            config: None,
+            environment: None,
+            start_model: None,
+            config_status: None,
+            active_config: params
+                .state
+                .lifecycle
+                .config
+                .as_ref()
+                .map(active_config_to_api),
             created_at_ms: params.record.created_at_ms,
             updated_at_ms: params.record.updated_at_ms,
             runs,
@@ -180,12 +197,6 @@ impl<'a> CoreAgentProjector<'a> {
                 params.state.tooling.revision,
                 &params.state.tooling.tools,
             ),
-            active_environment_id: params
-                .state
-                .environment
-                .active_environment_id
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
             integration: session_integration_to_api(params.state),
             origin: params
                 .record
@@ -194,6 +205,14 @@ impl<'a> CoreAgentProjector<'a> {
                 .map(session_origin_to_api)
                 .transpose()?,
         };
+        if let Some(chosen) = params.chosen {
+            session.config_revision = chosen.revision;
+            session.profile = chosen.profile;
+            session.config = chosen.config;
+            session.environment = chosen.environment;
+            session.start_model = Some(chosen.start_model);
+            session.config_status = Some(chosen.status);
+        }
         Ok((session, next_run_cursor, has_older_runs))
     }
 
@@ -777,13 +796,6 @@ impl<'a> CoreAgentProjector<'a> {
         .await
     }
 
-    pub async fn project_session_config(
-        &self,
-        config: &SessionConfig,
-    ) -> Result<api::SessionConfig, AgentApiError> {
-        session_config_to_api(config)
-    }
-
     pub async fn project_entry(
         &self,
         session_id: &SessionId,
@@ -858,15 +870,28 @@ impl<'a> CoreAgentProjector<'a> {
                 })
             }
             CoreAgentEvent::Lifecycle(event) => match event {
-                CoreAgentLifecycleEvent::Opened { config } => {
+                CoreAgentLifecycleEvent::Opened { config, .. } => {
                     Ok(SessionEventKindView::SessionOpened {
                         model: Some(model_to_api(&config.model)),
                     })
                 }
-                CoreAgentLifecycleEvent::ConfigChanged { config, revision } => {
-                    Ok(SessionEventKindView::SessionConfigChanged {
-                        model: Some(model_to_api(&config.model)),
-                        revision: *revision,
+                CoreAgentLifecycleEvent::ConfigChanged {
+                    config,
+                    revision,
+                    origin,
+                } => Ok(SessionEventKindView::SessionConfigChanged {
+                    model: Some(model_to_api(&config.model)),
+                    revision: *revision,
+                    environment_id: config
+                        .environment
+                        .as_ref()
+                        .map(|environment| environment.environment_id.clone()),
+                    origin: Some(config_origin_to_api(origin)),
+                }),
+                CoreAgentLifecycleEvent::ConfigRefused { origin, message } => {
+                    Ok(SessionEventKindView::SessionConfigRefused {
+                        origin: config_origin_to_api(origin),
+                        message: message.clone(),
                     })
                 }
                 CoreAgentLifecycleEvent::Closed => Ok(SessionEventKindView::SessionClosed),
@@ -1007,6 +1032,16 @@ impl<'a> CoreAgentProjector<'a> {
                     run_id: api_run_id(*run_id),
                     requested_by: attribution(requested_by.as_ref()),
                 }),
+                RunEvent::RunningCommandsRaised {
+                    run_id,
+                    promise_ids,
+                } => Ok(SessionEventKindView::RunRunningCommandsRaised {
+                    run_id: api_run_id(*run_id),
+                    promise_ids: promise_ids
+                        .iter()
+                        .map(|promise_id| promise_id.as_str().to_owned())
+                        .collect(),
+                }),
                 RunEvent::Completed { run_id, output } => Ok(SessionEventKindView::RunCompleted {
                     run_id: api_run_id(*run_id),
                     output: output.as_ref().map(content_ref_to_api),
@@ -1076,30 +1111,50 @@ impl<'a> CoreAgentProjector<'a> {
                     Ok(SessionEventKindView::PromiseCreated {
                         promise_id: promise.promise_id.as_str().to_owned(),
                         source: promise_source_to_api(&promise.source),
+                        command: match &promise.source {
+                            harness::PromiseSource::Process { command, .. } => {
+                                Some(command.clone())
+                            }
+                            harness::PromiseSource::Timer { .. }
+                            | harness::PromiseSource::Workflow { .. } => None,
+                        },
                     })
                 }
                 harness::PromiseEvent::Resolved {
                     promise_id,
                     payload_ref,
+                    summary,
                 } => Ok(SessionEventKindView::PromiseResolved {
                     promise_id: promise_id.as_str().to_owned(),
                     payload_ref: payload_ref.as_ref().map(|ref_| ref_.as_str().to_owned()),
+                    summary: summary.clone(),
                 }),
                 harness::PromiseEvent::Failed {
                     promise_id,
                     error_ref,
+                    summary,
                 } => Ok(SessionEventKindView::PromiseFailed {
                     promise_id: promise_id.as_str().to_owned(),
                     error_ref: error_ref.as_ref().map(|ref_| ref_.as_str().to_owned()),
+                    summary: summary.clone(),
                 }),
                 harness::PromiseEvent::Cancelled { promise_id } => {
                     Ok(SessionEventKindView::PromiseCancelled {
                         promise_id: promise_id.as_str().to_owned(),
                     })
                 }
-                harness::PromiseEvent::Detached { promise_id } => {
+                harness::PromiseEvent::Detached { promise_id, notify } => {
                     Ok(SessionEventKindView::PromiseDetached {
                         promise_id: promise_id.as_str().to_owned(),
+                        notify: *notify,
+                    })
+                }
+                harness::PromiseEvent::Delivered { promise_ids } => {
+                    Ok(SessionEventKindView::PromiseDelivered {
+                        promise_ids: promise_ids
+                            .iter()
+                            .map(|promise_id| promise_id.as_str().to_owned())
+                            .collect(),
                     })
                 }
             },
@@ -1230,18 +1285,18 @@ impl<'a> CoreAgentProjector<'a> {
                         .map(|blob_ref| blob_ref.as_str().to_owned()),
                 }),
             },
-            CoreAgentEvent::Environment(event) => match event {
-                harness::EnvironmentEvent::ActiveEnvironmentSet { environment_id } => {
-                    Ok(SessionEventKindView::ActiveEnvironmentChanged {
-                        environment_id: Some(environment_id.as_str().to_owned()),
-                    })
-                }
-                harness::EnvironmentEvent::ActiveEnvironmentCleared => {
-                    Ok(SessionEventKindView::ActiveEnvironmentChanged {
-                        environment_id: None,
-                    })
-                }
-            },
+            // Only old logs have these. They said which machine the session worked on.
+            CoreAgentEvent::Environment(event) => Ok(SessionEventKindView::SessionConfigChanged {
+                model: None,
+                revision: 0,
+                environment_id: match event {
+                    harness::EnvironmentEvent::ActiveEnvironmentSet { environment_id } => {
+                        Some(environment_id.as_str().to_owned())
+                    }
+                    harness::EnvironmentEvent::ActiveEnvironmentCleared => None,
+                },
+                origin: None,
+            }),
             CoreAgentEvent::ToolConfig(event) => match event {
                 ToolConfigEvent::ToolsReplaced { base_revision, .. } => {
                     Ok(SessionEventKindView::ToolsReplaced {
@@ -2077,6 +2132,7 @@ fn promise_source_to_api(source: &harness::PromiseSource) -> api::PromiseSourceK
     match source {
         harness::PromiseSource::Timer { .. } => api::PromiseSourceKind::Timer,
         harness::PromiseSource::Workflow { .. } => api::PromiseSourceKind::Workflow,
+        harness::PromiseSource::Process { .. } => api::PromiseSourceKind::Command,
     }
 }
 
@@ -2258,9 +2314,9 @@ fn context_compaction_status_to_api(
     }
 }
 
-/// The model facts a run recorded when it was accepted. A queued or active run
-/// holds them in state. A finished run keeps none there, so they come from its
-/// accepted event, which every page of a run's events keeps.
+/// The model facts a run recorded. An active run holds them in state, and so does a
+/// queued one that was accepted with them. A finished run keeps none there, so they come
+/// from its own events, which every page of a run's events keeps.
 fn run_model_facts<'a>(
     state: &'a CoreAgentState,
     entries: &'a [CoreAgentEntry],
@@ -2277,20 +2333,30 @@ fn run_model_facts<'a>(
     if let Some(run) = state.runs.queued.iter().find(|run| run.run_id == run_id) {
         return Some(&run.model_facts);
     }
-    accepted_run_facts(entries, run_id)
+    recorded_run_facts(entries, run_id)
 }
 
-/// The model facts on a run's accepted event among `entries`.
-pub fn accepted_run_facts(
+/// The model facts among a run's `entries`: on its prepared event, or on its accepted
+/// event if it was ready then.
+fn recorded_run_facts(
     entries: &[CoreAgentEntry],
     run_id: RunId,
 ) -> Option<&harness::RunModelFacts> {
-    entries.iter().find_map(|entry| match &entry.event {
-        CoreAgentEvent::Run(harness::RunEvent::Accepted(accepted)) if accepted.run_id == run_id => {
-            Some(&accepted.model_facts)
+    let mut facts = None;
+    for entry in entries {
+        match &entry.event {
+            CoreAgentEvent::Run(harness::RunEvent::Accepted(run)) if run.run_id == run_id => {
+                facts = Some(&run.model_facts);
+            }
+            CoreAgentEvent::Run(harness::RunEvent::Prepared {
+                run_id: prepared,
+                model_facts,
+                ..
+            }) if *prepared == run_id => return Some(model_facts),
+            _ => {}
         }
-        _ => None,
-    })
+    }
+    facts
 }
 
 /// `None` when the run recorded nothing, as every run from before model facts did.
@@ -2422,119 +2488,102 @@ pub fn model_to_api(model: &ModelSelection) -> ModelConfig {
     }
 }
 
-fn tool_choice_to_api(choice: &ToolChoice) -> api::ToolChoice {
-    match choice {
-        ToolChoice::Auto => api::ToolChoice::Auto,
-        ToolChoice::None => api::ToolChoice::None,
-        ToolChoice::RequiredAny => api::ToolChoice::RequiredAny,
-        ToolChoice::Specific { tool_id } => api::ToolChoice::Specific {
-            tool_id: tool_id.as_str().to_owned(),
+/// The configuration that a session's runs use. A tool choice is left out, because the API
+/// does not have one.
+pub fn active_config_to_api(config: &SessionConfig) -> api::ActiveConfig {
+    let options = &config.options;
+    let tools = &config.tools;
+    api::ActiveConfig {
+        model: api::AgentModel {
+            options: api::ModelOptions {
+                reasoning_effort: options.reasoning_effort.clone(),
+                max_output_tokens: options.max_output_tokens,
+                processing_tier: options.processing_tier.map(processing_tier_to_api),
+                parallel_tool_use: options.parallel_tool_use,
+                input_limit_tokens: options.input_limit_tokens,
+                compaction: options.compaction.as_ref().map(compaction_policy_to_api),
+            },
+            ..model_to_api(&config.model).into()
         },
-    }
-}
-
-/// Sparse harness-doc to wire-doc mapping: a section that equals its harness
-/// default projects to `None`; harness `Option` fields map 1:1.
-pub fn session_config_to_api(config: &SessionConfig) -> Result<api::SessionConfig, AgentApiError> {
-    Ok(api::SessionConfig {
-        model: Some(model_to_api(&config.model)),
-        generation: (!config.generation.is_default())
-            .then(|| generation_config_to_api(&config.generation)),
-        limits: (!config.limits.is_default()).then_some(api::LimitsConfig {
-            max_turns: config.limits.max_turns,
-        }),
-        context: (!config.context.is_default()).then(|| api::ContextConfig {
-            input_limit_tokens: config.context.input_limit_tokens,
-            compaction: config
-                .context
-                .compaction
-                .as_ref()
-                .map(compaction_policy_to_api),
-        }),
-        features: if config.features.is_default() {
-            None
-        } else {
-            Some(features_config_to_api(&config.features)?)
-        },
-    })
-}
-
-fn generation_config_to_api(generation: &harness::GenerationConfig) -> api::GenerationConfig {
-    api::GenerationConfig {
-        max_output_tokens: generation.max_output_tokens,
-        reasoning_effort: generation.reasoning_effort.clone(),
-        tool_choice: generation.tool_choice.as_ref().map(tool_choice_to_api),
-        parallel_tool_use: generation.parallel_tool_use,
-        processing_tier: generation.processing_tier.map(|tier| match tier {
-            harness::ModelProcessingTier::Standard => api::ModelProcessingTier::Standard,
-            harness::ModelProcessingTier::Fast => api::ModelProcessingTier::Fast,
-            harness::ModelProcessingTier::Flex => api::ModelProcessingTier::Flex,
-        }),
-    }
-}
-
-fn features_config_to_api(
-    features: &harness::FeaturesConfig,
-) -> Result<api::FeaturesConfig, AgentApiError> {
-    Ok(api::FeaturesConfig {
-        vfs: features.vfs.as_ref().map(vfs_feature_to_api),
-        web: features.web.as_ref().map(web_feature_to_api),
-        subagents: features
-            .subagents
+        environment: config
+            .environment
             .as_ref()
-            .map(subagents_feature_to_api)
-            .transpose()?,
-        code_mode: features
-            .code_mode
-            .as_ref()
-            .map(|code| api::CodeModeFeature {
-                version: code.version,
-                allowed_tools: code.allowed_tools.clone(),
-                timeout_ms: code.limits.timeout_ms,
-                max_memory_bytes: code.limits.max_memory_bytes,
-                max_stack_bytes: code.limits.max_stack_bytes,
-                max_source_bytes: code.limits.max_source_bytes,
-                max_catalog_bytes: code.limits.max_catalog_bytes,
-                max_request_bytes: code.limits.max_request_bytes,
-                max_result_bytes: code.limits.max_result_bytes,
-                max_output_bytes: code.limits.max_output_bytes,
-                max_tool_calls: code.limits.max_tool_calls,
-                max_outstanding_tool_calls: code.limits.max_outstanding_tool_calls,
+            .map(|environment| api::SessionEnvironment {
+                environment_id: Some(environment.environment_id.clone()),
+                directory: environment.directory.clone(),
             }),
-        timers: features.timers.as_ref().map(|timers| api::TimersFeature {
-            version: timers.version,
+        environment_use: config.environment_use.as_ref().map(|environment_use| {
+            api::EnvironmentUse {
+                access: environment_access_to_api(environment_use.access),
+                instructions: environment_use.instructions,
+                skills: environment_use.skills,
+                mcp_servers: environment_use.mcp_servers,
+                agents: environment_use.agents,
+            }
         }),
-        environments: features
-            .environments
+        workspaces: config
+            .workspaces
             .as_ref()
-            .map(|environments| api::EnvironmentsFeature {
-                version: environments.version,
-                selection: environments.selection,
-                prompts: environments.prompts.as_ref().map(|source| {
-                    api::EnvironmentPromptsConfig {
-                        roots: source.roots.clone(),
-                    }
-                }),
-                skills: environments
-                    .skills
-                    .as_ref()
-                    .map(|skills| api::EnvironmentSkillsConfig {
-                        roots: skills.roots.clone(),
-                    }),
-                environments: environments
-                    .environments
+            .map(|workspaces| api::Workspaces {
+                attached: workspaces
+                    .attached
                     .iter()
-                    .map(|attachment| api::EnvironmentAttachment {
-                        environment_id: Some(attachment.environment_id.clone()),
-                        inherit: false,
-                        default: attachment.default,
-                        access: environment_access_to_api(attachment.access),
-                        working_directory: attachment.working_directory.clone(),
+                    .map(|attachment| api::WorkspaceAttachment {
+                        path: attachment.path.clone(),
+                        workspace_id: attachment.workspace_id.clone(),
+                        access: match attachment.access {
+                            harness::WorkspaceAccess::Read => api::WorkspaceAccess::Read,
+                            harness::WorkspaceAccess::Edit => api::WorkspaceAccess::Edit,
+                        },
                     })
                     .collect(),
+                instructions: workspaces.instructions,
+                skills: workspaces.skills,
             }),
-        mcp: features.mcp.as_ref().map(mcp_feature_to_api),
-    })
+        mcp_servers: config.mcp_servers.clone(),
+        subagents: config.subagents.as_ref().map(|subagents| api::Subagents {
+            agents: subagents
+                .agents
+                .iter()
+                .filter_map(|id| api::ProfileId::try_new(id.clone()).ok())
+                .collect(),
+            max_depth: Some(subagents.limits.max_depth),
+            max_concurrent: Some(subagents.limits.max_concurrent),
+            run_timeout_ms: subagents.limits.run_timeout_ms,
+        }),
+        tools: api::Tools {
+            web_fetch: tools.web_fetch,
+            web_search: tools.web_search.as_ref().map(|search| api::WebSearch {
+                allowed_domains: search.allowed_domains.clone(),
+                blocked_domains: search.blocked_domains.clone(),
+            }),
+            timers: tools.timers,
+            code_mode: tools.code_mode.map(|code_mode| api::CodeMode {
+                timeout_ms: Some(code_mode.timeout_ms),
+                max_tool_calls: Some(code_mode.max_tool_calls),
+            }),
+        },
+    }
+}
+
+/// What a configuration was made from.
+pub fn config_origin_to_api(origin: &harness::ConfigOrigin) -> api::ConfigOriginView {
+    api::ConfigOriginView {
+        config_revision: origin.config_revision,
+        profile_id: origin
+            .profile_id
+            .as_ref()
+            .and_then(|id| api::ProfileId::try_new(id.clone()).ok()),
+        profile_revision: origin.profile_revision,
+    }
+}
+
+fn processing_tier_to_api(tier: harness::ModelProcessingTier) -> api::ModelProcessingTier {
+    match tier {
+        harness::ModelProcessingTier::Standard => api::ModelProcessingTier::Standard,
+        harness::ModelProcessingTier::Fast => api::ModelProcessingTier::Fast,
+        harness::ModelProcessingTier::Flex => api::ModelProcessingTier::Flex,
+    }
 }
 
 pub fn environment_access_to_api(access: harness::EnvironmentAccess) -> api::EnvironmentAccess {
@@ -2542,83 +2591,7 @@ pub fn environment_access_to_api(access: harness::EnvironmentAccess) -> api::Env
         harness::EnvironmentAccess::Read => api::EnvironmentAccess::Read,
         harness::EnvironmentAccess::Edit => api::EnvironmentAccess::Edit,
         harness::EnvironmentAccess::Exec => api::EnvironmentAccess::Exec,
-        harness::EnvironmentAccess::Jobs => api::EnvironmentAccess::Jobs,
     }
-}
-
-fn vfs_feature_to_api(vfs: &harness::VfsFeature) -> api::VfsFeature {
-    api::VfsFeature {
-        version: vfs.version,
-        working_directory: vfs.working_directory.clone(),
-        workspaces: vfs
-            .workspaces
-            .iter()
-            .map(|attachment| {
-                let (workspace_id, snapshot_ref) = match &attachment.target {
-                    harness::WorkspaceAttachmentTarget::Workspace { workspace_id } => {
-                        (Some(workspace_id.clone()), None)
-                    }
-                    harness::WorkspaceAttachmentTarget::Snapshot { snapshot_ref } => {
-                        (None, Some(snapshot_ref.to_string()))
-                    }
-                };
-                api::WorkspaceAttachment {
-                    path: attachment.path.clone(),
-                    workspace_id,
-                    snapshot_ref,
-                    access: match attachment.access {
-                        harness::WorkspaceAccess::Read => api::WorkspaceAccess::Read,
-                        harness::WorkspaceAccess::Edit => api::WorkspaceAccess::Edit,
-                    },
-                }
-            })
-            .collect(),
-        prompts: vfs.prompts.as_ref().map(|prompts| api::VfsPromptsConfig {
-            roots: prompts.roots.clone(),
-        }),
-        skills: vfs.skills.as_ref().map(|skills| api::VfsSkillsConfig {
-            roots: skills.roots.clone(),
-        }),
-    }
-}
-
-fn web_feature_to_api(web: &harness::WebFeature) -> api::WebFeature {
-    api::WebFeature {
-        version: web.version,
-        fetch: web.fetch.as_ref().map(|_| api::WebFetchFeature {}),
-        search: web.search.as_ref().map(|search| api::WebSearchFeature {
-            allowed_domains: search.allowed_domains.clone(),
-            blocked_domains: search.blocked_domains.clone(),
-        }),
-    }
-}
-
-fn subagents_feature_to_api(
-    subagents: &harness::SubagentsFeature,
-) -> Result<api::SubagentsFeature, AgentApiError> {
-    Ok(api::SubagentsFeature {
-        version: subagents.version,
-        agents: subagents
-            .agents
-            .iter()
-            .map(|agent| {
-                Ok(api::SubagentAgentRef {
-                    profile_id: api::ProfileId::try_new(agent.profile_id.clone()).map_err(
-                        |error| {
-                            AgentApiError::internal(format!(
-                                "invalid subagent profile id {}: {error}",
-                                agent.profile_id
-                            ))
-                        },
-                    )?,
-                })
-            })
-            .collect::<Result<Vec<_>, AgentApiError>>()?,
-        allow_environment_agents: subagents.allow_environment_agents,
-        max_depth: subagents.limits.max_depth,
-        max_concurrent: subagents.limits.max_concurrent,
-        run_timeout_ms: subagents.limits.run_timeout_ms,
-    })
 }
 
 /// Project the stored source of the current session name.
@@ -2673,31 +2646,6 @@ pub fn subagent_limits_to_api(limits: harness::SubagentLimits) -> api::SubagentL
         max_depth: limits.max_depth,
         max_concurrent: limits.max_concurrent,
         run_timeout_ms: limits.run_timeout_ms,
-    }
-}
-
-fn mcp_feature_to_api(mcp: &harness::McpFeature) -> api::McpFeature {
-    api::McpFeature {
-        version: mcp.version,
-        servers: mcp
-            .servers
-            .iter()
-            .map(|attachment| api::McpServerAttachment {
-                server_id: attachment.server_id.clone(),
-                tools: attachment.tools.clone(),
-            })
-            .collect(),
-        environment: mcp
-            .environment
-            .as_ref()
-            .map(|environment| api::EnvironmentMcpConfig {
-                exposure: match environment.exposure {
-                    harness::RemoteMcpExposure::Inject => api::RemoteMcpExposure::Inject,
-                    harness::RemoteMcpExposure::Search => api::RemoteMcpExposure::Search,
-                },
-                approval: remote_mcp_approval_to_api(&environment.approval),
-                servers: environment.servers.clone(),
-            }),
     }
 }
 
@@ -3233,51 +3181,10 @@ fn tool_call_display(
             target: json.as_ref().and_then(|json| first_string(json, &["name"])),
             detail: None,
         },
-        "vfs_reference" | "env_reference" => ToolCallDisplayView {
+        "file_reference" | "vfs_reference" | "env_reference" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Explore,
             verb: "Reference".to_owned(),
             target: json.as_ref().and_then(|json| first_string(json, &["path"])),
-            detail: None,
-        },
-        "vfs_materialize" | "vfs_capture" => ToolCallDisplayView {
-            group: ToolCallDisplayGroup::Edit,
-            verb: if normalized == "vfs_materialize" {
-                "Materialize"
-            } else {
-                "Capture"
-            }
-            .to_owned(),
-            target: json.as_ref().and_then(|json| {
-                first_string(
-                    json,
-                    &["destination_environment_path", "destination_vfs_path"],
-                )
-            }),
-            detail: json
-                .as_ref()
-                .and_then(|json| {
-                    first_string(json, &["source_vfs_path", "source_environment_path"])
-                })
-                .map(|source| format!("from {source}")),
-        },
-        "job_submit" | "job_read" => ToolCallDisplayView {
-            group: ToolCallDisplayGroup::Execute,
-            verb: if normalized == "job_submit" {
-                "Submit jobs"
-            } else {
-                "Read jobs"
-            }
-            .to_owned(),
-            target: json
-                .as_ref()
-                .and_then(|json| json.get("jobs")?.as_array())
-                .map(|jobs| {
-                    format!(
-                        "{} {}",
-                        jobs.len(),
-                        if jobs.len() == 1 { "job" } else { "jobs" }
-                    )
-                }),
             detail: None,
         },
         "read_file" | "read" | "vfs_read_file" | "vfsread" => ToolCallDisplayView {
@@ -3386,7 +3293,7 @@ fn tool_call_display(
                 .and_then(|patch| patch_target(&patch)),
             detail: None,
         },
-        "exec_command" | "bash" | "run_process" | "job_run" => ToolCallDisplayView {
+        "exec_command" | "bash" | "run_process" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Execute,
             verb: "Run".to_owned(),
             target: json.as_ref().and_then(command_display),
@@ -3401,7 +3308,14 @@ fn tool_call_display(
             target: json.as_ref().and_then(|json| {
                 first_string(
                     json,
-                    &["session_id", "handle", "bash_id", "process_id", "id"],
+                    &[
+                        "promise",
+                        "session_id",
+                        "handle",
+                        "bash_id",
+                        "process_id",
+                        "id",
+                    ],
                 )
             }),
             detail: None,
@@ -3696,7 +3610,8 @@ fn llm_usage_to_api(usage: &harness::LlmUsage) -> LlmUsageView {
     }
 }
 
-/// Convert the store display projection without reading payload blobs.
+/// Convert the store display projection without reading payload blobs. The profile that the
+/// session uses is not in it, so the caller adds that.
 pub fn session_summary_details(
     summary: &harness::storage::summary::SessionSummary,
 ) -> api::SessionSummaryDetails {
@@ -3743,7 +3658,8 @@ pub fn session_summary_details(
             .map(context_message_role_to_api),
         last_message_at_ms: summary.last_message_at_ms,
         last_message_origin: summary.last_message_origin.clone(),
-        active_environment_id: summary.active_environment_id.clone(),
+        environment_id: summary.environment_id.clone(),
+        profile: None,
         attachments: api::SessionAttachmentsView {
             workspaces: summary.attachments.workspaces.clone(),
             environments: summary.attachments.environments.clone(),
@@ -3759,6 +3675,8 @@ mod tests {
         TokenEstimateQuality,
         storage::{BlobStore, InMemoryBlobStore},
     };
+
+    use serde_json::json;
 
     use super::*;
 
@@ -3816,20 +3734,18 @@ mod tests {
     fn compaction_projection_preserves_requested_policy_and_reports_signed_transition() {
         let mut state = CoreAgentState::new();
         state.lifecycle.config = Some(SessionConfig {
-            model: ModelSelection {
-                provider_id: "anthropic".into(),
-                api_kind: ProviderApiKind::AnthropicMessages,
-                model: "claude-opus-5-5".into(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            features: Default::default(),
-            context: harness::ContextConfig {
+            options: harness::ModelOptions {
                 compaction: Some(CompactionPolicy::ProviderTriggered {
                     compact_threshold_tokens: None,
                 }),
                 input_limit_tokens: Some(100_000),
+                ..Default::default()
             },
+            ..SessionConfig::new(ModelSelection {
+                provider_id: "anthropic".into(),
+                api_kind: ProviderApiKind::AnthropicMessages,
+                model: "claude-opus-5-5".into(),
+            })
         });
         let view = context_compaction_to_api(&state).unwrap();
         assert_eq!(
@@ -3865,7 +3781,7 @@ mod tests {
             view.threshold_source,
             api::ContextCompactionThresholdSource::InputCapacity
         );
-        state.lifecycle.config.as_mut().unwrap().context.compaction =
+        state.lifecycle.config.as_mut().unwrap().options.compaction =
             Some(CompactionPolicy::Disabled);
         let view = context_compaction_to_api(&state).unwrap();
         assert_eq!(view.effective_mode, api::ContextCompactionMode::Disabled);
@@ -3874,18 +3790,15 @@ mod tests {
 
     fn responses_config(compaction: Option<CompactionPolicy>) -> SessionConfig {
         SessionConfig {
-            model: ModelSelection {
+            options: harness::ModelOptions {
+                compaction,
+                ..Default::default()
+            },
+            ..SessionConfig::new(ModelSelection {
                 provider_id: "openai".into(),
                 api_kind: ProviderApiKind::OpenAiResponses,
                 model: "gpt-test".into(),
-            },
-            generation: Default::default(),
-            limits: Default::default(),
-            features: Default::default(),
-            context: harness::ContextConfig {
-                compaction,
-                input_limit_tokens: None,
-            },
+            })
         }
     }
 
@@ -3943,30 +3856,11 @@ mod tests {
         assert_eq!(view.compact_threshold_tokens, Some(70_000));
 
         // The session's own policy wins over both.
-        active.lifecycle.config.as_mut().unwrap().context.compaction =
+        active.lifecycle.config.as_mut().unwrap().options.compaction =
             Some(CompactionPolicy::Disabled);
         let view = context_compaction_to_api(&active).unwrap();
         assert_eq!(view.mode_source, ModeSource::Session);
         assert_eq!(view.requested_mode, Mode::Disabled);
-    }
-
-    /// Sessions opened before an omitted policy stayed unset hold the standalone
-    /// policy written in for it. It is the session's.
-    #[test]
-    fn compaction_view_of_a_session_opened_before_model_defaults_reports_session() {
-        let mut state = CoreAgentState::new();
-        state.lifecycle.config = Some(responses_config(Some(
-            CompactionPolicy::ProviderStandalone {
-                compact_threshold_tokens: None,
-                target_tokens: None,
-            },
-        )));
-        let view = context_compaction_to_api(&state).unwrap();
-        assert_eq!(view.mode_source, api::ContextCompactionModeSource::Session);
-        assert_eq!(
-            view.requested_mode,
-            api::ContextCompactionMode::ProviderStandalone
-        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3988,6 +3882,7 @@ mod tests {
                         source: source.clone(),
                         run_config: Default::default(),
                         model_facts,
+                        prepare_at_start: false,
                         config_revision: 0,
                         notify_on_terminal: Vec::new(),
                         requested_by: None,
@@ -4044,6 +3939,20 @@ mod tests {
         // Finished or pruned: the accepted event in the run's page.
         assert_eq!(
             project(CoreAgentState::new(), accepted(recorded.clone()).to_vec()).await,
+            Some(expected.clone())
+        );
+        // Prepared at its start: that event has them, and the accepted one none.
+        let mut entries = accepted(Default::default()).to_vec();
+        entries.push(CoreAgentEntry {
+            event: CoreAgentEvent::Run(harness::RunEvent::Prepared {
+                run_id,
+                input: Vec::new(),
+                model_facts: recorded.clone(),
+            }),
+            ..entries[0].clone()
+        });
+        assert_eq!(
+            project(CoreAgentState::new(), entries).await,
             Some(expected.clone())
         );
         // Active: state holds the facts, whatever the page shows.
@@ -4182,7 +4091,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_and_jobs_have_specific_activity_rows() {
+    fn storage_and_background_commands_have_specific_activity_rows() {
         for (name, args, group, verb, target) in [
             (
                 "blob_info",
@@ -4213,6 +4122,14 @@ mod tests {
                 "/report.txt",
             ),
             (
+                "file_reference",
+                r#"{"path":"/report.txt"}"#,
+                ToolCallDisplayGroup::Explore,
+                "Reference",
+                "/report.txt",
+            ),
+            // Recorded before the tool was renamed.
+            (
                 "env_reference",
                 r#"{"path":"/report.txt"}"#,
                 ToolCallDisplayGroup::Explore,
@@ -4220,62 +4137,39 @@ mod tests {
                 "/report.txt",
             ),
             (
-                "vfs_materialize",
-                r#"{"source_vfs_path":"/source","destination_environment_path":"/dest"}"#,
-                ToolCallDisplayGroup::Edit,
-                "Materialize",
-                "/dest",
-            ),
-            (
-                "vfs_capture",
-                r#"{"source_environment_path":"/source","destination_vfs_path":"/dest"}"#,
-                ToolCallDisplayGroup::Edit,
-                "Capture",
-                "/dest",
-            ),
-            (
-                "job_run",
-                r#"{"argv":["echo","hello"]}"#,
-                ToolCallDisplayGroup::Execute,
-                "Run",
-                "echo hello",
-            ),
-            (
-                "job_submit",
-                r#"{"jobs":[{},{}]}"#,
-                ToolCallDisplayGroup::Execute,
-                "Submit jobs",
-                "2 jobs",
-            ),
-            (
-                "job_read",
-                r#"{"jobs":[{}]}"#,
-                ToolCallDisplayGroup::Execute,
-                "Read jobs",
-                "1 job",
-            ),
-            (
                 "BashOutput",
-                r#"{"bash_id":"process1"}"#,
+                r#"{"bash_id":"promise_7"}"#,
                 ToolCallDisplayGroup::Execute,
                 "Continue process",
-                "process1",
+                "promise_7",
+            ),
+            (
+                "write_stdin",
+                r#"{"promise":"promise_7","chars":"y\n"}"#,
+                ToolCallDisplayGroup::Execute,
+                "Continue process",
+                "promise_7",
+            ),
+            // Recorded before the argument was renamed.
+            (
+                "write_stdin",
+                r#"{"session_id":"promise_7"}"#,
+                ToolCallDisplayGroup::Execute,
+                "Continue process",
+                "promise_7",
             ),
             (
                 "KillShell",
-                r#"{"shell_id":"process1"}"#,
+                r#"{"shell_id":"promise_7"}"#,
                 ToolCallDisplayGroup::Execute,
                 "Stop process",
-                "process1",
+                "promise_7",
             ),
         ] {
             let display = tool_call_display(None, name, args).unwrap();
             assert_eq!(display.group, group, "{name}");
             assert_eq!(display.verb, verb, "{name}");
             assert_eq!(display.target.as_deref(), Some(target), "{name}");
-            if name.starts_with("vfs_") && name != "vfs_reference" {
-                assert_eq!(display.detail.as_deref(), Some("from /source"));
-            }
         }
     }
 
@@ -5029,6 +4923,7 @@ mod tests {
                 state: &state,
                 record: &record,
                 retention: &retention,
+                chosen: None,
                 run_limit: 20,
                 run_cursor: None,
             })
@@ -5095,6 +4990,7 @@ mod tests {
             submission_id: Some(promise_id.followup_submission_id()),
             run_config: Default::default(),
             model_facts: Default::default(),
+            prepare_at_start: false,
             config_revision: 1,
             notify_on_terminal: Vec::new(),
             requested_by: None,
@@ -5120,6 +5016,120 @@ mod tests {
         assert!(
             matches!(projector.project_event_kind(&CoreAgentEvent::Run(prepared)).await.unwrap(),
             SessionEventKindView::RunPrepared { input, .. } if input[0].content.blob_ref == result.as_str())
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_session_shows_what_became_of_its_commands() {
+        let blobs = InMemoryBlobStore::new();
+        let projector = CoreAgentProjector::new(&blobs);
+        let promise_id = harness::PromiseId::new("promise_1");
+        let promise = |source| harness::Promise {
+            promise_id: promise_id.clone(),
+            source,
+            scope: harness::PromiseScope::Run {
+                run_id: RunId::new(1),
+            },
+            ownership: harness::PromiseOwnership::Model,
+            status: harness::PromiseStatus::Pending,
+            payload_ref: None,
+            error_ref: None,
+            deadline_at_ms: None,
+            notify: true,
+            summary: None,
+            delivered: false,
+        };
+        let output = BlobRef::from_bytes(b"output");
+        let shown = || promise_id.as_str().to_owned();
+        let summary = || Some("finished with exit code 1".to_owned());
+        for (event, expected) in [
+            (
+                harness::PromiseEvent::Created {
+                    promise: promise(harness::PromiseSource::Process {
+                        environment_id: harness::EnvironmentId::new("env-1"),
+                        process_id: "cmd-1".to_owned(),
+                        command: "npm test".to_owned(),
+                    }),
+                },
+                SessionEventKindView::PromiseCreated {
+                    promise_id: shown(),
+                    source: api::PromiseSourceKind::Command,
+                    command: Some("npm test".to_owned()),
+                },
+            ),
+            (
+                harness::PromiseEvent::Created {
+                    promise: promise(harness::PromiseSource::Timer { fire_at_ms: 1 }),
+                },
+                SessionEventKindView::PromiseCreated {
+                    promise_id: shown(),
+                    source: api::PromiseSourceKind::Timer,
+                    command: None,
+                },
+            ),
+            (
+                harness::PromiseEvent::Resolved {
+                    promise_id: promise_id.clone(),
+                    payload_ref: Some(output.clone()),
+                    summary: summary(),
+                },
+                SessionEventKindView::PromiseResolved {
+                    promise_id: shown(),
+                    payload_ref: Some(output.as_str().to_owned()),
+                    summary: summary(),
+                },
+            ),
+            (
+                harness::PromiseEvent::Failed {
+                    promise_id: promise_id.clone(),
+                    error_ref: Some(output.clone()),
+                    summary: None,
+                },
+                SessionEventKindView::PromiseFailed {
+                    promise_id: shown(),
+                    error_ref: Some(output.as_str().to_owned()),
+                    summary: None,
+                },
+            ),
+            (
+                harness::PromiseEvent::Detached {
+                    promise_id: promise_id.clone(),
+                    notify: false,
+                },
+                SessionEventKindView::PromiseDetached {
+                    promise_id: shown(),
+                    notify: false,
+                },
+            ),
+            (
+                harness::PromiseEvent::Delivered {
+                    promise_ids: vec![promise_id.clone()],
+                },
+                SessionEventKindView::PromiseDelivered {
+                    promise_ids: vec![shown()],
+                },
+            ),
+        ] {
+            assert_eq!(
+                projector
+                    .project_event_kind(&CoreAgentEvent::Promise(event))
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            projector
+                .project_event_kind(&CoreAgentEvent::Run(RunEvent::RunningCommandsRaised {
+                    run_id: RunId::new(1),
+                    promise_ids: vec![promise_id.clone()],
+                }))
+                .await
+                .unwrap(),
+            SessionEventKindView::RunRunningCommandsRaised {
+                run_id: "run_1".to_owned(),
+                promise_ids: vec![shown()],
+            }
         );
     }
 
@@ -6038,225 +6048,149 @@ mod tests {
     }
 
     #[test]
-    fn session_config_with_default_sections_projects_sparse_document() {
-        let config = SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::OpenAiResponses,
-                provider_id: "openai".to_owned(),
-                model: "gpt-6.2-sol".to_owned(),
-            },
-            generation: harness::GenerationConfig::default(),
-            limits: harness::LimitsConfig::default(),
-            context: harness::ContextConfig::default(),
-            features: harness::FeaturesConfig::default(),
-        };
-
-        let projected = session_config_to_api(&config).expect("project sparse config");
-
+    fn a_session_config_projects_field_by_field() {
+        let minimal = SessionConfig::new(ModelSelection {
+            api_kind: ProviderApiKind::AnthropicMessages,
+            provider_id: "anthropic".to_owned(),
+            model: "claude".to_owned(),
+        });
+        let model = json!({
+            "providerId": "anthropic",
+            "apiKind": "anthropic:messages",
+            "model": "claude",
+        });
         assert_eq!(
-            projected,
-            api::SessionConfig {
-                model: Some(ModelConfig {
-                    provider_id: "openai".to_owned(),
-                    api_kind: "openai:responses".to_owned(),
-                    model: "gpt-6.2-sol".to_owned(),
+            serde_json::to_value(active_config_to_api(&minimal)).unwrap(),
+            json!({ "model": model })
+        );
+
+        let mut config = SessionConfig {
+            options: harness::ModelOptions {
+                reasoning_effort: Some("high".to_owned()),
+                max_output_tokens: Some(2048),
+                processing_tier: None,
+                parallel_tool_use: Some(false),
+                input_limit_tokens: Some(100_000),
+                compaction: Some(CompactionPolicy::Disabled),
+                tool_choice: Some(harness::ToolChoice::RequiredAny),
+            },
+            environment: Some(harness::SessionEnvironment {
+                environment_id: "env_1".to_owned(),
+                directory: Some("shop".to_owned()),
+            }),
+            environment_use: Some(harness::EnvironmentUse {
+                access: harness::EnvironmentAccess::Exec,
+                instructions: true,
+                skills: false,
+                mcp_servers: true,
+                agents: false,
+            }),
+            mcp_servers: vec!["linear".to_owned()],
+            subagents: Some(harness::SubagentsConfig {
+                agents: vec!["researcher".to_owned()],
+                ..Default::default()
+            }),
+            tools: harness::ToolsConfig {
+                web_fetch: true,
+                web_search: Some(harness::WebSearchConfig {
+                    allowed_domains: vec!["example.com".to_owned()],
+                    blocked_domains: Vec::new(),
                 }),
-                generation: None,
-                limits: None,
-                context: None,
-                features: None,
-            }
+                timers: true,
+                code_mode: Some(Default::default()),
+            },
+            ..minimal
+        };
+        let mut model = model;
+        model["options"] = json!({
+            "reasoningEffort": "high",
+            "maxOutputTokens": 2048,
+            "parallelToolUse": false,
+            "inputLimitTokens": 100_000,
+            "compaction": { "mode": "disabled" },
+        });
+        assert_eq!(
+            serde_json::to_value(active_config_to_api(&config)).unwrap(),
+            json!({
+                "model": model,
+                "environment": { "environmentId": "env_1", "directory": "shop" },
+                "environmentUse": { "access": "exec", "instructions": true, "mcpServers": true },
+                "mcpServers": ["linear"],
+                "subagents": { "agents": ["researcher"], "maxDepth": 2, "maxConcurrent": 8 },
+                "tools": {
+                    "webFetch": true,
+                    "webSearch": { "allowedDomains": ["example.com"] },
+                    "timers": true,
+                    "codeMode": { "timeoutMs": 60_000, "maxToolCalls": 128 },
+                },
+            })
+        );
+
+        config.environment = None;
+        config.environment_use = None;
+        config.workspaces = Some(harness::WorkspacesConfig {
+            attached: vec![harness::WorkspaceAttachment {
+                path: "/notes".to_owned(),
+                workspace_id: "notes".to_owned(),
+                access: harness::WorkspaceAccess::Edit,
+            }],
+            instructions: false,
+            skills: true,
+        });
+        assert_eq!(
+            serde_json::to_value(active_config_to_api(&config).workspaces).unwrap(),
+            json!({
+                "attached": [{ "path": "/notes", "workspaceId": "notes", "access": "edit" }],
+                "skills": true,
+            })
         );
     }
 
-    #[test]
-    fn session_config_projects_sections_and_features_field_by_field() {
-        let config = SessionConfig {
-            model: ModelSelection {
-                api_kind: ProviderApiKind::AnthropicMessages,
-                provider_id: "anthropic".to_owned(),
-                model: "claude".to_owned(),
-            },
-            generation: harness::GenerationConfig {
-                max_output_tokens: Some(2048),
-                reasoning_effort: Some("high".to_owned()),
-                tool_choice: Some(ToolChoice::Specific {
-                    tool_id: harness::ToolId::new("read_file"),
-                }),
-                parallel_tool_use: Some(false),
-                processing_tier: None,
-            },
-            limits: harness::LimitsConfig {
-                max_turns: Some(12),
-            },
-            context: harness::ContextConfig {
-                input_limit_tokens: None,
-                compaction: Some(harness::CompactionPolicy::ProviderStandalone {
-                    compact_threshold_tokens: Some(20_000),
-                    target_tokens: Some(8_000),
-                }),
-            },
-            features: harness::FeaturesConfig {
-                vfs: Some(harness::VfsFeature {
-                    working_directory: None,
-                    version: harness::CURRENT_FEATURE_VERSION,
-                    workspaces: vec![harness::WorkspaceAttachment {
-                        path: "/workspace".to_owned(),
-                        target: harness::WorkspaceAttachmentTarget::Workspace {
-                            workspace_id: "ws_1".to_owned(),
-                        },
-                        access: harness::WorkspaceAccess::Read,
-                    }],
-                    prompts: Some(harness::VfsPromptsConfig {
-                        roots: Some(vec!["/prompts".to_owned()]),
-                    }),
-                    skills: Some(harness::VfsSkillsConfig {
-                        roots: Some(vec!["/workspace/skills".into()]),
-                    }),
-                }),
-                web: Some(harness::WebFeature {
-                    version: harness::CURRENT_FEATURE_VERSION,
-                    fetch: Some(harness::WebFetchFeature {}),
-                    search: Some(harness::WebSearchFeature {
-                        allowed_domains: Some(vec!["example.com".to_owned()]),
-                        blocked_domains: vec!["blocked.example".to_owned()],
-                    }),
-                }),
-                subagents: Some(harness::SubagentsFeature {
-                    allow_environment_agents: true,
-                    version: harness::CURRENT_FEATURE_VERSION,
-                    agents: vec![harness::SubagentAgentConfig {
-                        profile_id: "researcher".to_owned(),
-                    }],
-                    limits: harness::SubagentLimits {
-                        max_depth: 3,
-                        max_concurrent: 2,
-                        run_timeout_ms: Some(120_000),
-                    },
-                }),
-                code_mode: Some(harness::CodeModeFeature::default()),
-                timers: Some(harness::TimersFeature::default()),
-                environments: Some(harness::EnvironmentsFeature {
-                    environments: vec![harness::EnvironmentAttachment {
-                        environment_id: "env_1".to_owned(),
-                        default: true,
-                        access: harness::EnvironmentAccess::Exec,
-                        working_directory: Some("/srv".to_owned()),
-                    }],
-                    ..Default::default()
-                }),
-                mcp: Some(harness::McpFeature {
-                    environment: Some(harness::EnvironmentMcpConfig {
-                        exposure: harness::RemoteMcpExposure::Inject,
-                        approval: harness::RemoteMcpApprovalPolicy::Always,
-                        servers: Some(vec!["browser".to_owned()]),
-                    }),
-                    version: harness::CURRENT_FEATURE_VERSION,
-                    servers: vec![harness::McpServerAttachment {
-                        server_id: "linear".to_owned(),
-                        tools: Some(vec!["search".to_owned()]),
-                    }],
-                }),
-            },
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_changed_and_a_refused_configuration_name_what_they_were_made_from() {
+        let blobs = InMemoryBlobStore::new();
+        let projector = CoreAgentProjector::new(&blobs);
+        let origin = harness::ConfigOrigin {
+            config_revision: 2,
+            profile_id: Some("coder".to_owned()),
+            profile_revision: Some(7),
         };
-
-        let projected = session_config_to_api(&config).expect("project populated config");
-
-        assert_eq!(
-            projected,
-            api::SessionConfig {
-                model: Some(ModelConfig {
-                    provider_id: "anthropic".to_owned(),
-                    api_kind: "anthropic:messages".to_owned(),
-                    model: "claude".to_owned(),
-                }),
-                generation: Some(api::GenerationConfig {
-                    max_output_tokens: Some(2048),
-                    reasoning_effort: Some("high".to_owned()),
-                    tool_choice: Some(api::ToolChoice::Specific {
-                        tool_id: "read_file".to_owned(),
-                    }),
-                    parallel_tool_use: Some(false),
-                    processing_tier: None,
-                }),
-                limits: Some(api::LimitsConfig {
-                    max_turns: Some(12),
-                }),
-                context: Some(api::ContextConfig {
-                    input_limit_tokens: None,
-                    compaction: Some(api::CompactionPolicy::ProviderStandalone {
-                        compact_threshold_tokens: Some(20_000),
-                        target_tokens: Some(8_000),
-                    }),
-                }),
-                features: Some(api::FeaturesConfig {
-                    vfs: Some(api::VfsFeature {
-                        working_directory: None,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        workspaces: vec![api::WorkspaceAttachment {
-                            path: "/workspace".to_owned(),
-                            workspace_id: Some("ws_1".to_owned()),
-                            snapshot_ref: None,
-                            access: api::WorkspaceAccess::Read,
-                        }],
-                        prompts: Some(api::VfsPromptsConfig {
-                            roots: Some(vec!["/prompts".to_owned()]),
-                        }),
-                        skills: Some(api::VfsSkillsConfig {
-                            roots: Some(vec!["/workspace/skills".into()])
-                        }),
-                    }),
-                    web: Some(api::WebFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                        fetch: Some(api::WebFetchFeature {}),
-                        search: Some(api::WebSearchFeature {
-                            allowed_domains: Some(vec!["example.com".to_owned()]),
-                            blocked_domains: vec!["blocked.example".to_owned()],
-                        }),
-                    }),
-                    subagents: Some(api::SubagentsFeature {
-                        allow_environment_agents: true,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        agents: vec![api::SubagentAgentRef {
-                            profile_id: api::ProfileId::try_new("researcher".to_owned())
-                                .expect("valid profile id"),
-                        }],
-                        max_depth: 3,
-                        max_concurrent: 2,
-                        run_timeout_ms: Some(120_000),
-                    }),
-                    code_mode: Some(api::CodeModeFeature::default()),
-                    timers: Some(api::TimersFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                    }),
-                    environments: Some(api::EnvironmentsFeature {
-                        version: api::CURRENT_FEATURE_VERSION,
-                        selection: false,
-                        prompts: None,
-                        skills: None,
-                        environments: vec![api::EnvironmentAttachment {
-                            environment_id: Some("env_1".to_owned()),
-                            inherit: false,
-                            default: true,
-                            access: api::EnvironmentAccess::Exec,
-                            working_directory: Some("/srv".to_owned()),
-                        }],
-                    }),
-                    mcp: Some(api::McpFeature {
-                        environment: Some(api::EnvironmentMcpConfig {
-                            exposure: api::RemoteMcpExposure::Inject,
-                            approval: api::RemoteMcpApprovalPolicy::Always,
-                            servers: Some(vec!["browser".to_owned()]),
-                        }),
-                        version: api::CURRENT_FEATURE_VERSION,
-                        servers: vec![api::McpServerAttachment {
-                            server_id: "linear".to_owned(),
-                            tools: Some(vec!["search".to_owned()]),
-                        }],
-                    }),
-                }),
-            }
-        );
+        let mut config = responses_config(None);
+        config.environment = Some(harness::SessionEnvironment {
+            environment_id: "env_1".to_owned(),
+            directory: None,
+        });
+        let public = json!({ "configRevision": 2, "profileId": "coder", "profileRevision": 7 });
+        let changed = CoreAgentLifecycleEvent::ConfigChanged {
+            config,
+            revision: 3,
+            origin: origin.clone(),
+        };
+        let refused = CoreAgentLifecycleEvent::ConfigRefused {
+            origin,
+            message: "another provider".to_owned(),
+        };
+        let mut projected = Vec::new();
+        for event in [changed, refused] {
+            let event = CoreAgentEvent::Lifecycle(event);
+            projected.push(projector.project_event_kind_at(&event, 1).await.unwrap());
+        }
+        let SessionEventKindView::SessionConfigChanged {
+            revision: 3,
+            environment_id,
+            origin,
+            ..
+        } = &projected[0]
+        else {
+            panic!("a changed configuration: {:?}", projected[0]);
+        };
+        assert_eq!(environment_id.as_deref(), Some("env_1"));
+        assert_eq!(serde_json::to_value(origin).unwrap(), public);
+        let SessionEventKindView::SessionConfigRefused { origin, message } = &projected[1] else {
+            panic!("a refusal: {:?}", projected[1]);
+        };
+        assert_eq!(serde_json::to_value(origin).unwrap(), public);
+        assert_eq!(message, "another provider");
     }
 
     #[test]
@@ -6562,6 +6496,7 @@ mod tests {
             input_delivered: false,
             run_config: Default::default(),
             model_facts: Default::default(),
+            awaiting_preparation: false,
             config_revision: 0,
             first_seq: EventSeq::new(1),
             accepted_at_ms: 1,
@@ -6578,6 +6513,7 @@ mod tests {
             tool_batches: BTreeMap::new(),
             completed_tool_batches: BTreeMap::new(),
             notify_on_terminal: Vec::new(),
+            running_commands_question: None,
         };
         let interaction_id = harness::InteractionId::new("interaction_1");
         run.interactions.insert(

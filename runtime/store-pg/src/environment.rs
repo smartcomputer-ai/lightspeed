@@ -11,29 +11,36 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use credentials::{CredentialId, CredentialProviderId, SecretValue};
+use credentials::SecretValue;
 use environment_protocol::{ids::ProviderTargetId, routes::DataRouteBase};
 use environments::{
     BeginCloseEnvironment, BindRegisteredEnvironment, CreateEnvironment, CreateExternalEnvironment,
-    CreateRegisteredEnvironment, DEFAULT_EPHEMERAL_DISCONNECT_GRACE_MS, DaemonBuild,
+    CreateRegisteredEnvironment, DEFAULT_EPHEMERAL_DISCONNECT_GRACE_MS, DaemonBuild, DaemonOs,
     DeclareRegisteredEnvironment, DeclaredOutcome, EndProvisionedEnvironment,
-    EnvironmentCloseReason, EnvironmentCredentialRecord, EnvironmentCredentialSource,
-    EnvironmentCredentialStore, EnvironmentEndpoint, EnvironmentId, EnvironmentPage,
+    EnvironmentCloseReason, EnvironmentEndpoint, EnvironmentId, EnvironmentPage,
     EnvironmentProviderBindingRecord, EnvironmentProviderBindingStore, EnvironmentProviderId,
     EnvironmentProviderRecord, EnvironmentProviderStore, EnvironmentProvisionRequestId,
     EnvironmentRecord, EnvironmentRegistrationKeyId, EnvironmentRegistrationKeyRecord,
     EnvironmentRegistrationKeyStore, EnvironmentRegistryError, EnvironmentSource, EnvironmentState,
     EnvironmentStore, EnvironmentTemplateId, FailEnvironment, FinishCloseEnvironment,
-    IngressAccess, ListEnvironmentCredentials, ListEnvironments, MarkRegisteredConnected,
-    MarkRegisteredDisconnected, ObservedTarget, OpenEnvironment, PowerState,
-    ProviderCredentialChange, ProvisionedSource, PutEnvironmentCredential, PutEnvironmentProvider,
-    PutEnvironmentProviderBinding, REGISTERED_LIVENESS_STAMP_MS, REGISTERED_STALE_AFTER_MS,
-    RecordTargetObservation, RegisteredIdentityMode, RegisteredSource, RegisteredSweep,
-    ReleaseRegisteredEnvironment, ScheduleEnvironmentAttempt, StampRegisteredSeen, TargetPhase,
-    UpdateEnvironment, sweep_registered_environment, validate_daemon_public_key,
+    IngressAccess, ListEnvironments, MarkRegisteredConnected, MarkRegisteredDisconnected,
+    ObservedTarget, OpenEnvironment, PowerState, ProviderCredentialChange, ProvisionedSource,
+    PutEnvironmentProvider, PutEnvironmentProviderBinding, REGISTERED_LIVENESS_STAMP_MS,
+    REGISTERED_STALE_AFTER_MS, RecordTargetObservation, RegisteredIdentityMode, RegisteredSource,
+    RegisteredSweep, ReleaseRegisteredEnvironment, ScheduleEnvironmentAttempt, StampRegisteredSeen,
+    TargetPhase, UpdateEnvironment, sweep_registered_environment, validate_daemon_public_key,
 };
 use sqlx::{PgPool, Postgres, Row, Transaction, postgres::PgRow};
 use uuid::Uuid;
+
+mod settings;
+mod workspaces;
+
+pub(crate) use workspaces::WORKSPACE_FK as CONNECTED_WORKSPACE_FK;
+pub use workspaces::{
+    UnsyncedMachine, acquire_sync_lease, list_unsynced_machines, release_sync_lease,
+    renew_sync_leases,
+};
 
 use crate::{
     PgStore, PgStoreError,
@@ -53,10 +60,11 @@ const BINDING_COLUMNS: &str = "universe_id, provider_id, created_at_ms, updated_
 const ENVIRONMENT_COLUMNS: &str = r#"
     e.environment_id, e.source_kind, e.state, e.state_message, e.close_reason,
     e.state_changed_at_ms, e.request_id, e.display_name, e.metadata_json,
-    e.daemon_version, e.daemon_git_sha, e.daemon_protocol_version,
+    e.daemon_version, e.daemon_git_sha, e.daemon_protocol_version, e.daemon_protocol_revision, e.daemon_os,
     e.provider_id, e.template_id, e.create_idle_json, e.provider_target_id,
     e.next_attempt_at_ms, e.attempts,
     e.observed_phase, e.observed_power, e.observed_message, e.observed_at_ms,
+    e.observed_mounts_json, e.observed_network_json,
     e.public_endpoint, e.ingress_access, e.daemon_endpoint,
     e.registration_key_id, e.registration_name, e.daemon_public_key, e.connected,
     e.connection_changed_at_ms, e.last_seen_at_ms,
@@ -70,15 +78,6 @@ const ENVIRONMENT_FROM: &str = r#"
     LEFT JOIN environment_registration_keys k
       ON k.universe_id = e.universe_id AND k.registration_key_id = e.registration_key_id
 "#;
-
-const CREDENTIAL_COLUMNS: &str = r#"
-    environment_id, env_name, source_kind, credential_id, provider_id, source_vault_id,
-    created_at_ms, updated_at_ms
-"#;
-
-const CREDENTIAL_FK: &str = "environment_credentials_credential_fk";
-const CREDENTIAL_PROVIDER_FK: &str = "environment_credentials_provider_fk";
-const CREDENTIAL_VAULT_FK: &str = "environment_credentials_vault_fk";
 
 #[async_trait]
 impl EnvironmentProviderStore for PgStore {
@@ -476,12 +475,13 @@ impl EnvironmentProviderBindingStore for PgStore {
             .map_err(|error| sql_error("begin provider binding replacement", error))?;
         lock_binding_universe(&mut tx, universe_id).await?;
         lock_binding_providers(&mut tx, &ids).await?;
-        sqlx::query("DELETE FROM environment_provider_bindings WHERE universe_id = $1 AND NOT (provider_id = ANY($2))")
+        let removed: Vec<String> = sqlx::query_scalar("DELETE FROM environment_provider_bindings WHERE universe_id = $1 AND NOT (provider_id = ANY($2)) RETURNING provider_id")
             .bind(universe_id)
             .bind(&ids)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|error| sql_error("remove obsolete provider bindings", error))?;
+        let cut_off = open_environments_of(&mut tx, universe_id, &removed).await?;
         sqlx::query(
             "INSERT INTO environment_provider_bindings (universe_id, provider_id, created_at_ms, updated_at_ms)
              SELECT $1, id, $3, $3 FROM unnest($2::text[]) AS ids(id)
@@ -508,6 +508,7 @@ impl EnvironmentProviderBindingStore for PgStore {
         tx.commit()
             .await
             .map_err(|error| sql_error("commit provider binding replacement", error))?;
+        self.environments_cut_off(universe_id, cut_off);
         Ok(bindings)
     }
 
@@ -571,14 +572,50 @@ impl EnvironmentProviderBindingStore for PgStore {
             .await
             .map_err(|error| sql_error("delete provider binding", error))?
             .ok_or_else(|| not_found("environment_provider_binding", provider_id))?;
+        let removed = [provider_id.as_str().to_owned()];
+        let cut_off = open_environments_of(&mut tx, universe_id, &removed).await?;
         tx.commit()
             .await
             .map_err(|error| sql_error("commit provider binding delete", error))?;
+        self.environments_cut_off(universe_id, cut_off);
         binding_from_row(&row)
     }
 }
 
+/// The open environments of a universe on these providers.
+async fn open_environments_of(
+    tx: &mut Transaction<'_, Postgres>,
+    universe_id: Uuid,
+    provider_ids: &[String],
+) -> Result<Vec<String>, EnvironmentRegistryError> {
+    if provider_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT environment_id FROM environments
+         WHERE universe_id = $1 AND provider_id = ANY($2) AND state = 'open'
+         ORDER BY environment_id",
+    )
+    .bind(universe_id)
+    .bind(provider_ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|error| sql_error("list environments of unbound providers", error))
+}
+
 impl PgStore {
+    /// Nothing changes in the rows of these environments, but their connections have to
+    /// end now. The gateways look for ended routes whenever an environment changes.
+    fn environments_cut_off(&self, universe_id: Uuid, environment_ids: Vec<String>) {
+        for environment_id in environment_ids {
+            self.changes.publish(crate::changes::Change::new(
+                universe_id,
+                crate::changes::ChangeKind::Environment,
+                environment_id,
+            ));
+        }
+    }
+
     /// Apply one write to one environment: the row is locked, `change` runs
     /// on a copy, and the copy is validated and written only when `change`
     /// reports a change. Returns the current record and whether it changed.
@@ -656,6 +693,7 @@ impl PgStore {
         &self,
         mut tx: Transaction<'_, Postgres>,
         record: EnvironmentRecord,
+        settings: Option<settings::NewSettings>,
         matches: impl FnOnce(&EnvironmentRecord) -> bool,
     ) -> Result<EnvironmentRecord, EnvironmentRegistryError> {
         let columns = EnvironmentColumns::of(&record)?;
@@ -663,6 +701,9 @@ impl PgStore {
             .await
             .map_err(|error| map_environment_write_error("insert environment", error))?;
         if inserted {
+            if let Some(settings) = settings {
+                settings.insert(&mut tx, self.config.universe_id).await?;
+            }
             tx.commit()
                 .await
                 .map_err(|error| sql_error("commit environment create", error))?;
@@ -717,8 +758,11 @@ impl EnvironmentStore for PgStore {
         if bound.is_none() {
             return invalid("environment provider is not available to this universe");
         }
-        self.insert_requested_environment(tx, record, |existing| request.matches(existing))
-            .await
+        let settings = settings::NewSettings::of(&request)?;
+        self.insert_requested_environment(tx, record, Some(settings), |existing| {
+            request.matches(existing)
+        })
+        .await
     }
 
     async fn create_external_environment(
@@ -740,7 +784,7 @@ impl EnvironmentStore for PgStore {
             .begin()
             .await
             .map_err(|error| sql_error("begin external environment create", error))?;
-        self.insert_requested_environment(tx, record, |existing| request.matches(existing))
+        self.insert_requested_environment(tx, record, None, |existing| request.matches(existing))
             .await
     }
 
@@ -1367,13 +1411,15 @@ impl EnvironmentStore for PgStore {
         &self,
         request: RecordTargetObservation,
     ) -> Result<EnvironmentRecord, EnvironmentRegistryError> {
-        self.change_environment(
-            &request.environment_id,
-            "record target observation",
-            |record| request.apply(record),
-        )
-        .await
-        .map(|(record, _)| record)
+        let (record, _) = self
+            .change_environment(
+                &request.environment_id,
+                "record target observation",
+                |record| request.apply(record),
+            )
+            .await?;
+        self.settle_reported_network(&record).await?;
+        Ok(record)
     }
 
     async fn schedule_environment_attempt(
@@ -1454,14 +1500,15 @@ async fn repair_connections(
 // these across universes before they pick a universe-scoped store.
 // ---------------------------------------------------------------------------
 
-/// Universes holding provisioned rows whose next attempt is due at `now_ms`.
+/// Universes holding provisioned rows whose next attempt is due at `now_ms`,
+/// or open ones whose provider is owed a network change by then.
 pub async fn list_universes_with_environment_work(
     pool: &PgPool,
     now_ms: i64,
 ) -> Result<Vec<Uuid>, PgStoreError> {
     list_universes(
         pool,
-        "SELECT DISTINCT universe_id FROM environments WHERE next_attempt_at_ms <= $1 ORDER BY universe_id",
+        "SELECT DISTINCT universe_id FROM environments WHERE next_attempt_at_ms <= $1 OR (network_next_attempt_at_ms <= $1 AND state = 'open') ORDER BY universe_id",
         Some(now_ms),
     )
     .await
@@ -1553,86 +1600,6 @@ pub async fn list_revoked_environment_routes(
     Ok(rows)
 }
 
-#[async_trait]
-impl EnvironmentCredentialStore for PgStore {
-    async fn bind_credential(
-        &self,
-        request: PutEnvironmentCredential,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
-        let record = request.into_record();
-        record.validate()?;
-        let (kind, credential, provider) = credential_source_columns(&record.source);
-        let query = format!(
-            r#"
-            INSERT INTO environment_credentials (universe_id, environment_id, env_name, source_kind, credential_id, provider_id, source_vault_id, created_at_ms, updated_at_ms)
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8)
-            ON CONFLICT (universe_id, environment_id, env_name) DO UPDATE SET
-                source_kind=EXCLUDED.source_kind, credential_id=EXCLUDED.credential_id,
-                provider_id=EXCLUDED.provider_id,
-                source_vault_id=EXCLUDED.source_vault_id,
-                updated_at_ms=EXCLUDED.updated_at_ms RETURNING {CREDENTIAL_COLUMNS}
-        "#
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(self.config.universe_id)
-            .bind(record.environment_id.as_str())
-            .bind(&record.env_name)
-            .bind(kind)
-            .bind(credential)
-            .bind(provider)
-            .bind(record.source.vault_id())
-            .bind(record.created_at_ms)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|error| map_credential_binding_error(&record.source, error))?;
-        credential_from_row(&row)
-    }
-
-    async fn list_credentials(
-        &self,
-        request: ListEnvironmentCredentials,
-    ) -> Result<Vec<EnvironmentCredentialRecord>, EnvironmentRegistryError> {
-        let query = format!(
-            "SELECT {CREDENTIAL_COLUMNS} FROM environment_credentials WHERE universe_id=$1 AND environment_id=$2 ORDER BY env_name"
-        );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(self.config.universe_id)
-            .bind(request.environment_id.as_str())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|error| sql_error("list environment credentials", error))?;
-        Ok(decode_rows(
-            &rows,
-            credential_from_row,
-            "environment credential",
-        ))
-    }
-
-    async fn unbind_credential(
-        &self,
-        environment_id: &EnvironmentId,
-        env_name: &str,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
-        let query = format!(
-            "DELETE FROM environment_credentials WHERE universe_id=$1 AND environment_id=$2 AND env_name=$3 RETURNING {CREDENTIAL_COLUMNS}"
-        );
-        let row = sqlx::query(sqlx::AssertSqlSafe(query))
-            .bind(self.config.universe_id)
-            .bind(environment_id.as_str())
-            .bind(env_name)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|error| sql_error("unbind environment credential", error))?
-            .ok_or_else(|| {
-                not_found(
-                    "environment_credential",
-                    &format!("{environment_id}/{env_name}"),
-                )
-            })?;
-        credential_from_row(&row)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Rows
 // ---------------------------------------------------------------------------
@@ -1668,6 +1635,8 @@ struct EnvironmentColumns {
     daemon_version: Option<String>,
     daemon_git_sha: Option<String>,
     daemon_protocol_version: Option<i32>,
+    daemon_protocol_revision: i32,
+    daemon_os: Option<&'static str>,
     provider_id: Option<String>,
     template_id: Option<String>,
     create_idle_json: Option<serde_json::Value>,
@@ -1678,6 +1647,8 @@ struct EnvironmentColumns {
     observed_power: Option<&'static str>,
     observed_message: Option<String>,
     observed_at_ms: Option<i64>,
+    observed_mounts_json: Option<serde_json::Value>,
+    observed_network_json: Option<serde_json::Value>,
     public_endpoint: Option<String>,
     ingress_access: Option<&'static str>,
     daemon_endpoint: Option<String>,
@@ -1706,6 +1677,8 @@ impl EnvironmentColumns {
             daemon_version: None,
             daemon_git_sha: None,
             daemon_protocol_version: None,
+            daemon_protocol_revision: 0,
+            daemon_os: None,
             provider_id: None,
             template_id: None,
             create_idle_json: None,
@@ -1716,6 +1689,8 @@ impl EnvironmentColumns {
             observed_power: None,
             observed_message: None,
             observed_at_ms: None,
+            observed_mounts_json: None,
+            observed_network_json: None,
             public_endpoint: None,
             ingress_access: None,
             daemon_endpoint: None,
@@ -1736,6 +1711,9 @@ impl EnvironmentColumns {
                 i32::try_from(build.protocol_version)
                     .map_err(|_| invalid_error("daemon protocol version is out of range"))?,
             );
+            columns.daemon_protocol_revision = i32::try_from(build.protocol_revision)
+                .map_err(|_| invalid_error("daemon protocol revision is out of range"))?;
+            columns.daemon_os = build.os.map(DaemonOs::as_str);
         }
         match &record.source {
             EnvironmentSource::Provisioned(source) => {
@@ -1757,6 +1735,14 @@ impl EnvironmentColumns {
                     columns.observed_power = observed.power.map(PowerState::as_str);
                     columns.observed_message = observed.message.clone();
                     columns.observed_at_ms = Some(observed.observed_at_ms);
+                    columns.observed_mounts_json = (!observed.mounts.is_empty())
+                        .then(|| json_value("encode observed mounts", &observed.mounts))
+                        .transpose()?;
+                    columns.observed_network_json = observed
+                        .network
+                        .as_ref()
+                        .map(|network| json_value("encode observed network", network))
+                        .transpose()?;
                 }
                 columns.public_endpoint = source.public_endpoint.clone();
                 columns.ingress_access = source.ingress_access.map(|access| match access {
@@ -1800,10 +1786,12 @@ async fn insert_environment_row(
             public_endpoint, daemon_endpoint,
             registration_key_id, daemon_public_key, connected,
             connection_changed_at_ms, last_seen_at_ms,
-            created_at_ms, updated_at_ms, closed_at_ms, registration_name, ingress_access
+            created_at_ms, updated_at_ms, closed_at_ms, registration_name, ingress_access,
+            daemon_protocol_revision, observed_mounts_json, observed_network_json, daemon_os
         ) VALUES (
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-            $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35
+            $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,
+            $36,$37,$38,$39
         )
         ON CONFLICT (universe_id, request_id) WHERE request_id IS NOT NULL DO NOTHING
         "#,
@@ -1843,6 +1831,10 @@ async fn insert_environment_row(
     .bind(columns.closed_at_ms)
     .bind(columns.registration_name)
     .bind(columns.ingress_access)
+    .bind(columns.daemon_protocol_revision)
+    .bind(columns.observed_mounts_json)
+    .bind(columns.observed_network_json)
+    .bind(columns.daemon_os)
     .execute(&mut **tx)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -1868,6 +1860,8 @@ async fn update_environment_row(
             observed_at_ms = $18, public_endpoint = $19,
             connected = $20, connection_changed_at_ms = $21, last_seen_at_ms = $22,
             updated_at_ms = $23, closed_at_ms = $24, daemon_public_key = $25, ingress_access = $26,
+            daemon_protocol_revision = $27, observed_mounts_json = $28,
+            observed_network_json = $29, daemon_os = $30,
             owner_instance_id = CASE WHEN $20 AND $3 = 'open' THEN owner_instance_id ELSE NULL END,
             control_connection_id = CASE WHEN $20 AND $3 = 'open' THEN control_connection_id ELSE NULL END
         WHERE universe_id = $1 AND environment_id = $2
@@ -1899,8 +1893,15 @@ async fn update_environment_row(
     .bind(columns.closed_at_ms)
     .bind(columns.daemon_public_key)
     .bind(columns.ingress_access)
+    .bind(columns.daemon_protocol_revision)
+    .bind(columns.observed_mounts_json)
+    .bind(columns.observed_network_json)
+    .bind(columns.daemon_os)
     .execute(&mut **tx)
     .await?;
+    if !record.keeps_workspaces() {
+        workspaces::end_connections(tx, universe_id, &record.environment_id).await?;
+    }
     Ok(())
 }
 
@@ -1995,6 +1996,17 @@ fn environment_from_row(row: &PgRow) -> Result<EnvironmentRecord, EnvironmentReg
                     git_sha: optional_string(row, "daemon_git_sha")?,
                     protocol_version: u32::try_from(protocol_version)
                         .map_err(|_| store_message("daemon protocol version is negative"))?,
+                    protocol_revision: row
+                        .try_get::<i32, _>("daemon_protocol_revision")
+                        .map_err(|e| sql_error("decode daemon protocol revision", e))?
+                        .try_into()
+                        .map_err(|_| store_message("daemon protocol revision is negative"))?,
+                    os: optional_string(row, "daemon_os")?
+                        .map(|os| {
+                            DaemonOs::parse(&os)
+                                .ok_or_else(|| store_message(format!("unknown daemon os: {os}")))
+                        })
+                        .transpose()?,
                 })
             },
         )
@@ -2035,6 +2047,8 @@ fn observed_from_row(row: &PgRow) -> Result<Option<ObservedTarget>, EnvironmentR
             .map(|power| power_state_from_str(&power))
             .transpose()?,
         message: optional_string(row, "observed_message")?,
+        mounts: optional_json_column(row, "observed_mounts_json")?.unwrap_or_default(),
+        network: optional_json_column(row, "observed_network_json")?,
         observed_at_ms: required_i64(row, "observed_at_ms")?,
     }))
 }
@@ -2086,91 +2100,13 @@ fn power_state_from_str(value: &str) -> Result<PowerState, EnvironmentRegistryEr
         .ok_or_else(|| store_message(format!("unknown environment power state: {value}")))
 }
 
-/// The refusal a binding meets when its source does not hold: the credential
-/// or provider is not in the vault it names, or the vault is not one of the
-/// universe's.
-fn map_credential_binding_error(
-    source: &EnvironmentCredentialSource,
-    error: sqlx::Error,
-) -> EnvironmentRegistryError {
-    let vault_id = source.vault_id();
-    match (foreign_key_of(&error), source) {
-        (Some(CREDENTIAL_FK), EnvironmentCredentialSource::Credential { credential_id, .. }) => {
-            invalid_error(format!(
-                "credential {credential_id} does not exist in vault {vault_id}"
-            ))
-        }
-        (
-            Some(CREDENTIAL_PROVIDER_FK),
-            EnvironmentCredentialSource::ProviderKey { provider_id, .. },
-        ) => invalid_error(format!(
-            "credential provider {provider_id} does not exist in vault {vault_id}"
-        )),
-        (Some(CREDENTIAL_VAULT_FK), _) => invalid_error(format!(
-            "credential vault {vault_id} is not attached to this universe"
-        )),
-        _ => sql_error("bind environment credential", error),
-    }
-}
-
+/// The foreign key a write violated, if that is why it failed.
 fn foreign_key_of(error: &sqlx::Error) -> Option<&str> {
     let database = error.as_database_error()?;
     if database.code().as_deref() != Some("23503") {
         return None;
     }
     database.constraint()
-}
-
-fn credential_from_row(
-    row: &PgRow,
-) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
-    let kind = column(row, "source_kind")?;
-    let credential = optional_string(row, "credential_id")?;
-    let provider = optional_string(row, "provider_id")?;
-    let vault_id: Uuid = row
-        .try_get("source_vault_id")
-        .map_err(|e| sql_error("decode credential source vault", e))?;
-    let source = match kind.as_str() {
-        "credential" => EnvironmentCredentialSource::Credential {
-            credential_id: CredentialId::try_new(
-                credential.ok_or_else(|| store_message("missing credential id"))?,
-            )
-            .map_err(|e| store_message(format!("decode credential id: {e}")))?,
-            vault_id,
-        },
-        "provider_key" => EnvironmentCredentialSource::ProviderKey {
-            provider_id: CredentialProviderId::try_new(
-                provider.ok_or_else(|| store_message("missing credential provider id"))?,
-            )
-            .map_err(|e| store_message(format!("decode credential provider id: {e}")))?,
-            vault_id,
-        },
-        other => return Err(store_message(format!("unknown credential source: {other}"))),
-    };
-    let record = EnvironmentCredentialRecord {
-        environment_id: parse_id(row, "environment_id", EnvironmentId::try_new)?,
-        env_name: column(row, "env_name")?,
-        source,
-        created_at_ms: scalar(row, "created_at_ms")?,
-        updated_at_ms: scalar(row, "updated_at_ms")?,
-    };
-    record.validate()?;
-    Ok(record)
-}
-
-/// The source kind with its credential id and provider id columns; exactly one of
-/// the two ids is set.
-fn credential_source_columns(
-    source: &EnvironmentCredentialSource,
-) -> (&'static str, Option<&str>, Option<&str>) {
-    match source {
-        EnvironmentCredentialSource::Credential { credential_id, .. } => {
-            ("credential", Some(credential_id.as_str()), None)
-        }
-        EnvironmentCredentialSource::ProviderKey { provider_id, .. } => {
-            ("provider_key", None, Some(provider_id.as_str()))
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2387,55 +2323,5 @@ impl PgStore {
             .await
             .map_err(|e| sql_error("load changed environments", e))?;
         rows.iter().map(environment_from_row).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stored_credential_source_kinds_pass_the_check() {
-        let credential = EnvironmentCredentialSource::Credential {
-            credential_id: CredentialId::new("cred_repo"),
-            vault_id: Uuid::from_u128(1),
-        };
-        let provider = EnvironmentCredentialSource::ProviderKey {
-            provider_id: CredentialProviderId::new("model:openai"),
-            vault_id: Uuid::from_u128(1),
-        };
-        assert_eq!(
-            credential_source_columns(&credential),
-            ("credential", Some("cred_repo"), None)
-        );
-        assert_eq!(
-            credential_source_columns(&provider),
-            ("provider_key", None, Some("model:openai"))
-        );
-
-        // The check that names the allowed kinds is the line after the
-        // migration that last adds it; a bare secret id is not among them.
-        let allowed = crate::CREDENTIAL_NAMES_SCHEMA_SQL
-            .lines()
-            .skip_while(|line| {
-                !line.contains("ADD CONSTRAINT environment_credentials_source_kind_known")
-            })
-            .nth(1)
-            .expect("source kind check");
-        for source in [&credential, &provider] {
-            let (kind, _, _) = credential_source_columns(source);
-            assert!(allowed.contains(&format!("'{kind}'")), "{kind}");
-        }
-        assert!(!allowed.contains("direct_secret"));
-    }
-
-    #[test]
-    fn credential_binding_constraints_are_the_migrated_ones() {
-        for constraint in [CREDENTIAL_FK, CREDENTIAL_PROVIDER_FK, CREDENTIAL_VAULT_FK] {
-            assert!(
-                crate::migrations::migrated_constraint_exists(constraint),
-                "{constraint}"
-            );
-        }
     }
 }

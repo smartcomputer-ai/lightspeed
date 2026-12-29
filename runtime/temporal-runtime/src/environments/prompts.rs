@@ -10,9 +10,9 @@ pub(crate) async fn refresh(
     blobs: &dyn BlobStore,
     discovery: &mut Discovery<'_>,
 ) -> Result<BTreeMap<ContextEntryKey, ContextEntryInput>, BlobStoreError> {
-    let Some((source, id)) = discovery
-        .feature
-        .and_then(|feature| Some((feature.prompts.as_ref()?, discovery.environment_id?)))
+    let Some((machine, _)) = discovery
+        .machine
+        .filter(|(_, granted)| granted.instructions)
     else {
         return Ok(BTreeMap::new());
     };
@@ -21,21 +21,14 @@ pub(crate) async fn refresh(
             .connection()
             .await
             .map_err(|error| error.to_string())?;
-        let query = tools::environment::sources::scan_query(
-            source.roots.as_deref(),
-            connection.cwd.as_str(),
-            connection
-                .initialized
-                .home_directory
-                .as_ref()
-                .map(|home| home.as_str()),
-            "prompts",
-        )?;
+        let query = tools::environment::sources::scan_query(&connection.places.folders, "prompts")?;
         let scan = {
             let _timer = PhaseTimer::new("prompts_scan");
             connection.scan(query).await?
         };
-        tools::prompts::environment::assemble(&scan)
+        let mut found = tools::prompts::environment::assemble(&scan)?;
+        found.add_incomplete(&connection.places.incomplete);
+        Ok(found)
     };
     let observation = tokio::time::timeout(Duration::from_secs(4), attempt)
         .await
@@ -44,14 +37,15 @@ pub(crate) async fn refresh(
         discovery.discard_connection();
     }
     let _timer = PhaseTimer::new("prompts_publication");
-    tools::prompts::environment::publication(blobs, id.as_str(), observation).await
+    tools::prompts::environment::publication(blobs, &machine.environment_id, observation).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use environment_protocol::paths::EnvironmentPath;
     use harness::storage::{BlobStore, InMemoryBlobStore};
-    use harness::{EnvironmentId, EnvironmentsFeature, SessionId};
+    use harness::{EnvironmentAccess, EnvironmentUse, SessionEnvironment, SessionId};
     use tools::prompts::environment::{
         ENVIRONMENT_PROMPT_CONTEXT_KEY, EnvironmentPromptReport, assemble, publication,
     };
@@ -102,13 +96,9 @@ mod tests {
         .unwrap();
         std::fs::write(cwd.join(".agents/prompts/notes.json"), "Must not load").unwrap();
         let runtime = daemon(&root, &cwd);
-        let query = tools::environment::sources::scan_query(
-            None,
-            cwd.to_str().unwrap(),
-            home.to_str(),
-            "prompts",
-        )
-        .unwrap();
+        let folders =
+            [&cwd, &home].map(|path| EnvironmentPath::new(path.to_str().unwrap()).unwrap());
+        let query = tools::environment::sources::scan_query(&folders, "prompts").unwrap();
         let scan = runtime
             .filesystem()
             .scan(
@@ -188,22 +178,24 @@ mod tests {
             .unwrap()
             .is_empty()
         );
-        let feature = EnvironmentsFeature {
-            skills: Some(Default::default()),
-            ..Default::default()
+        let machine = SessionEnvironment {
+            environment_id: "machine".to_owned(),
+            directory: None,
+        };
+        let granted = EnvironmentUse {
+            access: EnvironmentAccess::Read,
+            instructions: false,
+            skills: true,
+            mcp_servers: false,
+            agents: false,
         };
         assert!(
-            Discovery::new(
-                None,
-                None,
-                Some(&feature),
-                Some(&EnvironmentId::new("machine")),
-            )
-            .refresh(&blobs, &SessionId::new("session"), None, false)
-            .await
-            .unwrap()
-            .prompt_entries
-            .is_empty()
+            Discovery::new(None, None, None, Some((&machine, &granted)))
+                .refresh(&blobs, &SessionId::new("session"), None)
+                .await
+                .unwrap()
+                .prompt_entries
+                .is_empty()
         );
     }
 }

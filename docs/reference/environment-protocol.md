@@ -18,22 +18,50 @@ The protocol has three planes. Each runs over its own WebSocket connection.
 
 | Plane | Client (dials) | Server | Version number | Purpose |
 | --- | --- | --- | --- | --- |
-| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, transfer, process, job, and server operations in one environment. |
+| Data | The Lightspeed runtime | `lightspeed-envd` in the environment | `ENVD_PROTOCOL_VERSION` | Filesystem, folder, process, and server operations in one environment. |
 | Controller | The Lightspeed runtime | A provider controller | `CONTROLLER_PROTOCOL_VERSION` | Create, observe, power, and close the provider's targets. |
 | Registration | `lightspeed-envd` | The Lightspeed environment gateway | `ENVD_PROTOCOL_VERSION` | Admit an outbound daemon and ask it for reverse-dialed data streams. |
 
-Data and registration currently use `6`. The controller uses `4`. They are
-matched exactly. A peer that states any other number is refused with
-`versionMismatch`. There are no version
-ranges and no negotiation. A change to a plane's wire shape, or to the meaning
-of an existing field or method, needs a new number for that plane. The data
-plane and the registration channel share one number, so a data-plane change
-also changes the number in the gateway's challenge, which is what prompts a
-registered daemon to upgrade.
+A version has two parts. Data and registration are at `8.0`, the controller at
+`6.0`:
+
+| | Goes up when | Peers that differ |
+| --- | --- | --- |
+| **Version**, `protocolVersion` | Something that exists changes or goes away | Refuse each other with `versionMismatch`. There are no version ranges and no negotiation. |
+| **Revision**, `protocolRevision` | Something is only added. It starts again at 0 with a new version | Work together, in both directions |
+
+| Addition, such as `8.0` to `8.1` | Breaking, such as `8.1` to `9.0` |
+| --- | --- |
+| A new optional member of an answer | A member is renamed, removed or becomes required |
+| A new method, or a new optional member of a request, that needs a capability | A member or method means something else |
+| A new capability | Another default |
+| A new value of an enum that says how an unknown one is read | A new value of any other enum |
+
+Both sides state their revision in the first message, but nobody compares it.
+It says which edition a peer was built from, for logs and for people. What a
+peer can do, its capabilities say: one provider may serve what came with a later
+revision and not what came with an earlier one. Three rules make additions
+work:
+
+- Send something new only to a peer whose capabilities offer it. A peer that is
+  asked for it anyway refuses with `capabilityUnavailable`, or with
+  `invalidParams` or `methodNotFound` if it does not even know it.
+- Never rely on the other side reading a new member of an answer.
+- [Decode](#decoding) requests strictly, and answers and first messages
+  tolerantly.
+
+The data plane and the registration channel share one version, so a breaking
+change of the data plane also changes the number in the gateway's challenge,
+which is what prompts a registered daemon to upgrade. A new revision prompts
+nothing.
 
 `release/metadata.env` records the same numbers as
-`LIGHTSPEED_ENVD_PROTOCOL_VERSION` and `LIGHTSPEED_CONTROLLER_PROTOCOL_VERSION`.
-`scripts/release/verify-metadata.sh` checks them against the crate.
+`LIGHTSPEED_ENVD_PROTOCOL_VERSION`, `LIGHTSPEED_ENVD_PROTOCOL_REVISION`,
+`LIGHTSPEED_CONTROLLER_PROTOCOL_VERSION` and
+`LIGHTSPEED_CONTROLLER_PROTOCOL_REVISION`. `scripts/release/verify-metadata.sh`
+checks them against the crate, and
+`scripts/release/check-protocol-compatibility.mjs` checks that they say what has
+changed since a released version.
 
 The controller plane does not depend on data-plane types. A provider that
 changes only its controller does not force a new daemon, and a daemon change
@@ -56,6 +84,11 @@ Generated from the manifest and committed under
 | `data.openrpc.json`, `controller.openrpc.json`, `registration.openrpc.json` | One OpenRPC document per plane: every method, its params, result, and summary. |
 | `data.schema.json`, `controller.schema.json`, `registration.schema.json` | JSON Schema bundles of every type the plane uses. |
 
+Each document states the plane's version and revision as
+`x-lightspeed-protocol-version` and `x-lightspeed-protocol-revision`. An enum
+with `x-lightspeed-unknown-value` may grow: read a value that it does not list
+as that one.
+
 The controller documents also name two types that no method carries as a
 whole: `x-lightspeed-data-route`, the data route refusal body with its hold
 and `Retry-After` bounds, and `x-lightspeed-idle-policy`, the idle policy
@@ -65,8 +98,8 @@ Each method also has a fixture under
 [`fixtures/<plane>/`](../../environments/environment-protocol/fixtures/), named
 after the method with `.` for `/`, such as `fixtures/data/process.read.json`.
 It holds a valid params object, a valid response, and a typed error. The crate's
-tests decode each fixture strictly and check that the committed contract
-matches the current types.
+tests decode each fixture, add unknown members at every depth, and check that
+the committed contract matches the current types.
 
 ## Envelope
 
@@ -75,8 +108,8 @@ Every plane uses one JSON-RPC 2.0 envelope:
 - Each WebSocket **text** frame holds exactly one JSON-RPC message. Binary
   frames are not part of any plane: a server answers one with
   `invalidRequest` and a null id, and a client closes the connection.
-- `jsonrpc` must be `"2.0"`. An unknown member of the envelope is
-  `invalidRequest`.
+- `jsonrpc` must be `"2.0"`. An unknown member of a request's or notification's
+  envelope is `invalidRequest`. In a response it is skipped.
 - Params are passed by name, as an object. Absent params mean `{}`. Params
   that are not an object are `invalidParams`.
 - A request has an integer or string `id`. A notification has no `id` and is
@@ -109,6 +142,9 @@ enforces these rules per connection:
    `protocolVersion` before it uses the connection, so a client that reached
    the wrong socket fails at the handshake.
 
+Params and response also state a `protocolRevision`. It is 0 when absent, and it
+is never compared.
+
 `clientInfo` and `serverInfo` describe the peer's build: a `name` and
 optional `version`, `gitSha`, and `target`, each 1 to 256 bytes without
 control characters. They are descriptive only. Nothing selects, gates, or
@@ -134,9 +170,9 @@ Model-facing `exec_command` and `Bash` accept an optional `shell` enum:
 discovered default. `exec_command` preserves Unix Bash's login default;
 PowerShell and Git Bash default to no profiles. Explicit `login: true` enables
 profiles. PowerShell pipe requests use `-NonInteractive`; terminal requests
-omit it. Direct process and job argv bypass these shell adapters.
+omit it. Direct process argv bypasses these shell adapters.
 
-The active environment's model context includes its OS, native cwd/home, shell
+The model context of a session's environment includes its OS, native cwd/home, shell
 paths and versions, and relevant execution capabilities. Model file paths and
 cwd overrides are resolved using the remote path convention, independently of
 the controller OS. Windows accepts native drive paths or relative paths; the
@@ -145,15 +181,28 @@ logical POSIX grammar.
 
 ## Decoding
 
-Every params, response, and message type on the three planes decodes
-strictly: an unknown member is refused, and defaults exist only for
-documented optional knobs. An omitted `protocolVersion` is never assumed.
+Requests are strict, answers and first messages are tolerant:
 
-The frozen bootstrap surface is the exception. It is the gateway's first
+| Message | An unknown member, at any depth |
+| --- | --- |
+| Requests and notifications | Is refused, so that nobody ignores an instruction silently |
+| Answers: responses, errors, and the refusal of a data route | Is skipped |
+| The first messages: `initialize`, `registration/challenge` and `registration/register` | Is skipped, so that a newer peer can introduce itself to an older one |
+
+- **Unknown enum values** in an answer are read as the enum says. Reasons and
+  capabilities in errors, the `phase` of a target, the state of a network
+  destination and the reasons for gaps and skipped entries read as `unknown`,
+  and an `os` as `other`. An unknown error kind reads as the kind that its
+  `code` stands for, or else as `internal`. The refusal of a data route reads by
+  its HTTP status. Any other enum refuses an unknown value, and so does every
+  request.
+- **Defaults** exist only for documented optional members. An omitted
+  `protocolVersion` is never assumed.
+
+The bootstrap surface has one rule more: it only ever gains members, also with
+a new version, so a daemon of any version can read it. It is the gateway's first
 frame (the `registration/challenge` notification), the deployment's daemon
-discovery document, and the JSON that `lightspeed-envd --print-build`
-prints. These only gain fields, and they are decoded tolerantly, so a daemon
-of any version can read them.
+discovery document, and the JSON that `lightspeed-envd --print-build` prints.
 
 ## Encoding conventions
 
@@ -182,18 +231,18 @@ An error is a JSON-RPC error object. Its `code` is fixed by its kind, and its
 the message. A message is at most 4096 bytes and is never parsed.
 Retryability is a property of the kind and is never sent. The same error
 object appears inside results that report per-entry failures, such as
-`job/read` entries, `fs/scan` roots, and a failed transfer's status.
+`process/wait` entries and `fs/scan` roots.
 
 | Kind | Code | Retryable | Typed fields | Use |
 | --- | --- | --- | --- | --- |
 | `parseError` | -32700 | No | | The frame is not JSON. |
 | `invalidRequest` | -32600 | No | | A malformed envelope, a batch, a binary frame, a repeated `initialize`. |
 | `methodNotFound` | -32601 | No | | No such method on this plane. |
-| `invalidParams` | -32602 | No | `field`, `ceiling` | Params do not decode, a value is out of range, or a value exceeds an advertised ceiling. `field` is the wire path of the offending member, such as `jobs[0].dependsOn`. |
+| `invalidParams` | -32602 | No | `field`, `ceiling` | Params do not decode, a value is out of range, or a value exceeds an advertised ceiling. `field` is the wire path of the offending member, such as `command.input`. |
 | `internal` | -32603 | No | | A defect inside the server. |
 | `notInitialized` | -32002 | No | | A request before `initialize`. |
 | `permissionDenied` | -32003 | No | `reason` | Confinement, operating-system permissions, or registration credentials. |
-| `notFound` | -32004 | No | `reason` | An unknown handle, path, target, or job. |
+| `notFound` | -32004 | No | `reason` | An unknown handle, path, or target. |
 | `versionMismatch` | -32005 | No | `expected`, `received` | The stated protocol version differs. |
 | `capabilityUnavailable` | -32006 | No | `capability` | The endpoint lacks a capability family or fact the request needs. |
 | `failedPrecondition` | -32007 | No | `reason` (required) | The current state forbids the request. |
@@ -202,8 +251,8 @@ object appears inside results that report per-entry failures, such as
 | `payloadTooLarge` | -32013 | No | `limitBytes`, `limitEntries` | A message, payload, or result exceeds its limit. |
 | `deadlineExceeded` | -32015 | No | | A server-side duration bound ran out. |
 | `expired` | -32016 | No | | A credential or token is past its validity. |
-| `aborted` | -32017 | Yes | `reason` | Cancelled, or the input changed underneath the operation. |
-| `processFailed` | -32018 | No | | A process could not be started or supervised. |
+| `aborted` | -32017 | Yes | `reason` | Cancelled. |
+| `processFailed` | -32018 | No | `reason` | A process could not be started or supervised. |
 | `unavailable` | -32019 | Yes | `retryAfterMs` | A dependency of the server is temporarily unreachable. |
 
 Reasons by kind:
@@ -212,10 +261,11 @@ Reasons by kind:
 | --- | --- |
 | `permissionDenied` | `outsideRoot`, `daemonState`, `filePermission`, `invalidSignature`, `invalidRegistrationKey`, `registrationKeyRevoked` |
 | `notFound` | `expired` (the handle was evicted, or the server instance's record expired), `daemonRestarted` (the handle belongs to an earlier daemon instance), `unknownDaemon`, `unknownServer` (the environment has no such launch definition) |
-| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `job`, `server`, `power`, `ingress` |
-| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `jobIdInUse`, `serverInstanceIdInUse`, `operationIdInUse`, `transferPhase`, `transferOffset`, `digestMismatch`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
-| `busy` | `requestLimit`, `transferCapacity`, `rateLimited`, `capacityExhausted` |
-| `aborted` | `cancelled`, `sourceChanged` |
+| `capabilityUnavailable` | `filesystem`, `filesystemWrite`, `process`, `processPty`, `server`, `folder`, `folderEdit`, `secretFile`, `secretHidden`, `power`, `ingress`, `network` |
+| `failedPrecondition` | `inputClosed`, `ifMatchFailed`, `createCondition`, `notEmpty`, `isDirectory`, `notDirectory`, `notRegularFile`, `symlinkLoop`, `symlinkRejected`, `filesystemRoot`, `crossDevice`, `noSpace`, `serverInstanceIdInUse`, `operationIdInUse`, `digestMismatch`, `folderSuperseded`, `folderNotReady`, `environmentClosed`, `identityInUse`, `ownerMismatch`, `templateDeprecated`, `ingressUnsupported`, `targetNotActive` |
+| `processFailed` | `commandNotFound`, `notExecutable`, `workingDirectory`. Absent if the system names no reason, or after the start. |
+| `busy` | `requestLimit`, `rateLimited`, `capacityExhausted` |
+| `aborted` | `cancelled` |
 
 An endpoint that cannot honour a parameter refuses the request with
 `capabilityUnavailable`. It never ignores the parameter.
@@ -253,12 +303,13 @@ The protocol has three kinds of limit:
 3. **Caller quotas.** Each request states its own bounds as required fields,
    such as `maxBytes`, `waitMs`, or a `limits` object.
 
-Response sizes are bounded by construction. A `process/read` page or one
-`job/read` response holds at most 4096 chunks plus gaps. Search and glob
+Response sizes are bounded by construction. A `process/read` page
+holds at most 4096 chunks plus gaps. Search and glob
 matches, and the entries, skips, and content of all roots of one scan, stop
-at a 12 MiB result budget. A scan root or transfer lists at most 100 skipped
+at a 12 MiB result budget. A scan root lists at most 100 skipped
 entries and counts the rest. A leftover-process report lists at most 64
-processes, each command cut to 1024 bytes.
+processes, each command cut to 1024 bytes. One `process/wait` names at most 64
+processes.
 
 ## Pipelining and cancellation
 
@@ -272,8 +323,9 @@ pending request for a method the manifest marks as abortable. These methods
 stop waiting or walking and answer `aborted` with reason `cancelled`. An
 aborted `process/read` never advances the output cursor. A `server/read`
 acknowledgement can commit before cancellation. Every other method ignores
-the notification and runs to a consistent state. An unknown or finished id is
-ignored. The controller plane has no cancellation.
+the notification and runs to a consistent state. A `process/start` that also
+reads does so too, but it stops waiting and answers what there is. An unknown or
+finished id is ignored. The controller plane has no cancellation.
 
 When a data connection closes, the daemon cancels that connection's pending
 requests as if each had been cancelled, and drops their replies.
@@ -290,7 +342,8 @@ behind it. Lightspeed decides only two things, that an environment is
 created and that it is closed, and it retries both until the provider
 accepts them. Lightspeed records what the provider reports for display;
 it stores no power or ingress intent and never reverts a change the
-provider made.
+provider made. The [network of a target](#network-of-a-target) is the exception:
+Lightspeed says what a target may reach, and the provider enforces it.
 
 ### Transport and credential
 
@@ -308,18 +361,20 @@ nothing but Lightspeed can reach its listener.
 
 ### `initialize`
 
-The params carry `protocolVersion` and `clientInfo`. The response carries:
+The params carry `protocolVersion`, `protocolRevision` and `clientInfo`. The
+response carries:
 
 | Field | Meaning |
 | --- | --- |
-| `protocolVersion` | The controller's number. |
+| `protocolVersion`, `protocolRevision` | The controller's numbers. |
 | `plane` | Always `controller`. |
 | `serverInfo` | The controller's build. |
-| `capabilities` | Optional methods: `power` serves `target/setPower`, and `ingress` serves `ingress/ensure` and `ingress/remove`. `template/list`, `target/create`, `target/get`, and `target/close` are mandatory. |
+| `capabilities` | Optional methods: `power` serves `target/setPower`, `ingress` serves `ingress/ensure` and `ingress/remove`, and `network` serves `target/setNetwork` and the `network` of `target/create`. `template/list`, `target/create`, `target/get`, and `target/close` are mandatory. |
 
 ```json
 {
-  "protocolVersion": 5,
+  "protocolVersion": 6,
+  "protocolRevision": 0,
   "plane": "controller",
   "serverInfo": {"name": "lightspeed-provider-incus", "version": "0.5.0"},
   "capabilities": {"power": true, "ingress": true}
@@ -327,8 +382,9 @@ The params carry `protocolVersion` and `clientInfo`. The response carries:
 ```
 
 The runtime reads `capabilities` from the live handshake of each
-connection and never stores it. It refuses an API request for a power or
-ingress change up front when the provider does not advertise the method.
+connection and never stores it. It refuses an API request for a power,
+ingress or network change up front when the provider does not advertise the
+method.
 A controller that receives an optional method it does not serve answers
 `capabilityUnavailable`.
 
@@ -337,9 +393,10 @@ A controller that receives an optional method it does not serve answers
 | Method | Params | Semantics | Errors |
 | --- | --- | --- | --- |
 | `template/list` | `universeId` | The templates the universe may create targets from. A provider may offer each universe a different set. | `unavailable` |
-| `target/create` | `owner`, `templateId`, `displayName?`, `idle?` | Idempotent per owner. If the provider already holds a target for the owner, answer its observation and apply no creation policy (deprecation or image checks). Otherwise apply policy, start creation, and answer promptly with `phase: provisioning`. Handing out a target from a warm pool counts as a create. `idle` replaces the template's default idle policy for this target. | `failedPrecondition` (`templateDeprecated`, `ownerMismatch`), `notFound` (template), `invalidParams` (including an `idle` that does not validate), `unavailable` |
+| `target/create` | `owner`, `templateId`, `displayName?`, `idle?`, `network?` | Idempotent per owner. If the provider already holds a target for the owner, answer its observation and apply no creation policy (deprecation or image checks). Otherwise apply policy, start creation, and answer promptly with `phase: provisioning`. Handing out a target from a warm pool counts as a create. `idle` replaces the template's default idle policy for this target. `network` is in place before the target's first program runs; without it, the target is `open`. | `failedPrecondition` (`templateDeprecated`, `ownerMismatch`), `notFound` (template), `invalidParams` (including an `idle` that does not validate), `capabilityUnavailable` (a `restricted` network that the template cannot enforce), `unavailable` |
 | `target/get` | `target` | A pure read: it never creates, starts, or changes anything. Resolves by `targetId` when given, otherwise by owner. | `notFound`, `failedPrecondition` (`ownerMismatch`), `unavailable` |
 | `target/setPower` | `target`, `power` | Needs `power`. Move the target to one of its template's `powerStates`. A target already there, or moving there, is observed without action. Answer promptly with the transitional observation. The provider stays the owner of power afterwards. | `capabilityUnavailable`, `notFound`, `invalidParams` (a state outside `powerStates`), `failedPrecondition` (`targetNotActive`), `unavailable` |
+| `target/setNetwork` | `target`, `network` | Needs `network`. Replace the whole network of a target that stays. Idempotent per `revision`; a revision older than the applied one changes nothing. Answer promptly with what is active so far. Connections that are already open may outlive the change. | `capabilityUnavailable`, `notFound`, `invalidParams`, `unavailable` |
 | `target/close` | `target` | Destroy everything the owner's target holds, public ingress included: gracefully within the provider's own bound, then forced. Answer `closing` while it runs, `closed` once nothing remains, and `closed` without `targetId` when the provider holds nothing for the owner. Idempotent. | `unavailable` |
 | `ingress/ensure` | `target`, `origin` | Needs `ingress`. Route the template's ingress to the target, under the host name of the requested `origin`, `isolated` or `original`. Only one of the two is active at a time. Idempotent. | `capabilityUnavailable`, `notFound`, `failedPrecondition` (`ingressUnsupported`) |
 | `ingress/remove` | `target` | Needs `ingress`. Stop routing ingress to a target that stays. Idempotent. | `capabilityUnavailable`, `notFound` |
@@ -393,10 +450,12 @@ that carries one.
 | --- | --- |
 | `targetId` | The provider's id. Absent only while provisioning before an id exists, and in a `closed` observation of an owner with nothing. |
 | `owner` | Always echoed from the request. |
-| `phase` | `provisioning`, `active`, `closing`, `closed`, `failed` (broken beyond the provider's own recovery), or `unknown` (the provider cannot tell). |
+| `phase` | `provisioning`, `active`, `closing`, `closed`, `failed` (broken beyond the provider's own recovery), or `unknown` (the provider cannot tell). An unknown phase reads as `unknown`. |
 | `power` | Present exactly when `phase` is `active`: `running`, `paused` (execution halted, memory retained), `suspended` (execution state persisted, compute released), or `stopped` (powered off, disks retained). |
 | `message` | Why the target is `failed` or `unknown`, or what a transition waits for. |
 | `ingress` | Realized ingress: its `ingressOrigin` and its `endpoint`, an `http` or `https` URL. Absent when disabled. Requests of visitors must carry a [route ticket](../integrating-and-extending/environment-providers.md#serve-applications) for either origin. |
+| `network` | The [network](#network-of-a-target) as realized. Absent when the template enforces none. |
+| `mounts` | Folders of the host that the target sees: `guestPath`, `access` (`readOnly` or `readWrite`), and optionally the provider's name for it as `share` and its place on the host as `hostPath`. Whoever can read the environment sees these values. |
 
 Report what the infrastructure shows, not what a caller asked for. An
 observation says nothing about whether the daemon answers: the runtime
@@ -412,10 +471,62 @@ optional fields:
 | `description` | A short description for people choosing a template. |
 | `powerStates` | The power states `target/setPower` can move this template's targets to. Absent or empty when the provider offers no power control beyond create and close. |
 | `publicIngress` | Targets of this template can serve ingress. |
+| `network` | What the network rules of its targets can express: `addresses`, or `names` as well. Absent when the provider cannot enforce any. |
+| `hiddenSecrets` | The data route of its targets keeps [hidden secrets](#secrets) away from their programs. |
 | `idle` | The idle policy a target gets when `target/create` names none. Absent when the provider applies none by default. |
 | `deprecated` | The template creates no new targets; existing targets keep working. |
 | `resources` | `vcpus`, `memoryBytes`, and `diskBytes` in provider-neutral units, each omitted when the provider does not fix it. |
 | `metadata` | Provider display facts, such as an image fingerprint. |
+
+### Network of a target
+
+`target/create` and `target/setNetwork` carry the complete network of a target,
+where its programs may connect to:
+
+```json
+{
+  "revision": 3,
+  "access": "restricted",
+  "destinations": [
+    {"name": "ledger", "host": "10.20.0.0/16", "ports": [1521]},
+    {"name": "github", "host": "*.github.com", "ports": [22, 443]}
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `revision` | Counts the caller's changes. The provider ignores a revision older than the one it applied. |
+| `access` | `restricted` allows the listed destinations and nothing else. `open` allows everything the provider's installation allows; the list then only says what the target is meant to reach. |
+| `destinations` | At most 500, each with a unique `name`. |
+| `host` | A DNS name, `*.` and a name for everything below it, an IP address, or a range such as `10.20.0.0/16`. Lowercase, without a scheme, port or path. |
+| `ports` | 1 to 64 TCP ports. |
+
+Only outgoing connections count. The rules of the provider's own installation
+come first: a destination never opens what its operator blocks.
+
+A provider that cannot enforce a `restricted` network refuses to create the
+target with `capabilityUnavailable`, instead of creating an open one. The
+observation reports what is active:
+
+```json
+{
+  "revision": 3,
+  "access": "restricted",
+  "destinations": [
+    {"name": "ledger", "state": "active"},
+    {"name": "github", "state": "blocked", "message": "this template enforces addresses only"}
+  ]
+}
+```
+
+The observation's revision identifies the rules in place. Until the Kubernetes
+provider confirms that the policy matches the requested rules, it reports
+`open` at revision 0. Lightspeed keeps the restriction pending and retries.
+
+A destination is `active`, `pending` until it is applied, or `blocked`, with the
+reason as its `message`. A restricted target is never more open than its list,
+whatever the states say, and `active` does not prove that the address answers.
 
 ### Idle policy
 
@@ -438,8 +549,16 @@ channel to the guest and applies the most escalated stage whose threshold
 `idleForMs` has reached and whose power state the template supports; `close`
 always qualifies. The protocol crate's
 [`IdlePolicy::due_action`](../../environments/environment-protocol/src/idle.rs)
-implements that rule. Running processes, jobs, server instances, and leftover
+implements that rule. Running processes, server instances, and leftover
 process groups hold `idleForMs` at zero, so they keep the target awake.
+
+An open data connection does not. The runtime keeps connections open between two
+requests, and only the daemon knows which requests used the target. Before a
+provider powers a target down, it closes the target's data connections. The
+runtime then dials again for its next request, which wakes the target. A
+connection to a sleeping target would leave that request without an answer.
+Ask for `env/getIdle` once more after the connections are closed, because a
+request may have arrived just before.
 
 ### Data routes
 
@@ -473,6 +592,7 @@ body, `Content-Type: application/json`, tagged by `state`:
 | --- | --- | --- |
 | 503 | `{"state": "waking"}` | The target is resuming from a powered-down state. |
 | 503 | `{"state": "booting"}` | The target runs, but the daemon does not answer yet. |
+| 503 | `{"state": "capacity"}` | The host has no room to start the target right now. |
 | 410 | `{"state": "gone"}` | The target no longer exists. |
 | 409 | `{"state": "failed", "message": "..."}` | The target is broken beyond the provider's recovery. |
 
@@ -501,8 +621,9 @@ provider:
 2. wakes a powered-down target when its data route is dialed, holding the
    upgrade at most 5 seconds before it answers a typed refusal;
 3. decides idleness from the daemon's `env/getIdle`, so running processes,
-   jobs, server instances, and leftover process groups keep the target awake.
-4. never powers a target down while it relays a data connection to it;
+   server instances, and leftover process groups keep the target awake.
+4. closes a target's data connections before it powers the target down or
+   closes it, and does not let an open connection keep it awake;
 5. reports `closed`, or `notFound` from `target/get`, for a target it
    removed on its own, such as by a lifetime limit or an idle
    `closeAfterMs`;
@@ -555,60 +676,125 @@ reimplementing it.
 
 ### `initialize`
 
-The response carries `protocolVersion`, `plane: data`, `serverInfo`, and:
+The response carries `protocolVersion`, `protocolRevision`, `plane: data`,
+`serverInfo`, and:
 
 | Field | Meaning |
 | --- | --- |
 | `daemonInstanceId` | Random per daemon start. A different value than on an earlier connection means the daemon restarted and the earlier instance's process handles are gone. |
 | `capabilities` | Capability families (below). |
-| `limits` | `maxConcurrentRequests`, `maxWaitMs`, and per-family ceilings. `limits.server` is present exactly when `capabilities.server` is present. |
+| `limits` | `maxConcurrentRequests`, `maxWaitMs`, and per-family ceilings. `limits.server` is present exactly when `capabilities.server` is present, and `limits.folder` when `capabilities.folder` is. |
 | `defaultCwd` | The daemon's working directory, the default `cwd` of commands. |
 | `homeDirectory` | The home directory of the user commands run as, when it lies inside the filesystem root. |
 
 A present `filesystem` capability covers `fs/*`, including search, glob and
-scan. `filesystem.transfer` separately enables `transfer/*`; an omitted flag
-means transfers are unavailable. The `process`, `job`, and `server`
+scan. The `process`, `server`, and `folder`
 capabilities enable their corresponding method families. `filesystem.write`
 is false on a daemon started read-only, and `process.pty` says whether
-`process/start` accepts `pty`. A request that needs an absent family or fact
-is `capabilityUnavailable` before any side effect.
+`process/start` accepts `pty`. `folder.edit` says whether a folder
+may also [send changes back](#folders). `secrets.file` and
+`secrets.hidden` say which [deliveries of a secret](#secrets) it accepts
+besides the value itself. A request that needs an absent family or fact is
+`capabilityUnavailable` before any side effect.
 
 ### Methods
 
 | Method | Counts as use | Abortable | Needs | Purpose |
 | --- | --- | --- | --- | --- |
 | `initialize` | No | | | Handshake. |
-| `env/getIdle` | No | | | `idleForMs` since the last use, zero while a process root, job, server instance, or leftover process group is running. Includes diagnostic counts. |
+| `env/getIdle` | No | | | `idleForMs` since the last use, zero while a process root, server instance, or leftover process group is running. Includes diagnostic counts. |
 | `$/cancelRequest` | No | | | Notification: abort a pending abortable request. |
 | `fs/readFile` | Yes | | `filesystem` | Read at most `maxBytes` of a regular file from `offset`. |
-| `fs/writeFile` | Yes | | `filesystem.write` | Write a file atomically, with `create`, `ifMatch`, and `executable`; answers the new `version`. |
+| `fs/writeFile` | Yes | Yes | `filesystem.write` | Write a file atomically, with `create`, `ifMatch`, and `executable`; answers the new `version`. A large file is sent [in parts](#files). |
 | `fs/createDirectory` | Yes | | `filesystem.write` | Create a directory, optionally with its parents. |
-| `fs/getMetadata` | Yes | | `filesystem` | Describe one entry, optionally following a symlink. |
+| `fs/getMetadata` | Yes | Yes | `filesystem` | Describe one entry, optionally following a symlink, and with `includeDigest` also the digest of a file. |
 | `fs/readDirectory` | Yes | | `filesystem` | List one page of a directory, sorted by name, with an opaque cursor. |
 | `fs/remove` | Yes | | `filesystem.write` | Remove a file, symlink, or directory without following links. |
 | `fs/rename` | Yes | | `filesystem.write` | Rename atomically, without replacing an existing destination unless `overwrite` is set. |
 | `fs/searchText` | Yes | Yes | `filesystem` | Search file contents below a root with a regular expression. |
 | `fs/globFiles` | Yes | Yes | `filesystem` | List non-directory entries below a root that match patterns. |
 | `fs/scan` | No | Yes | `filesystem` | Observe small trees below several roots, each reported on its own. |
-| `transfer/begin`, `transfer/advance`, `transfer/getStatus`, `transfer/readInventory`, `transfer/append`, `transfer/listMissing`, `transfer/read`, `transfer/write`, `transfer/commit`, `transfer/abort` | Yes | | `filesystem.transfer` (writes also `filesystem.write`) | One capture, materialize, or file write as many bounded calls. |
-| `process/start` | Yes | | `process` | Start a process under a caller-chosen `processId`. |
+| `folder/connect`, `folder/list`, `folder/disconnect` | No | | `folder` (`access: edit` also `folder.edit`) | Connect a directory that is [kept the same](#folders) as a tree of the runtime, or change its settings; list them; forget one and leave its directory. |
+| `folder/wait` | No | Yes | `folder` | Wait until one of several folders has changed and settled. |
+| `folder/scan` | No | | `folder` | Compare a folder with its common state and report the differences, page by page. |
+| `folder/readContent`, `folder/listMissing`, `folder/writeContent` | No | | `folder` | Move contents by digest, many small ones or a part of a large one in a message. |
+| `folder/apply` | No | | `folder` | Change entries that are still what the caller expects, and move the common state. |
+| `process/start` | Yes | | `process` | Start a process under a caller-chosen `processId`, optionally [with its first read](#start-and-read-in-one-request). |
 | `process/read` | Yes | Yes | `process` | Wait for and read a page of output and the process state. |
+| `process/wait` | No | Yes | `process` | Wait until one of several processes is [no longer running](#wait-for-several-processes). |
 | `process/write` | Yes | | `process` | Queue bytes for a pipe or PTY input. |
-| `process/terminate` | Yes | | `process` | Interrupt, terminate, or kill the owned group or job using the advertised mechanisms. |
-| `job/start` | Yes | | `job` | Start jobs, or replay an identical earlier start. |
-| `job/read` | No | Yes | `job` | Read jobs' summaries and output pages. |
-| `job/cancel` | Yes | | `job` | Cancel jobs and optionally their dependents. |
+| `process/terminate` | Yes | | `process` | Interrupt, terminate, or kill the owned tree using the advertised mechanisms. |
 | `server/start` | Yes | | `server` | Start an advertised server in a working directory, or retrieve the state of the instance it addresses. |
 | `server/send` | Yes | | `server` | Deliver a single line to stdin under an operation ID scoped to the instance or its key. |
 | `server/read` | No | Yes | `server` | Read sequenced stdout messages and optionally acknowledge a committed range. |
 | `server/stop` | Yes | | `server` | Stop the owned process tree. Its journal stays readable. |
 
-Methods that count as use reset the environment's idle clock. Handshakes,
-idle reports, cancellations, and scans do not, so discovery and a
-provider's idle policy can look at an environment without keeping it awake.
-The idle clock also restarts when the last running process, job, server instance, or
+Methods that count as use hold the environment's idle clock at zero until they
+are answered. Handshakes,
+idle reports, cancellations, scans and everything about folders do not, so
+discovery, syncs and a provider's idle policy can look at an environment without
+keeping it awake.
+The idle clock also restarts when the last running process, server instance, or
 leftover process group ends: a service that a command started and left
 running keeps `idleForMs` at zero like running work.
+
+### Variables
+
+A command (`process/start`) and `server/start` carry the variables
+of a new program:
+
+| Field | Meaning |
+| --- | --- |
+| `env` | Plain values, by name. |
+| `secretEnv` | [Secrets and plain files](#secrets), by name. No name is in both. |
+| `secretFiles` | The names of all variables that the environment delivers as files, including those that this request leaves out. Files of any other name are removed before the start. Without the list, no file is removed. |
+
+They go over the daemon's own environment, from which it removes its
+credentials. For a server they also go over the `env` of its launch definition.
+There, names that envd reserves for itself, such as `LIGHTSPEED_SERVER_KEY`,
+are `invalidParams`.
+
+### Secrets
+
+Each entry of `secretEnv` says how a program gets a secret or a plain file.
+
+```json
+{
+  "JIRA_TOKEN": {"value": "...", "audience": ["https://jira.example.com"]},
+  "CONFIG": {"value": "1", "as": "plainFile"},
+  "SSH_KEY": {"value": "...", "as": "file"},
+  "LEDGER_KEYTAB": {"value": "a2V5dGFi", "encoding": "base64", "as": "file"}
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `value` | The content, as text or in its `encoding`. |
+| `as` | By default the variable holds the secret itself. With `file` or `plainFile` it holds an absolute path, which needs `capabilities.secrets.file`. With `hidden` it holds a placeholder that is replaced on the way out, outside the program's reach and only toward `audience`, which needs `capabilities.secrets.hidden`. |
+| `encoding` | `base64` for binary content. It needs `file` or `plainFile`, and the file holds the decoded bytes. |
+| `audience` | The addresses the secret is meant to be sent to, each covering everything below it. A daemon that hides secrets must hold to it. Any other daemon may ignore it. |
+
+A delivery that is not advertised is `capabilityUnavailable`. It is never
+replaced by another one. However a secret is delivered, it is masked in the
+output of a process. In a server's stderr it is masked as well, and a
+stdout line that contains one fails the instance. Use `plainFile` only for
+settings that are not secret. Their contents can appear in any of these outputs.
+
+The included daemon writes files and hides nothing: its programs run as the same
+user, so it could not keep that promise. A provider can, on its data route.
+
+- **The path** is `secrets/<NAME>` in the daemon's state directory and never
+  changes. Only the daemon's user can read the file, and file operations
+  do not reach it. The name of the variable has to consist of letters,
+  digits and underscores, without a digit first.
+- **The content** of a text secret ends with a line break; one is added if it is
+  missing, because some programs refuse a key without it.
+- **A changed secret** replaces the file as a whole. A file that is right already
+  is not touched, so a running program can watch it for changes.
+- **If a file cannot be written**, the program is not started, and the error names
+  the variable.
+
+Masking finds a secret only as a whole. A single line of a key stays visible.
 
 ### Configured servers
 
@@ -653,6 +839,7 @@ holds only a standard `mcpServers` object is a valid `servers.json`.
 | `command` | Required. An absolute executable path, or a program name. Names resolve at startup through the absolute directories in the definition's `env.PATH`, if set, or in the daemon's `PATH`. |
 | `args` | Optional arguments. |
 | `env` | Optional string map of environment variables for the process. Values are literal: `${VAR}` is not expanded. |
+| `envFrom` | Optional string map from a variable of this process to the variable of the environment that it reads. See [below](#two-accounts-for-the-same-agent). |
 | `type` | Optional. Only `"stdio"` is accepted. |
 | `displayName` | Optional. Defaults to the name. |
 
@@ -683,6 +870,37 @@ the capability when it has a launch file. `limits.server` advertises the two
 configured limits along with `maxReadEntries`, `maxReadBytes`,
 `maxStderrBytes`, `stopGraceMs`, `readLeaseMs`, `recordRetentionMs`,
 `unreadRetentionMs`, `maxIdleStopMs`, and `timedRetentionMs`.
+
+### Two accounts for the same agent
+
+Two installed agents of the same kind read the same variable, although they
+should use different accounts. Give the environment two variables, and let
+`envFrom` say which one each agent reads:
+
+```json
+{
+  "agentServers": {
+    "claude-sales": {
+      "command": "claude-agent-acp",
+      "envFrom": {"CLAUDE_CODE_OAUTH_TOKEN": "CLAUDE_TOKEN_SALES"}
+    },
+    "claude-support": {
+      "command": "claude-agent-acp",
+      "envFrom": {"CLAUDE_CODE_OAUTH_TOKEN": "CLAUDE_TOKEN_SUPPORT"}
+    }
+  }
+}
+```
+
+The process gets the value that `server/start` delivers under the second name,
+whether it is plain, a secret or the path of a file. If nothing is delivered
+under that name, the process starts without the variable, even if the
+environment has one of the first name. It never uses another account by
+accident. A name can be in `env` or in `envFrom`, not in both.
+
+This sorts out names and hides nothing. The process also gets the other
+variables of the environment, and all programs run as the same user. Accounts
+that have to be kept apart need two environments.
 
 ### State of an MCP server per session
 
@@ -726,8 +944,10 @@ npx @playwright/mcp --user-data-dir "$dir"
 ### Server calls
 
 To launch, a caller supplies the advertised `driver` and `name`, an optional
-absolute `cwd`, and the instance to address. An unknown server returns
-`notFound` with reason `unknownServer`.
+absolute `cwd`, the [variables](#variables), and the instance to address. An
+unknown server returns `notFound` with reason `unknownServer`. A running
+instance keeps the variables it was started with. They are not part of what
+identifies a start, so a repeated start may carry other ones.
 
 A start addresses its instance in one of two ways:
 
@@ -860,8 +1080,7 @@ names and trailing dots/spaces are unsupported. Windows names also exclude
 control characters and Win32-reserved punctuation. Path equality and prefixes
 are lexical, not filesystem identity or authorization; confinement needs native
 handles and identity checks. Entries that cannot be represented are skipped
-and counted. Relative transfer paths retain their grammar but must be validated
-against the destination convention before mutation. VFS paths are unchanged.
+and counted. VFS paths are unchanged.
 
 The native Windows backend opens path components relative to directory handles,
 retains ancestors against rename and junction replacement, and excludes daemon
@@ -870,14 +1089,10 @@ DACL when replacing an existing file. New files retain the destination's inherit
 DACL. Same-directory rename is supported; cross-directory rename and
 `executable: true` are `capabilityUnavailable`. Executable metadata is false on
 Windows. Publication is atomic, but directory crash-durability is not promised.
-Windows advertises `filesystem.transfer: true`. Captures, publication to a new
-tree path, and atomic file writes are supported. Replacing an existing
-materialized tree is `capabilityUnavailable`; the daemon never emulates an
-atomic tree replacement by deleting the destination first.
 
 ### Pattern grammar and walks
 
-`fs/searchText`, `fs/globFiles`, `fs/scan`, and transfer captures share one
+`fs/searchText`, `fs/globFiles`, and `fs/scan` share one
 filter: `include` and `exclude` patterns, `ignoreCase`, `includeHidden`,
 `includeIgnored`, and `maxDepth`. Patterns match paths relative to the walk's
 root, gitignore-style: `*` and `?` match within one segment, `**` spans
@@ -895,18 +1110,17 @@ and counted too.
 
 ### Process output
 
-Process and job capabilities advertise `tree` (`posixProcessGroup` or
+Process capabilities advertise `tree` (`posixProcessGroup` or
 `windowsJobObject`) and `termination` (`gracefulThenKill` or `immediateKill`).
-Immediate termination has zero grace. Processes additionally advertise separate
+Immediate termination has zero grace. They additionally advertise separate
 `interrupt.pipe` and `interrupt.pty` flags; unsupported interruption is
 `capabilityUnavailable`, never a substitute forced kill.
 
 A Windows ownership unit is a non-breakaway Job Object attached before the
-child runs. Normal process root exit keeps descendants; job root exit sweeps
-them. Timeout, cancellation, environment close and daemon death terminate the
+child runs. A normal exit of the root keeps descendants. Timeout, cancellation, environment close and daemon death terminate the
 owned tree. The daemon keeps non-inheritable kill-on-close handles while any
 owned descendants survive, independently of retained output. Restart never
-adopts raw Windows PIDs. POSIX group and restart behavior is unchanged.
+adopts raw Windows PIDs.
 Windows returns native exit codes through the signed i32 `code` field, preserving
 all 32 bits; it never represents Windows termination as a Unix signal.
 
@@ -925,47 +1139,132 @@ the `end` offset of everything produced so far, and `gaps` for ranges it
 cannot return (`overflow` when the retention cap dropped them, `expired` when
 they were released after delivery). A page cut at `maxBytes` loses nothing.
 
-A read starts at `after`, at `end - tailBytes`, or at the daemon-owned
-cursor when it names neither. A cursor read advances the cursor only after
-the reply was written to the socket, so a lost connection never consumes
-output. Reads at an explicit `after` or `tailBytes` never move the cursor,
-so a second reader can follow without consuming. An optional `ack` advances
-the cursor to an offset the caller has already processed, which gives a
-caller that tracks positions exactly-once delivery. `returnOn` chooses when a
-wait ends:
-`anyOutput`, `window` (enough bytes for `maxBytes`), or `exit`. Every mode
-returns when `waitMs` elapses.
+A read starts at `after`, at `end - tailBytes`, or at the daemon-owned cursor
+when it names neither. A cursor read advances the cursor only after the reply
+was written to the socket. A reply that was written to a connection that had
+already broken still gets lost, so [name the series of your
+reads](#read-again-after-a-lost-answer). Reads at an explicit `after` or
+`tailBytes` never move the cursor, so a second reader can follow without
+consuming. An optional `ack` advances the cursor to an offset the caller has
+already processed, which gives a caller that tracks positions exactly-once
+delivery. `returnOn` chooses when a wait ends: `anyOutput`, `window` (enough
+bytes for `maxBytes`), or `exit`. Every mode returns when `waitMs` elapses.
 
 `state` is `running` or `exited`. `exited` means the root process exited and
 its output has settled. An exit is `{kind: code, code}` or
 `{kind: signal, signal: "SIGSEGV", coreDumped}`, with signals named because
 their numbers differ by platform. `stoppedBy` (`timeout`, `terminate`,
 `kill`) is set when the daemon stopped a running root. A process that leaves
-descendants running reports them as `leftovers` with disposition `kept`;
-processes never sweep their group on a natural exit.
+descendants running reports them as `leftovers`. The
+daemon never sweeps the group on a natural exit.
 
 An unknown handle is `notFound`. An evicted handle is `notFound` with reason
 `expired`, and a handle from before a daemon restart is `notFound` with
 reason `daemonRestarted`.
 
-### Jobs
+### Read again after a lost answer
 
-A job's identity is its `jobId` together with the `requestId` of the
-`job/start` that created it. A start that repeats an existing job's
-`requestId` and spec replays it; any other reuse of the id is
-`failedPrecondition` (`jobIdInUse`). Statuses are `queued`, `running`,
-`succeeded`, `failed`, `timedOut`, `cancelled`, `dependencyFailed`, and
-`interrupted`. Dependencies name a job id or a name within the same request.
-Jobs that share a `queueKey` run one at a time, in start order. At job
-completion, the daemon sweeps the job's owned group or Job Object and reports
-what it stopped as `leftovers` with disposition `swept`.
+A cursor read can name the series of
+reads that it begins, such as the reads of one tool call:
 
-`job/read` takes a list of entries, each reading one job from `after` or the
-last `tailBytes`; a job may appear twice to read its head and tail in one
-call. The request's `maxBytes` is a total budget across entries. An unknown
-job is answered with a per-entry `notFound` error.
+```json
+{"processId": "call-17", "seriesId": "call-18", "maxBytes": 65536, "waitMs": 10000, "returnOn": "exit"}
+```
 
-### Files and transfers
+The reads after it leave `seriesId` out and go on from the cursor. If an answer
+is lost, begin the series again with the same `seriesId`, also over a new
+connection. The cursor then goes back to where the series began, and the same
+output comes again.
+
+- **Only the last series of a process can begin again.** Another `seriesId`
+  begins a new one at the cursor. A read without the member never ends the last
+  series, so you can look at the state with `maxBytes: 0` in between.
+- **Output that was released since then is a gap**, as in every read.
+- **After a complete read**, the series can begin again for
+  `limits.process.retentionAfterExitMs`.
+- `seriesId` excludes `after`, `tailBytes` and `ack`.
+
+### Start and read in one request
+
+`process/start` can take the first read along. The daemon answers once the read is ready or its time is over:
+
+```json
+{
+  "processId": "call-17",
+  "command": {"argv": ["npm", "test"]},
+  "read": {"maxBytes": 65536, "waitMs": 10000, "returnOn": "exit"}
+}
+```
+
+The members of `read` mean what they mean in `process/read`. The response has the
+`pid` and, under `read`, the same as a `process/read` from offset 0. It moves the
+cursor, so the next cursor read goes on after this page.
+
+**Such a start can be repeated.** If the answer is lost, send the same request
+again, also over a new connection. The command never runs twice:
+
+| The first attempt | Answer to the same request |
+| --- | --- |
+| Never arrived | The command starts now. |
+| Started the command | The same process, with its output from the beginning. The next cursor read goes on after this page again. |
+| Started a command that can no longer be read | `notFound` with reason `expired` or `daemonRestarted`. |
+
+The command has to be the same, but its [variables](#variables) may have changed.
+Another command under a `processId` in use is `alreadyExists`. So is every start
+without `read`, whatever its command.
+
+A process that has exited stays readable for `limits.process.unreadRetentionMs`,
+even if a start has already answered all of its output. Only a complete
+`process/read` begins the shorter `retentionAfterExitMs`. The daemon evicts
+earlier when more than 1024 processes have exited, or when their output exceeds
+`limits.process.maxExitedRetainedBytes`. Output that was answered completely
+goes first, and then the oldest.
+
+### Wait for several processes
+
+One `process/wait` watches up to 64 processes. It is
+answered as soon as one of them no longer runs, or after `waitMs`:
+
+```json
+{"processIds": ["call-17", "call-18", "call-19"], "waitMs": 600000}
+```
+
+```json
+{
+  "processes": [
+    {"kind": "running", "processId": "call-17"},
+    {"kind": "exited", "processId": "call-18", "exit": {"kind": "code", "code": 1}},
+    {"kind": "error", "processId": "call-19", "error": {"code": -32004, "message": "...", "data": {"kind": "notFound", "reason": "daemonRestarted"}}}
+  ]
+}
+```
+
+There is an entry for each id, in the order of the request. Leave out what has
+ended in the next request, or it is answered at once. `exit`, `stoppedBy` and
+`error` of an exited process mean what they mean in `process/read`.
+
+**Waiting is not reading.** It moves no cursor and starts no retention, and it does
+not count as use. The running processes keep the environment awake, not the
+request. It takes one of the `maxConcurrentRequests` for as long as it waits.
+
+### Processes after a daemon restart
+
+Nobody can reach a process of an earlier daemon instance. When the daemon starts,
+it therefore kills the commands that were still running, with their process
+groups, before it accepts connections. Windows ends them together with the old
+daemon. That is the same after a crash, a stop of the service and an automatic
+upgrade.
+
+What a command left running after its own exit, such as a service, goes on and
+counts as a leftover process group.
+
+The daemon records an id before its command runs. The next instances therefore
+answer `daemonRestarted` for it, for about a day, and never run its command
+again. A daemon only touches a process group that it can prove to be its own: the
+machine has not booted since, and the start time of the leader matches, or if the
+leader is gone, the session.
+
+### Files
 
 `fs/writeFile` stages the new content next to the final target and renames
 it into place, so readers see the old or the new file and never a partial
@@ -973,41 +1272,76 @@ one. An in-root symlink at the path is followed to its final target. An
 existing target keeps its mode. `ifMatch` makes the write conditional on the
 version a read returned.
 
-A transfer moves a whole file or tree in bounded calls under a
-caller-chosen `operationId`. Retrying a call with the same input is safe. A
-capture reads a tree out of the environment; a materialize replaces a
-destination tree atomically at commit; a file write replaces one file with
-`fs/writeFile` semantics. Content moves by `sha256` digest, so content
-already present is not sent again. The first failure moves the operation to
-`failed`; later calls answer that error and nothing is committed. Finished
-operations keep a receipt for the advertised retention period. The
-[transfer module](../../environments/environment-protocol/src/data/transfer.rs)
-documents the phases.
+One message carries at most `maxReadFileBytes` or `maxWriteFileBytes`. A larger file goes in
+several requests:
 
-Windows validates incoming inventory names against its native path rules and
-rejects case-colliding paths, including collisions across inventory pages.
-Parents must precede children with the same spelling. Rejected pages leave the
-inventory unchanged. Unix executable bits cannot be represented on Windows:
-`executable: true` in a write selection or inventory is `capabilityUnavailable`.
-VFS tree paths keep their portable grammar; these checks occur when publishing
-into Windows.
+- **To read one**, ask for ranges with `offset`. The `version` in each answer tells
+  whether it is still the same file.
+- **To write one**, send its parts in order, each with a `part`: the `digest` and
+  `sizeBytes` of the whole file, and the `offset` of this part. While parts are missing, the
+  answer has `receivedBytes`, where the next part begins, and no `version`. The
+  request with the last part writes the file as above. `create` and `ifMatch` are
+  checked with each part, and once more right before the target is replaced.
 
-Windows stages the selected root beside its destination and retains ancestor
-handles through publication. Staging is private to the execution account and
-SYSTEM. Materialized trees retain that protected ACL; file writes restore the
-existing target's DACL or, for a new file, its inherited DACL. File writes
-recheck `create` and `ifMatch` at commit. Existing-tree materialization is
-refused at begin, or at commit if a destination appeared during the operation.
+Any part can be sent again: what the daemon has already is skipped, and `receivedBytes` says
+where to go on. This also works over another connection. If the daemon has all parts and the
+file could not be written, for example because the connection was lost, any part makes it try
+again. The daemon collects the parts in its state
+directory. It forgets them when it restarts, after an hour without another part, and earlier
+if there are too many incomplete files. Content with another digest is `digestMismatch`,
+and nothing is written.
 
-Transfer journals tag native path encoding: Unix bytes or Windows UTF-16LE.
-Foreign or undecodable records are quarantined, never interpreted as native
-cleanup paths. A daemon restart fails
-interrupted operations and retries staging/spool cleanup; a sharing violation
-retains the cleanup record even after its receipt expires. A restart during
-commit reports an uncertain outcome because publication may already have
-occurred. Completed captures retain their inventories with their receipts.
-On every platform a journal write is committed to disk before its call
-returns.
+**Ask for the digest first.** `fs/getMetadata` with `includeDigest` has the daemon read the
+file, and answers the `sha256` digest together with the `version` of the same content. If the
+receiver has that content already, nothing has to be sent. After a lost answer, the digest
+also says whether the file was written. There is no digest for a file that kept changing
+while it was read.
+
+### Folders
+
+A folder is a directory that is kept the same as a tree that the runtime has, such as a
+[connected workspace](../environments/connected-workspaces.md). The daemon knows folders,
+files and digests, and not where a tree comes from. The runtime starts everything, also
+the way back.
+
+For each entry, the daemon remembers its **common state**: what it was when both sides
+last agreed on it. An entry that differs from it has a local change. The runtime decides
+with this who has changed a file since, and never which copy is newer. The common state
+survives a restart of the daemon.
+
+One sync has four steps:
+
+1. `folder/scan` with a new `epoch` reports the local changes and what is left behind. With
+   `all`, it reports every entry.
+2. `folder/readContent` reads the contents that the runtime takes.
+3. `folder/listMissing` and `folder/writeContent` bring the contents that the daemon does
+   not have.
+4. `folder/apply` makes the changes, each in a single step and only if the entry still is
+   what the runtime expects. The last one has `finish`, which gives the folder a `state`:
+   a number that only grows within a connection.
+
+A sync can break off at any point. The next one starts with a scan and finishes it.
+
+**Fences.** `connection` numbers the connection of a folder, and `epoch` the syncs of one
+connection. A request with a lower number than the daemon has seen is `failedPrecondition`
+(`folderSuperseded`), so neither an earlier connection nor a slower sync can still write.
+
+**Commands.** `process/start` takes `folders`: each names a folder, its
+`connection` and the `state` that it must have. If one is not in place, the start is
+`failedPrecondition` (`folderNotReady`), and nothing runs. With `access: read`, the folder
+must not have local changes either.
+
+**A folder that is gone was not emptied.** If the directory was removed or replaced as a
+whole, or the daemon has lost its memory, its `condition` is `fresh`. Then nothing is common,
+and no entry is reported as deleted. The same holds for entries that cannot be read or
+carried over: they are named in `leftBehind`.
+
+The first connect of a directory that is not empty is `failedPrecondition` (`notEmpty`),
+unless `adopt` is set. Folders cannot overlap, and none can hold the daemon's own files.
+Links are neither followed nor carried over.
+
+The [folder module](../../environments/environment-protocol/src/data/folder.rs) has the
+rules for each field, and the reasons why an entry stays on the machine only.
 
 ## Registration channel
 
@@ -1017,8 +1351,9 @@ connection open. The daemon is the JSON-RPC client and the gateway the
 server; both directions carry requests and notifications.
 
 ```text
-gateway -> daemon  notification registration/challenge {protocolVersion, nonce}   always first
-daemon  -> gateway request      registration/register {protocolVersion, daemonPublicKey,
+gateway -> daemon  notification registration/challenge {protocolVersion, protocolRevision,
+                                 nonce}                                            always first
+daemon  -> gateway request      registration/register {protocolVersion, protocolRevision, daemonPublicKey,
                                  signature, registrationKey?, displayName?, metadata?,
                                  implementation}
 gateway -> daemon  response     {receipt, heartbeatIntervalMs} or an error
@@ -1088,9 +1423,11 @@ provisioning anything else:
   with one template, and with the credential when the provider uses one. It
   checks the handshake rules, the credential refusal, per-owner create
   idempotency, pure `target/get`, owner fencing, close by owner and its
-  repetition, strict decoding of every observation, and
-  `capabilityUnavailable` for methods the controller does not advertise.
-  It creates and closes one target.
+  repetition, and `capabilityUnavailable` for methods the controller does not
+  advertise. With network rules it checks that the target starts with its
+  network and follows the newest revision, and without them that a restricted
+  target is refused. Whether a destination is really reachable takes a program
+  on the target. It creates and closes one target.
 - The data-route helpers,
   [`environment_client::conformance::data_route`](../../environments/environment-client/src/conformance/data_route.rs),
   check that a refused data route answers a typed body with the status it
@@ -1098,7 +1435,6 @@ provisioning anything else:
 - The data suite,
   [`environment_client::conformance::data`](../../environments/environment-client/src/conformance/data.rs),
   drives a data endpoint and checks file writes and reads, confinement,
-  walks, scans, process output and exits, and job identity. When transfers are
-  advertised it also checks capture, chunked file publication, stale-version
-  rejection at commit, and receipt replay. It works in a fresh directory and
-  removes it afterwards.
+  walks, scans, process output and exits, and the delivery and masking of
+  secrets, and files that are sent in parts. It works in a fresh directory and
+  removes it afterwards, and with it the secret files of the environment.

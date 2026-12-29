@@ -3,7 +3,7 @@
 //! The connection loop ([`crate::server`]) owns the handshake and hands
 //! every request after `initialize` to [`handle_request`]. Dispatch looks
 //! the method up in [`manifest`], refuses it when its capability is absent,
-//! touches the idle clock for `use` methods, decodes the params strictly
+//! holds the idle clock for `use` methods, decodes the params strictly
 //! and calls the handler. Handlers receive a [`RequestContext`] whose
 //! cancellation token fires on `$/cancelRequest` and when the connection
 //! closes.
@@ -15,12 +15,11 @@ use environment_protocol::{
     handshake::Plane,
     jsonrpc,
     manifest::{
-        self, Activity, DataInitialize, Direction, EnvGetIdle, FsCreateDirectory, FsGetMetadata,
-        FsGlobFiles, FsReadDirectory, FsReadFile, FsRemove, FsRename, FsScan, FsSearchText,
-        FsWriteFile, JobCancel, JobRead, JobStart, MessageKind, ProcessRead, ProcessStart,
-        ProcessTerminate, ProcessWrite, RequestMethod, TransferAbort, TransferAdvance,
-        TransferAppend, TransferBegin, TransferCommit, TransferGetStatus, TransferListMissing,
-        TransferRead, TransferReadInventory, TransferWrite,
+        self, Activity, DataInitialize, Direction, EnvGetIdle, FolderApply, FolderConnect,
+        FolderDisconnect, FolderList, FolderListMissing, FolderReadContent, FolderScan, FolderWait,
+        FolderWriteContent, FsCreateDirectory, FsGetMetadata, FsGlobFiles, FsReadDirectory,
+        FsReadFile, FsRemove, FsRename, FsScan, FsSearchText, FsWriteFile, MessageKind,
+        ProcessRead, ProcessStart, ProcessTerminate, ProcessWait, ProcessWrite, RequestMethod,
     },
 };
 use serde::Serialize;
@@ -113,8 +112,8 @@ where
 }
 
 /// Dispatch one already-initialized data request: manifest lookup
-/// (methodNotFound), capability check (capabilityUnavailable), activity
-/// touch for `Activity::Use`, strict params decode with
+/// (methodNotFound), capability check (capabilityUnavailable), a hold on the
+/// idle clock for `Activity::Use`, strict params decode with
 /// `jsonrpc::decode_params` (invalidParams naming the field), handler call,
 /// result encode. Public for in-process tests.
 pub async fn handle_request(
@@ -131,25 +130,12 @@ pub async fn handle_request(
     if let Some(capability) = spec.capability {
         runtime.require_capability(capability)?;
     }
-    if spec.family == manifest::Family::Transfer
-        && !runtime
-            .capabilities()
-            .filesystem
-            .as_ref()
-            .is_some_and(|fs| fs.transfer)
-    {
-        return Err(ProtocolError::capability_unavailable(
-            Capability::Filesystem,
-            "this filesystem does not support transfers",
-        ));
-    }
-    if spec.activity == Some(Activity::Use) {
-        runtime.touch_activity();
-    }
+    // Whatever comes of it, some of it may have been written.
+    let mut written = Touches(writes_files(spec.name).then(|| runtime.folders()));
+    let _use = (spec.activity == Some(Activity::Use)).then(|| runtime.begin_use());
     let params = &params;
     let filesystem = runtime.filesystem();
     let processes = runtime.processes();
-    let jobs = runtime.jobs();
     match spec.name {
         DataInitialize::NAME => Err(ProtocolError::invalid_request(
             "initialize was already answered on this connection",
@@ -161,7 +147,15 @@ pub async fn handle_request(
             answer::<FsReadFile, _, _>(params, |p| filesystem.read_file(ctx, p)).await
         }
         FsWriteFile::NAME => {
-            answer::<FsWriteFile, _, _>(params, |p| filesystem.write_file(ctx, p)).await
+            answer::<FsWriteFile, _, _>(params, async |p| {
+                let response = filesystem.write_file(ctx, p).await?;
+                if response.received_bytes.is_some() {
+                    // Only a part of it is here, and nothing was written yet.
+                    written.0 = None;
+                }
+                Ok(response)
+            })
+            .await
         }
         FsCreateDirectory::NAME => {
             answer::<FsCreateDirectory, _, _>(params, |p| filesystem.create_directory(ctx, p)).await
@@ -181,56 +175,26 @@ pub async fn handle_request(
             answer::<FsGlobFiles, _, _>(params, |p| filesystem.glob_files(ctx, p)).await
         }
         FsScan::NAME => answer::<FsScan, _, _>(params, |p| filesystem.scan(ctx, p)).await,
-        TransferBegin::NAME => {
-            answer::<TransferBegin, _, _>(params, |p| filesystem.transfer_begin(ctx, p)).await
-        }
-        TransferAdvance::NAME => {
-            answer::<TransferAdvance, _, _>(params, |p| filesystem.transfer_advance(ctx, p)).await
-        }
-        TransferGetStatus::NAME => {
-            answer::<TransferGetStatus, _, _>(params, |p| filesystem.transfer_get_status(ctx, p))
-                .await
-        }
-        TransferReadInventory::NAME => {
-            answer::<TransferReadInventory, _, _>(params, |p| {
-                filesystem.transfer_read_inventory(ctx, p)
-            })
-            .await
-        }
-        TransferAppend::NAME => {
-            answer::<TransferAppend, _, _>(params, |p| filesystem.transfer_append(ctx, p)).await
-        }
-        TransferListMissing::NAME => {
-            answer::<TransferListMissing, _, _>(params, |p| {
-                filesystem.transfer_list_missing(ctx, p)
-            })
-            .await
-        }
-        TransferRead::NAME => {
-            answer::<TransferRead, _, _>(params, |p| filesystem.transfer_read(ctx, p)).await
-        }
-        TransferWrite::NAME => {
-            answer::<TransferWrite, _, _>(params, |p| filesystem.transfer_write(ctx, p)).await
-        }
-        TransferCommit::NAME => {
-            answer::<TransferCommit, _, _>(params, |p| filesystem.transfer_commit(ctx, p)).await
-        }
-        TransferAbort::NAME => {
-            answer::<TransferAbort, _, _>(params, |p| filesystem.transfer_abort(ctx, p)).await
-        }
+        FolderConnect::NAME
+        | FolderList::NAME
+        | FolderDisconnect::NAME
+        | FolderWait::NAME
+        | FolderScan::NAME
+        | FolderReadContent::NAME
+        | FolderListMissing::NAME
+        | FolderWriteContent::NAME
+        | FolderApply::NAME => handle_folder_request(runtime, ctx, spec.name, params).await,
         ProcessStart::NAME => {
-            answer::<ProcessStart, _, _>(params, |p| processes.start(ctx, p)).await
+            reply::<ProcessStart, _, _>(params, |p| processes.start(ctx, p)).await
         }
         ProcessRead::NAME => reply::<ProcessRead, _, _>(params, |p| processes.read(ctx, p)).await,
+        ProcessWait::NAME => answer::<ProcessWait, _, _>(params, |p| processes.wait(ctx, p)).await,
         ProcessWrite::NAME => {
             answer::<ProcessWrite, _, _>(params, |p| processes.write(ctx, p)).await
         }
         ProcessTerminate::NAME => {
             answer::<ProcessTerminate, _, _>(params, |p| processes.terminate(ctx, p)).await
         }
-        JobStart::NAME => answer::<JobStart, _, _>(params, |p| jobs.start(ctx, p)).await,
-        JobRead::NAME => answer::<JobRead, _, _>(params, |p| jobs.read(ctx, p)).await,
-        JobCancel::NAME => answer::<JobCancel, _, _>(params, |p| jobs.cancel(ctx, p)).await,
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         manifest::ServerStart::NAME => {
             let servers = runtime.servers()?;
@@ -252,6 +216,62 @@ pub async fn handle_request(
             answer::<manifest::ServerStop, _, _>(params, |p| servers.stop(ctx, p)).await
         }
         _ => Err(ProtocolError::method_not_found(method)),
+    }
+}
+
+async fn handle_folder_request(
+    runtime: &DaemonRuntime,
+    ctx: &RequestContext,
+    method: &str,
+    params: &Value,
+) -> Result<Reply<Value>, ProtocolError> {
+    let folders = runtime
+        .folders()
+        .manager()
+        .ok_or_else(|| ProtocolError::internal("folders are offered and not served"))?;
+    match method {
+        FolderConnect::NAME => answer::<FolderConnect, _, _>(params, |p| folders.connect(p)).await,
+        FolderList::NAME => {
+            answer::<FolderList, _, _>(params, |_| async { Ok(folders.list().await) }).await
+        }
+        FolderDisconnect::NAME => {
+            answer::<FolderDisconnect, _, _>(params, |p| folders.disconnect(p)).await
+        }
+        FolderWait::NAME => answer::<FolderWait, _, _>(params, |p| folders.wait(ctx, p)).await,
+        FolderScan::NAME => answer::<FolderScan, _, _>(params, |p| folders.scan(p)).await,
+        FolderReadContent::NAME => {
+            answer::<FolderReadContent, _, _>(params, |p| folders.read_content(p)).await
+        }
+        FolderListMissing::NAME => {
+            answer::<FolderListMissing, _, _>(params, |p| folders.list_missing(p)).await
+        }
+        FolderWriteContent::NAME => {
+            answer::<FolderWriteContent, _, _>(params, |p| folders.write_content(p)).await
+        }
+        FolderApply::NAME => answer::<FolderApply, _, _>(params, |p| folders.apply(p)).await,
+        _ => Err(ProtocolError::method_not_found(method)),
+    }
+}
+
+/// Requests that change files in the environment.
+fn writes_files(method: &str) -> bool {
+    [
+        FsWriteFile::NAME,
+        FsCreateDirectory::NAME,
+        FsRemove::NAME,
+        FsRename::NAME,
+    ]
+    .contains(&method)
+}
+
+/// Tells the folders at the end of a request that files were changed.
+struct Touches<'a>(Option<&'a crate::folders::FolderGate>);
+
+impl Drop for Touches<'_> {
+    fn drop(&mut self) {
+        if let Some(folders) = self.0 {
+            folders.touched();
+        }
     }
 }
 
@@ -304,8 +324,22 @@ pub(crate) fn has_capability(
             .process
             .as_ref()
             .is_some_and(|process| process.pty),
-        Capability::Job => capabilities.job.is_some(),
+        Capability::Folder => capabilities.folder.is_some(),
+        Capability::FolderEdit => capabilities
+            .folder
+            .as_ref()
+            .is_some_and(|folder| folder.edit),
         Capability::Server => capabilities.server.is_some(),
-        Capability::Power | Capability::Ingress => false,
+        Capability::SecretFile => capabilities
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.file),
+        Capability::SecretHidden => capabilities
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.hidden),
+        Capability::Power | Capability::Ingress | Capability::Network | Capability::Unknown => {
+            false
+        }
     }
 }

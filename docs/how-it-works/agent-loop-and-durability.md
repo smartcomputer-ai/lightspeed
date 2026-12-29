@@ -67,7 +67,14 @@ compacting holds the request. If the wait runs out, the call answers
 with that ID cannot start a second one.
 
 The accepted request joins the session's queue. When the active slot is
-available, the planner starts that run and assembles the next model turn from
+available, the planner starts that run, and the workflow looks up what it needs:
+its tools, what is known about its model, and the instructions, skills and
+catalogs of its context. The result is recorded with the event `prepared`. This
+happens at the start and not when the run is submitted, so a run that waited in the
+queue does not use an MCP server that was disabled meanwhile. A
+run that cannot be prepared fails, and the next one starts.
+
+The planner then assembles the model turn from
 the recorded configuration and context references. The generation activity
 loads the content, resolves credentials, and requests a streamed response.
 Clients following the session can show a preview of the reply and any reasoning
@@ -103,6 +110,10 @@ a tool promise, or another workflow's result. The workflow waits for a signal
 or a relevant deadline and resumes when that fact arrives. It does not need
 to occupy a provider call or a sleeping activity merely to represent the wait.
 
+The model's final answer usually completes the run. If commands of the run are still
+running on a machine then, the harness first asks the model once whether they should
+go on. The run keeps the answer it already has, unless the model continues to work.
+
 Consequently, an idle drive does not necessarily mean the run is complete, and
 a completed run does not mean the session is closed. The session workflow
 finishes after session closure and the draining of its pending deliveries.
@@ -125,18 +136,18 @@ A failing run closes any tool group it left open, so the next request is well fo
 and steering the run had not delivered reaches the next run. Only a requested
 cancellation drops steering.
 
-A run's input enters the active context when the run starts. It counts as delivered
-once a turn whose request carried it ends with a final answer, tool calls, or approval
-requests. A turn that hits the context limit keeps none of the model's output, so the
-retry after compaction is still the first delivery. When a request is rejected, the
-input it was the first to carry, including steering first sent with it, is withdrawn
-from the active context before the run fails, so the next run does not send it again.
-Every other failure leaves the input in place.
+A run's input enters the active context when the run is prepared, or when that fails. It
+counts as delivered once a turn whose request carried it ends with a final answer, tool
+calls, or approval requests. A turn that hits the context limit keeps none of the model's
+output, so the retry after compaction is still the first delivery. When a request is
+rejected, the input it was the first to carry, including steering first sent with it, is
+withdrawn from the active context before the run fails, so the next run does not send it
+again. The same happens to a run that is refused while it is prepared, for example
+because its model is not allowed any more. Every other failure leaves the input in place.
 
-`limits.maxTurns` is enforced only when set. It counts turns started, including
+A run can take as many turns as it needs, unless it was started with `limits.maxTurns`. That counts turns started, including
 recovery and steering turns, and a run that needs another turn past it fails as
-`limitExceeded` once its tool calls have results. With no limit a run can take as
-many turns as it needs.
+`limitExceeded` once its tool calls have results.
 
 ## There are two histories
 
@@ -228,7 +239,10 @@ An execution can also stop for good while the log says the session is open: an
 operator terminated it, the store refused something it could not recover from, or
 its Temporal data is gone. Reads keep working and report `executionFailure`, and new
 runs are refused. `session/restart` starts a new execution from the log, and fails an
-interrupted run rather than repeat its work. A parked run keeps waiting. See
+interrupted run rather than repeat its work. If Temporal has no record of the execution, the
+next message does this by itself. After a failure or a termination, somebody has to look first,
+and a session that a workflow or a parent controls is left to them. A parked run keeps waiting, and one that
+was not prepared yet is prepared again. See
 [Restart a stopped session](../deployment/upgrades-and-recovery.md#restart-a-stopped-session).
 
 ## Accept control while work is in flight
@@ -243,7 +257,8 @@ That responsiveness does not mean the request already sent to the provider
 can be edited. A turn uses frozen context and configuration revisions.
 Steering admitted during generation is materialized at a subsequent turn
 boundary. Mutations that would invalidate the in-flight generation wait for
-the appropriate boundary. Standalone compaction holds admissions until it finishes,
+the appropriate boundary, and so do those that arrive while a run is prepared.
+Standalone compaction holds admissions until it finishes,
 except cancellation and force-cancellation. Cancelling the run that owns the
 compaction abandons it; a session-level compaction continues.
 

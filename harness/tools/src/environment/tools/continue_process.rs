@@ -61,6 +61,7 @@ pub async fn invoke_continue_process(
                 args.max_output_bytes
                     .unwrap_or(ctx.limits.max_process_output_bytes),
             ),
+            series_id: ctx.operation_id.clone(),
         })
         .await
         .map_err(Into::into)
@@ -113,6 +114,8 @@ mod tests {
                 stderr: StreamOutput::default(),
                 omitted_bytes: 0,
                 leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
             })
         }
     }
@@ -121,7 +124,8 @@ mod tests {
     async fn invoke_continue_process_forwards_input_signal_and_bounded_wait() {
         let process = Arc::new(RecordingProcessExecutor::default());
         let ctx =
-            EnvironmentToolContext::new(Some(process.clone()), Arc::new(InMemoryBlobStore::new()));
+            EnvironmentToolContext::new(Some(process.clone()), Arc::new(InMemoryBlobStore::new()))
+                .with_operation_id("tool-1");
         let ceiling = ctx.limits.max_process_timeout_ms;
 
         let output = invoke_continue_process(
@@ -163,6 +167,13 @@ mod tests {
         assert_eq!(requests[1].signal, Some(ProcessSignal::Interrupt));
         assert_eq!(requests[1].wait_ms, Some(ceiling));
         assert_eq!(requests[1].max_output_bytes, Some(16));
+        for request in requests.iter() {
+            assert_eq!(
+                request.series_id.as_deref(),
+                Some("tool-1"),
+                "a repeated call finds its lost answer by its own name"
+            );
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -17,6 +17,8 @@
 //!   `invalidRequest` error with a null id.
 //! - A frame that is not JSON is answered with `parseError` and a null id;
 //!   the connection stays open.
+//! - A request or notification has no other members than these. A response
+//!   may have more, and they are skipped.
 //! - A server answers every other rejection, with the request's id when it
 //!   could be read and a null id otherwise; a client that rejects a frame
 //!   closes the connection.
@@ -231,11 +233,6 @@ pub fn parse_value(value: Value) -> Result<Message, Rejection> {
             )));
         }
     };
-    if let Some(member) = object.keys().next() {
-        return Err(reject(ProtocolError::invalid_request(format!(
-            "unknown member {member:?}"
-        ))));
-    }
     if id.is_none() && result.is_ok() {
         return Err(reject(ProtocolError::invalid_request(
             "a result needs an id",
@@ -253,7 +250,9 @@ impl Request {
         })
     }
 
-    /// Decode the params strictly; a failure is `invalidParams`.
+    /// Decode the params; a failure is `invalidParams`. The types of params
+    /// refuse unknown members, except those of `initialize` and
+    /// `registration/register`.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, ProtocolError> {
         decode_params(&self.params)
     }
@@ -280,7 +279,8 @@ impl Notification {
         })
     }
 
-    /// Decode the params strictly; a failure is `invalidParams`.
+    /// Decode the params; a failure is `invalidParams`. The types of params
+    /// refuse unknown members, except those of `registration/challenge`.
     pub fn params<T: DeserializeOwned>(&self) -> Result<T, ProtocolError> {
         decode_params(&self.params)
     }
@@ -322,7 +322,8 @@ impl Response {
         }
     }
 
-    /// Decode a successful result strictly. The two failures stay apart: the
+    /// Decode a successful result. The types of results skip unknown members.
+    /// The two failures stay apart: the
     /// peer answered with an error ([`ResponseError::Failed`]), or its result
     /// breaks the contract ([`ResponseError::Undecodable`]).
     pub fn decode<T: DeserializeOwned>(self) -> Result<T, ResponseError> {
@@ -402,7 +403,7 @@ fn params_value<P: Serialize>(params: &P) -> Result<Value, ProtocolError> {
     }
 }
 
-/// Strict decode; a failure is `invalidParams` naming the offending field by
+/// Decode params; a failure is `invalidParams` naming the offending field by
 /// its wire path when the decoder knows it.
 pub fn decode_params<T: DeserializeOwned>(params: &Value) -> Result<T, ProtocolError> {
     serde_path_to_error::deserialize(params).map_err(|error| {
@@ -556,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn responses_parse_strictly() {
+    fn responses_need_an_id_and_exactly_one_outcome() {
         let Message::Response(ok) =
             parse(r#"{"jsonrpc":"2.0","id":1,"result":{"idleForMs":0}}"#).expect("response")
         else {
@@ -568,10 +569,10 @@ mod tests {
             r#"{"jsonrpc":"2.0","result":{}}"#,
             r#"{"id":1,"result":{}}"#,
             r#"{"jsonrpc":"2.0","id":1}"#,
-            r#"{"jsonrpc":"2.0","id":1,"result":{},"extra":true}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+        assert!(parse(r#"{"jsonrpc":"2.0","id":1,"result":{},"extra":true}"#).is_ok());
         let Message::Response(failed) = parse(
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"m","data":{"kind":"parseError"}}}"#,
         )

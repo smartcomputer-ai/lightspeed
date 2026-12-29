@@ -1,9 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use harness::{
-    ContextConfig, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
-    CoreAgentEvent, ModelSelection, ProviderApiKind, RemoteMcpApprovalPolicy, RemoteMcpToolSpec,
-    RunConfig, RunStatus, SessionConfig, SessionId, ToolId, ToolKind, ToolParallelism, ToolSpec,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand, CoreAgentEvent,
+    ModelSelection, ProviderApiKind, RemoteMcpApprovalPolicy, RemoteMcpToolSpec, RunConfig,
+    RunStatus, SessionConfig, SessionId, ToolId, ToolKind, ToolParallelism, ToolSpec,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
 use llm_runtime::{
@@ -87,6 +87,7 @@ async fn openai_responses_live_core_session_uses_public_remote_mcp() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: session_config(model),
             },
             max_steps: None,
@@ -143,6 +144,7 @@ async fn openai_responses_live_core_session_uses_public_remote_mcp() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(32),
         })
@@ -203,20 +205,11 @@ fn remote_mcp_tools() -> BTreeMap<ToolId, ToolSpec> {
 
 fn session_config(model: ModelSelection) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(1024),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
+            ..Default::default()
         },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
-            compaction: None,
-        },
-        features: Default::default(),
+        ..SessionConfig::new(model)
     }
 }
 

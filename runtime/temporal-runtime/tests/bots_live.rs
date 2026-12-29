@@ -26,8 +26,8 @@ use api::{
     BotEventInput, BotEventListParams, BotEventOutcome, BotEventView, BotId, BotInput,
     BotPutParams, BotReadParams, BotSessionRotateParams, BotSetupStatus, BotStateReadParams,
     BotTriggerDeleteParams, BotTriggerDocument, BotTriggerId, BotTriggerInput, BotTriggerPutParams,
-    BotTriggerSpec, ProfileCreateParams, ProfileDocument, ProfileId, ProfileInstructions,
-    SessionLifecycleStatus, SessionReadParams, WebhookVerification,
+    BotTriggerSpec, ProfileCreateParams, ProfileDocument, ProfileId, SessionLifecycleStatus,
+    SessionReadParams, WebhookVerification,
 };
 use bots::ids::{bot_controller_workflow_id, bot_main_session_id, bot_schedule_id};
 use harness::{CoreAgentLlm, CoreAgentTools, storage::BlobStore};
@@ -40,7 +40,7 @@ use temporal_runtime::{
     pg_store_from_env,
     worker::{
         ActivityState, BotWorkerActivities, FakeLlm, FakeTools, WorkerActivities, bots_worker,
-        sessions_worker, worker_runtime,
+        worker_runtime,
     },
 };
 use temporal_workflow::{TemporalConnectionConfig, connect_temporal};
@@ -87,7 +87,7 @@ where
     };
     let api = Arc::new(builder.build());
 
-    let mut sessions_worker = sessions_worker(
+    let mut sessions_worker = support::live::SessionsWorkers::new(
         &runtime,
         client.clone(),
         queues.sessions.clone(),
@@ -102,9 +102,10 @@ where
     let shutdown_sessions = sessions_worker.shutdown_handle();
     let shutdown_bots = bots.shutdown_handle();
     let workers = async {
-        tokio::try_join!(sessions_worker.run(), bots.run())
-            .map(|_| ())
-            .map_err(anyhow::Error::from)
+        tokio::try_join!(sessions_worker.run(), async {
+            bots.run().await.map_err(anyhow::Error::from)
+        })
+        .map(|_| ())
     };
     tokio::pin!(workers);
     let real_model = matches!(llm, Llm::Real);
@@ -155,9 +156,10 @@ async fn create_profile(api: &GatewayAgentApi, instructions: &str) -> anyhow::Re
             display_name: Some("bots live".to_owned()),
             description: None,
             document: ProfileDocument {
-                instructions: Some(ProfileInstructions::Text {
-                    text: instructions.to_owned(),
-                }),
+                config: api::AgentConfig {
+                    instructions: Some(instructions.to_owned()),
+                    ..Default::default()
+                },
                 ..ProfileDocument::default()
             },
         },
@@ -838,6 +840,76 @@ async fn bots_live_schedule_trigger_reconciles_temporal_schedule() -> anyhow::Re
         // workers stop.
         wait_for_controller_settled(&api, &client, &bot_id, |controller| !controller.enabled)
             .await?;
+        Ok(())
+    })
+    .await
+}
+
+/// As after an upgrade that deleted the trigger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the local Temporal + PostgreSQL stack (source scripts/dev/env.sh)"]
+async fn bots_live_a_schedule_without_its_trigger_removes_itself() -> anyhow::Result<()> {
+    run_bots_live(Llm::Fake, |api, client| async move {
+        let profile_id = create_profile(&api, "You are a live-test bot.").await?;
+        let bot_id = create_bot(&api, &profile_id, |_| {}, Vec::new()).await?;
+        let trigger_id = BotTriggerId::new("feed");
+        api.put_bot_trigger(BotTriggerPutParams {
+            bot_id: bot_id.clone(),
+            trigger: BotTriggerInput {
+                trigger_id: trigger_id.clone(),
+                document: BotTriggerDocument {
+                    spec: BotTriggerSpec::Poll {
+                        source: api::PollSource::Http {
+                            url: "https://example.com/feed.json".to_owned(),
+                            method: Default::default(),
+                            headers: Default::default(),
+                            auth: None,
+                            body: None,
+                        },
+                        interval_ms: 3_600_000,
+                        items: None,
+                        cursor: api::PollCursorSpec::IdSet {
+                            id: "id".to_owned(),
+                        },
+                    },
+                    filter: None,
+                    route: None,
+                    coalesce: None,
+                    deliver: None,
+                    session_close_after_ms: None,
+                    enabled: true,
+                },
+            },
+            expected_revision: None,
+        })
+        .await?;
+        let schedule_id = bot_schedule_id(live_universe_id()?, &bot_id, &trigger_id);
+        let handle = client.get_schedule_handle(schedule_id);
+        handle.describe(Default::default()).await?;
+
+        let store = pg_store_from_env().await?;
+        sqlx::query("DELETE FROM bot_triggers WHERE universe_id = $1 AND bot_id = $2")
+            .bind(live_universe_id()?)
+            .bind(bot_id.as_str())
+            .execute(store.pool())
+            .await?;
+        handle
+            .trigger(
+                temporalio_client::schedules::ScheduleOverlapPolicy::AllowAll,
+                Default::default(),
+            )
+            .await?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while handle.describe(Default::default()).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await?;
+        // Let the main session finish starting before the workers stop.
+        wait_for_controller_settled(&api, &client, &bot_id, |controller| {
+            controller.setup_status == BotSetupStatus::Ready
+        })
+        .await?;
         Ok(())
     })
     .await

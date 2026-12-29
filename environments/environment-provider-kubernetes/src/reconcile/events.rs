@@ -51,6 +51,7 @@ impl Kubernetes {
             _ = self.cache.run(self) => {},
             _ = self.events() => {},
             _ = self.safety_sweeps() => {},
+            _ = self.follow_names() => {},
         }
     }
 
@@ -64,7 +65,7 @@ impl Kubernetes {
         }
     }
 
-    pub(super) async fn events(&self) {
+    pub(crate) async fn events(&self) {
         let mut timers = Timers::default();
         let mut jobs = FuturesUnordered::new();
         let mut active = HashMap::new();
@@ -108,7 +109,7 @@ impl Kubernetes {
         }
     }
 
-    pub(super) async fn reconcile_event(&self, name: &str) -> Result<Option<Instant>> {
+    pub(crate) async fn reconcile_event(&self, name: &str) -> Result<Option<Instant>> {
         let (change, deadline) = self.plan(name)?;
         if change {
             self.reconcile_live(name).await?;
@@ -133,6 +134,7 @@ impl Kubernetes {
         } else {
             pod::startup_delay(cr).map(|delay| Instant::now() + delay)
         };
+        let differs = self.policy_differs(cr, snapshot.policy(&child));
         let change = if persistent {
             let live = Live {
                 claim: snapshot.claim(&child).cloned(),
@@ -144,6 +146,6 @@ impl Kubernetes {
         } else {
             ephemeral_change(cr, snapshot.pod(&child))
         };
-        Ok((change, deadline))
+        Ok((change || differs, deadline))
     }
 }

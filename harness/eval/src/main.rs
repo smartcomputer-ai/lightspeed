@@ -15,9 +15,9 @@ use async_trait::async_trait;
 use casefile::{EvalCase, FileExpectation, SetupFile, load_cases};
 use clap::{Parser, Subcommand};
 use harness::{
-    ContextConfig, ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextMessageRole,
-    CoreAgentCodec, CoreAgentCommand, CoreAgentEntry, GenerationConfig, LimitsConfig,
-    ModelSelection, ProviderApiKind, RunConfig, SessionConfig, SessionId, ToolId, ToolSpec,
+    ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextMessageRole, CoreAgentCodec,
+    CoreAgentCommand, CoreAgentEntry, ModelOptions, ModelSelection, ProviderApiKind, RunConfig,
+    SessionConfig, SessionId, ToolId, ToolSpec,
     storage::{
         BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, ReadSessionEvents,
         SessionStore,
@@ -45,7 +45,7 @@ use tools::{
 
 const CASES_ROOT: &str = "harness/eval/cases";
 const DEFAULT_OPENAI_MODEL: &str = "gpt-6.2-sol";
-const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5";
+const DEFAULT_ANTHROPIC_MODEL: &str = "claude-opus-5-6";
 const DEFAULT_PROVIDER_ID: &str = "openai";
 const EVAL_INSTRUCTIONS: &str = "\
 You are running inside the Lightspeed agent eval harness.
@@ -604,6 +604,7 @@ impl EvalRuntime {
         self.drive(
             session_id.clone(),
             CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: self.config.clone(),
             },
             10,
@@ -649,6 +650,7 @@ impl EvalRuntime {
                     },
                     run_config: RunConfig::default(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                 }),
                 20,
             )
@@ -950,19 +952,11 @@ fn register_eval_toolset(case: &EvalCase) -> Result<RegisteredToolset> {
 
 fn session_config(case: &EvalCase, model: ModelSelection) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: GenerationConfig {
+        options: ModelOptions {
             max_output_tokens: case.run.max_tokens,
             ..Default::default()
         },
-        limits: LimitsConfig {
-            max_turns: case.run.max_turns,
-        },
-        context: ContextConfig {
-            input_limit_tokens: None,
-            compaction: None,
-        },
-        features: Default::default(),
+        ..SessionConfig::new(model)
     }
 }
 
@@ -1406,14 +1400,14 @@ mod tests {
     #[test]
     fn collect_observations_maps_tool_names_to_logical_ids() {
         let mut tool_ids = BTreeMap::new();
-        tool_ids.insert("vfs_read_file".to_string(), "vfs.read_file".to_string());
+        tool_ids.insert("read_file".to_string(), "vfs.read_file".to_string());
         let observations = collect_observations(
             &[
                 test_entry(
                     "item_1",
                     ContextEntryKindView::ToolCall {
                         call_id: "call_1".into(),
-                        name: "vfs_read_file".into(),
+                        name: "read_file".into(),
                     },
                     Some(r#"{"path":"notes/fruit.txt"}"#),
                 ),

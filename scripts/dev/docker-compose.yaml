@@ -76,6 +76,13 @@ services:
         "0.0.0.0",
         "--db-filename",
         "/home/temporal/temporal.db",
+        # By default the server takes up new work at most 20 times per second for
+        # each shard, so that every step of a session waits up to 50 ms.
+        "--dynamic-config-value",
+        "history.transferProcessorMaxPollRPS=1000",
+        # Give the next activity to the worker with the answer to its workflow task.
+        "--dynamic-config-value",
+        "system.enableActivityEagerExecution=true",
       ]
     ports:
       - "${TEMPORAL_PORT:-7233}:7233"

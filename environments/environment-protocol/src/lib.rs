@@ -4,7 +4,7 @@
 //! vocabulary ([`error`]):
 //!
 //! - the **data plane** ([`data`]): the runtime drives envd's filesystem,
-//!   processes, jobs and configured servers; versioned by [`ENVD_PROTOCOL_VERSION`];
+//!   processes and configured servers; versioned by [`ENVD_PROTOCOL_VERSION`];
 //! - the **controller plane** ([`control`]): the runtime drives a provider
 //!   controller's targets; versioned by [`CONTROLLER_PROTOCOL_VERSION`];
 //! - the **registration channel** ([`registration`]): a daemon registers
@@ -19,9 +19,9 @@
 //!
 //! # Conventions
 //!
-//! These rules hold for every plane; the frozen bootstrap surface
-//! ([`registration::ChallengeParams`], [`bootstrap`]) is the one exception
-//! to rule 13.
+//! These rules hold for every plane. The bootstrap surface
+//! ([`registration::ChallengeParams`], [`bootstrap`]) is stricter than rule
+//! 14: it only ever gains members, also with a new version.
 //!
 //! 1. **Framing.** JSON-RPC 2.0 over WebSocket text frames; `initialize`
 //!    first on the data and controller planes; requests may be pipelined
@@ -35,12 +35,11 @@
 //!    `<Verb><Object>Response`. One exception: methods of a family that
 //!    all act on one thing and answer its state share that state as their
 //!    response type, and share one params type when they name only that
-//!    thing (`TransferStatus` and `TransferOperationParams` for
-//!    `transfer/*`, `TargetResponse` for `target/*` and `ingress/*`).
+//!    thing (`TargetResponse` for `target/*` and `ingress/*`).
 //! 4. **Fields.** camelCase; plural nouns for lists; `<qualifier><Noun>Count`
 //!    for counts, `<qualifier>Bytes` for sizes, `…Ms` for durations,
 //!    `…AtMs` for instants, `…Id`/`…Ids` for ids; payload bytes are always
-//!    `data`; one name per relation (`dependsOn`, `truncated`). Positions
+//!    `data`; one name per relation (`truncated`, `stoppedBy`). Positions
 //!    name their unit: `nextOffset` (bytes of one file), `nextIndex`
 //!    (entries), `nextCursor` (opaque); an output page's `next` and `end`
 //!    are byte offsets into the handle's output stream.
@@ -72,12 +71,47 @@
 //!     grouped by family; an absent family or fact is
 //!     `capabilityUnavailable`; an endpoint never silently ignores a
 //!     parameter.
-//! 13. **Decoding.** Strict on every plane: unknown members are rejected,
-//!     and defaults exist only for documented optional knobs.
-//! 14. **Docs and fixtures.** Doc comments use wire names; every params and
+//! 13. **Decoding.** Requests are strict, answers and first messages are
+//!     tolerant.
+//!     - A request or notification with an unknown member, at any depth, is
+//!       refused. Nobody ignores an instruction silently.
+//!     - Unknown members are skipped, at any depth, in every answer (a
+//!       response, an error, a data route's refusal) and in the first
+//!       messages: `initialize`, `registration/challenge` and
+//!       `registration/register`.
+//!     - An enum in an answer that may grow says how a value from a later
+//!       revision is read: `#[serde(other)]` on a variant, and
+//!       `x-lightspeed-unknown-value` in the schema. No enum that a request
+//!       carries does this.
+//!     - Defaults exist only for documented optional members.
+//!
+//!     The types see to it themselves. One that only requests carry has
+//!     `deny_unknown_fields`, any other has not. The few that occur in both
+//!     directions skip unknown members, and requests decode them through a
+//!     strict twin, such as `StrictTreeContent`; their schema shows the
+//!     tolerant side only.
+//! 14. **Versions.** A change is either an addition, and the plane's
+//!     *revision* goes up, or it is breaking, and its *version* does.
+//!
+//!     | Addition | Breaking |
+//!     | --- | --- |
+//!     | A new optional member of an answer | A member is renamed, removed or becomes required |
+//!     | A new method, or a new optional member of a request, that needs a capability | A member or method means something else |
+//!     | A new capability | Another default |
+//!     | A new value of an enum that says how an unknown one is read | A new value of any other enum |
+//!
+//!     Revisions are never compared, because one says when a peer was built
+//!     and not what it can do. Its capabilities do. Something new is only
+//!     sent if the other side's capabilities offer it; a peer that is asked
+//!     for it anyway refuses with `capabilityUnavailable`, or if it does not
+//!     even know it, with `invalidParams` or `methodNotFound`. An answer
+//!     never relies on the other side reading a new member.
+//!     `scripts/release/check-protocol-compatibility.mjs` compares the
+//!     contract with a released one.
+//! 15. **Docs and fixtures.** Doc comments use wire names; every params and
 //!     response type and every enum is documented; `fixtures/` holds one
 //!     params, response and error fixture per method.
-//! 15. **Boundaries.** Wire types are not persistence, workflow or
+//! 16. **Boundaries.** Wire types are not persistence, workflow or
 //!     model-facing types; each layer maps at its own boundary.
 
 pub mod application;
@@ -101,4 +135,7 @@ pub mod routes;
 mod serde_util;
 mod version;
 
-pub use version::{CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_VERSION};
+pub use version::{
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION, ENVD_PROTOCOL_REVISION,
+    ENVD_PROTOCOL_VERSION,
+};

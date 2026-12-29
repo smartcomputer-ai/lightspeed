@@ -1,6 +1,5 @@
-//! Prompt caching on OpenAI Chat Completions, proven against the live API:
-//! with the session id as `prompt_cache_key`, the second request reports
-//! most of the previous prompt as cached, and a tool round trip keeps the
+//! Prompt caching over Chat Completions, proven against DeepSeek: the second request
+//! reports most of the previous prompt as cached, and a tool round trip keeps the
 //! hit.
 
 use std::sync::Arc;
@@ -9,19 +8,18 @@ use std::time::Duration;
 use harness::{
     BlobRef, ContextEntry, ContextEntryId, ContextEntryInput, ContextEntryKey, ContextEntryKind,
     ContextEntrySource, ContextMessageRole, ContextSnapshot, LlmGenerationRequest,
-    LlmGenerationStatus, LlmRequest, LlmUsage, ModelSelection, ProviderApiKind, RunId, SessionId,
-    ToolChoice, ToolId, ToolSpec, TurnId,
+    LlmGenerationStatus, LlmRequest, LlmUsage, ProviderApiKind, RunId, SessionId, ToolChoice,
+    ToolId, ToolSpec, TurnId,
     storage::{BlobStore, InMemoryBlobStore},
 };
-use llm_runtime::{LlmGenerationAdapter, OpenAiCompletionsLlmAdapter, OpenAiCompletionsParams};
+use llm_runtime::{LlmGenerationAdapter, OpenAiCompletionsLlmAdapter};
 use serde_json::json;
 
 mod support;
 
 use support::{
     caching::{MIN_CACHED_SHARE, assert_cached_share, long_instructions},
-    openai_completions_live_client, openai_completions_live_model, openai_completions_params,
-    retrying_openai_completions_client,
+    deepseek_live_adapter, deepseek_live_model,
 };
 
 const CACHE_READ_ATTEMPTS: usize = 3;
@@ -106,11 +104,7 @@ fn retained_context_entry(id: u64, item: &ContextEntryInput) -> ContextEntry {
 fn intent_request(entries: Vec<ContextEntry>) -> LlmRequest {
     LlmRequest {
         code_mode: None,
-        model: ModelSelection {
-            api_kind: ProviderApiKind::OpenAiCompletions,
-            provider_id: "openai".to_owned(),
-            model: openai_completions_live_model(),
-        },
+        model: deepseek_live_model(),
         request_fingerprint: "live-openai-completions-caching".to_owned(),
         context: ContextSnapshot {
             api_kind: ProviderApiKind::OpenAiCompletions,
@@ -121,15 +115,12 @@ fn intent_request(entries: Vec<ContextEntry>) -> LlmRequest {
         tools: Vec::new(),
         tool_choice: None,
         output_limit: Some(256),
-        reasoning_effort: None,
+        // DeepSeek takes a tool choice only without thinking.
+        reasoning_effort: Some("none".to_owned()),
         parallel_tool_use: None,
         processing_tier: None,
         compaction: None,
-        params: Some(openai_completions_params(&OpenAiCompletionsParams {
-            store: Some(false),
-            stream: Some(false),
-            ..Default::default()
-        })),
+        params: None,
         input_types: None,
     }
 }
@@ -144,10 +135,7 @@ fn generation_request(turn_id: u64, request: LlmRequest) -> LlmGenerationRequest
 }
 
 fn adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
-    OpenAiCompletionsLlmAdapter::new(
-        retrying_openai_completions_client(openai_completions_live_client()),
-        blobs,
-    )
+    deepseek_live_adapter(blobs)
 }
 
 async fn generate(
@@ -233,8 +221,8 @@ async fn weather_tool(blobs: &InMemoryBlobStore) -> ToolSpec {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_caching_live_second_turn_reads_the_prefix() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn chat_completions_caching_live_second_turn_reads_the_prefix() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let adapter = adapter(blobs.clone());
     let instructions_ref = text_blob(&blobs, &long_instructions()).await;
@@ -278,8 +266,8 @@ async fn openai_completions_caching_live_second_turn_reads_the_prefix() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_caching_live_tool_round_trip_keeps_the_prefix_warm() {
+#[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
+async fn chat_completions_caching_live_tool_round_trip_keeps_the_prefix_warm() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     let adapter = adapter(blobs.clone());
     let instructions_ref = text_blob(&blobs, &long_instructions()).await;

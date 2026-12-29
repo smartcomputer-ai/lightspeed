@@ -5,7 +5,9 @@ use uuid::Uuid;
 
 use super::*;
 
-type CredentialKey = (EnvironmentId, String);
+mod workspaces;
+
+type VariableKey = (EnvironmentId, String);
 type BindingKey = (Uuid, EnvironmentProviderId);
 
 struct StoredSecret {
@@ -24,7 +26,9 @@ struct RegistryState {
     provider_credentials: BTreeMap<EnvironmentProviderId, SecretValue>,
     bindings: BTreeMap<BindingKey, EnvironmentProviderBindingRecord>,
     environments: BTreeMap<EnvironmentId, EnvironmentRecord>,
-    credentials: BTreeMap<CredentialKey, EnvironmentCredentialRecord>,
+    variables: BTreeMap<VariableKey, EnvironmentVariableRecord>,
+    networks: BTreeMap<EnvironmentId, EnvironmentNetworkRecord>,
+    connections: workspaces::Connections,
     registration_keys: BTreeMap<EnvironmentRegistrationKeyId, StoredRegistrationKey>,
 }
 
@@ -36,6 +40,28 @@ impl RegistryState {
         self.environments
             .values()
             .find(|record| record.request_id.as_ref() == Some(request_id))
+    }
+
+    /// The environment, unless it is unknown or closed.
+    fn changeable(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<&EnvironmentRecord, EnvironmentRegistryError> {
+        let record = self
+            .environments
+            .get(environment_id)
+            .ok_or_else(|| not_found("environment", environment_id))?;
+        if record.state == EnvironmentState::Closed {
+            return invalid(format!("environment {environment_id} is closed"));
+        }
+        Ok(record)
+    }
+
+    fn network(&self, environment_id: &EnvironmentId) -> EnvironmentNetworkRecord {
+        self.networks
+            .get(environment_id)
+            .cloned()
+            .unwrap_or_else(|| EnvironmentNetworkRecord::unset(environment_id.clone()))
     }
 
     fn by_daemon_public_key(&self, daemon_public_key: &str) -> Option<&EnvironmentRecord> {
@@ -127,6 +153,7 @@ impl RegistryState {
 pub struct InMemoryEnvironmentRegistryStore {
     universe_id: Uuid,
     state: RwLock<RegistryState>,
+    surroundings: workspaces::Surroundings,
 }
 
 impl Default for InMemoryEnvironmentRegistryStore {
@@ -144,6 +171,7 @@ impl InMemoryEnvironmentRegistryStore {
         Self {
             universe_id,
             state: RwLock::new(RegistryState::default()),
+            surroundings: workspaces::Surroundings::default(),
         }
     }
 
@@ -199,6 +227,9 @@ fn change_environment(
     }
     candidate.validate()?;
     *stored = candidate.clone();
+    if !candidate.keeps_workspaces() {
+        state.connections.end_all(environment_id);
+    }
     Ok((candidate, true))
 }
 
@@ -400,8 +431,20 @@ impl EnvironmentStore for InMemoryEnvironmentRegistryStore {
         if !bound {
             return invalid("environment provider is not available to this universe");
         }
-        let record = request.record()?;
-        state.insert_new(record)
+        let record = state.insert_new(request.record()?)?;
+        for variable in request.variable_records()? {
+            state.variables.insert(
+                (variable.environment_id.clone(), variable.name.clone()),
+                variable,
+            );
+        }
+        if let Some(network) = request.network_record()? {
+            state
+                .networks
+                .insert(network.environment_id.clone(), network);
+        }
+        state.connections.insert_new(&request)?;
+        Ok(record)
     }
 
     async fn create_external_environment(
@@ -758,10 +801,17 @@ impl EnvironmentStore for InMemoryEnvironmentRegistryStore {
                 id: target_id.to_string(),
             });
         }
-        change_environment(&mut state, &request.environment_id, |record| {
+        let (record, _) = change_environment(&mut state, &request.environment_id, |record| {
             request.apply(record)
-        })
-        .map(|(record, _)| record)
+        })?;
+        if let Some(network) = state.networks.get_mut(&request.environment_id)
+            && network.is_applied(record.reported_network())
+        {
+            network.next_attempt_at_ms = None;
+            network.attempts = 0;
+            network.message = None;
+        }
+        Ok(record)
     }
 
     async fn schedule_environment_attempt(
@@ -967,54 +1017,123 @@ fn secret_known(state: &RegistryState, secret_hash: &str) -> bool {
 }
 
 #[async_trait]
-impl EnvironmentCredentialStore for InMemoryEnvironmentRegistryStore {
-    async fn bind_credential(
+impl EnvironmentVariableStore for InMemoryEnvironmentRegistryStore {
+    async fn put_variables(
         &self,
-        record: PutEnvironmentCredential,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
-        let record = record.into_record();
-        record.validate()?;
+        request: PutEnvironmentVariables,
+    ) -> Result<Vec<EnvironmentVariableRecord>, EnvironmentRegistryError> {
         let mut state = self.write_state()?;
-        if !state.environments.contains_key(&record.environment_id) {
-            return Err(not_found("environment", &record.environment_id));
-        }
-        let key = (record.environment_id.clone(), record.env_name.clone());
-        let record = if let Some(existing) = state.credentials.get(&key) {
-            EnvironmentCredentialRecord {
-                created_at_ms: existing.created_at_ms,
-                ..record
-            }
-        } else {
-            record
-        };
-        state.credentials.insert(key, record.clone());
-        Ok(record)
-    }
-
-    async fn list_credentials(
-        &self,
-        request: ListEnvironmentCredentials,
-    ) -> Result<Vec<EnvironmentCredentialRecord>, EnvironmentRegistryError> {
-        Ok(self
-            .read_state()?
-            .credentials
+        state.changeable(&request.environment_id)?;
+        let existing: Vec<_> = state
+            .variables
             .values()
             .filter(|record| record.environment_id == request.environment_id)
+            .cloned()
+            .collect();
+        let records = request.records(&existing)?;
+        for record in &records {
+            state.variables.insert(
+                (record.environment_id.clone(), record.name.clone()),
+                record.clone(),
+            );
+        }
+        Ok(records)
+    }
+
+    async fn list_variables(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<Vec<EnvironmentVariableRecord>, EnvironmentRegistryError> {
+        Ok(self
+            .read_state()?
+            .variables
+            .values()
+            .filter(|record| record.environment_id == *environment_id)
             .cloned()
             .collect())
     }
 
-    async fn unbind_credential(
+    async fn delete_variable(
         &self,
         environment_id: &EnvironmentId,
-        env_name: &str,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError> {
+        name: &str,
+    ) -> Result<EnvironmentVariableRecord, EnvironmentRegistryError> {
         self.write_state()?
-            .credentials
-            .remove(&(environment_id.clone(), env_name.to_owned()))
-            .ok_or_else(|| EnvironmentRegistryError::NotFound {
-                kind: "environment_credential",
-                id: format!("{environment_id}/{env_name}"),
+            .variables
+            .remove(&(environment_id.clone(), name.to_owned()))
+            .ok_or_else(|| not_found("environment_variable", &format!("{environment_id}/{name}")))
+    }
+}
+
+#[async_trait]
+impl EnvironmentNetworkStore for InMemoryEnvironmentRegistryStore {
+    async fn read_network(
+        &self,
+        environment_id: &EnvironmentId,
+    ) -> Result<EnvironmentNetworkRecord, EnvironmentRegistryError> {
+        let state = self.read_state()?;
+        if !state.environments.contains_key(environment_id) {
+            return Err(not_found("environment", environment_id));
+        }
+        Ok(state.network(environment_id))
+    }
+
+    async fn change_network(
+        &self,
+        request: ChangeEnvironmentNetwork,
+    ) -> Result<EnvironmentNetworkRecord, EnvironmentRegistryError> {
+        let mut state = self.write_state()?;
+        let provisioned = state
+            .changeable(&request.environment_id)?
+            .provisioned()
+            .is_some();
+        let mut record = state.network(&request.environment_id);
+        if request.apply(&mut record, provisioned)? {
+            state
+                .networks
+                .insert(record.environment_id.clone(), record.clone());
+        }
+        Ok(record)
+    }
+
+    async fn schedule_network_attempt(
+        &self,
+        request: ScheduleNetworkAttempt,
+    ) -> Result<EnvironmentNetworkRecord, EnvironmentRegistryError> {
+        let mut state = self.write_state()?;
+        let mut record = state.network(&request.environment_id);
+        if request.apply(&mut record) {
+            state
+                .networks
+                .insert(record.environment_id.clone(), record.clone());
+        }
+        Ok(record)
+    }
+
+    async fn list_network_work(
+        &self,
+        now_ms: i64,
+        limit: u32,
+    ) -> Result<Vec<EnvironmentRecord>, EnvironmentRegistryError> {
+        let state = self.read_state()?;
+        let mut due: Vec<_> = state
+            .networks
+            .values()
+            .filter_map(|network| {
+                let at_ms = network
+                    .next_attempt_at_ms
+                    .filter(|at_ms| *at_ms <= now_ms)?;
+                let record = state.environments.get(&network.environment_id)?;
+                (record.state == EnvironmentState::Open).then_some((at_ms, record))
             })
+            .collect();
+        due.sort_by(|left, right| {
+            (left.0, &left.1.environment_id).cmp(&(right.0, &right.1.environment_id))
+        });
+        Ok(due
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, record)| record.clone())
+            .collect())
     }
 }

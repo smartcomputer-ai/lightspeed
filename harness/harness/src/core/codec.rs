@@ -15,6 +15,7 @@ const CORE_AGENT_SCHEMA_VERSION: u32 = 1;
 pub mod event_kind {
     pub const LIFECYCLE_OPENED: &str = "lightspeed.core.lifecycle.opened";
     pub const LIFECYCLE_CONFIG_CHANGED: &str = "lightspeed.core.lifecycle.config_changed";
+    pub const LIFECYCLE_CONFIG_REFUSED: &str = "lightspeed.core.lifecycle.config_refused";
     pub const LIFECYCLE_CLOSED: &str = "lightspeed.core.lifecycle.closed";
 
     pub const RUN_ACCEPTED: &str = "lightspeed.core.run.accepted";
@@ -23,6 +24,7 @@ pub mod event_kind {
     pub const RUN_STEERING_ACCEPTED: &str = "lightspeed.core.run.steering_accepted";
     pub const RUN_CANCELLATION_REQUESTED: &str = "lightspeed.core.run.cancellation_requested";
     pub const RUN_COMPLETED: &str = "lightspeed.core.run.completed";
+    pub const RUN_RUNNING_COMMANDS_RAISED: &str = "lightspeed.core.run.running_commands_raised";
     pub const RUN_FAILED: &str = "lightspeed.core.run.failed";
     pub const RUN_CANCELLED: &str = "lightspeed.core.run.cancelled";
     pub const RUN_FORCE_CANCELLED: &str = "lightspeed.core.run.force_cancelled";
@@ -79,6 +81,7 @@ pub mod event_kind {
     pub const PROMISE_FAILED: &str = "lightspeed.core.promise.failed";
     pub const PROMISE_CANCELLED: &str = "lightspeed.core.promise.cancelled";
     pub const PROMISE_DETACHED: &str = "lightspeed.core.promise.detached";
+    pub const PROMISE_DELIVERED: &str = "lightspeed.core.promise.delivered";
 
     pub const WORKFLOW_TOOL_CONFIG_DECLARED_BINDINGS_ADMITTED: &str =
         "lightspeed.core.workflow_tool_config.declared_bindings_admitted";
@@ -114,6 +117,11 @@ impl CoreAgentCodec {
     pub fn decode_event(&self, event: &StoredEvent) -> Result<CoreAgentEvent, CodecError> {
         ensure_core_agent_event_envelope(&event.kind, event.version)?;
         serde_json::from_value(event.payload.clone()).map_err(codec_failure)
+    }
+
+    /// Whether `event` puts entries into the context, read off its envelope.
+    pub fn adds_context_entries(event: &StoredEvent) -> bool {
+        event.kind == event_kind::CONTEXT_ENTRIES_APPLIED
     }
 
     pub fn encode_joins(&self, joins: &CoreAgentJoins) -> StoredJoins {
@@ -214,6 +222,7 @@ fn core_agent_event_envelope_kind(event: &CoreAgentEvent) -> &'static str {
         CoreAgentEvent::Lifecycle(event) => match event {
             CoreAgentLifecycleEvent::Opened { .. } => event_kind::LIFECYCLE_OPENED,
             CoreAgentLifecycleEvent::ConfigChanged { .. } => event_kind::LIFECYCLE_CONFIG_CHANGED,
+            CoreAgentLifecycleEvent::ConfigRefused { .. } => event_kind::LIFECYCLE_CONFIG_REFUSED,
             CoreAgentLifecycleEvent::Closed => event_kind::LIFECYCLE_CLOSED,
         },
         CoreAgentEvent::Run(event) => match event {
@@ -223,6 +232,7 @@ fn core_agent_event_envelope_kind(event: &CoreAgentEvent) -> &'static str {
             RunEvent::SteeringAccepted { .. } => event_kind::RUN_STEERING_ACCEPTED,
             RunEvent::CancellationRequested { .. } => event_kind::RUN_CANCELLATION_REQUESTED,
             RunEvent::Completed { .. } => event_kind::RUN_COMPLETED,
+            RunEvent::RunningCommandsRaised { .. } => event_kind::RUN_RUNNING_COMMANDS_RAISED,
             RunEvent::Failed { .. } => event_kind::RUN_FAILED,
             RunEvent::Cancelled { .. } => event_kind::RUN_CANCELLED,
             RunEvent::ForceCancelled { .. } => event_kind::RUN_FORCE_CANCELLED,
@@ -279,6 +289,7 @@ fn core_agent_event_envelope_kind(event: &CoreAgentEvent) -> &'static str {
             PromiseEvent::Failed { .. } => event_kind::PROMISE_FAILED,
             PromiseEvent::Cancelled { .. } => event_kind::PROMISE_CANCELLED,
             PromiseEvent::Detached { .. } => event_kind::PROMISE_DETACHED,
+            PromiseEvent::Delivered { .. } => event_kind::PROMISE_DELIVERED,
         },
         CoreAgentEvent::WorkflowToolConfig(event) => match event {
             WorkflowToolConfigEvent::DeclaredBindingsAdmitted { .. } => {
@@ -402,6 +413,7 @@ mod tests {
         let kinds = [
             event_kind::LIFECYCLE_OPENED,
             event_kind::LIFECYCLE_CONFIG_CHANGED,
+            event_kind::LIFECYCLE_CONFIG_REFUSED,
             event_kind::LIFECYCLE_CLOSED,
             event_kind::RUN_ACCEPTED,
             event_kind::RUN_STARTED,

@@ -2,7 +2,7 @@
 //! handshake.
 //!
 //! Operational ceilings that a deployment configures (request concurrency,
-//! retention, wait, scan and transfer maxima) are not constants: the data
+//! retention, wait and scan maxima) are not constants: the data
 //! plane advertises them in `initialize` as
 //! [`DataLimits`](crate::data::handshake::DataLimits). Caller quotas are
 //! required fields on each request, and a value above an advertised ceiling
@@ -60,10 +60,12 @@ pub const MAX_DATA_ROUTE_HOLD_MS: u64 = 5_000;
 /// Receivers clamp a larger value to it.
 pub const RETRY_AFTER_MAX_SECS: u64 = 60;
 
-/// Most chunks plus gaps in one `process/read` page, and across all entries
-/// of one `job/read` response. A page that reaches it ends early and loses
-/// nothing: `next` says where to continue.
+/// Most chunks plus gaps in one `process/read` page. A page that reaches it
+/// ends early and loses nothing: `next` says where to continue.
 pub const MAX_PAGE_CHUNKS: u32 = 4096;
+
+/// Most ids in one `process/wait`.
+pub const MAX_WAIT_PROCESSES: u32 = 64;
 
 /// Budget, in encoded bytes, for a maximum-sized server message and stderr
 /// tail together, and for the variable part of a filesystem walk's result:
@@ -74,7 +76,7 @@ pub const MAX_PAGE_CHUNKS: u32 = 4096;
 /// stays below [`MAX_MESSAGE_BYTES`] with room for its fixed members.
 pub const MAX_RESULT_BYTES: u64 = 12 * 1024 * 1024;
 
-/// Most skipped entries a scan root or transfer lists by path; the total is
+/// Most skipped entries a scan root lists by path; the total is
 /// always counted in `skippedEntryCount`.
 pub const MAX_LISTED_SKIPS: u32 = 100;
 

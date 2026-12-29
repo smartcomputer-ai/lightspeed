@@ -411,11 +411,12 @@ mod tests {
             &bot(false),
             &trigger(
                 BotTriggerSpec::Poll {
-                    source: api::PollSource::Exec {
-                        environment_id: None,
-                        argv: vec!["ls".to_owned()],
-                        cwd: None,
-                        timeout_ms: None,
+                    source: api::PollSource::Http {
+                        url: "https://api.example.com/issues".to_owned(),
+                        method: Default::default(),
+                        headers: Default::default(),
+                        auth: None,
+                        body: None,
                     },
                     interval_ms: 120_000,
                     items: None,

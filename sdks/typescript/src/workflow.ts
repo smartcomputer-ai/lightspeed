@@ -168,17 +168,6 @@ export function sessionWorkflowId(
   return `${normalizeUniverseId(universeId)}/${sessionId}`;
 }
 
-/** Compose the stable Temporal workflow id of an environment job group. */
-export function environmentJobWorkflowId(
-  universeId: string,
-  environmentId: string,
-  jobGroupId: string,
-): string {
-  requireNonEmpty(environmentId, "environmentId");
-  requireNonEmpty(jobGroupId, "jobGroupId");
-  return `${normalizeUniverseId(universeId)}/envjob-${environmentId}-${jobGroupId}`;
-}
-
 /** Split a canonical session workflow id, returning undefined for other ids. */
 export function splitWorkflowId(
   workflowId: string,

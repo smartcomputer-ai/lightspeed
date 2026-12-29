@@ -11,7 +11,7 @@ import { Refusal, commandRuntime } from "./command-runtime.js";
 
 type Json = Record<string, unknown>;
 const missing = (what: string) => () => { throw new Refusal(404, "notFound", `no ${what}`); };
-const STORED = { profileId: "support", displayName: "Support", revision: 4, createdAtMs: 1, updatedAtMs: 2, config: { features: { vfs: { version: 1, workspaces: [{ path: "/files", workspaceId: "files", access: "read" }] } } } };
+const STORED = { profileId: "support", displayName: "Support", revision: 4, createdAtMs: 1, updatedAtMs: 2, workspaces: { attached: [{ path: "/files", workspaceId: "files", access: "read" }] } };
 const put = { "profiles/put": ({ profile }: Json) => ({ profile: { ...profile as object, revision: 5, createdAtMs: 1, updatedAtMs: 3 } }) };
 const writes = (calls: { operation: string }[]) => calls.filter(({ operation }) => /put|create|update|commit/.test(operation)).map(({ operation }) => operation);
 
@@ -28,15 +28,34 @@ it("lists, reads, deletes and exports profiles", async () => {
   expect(await empty.run("profile", "list")).toBe("No profiles found.\n");
 });
 
+it("lists the revisions of a profile and reads an earlier one", async () => {
+  const revisions = [{ revision: 3, displayName: "Support\x1b[2J", description: "Answers", savedAtMs: 3_000 }, { revision: 2, savedAtMs: 2_000 }];
+  const { calls, run, json } = await commandRuntime(profileCommand, {
+    "profiles/revisions/list": ({ before }) => before ? { revisions: [] } : { revisions, nextBefore: 2 },
+    "profiles/read": ({ revision }) => ({ profile: { ...STORED, revision: Number(revision) } }),
+  });
+  expect(await run("profile", "revision", "list", "support")).toBe(
+    "REVISION  TIME                      NAME              DESCRIPTION\n"
+    + "3         1970-01-01T00:00:03.000Z  Support\\u{1b}[2J  Answers\n"
+    + "2         1970-01-01T00:00:02.000Z  —                 —\n"
+    + "Older ones: --before 2\n");
+  expect(await run("profiles", "revisions", "list", "support", "--before", "2", "--limit", "5")).toBe("No revisions found.\n");
+  expect(calls.at(-1)).toMatchObject({ operation: "profiles/revisions/list", params: { profileId: "support", before: "2", limit: "5" } });
+  expect(await json("profile", "revision", "list", "support")).toEqual({ revisions, nextBefore: 2 });
+  expect(await json("profile", "read", "support", "--revision", "2")).toMatchObject({ revision: 2 });
+  expect(calls.at(-1)).toMatchObject({ operation: "profiles/read", params: { profileId: "support", revision: "2" } });
+  await expect(run("profile", "read", "support", "--revision", "last")).rejects.toThrow();
+});
+
 describe("a profile document", () => {
   it("is refused with the place of the mistake before anything is sent", async () => {
     const { requests, run, write } = await commandRuntime(profileCommand);
     for (const [document, message] of [
       ["{", "is not valid JSON"], ["3", "The profile is not valid: must be an object."], ["[]", "holds no profile"], ['{"displayName":"x"}', "profileId is missing"], ['{"profileId":"-x"}', 'Invalid profile ID "-x"'],
-      ['[{"profileId":"a"},{"profileId":"a"}]', "has profile a twice"], ['[{"profileId":"a"},{"profileId":"b","config":{"features":{"vsf":{}}}}]', "Profile 2 is not valid: config.features.vsf is not a known field."],
-      ['{"profileId":"a","config":{"limits":{"maxTurns":"3"}}}', "config.limits.maxTurns must be a whole number"], ['{"profileId":"a","instructions":{"type":"text","txt":"x"}}', "instructions.text is missing"],
-      ['{"profileId":"a","instructions":{"type":"file"}}', 'instructions.type must be "text" or "textRef".'],
-      ['{"profileId":"a","provision":{"vfs":[{"path":"x"}]}}', "The profile's provision is not valid: vfs.0.linkPath is missing."], ['{"profileId":"a","provision":{"vfs":[{"path":"x","linkPath":"/x","mode":"copy"}]}}', 'must be one of "workspace", "snapshot"'],
+      ['[{"profileId":"a"},{"profileId":"a"}]', "has profile a twice"], ['[{"profileId":"a"},{"profileId":"b","tools":{"webSerch":{}}}]', "Profile 2 is not valid: tools.webSerch is not a known field."],
+      ['{"profileId":"a","subagents":{"maxDepth":"3"}}', "subagents.maxDepth must be a whole number"], ['{"profileId":"a","instructions":{"type":"text","text":"x"}}', "instructions must be text"],
+      ['{"profileId":"a","config":{}}', "config is not a known field"], ['{"profileId":"a","environmentUse":{}}', "environmentUse.access is missing"],
+      ['{"profileId":"a","provision":{"workspaces":[{"path":"x"}]}}', "The profile's provision is not valid: workspaces.0.linkPath is missing."], ['{"profileId":"a","provision":{"vfs":[]}}', "vfs is not a known field"],
     ] as const) {
       await write("profile.json", document);
       for (const verb of ["import", "check"]) await expect(run("profile", verb, "profile.json"), document).rejects.toThrow(message);
@@ -57,17 +76,17 @@ describe("a profile document", () => {
 
   it("leaves a profile alone that says the same in other words", async () => {
     const { calls, json } = await commandRuntime(profileCommand, { ...put, "profiles/read": () => ({ profile: STORED }), "vfs/workspaces/read": () => ({ workspace: {} }) });
-    const same = { $schema: "x", profileId: "support", displayName: "Support", description: null, metadata: {}, config: { model: null, features: { vfs: { workspaces: STORED.config.features.vfs.workspaces } } } };
+    const same = { $schema: "x", profileId: "support", displayName: "Support", description: null, metadata: {}, model: null, tools: { timers: false }, workspaces: { ...STORED.workspaces, skills: false } };
     expect(await json("profile", "import", JSON.stringify(same))).toMatchObject({ revision: 4 });
     expect(writes(calls)).toEqual([]);
-    // An empty feature grants it, so it is not the same as none.
-    await json("profile", "import", JSON.stringify({ ...same, config: { features: { ...same.config.features, web: {} } } }));
+    // An empty web search turns it on, so it is not the same as none.
+    await json("profile", "import", JSON.stringify({ ...same, tools: { webSearch: {} } }));
     expect(writes(calls)).toEqual(["profiles/put"]);
   });
 
   it("writes no profile while one of them refers to something that does not exist", async () => {
     const { calls, run } = await commandRuntime(profileCommand, { ...put, "profiles/read": missing("profile"), "mcp/servers/read": missing("server") });
-    const document = JSON.stringify([{ profileId: "a" }, { profileId: "b", config: { features: { mcp: { servers: [{ serverId: "linear" }] } } } }]);
+    const document = JSON.stringify([{ profileId: "a" }, { profileId: "b", mcpServers: ["linear"] }]);
     await expect(run("profile", "import", document)).rejects.toThrow("No profile was written. The check found 1 error(s).");
     expect(writes(calls)).toEqual([]);
     await run("profile", "import", document, "--no-check");
@@ -85,12 +104,12 @@ describe("local folders", () => {
       ...put, "profiles/read": missing("profile"), "blobs/has": () => ({ blobs: [{ blobRef: ref, exists: false }] }), "blobs/put": () => ({ blobs: [{ blobRef: ref, bytes: 5 }] }),
       "vfs/snapshots/commit": () => ({ snapshotRef: "sha256:new", files: 1, bytes: 5 }), "vfs/snapshots/read": () => ({}), "vfs/workspaces/read": missing("workspace"), "vfs/workspaces/create": () => ({ workspace: {} }), "vfs/workspaces/update": () => ({ workspace: {} }), ...answers,
     });
-    const document = async (vfs: Json[], workspaces: Json[] = []) => {
+    const document = async (folders: Json[], attached: Json[] = []) => {
       const path = join(dir, "profile.json");
-      await writeFile(path, JSON.stringify({ profileId: "support", provision: { vfs, validate: { workspaces: false } }, config: { features: { vfs: { workspaces } } } }));
+      await writeFile(path, JSON.stringify({ profileId: "support", provision: { workspaces: folders, validate: { workspaces: false } }, workspaces: { skills: true, attached } }));
       return path;
     };
-    const attached = () => (runtime.calls.at(-1)!.params as { profile: typeof STORED }).profile.config.features.vfs.workspaces;
+    const attached = () => (runtime.calls.at(-1)!.params as { profile: typeof STORED }).profile.workspaces.attached;
     return { ...runtime, dir, document, attached };
   }
 
@@ -116,10 +135,16 @@ describe("local folders", () => {
     expect(writes(calls)).not.toContain("vfs/workspaces/update");
   });
 
-  it("become snapshots that nobody can edit", async () => {
-    const { run, document, attached } = await folders();
-    await run("profile", "import", await document([{ path: "files", linkPath: "/files", mode: "snapshot" }, { path: "files", linkPath: "/more", mode: "snapshot" }], [{ path: "/files", workspaceId: "own", access: "edit" }]));
-    expect(attached()).toEqual([{ path: "/files", access: "read", snapshotRef: "sha256:new" }, { path: "/more", access: "read", snapshotRef: "sha256:new" }]);
+  it("need no workspaces section, and do not go together with an environment", async () => {
+    const { run, dir, attached } = await folders();
+    const provision = { workspaces: [{ path: "files", linkPath: "/files" }] };
+    const file = join(dir, "profile.json");
+    await writeFile(file, JSON.stringify({ profileId: "support", provision }));
+    await run("profile", "import", file, "--no-check");
+    expect(attached()).toEqual([{ path: "/files", access: "edit", workspaceId: "profile_support_files" }]);
+    await writeFile(file, JSON.stringify({ profileId: "support", provision, environmentUse: { access: "read" } }));
+    const checked = await run("profile", "check", file).catch((error: Error) => error.message);
+    expect(checked).toContain("The check found 1 error(s).");
   });
 
   it("never share a workspace, whose files they would replace", async () => {
@@ -147,7 +172,7 @@ describe("local folders", () => {
     await expect(run("profile", "import", await document([{ path: "files", linkPath: "/files" }, ...bad]))).rejects.toThrow("No profile was written. The check found 5 error(s).");
     await chmod(join(dir, "locked"), 0o700);
     await expect(run("profile", "check", await document(bad.slice(0, 1)))).rejects.toThrow("The check found 1 error(s).");
-    await expect(run("profile", "import", '{"profileId":"a","provision":{"vfs":[{"path":"/","linkPath":"/a"}]}}')).rejects.toThrow("No profile was written.");
+    await expect(run("profile", "import", '{"profileId":"a","environmentUse":{"access":"read"},"provision":{"workspaces":[{"path":"/","linkPath":"/a"}]}}')).rejects.toThrow("No profile was written.");
     expect(calls).toEqual([]);
   });
 });
@@ -157,19 +182,19 @@ describe("checking what a profile refers to", () => {
     const answers = { "mcp/servers/read": missing("server"), "vfs/workspaces/read": missing("workspace") };
     const { calls, run, runWith } = await commandRuntime(profileCommand, answers);
     expect(await run("profile", "check", '{"profileId":"a"}')).toBe("Profile validation passed.\n");
-    const config = { features: { mcp: { servers: [{ serverId: "linear" }] }, vfs: { workspaces: [{ path: "/a", access: "read", workspaceId: "gone" }, { path: "/b", access: "read" }] }, environments: { environments: [{ inherit: true, access: "edit" }] } } };
-    await expect(run("profile", "check", JSON.stringify({ profileId: "a", config }))).rejects.toThrow("The check found 3 error(s).");
+    const profile = { profileId: "a", mcpServers: ["linear"], workspaces: { attached: [{ path: "/a", access: "read", workspaceId: "gone" }] }, environment: { directory: "shop" } };
+    await expect(run("profile", "check", JSON.stringify(profile))).rejects.toThrow("The check found 2 error(s).");
     expect(calls.map(({ operation }) => operation)).toEqual(["vfs/workspaces/read", "mcp/servers/read"]);
-    const skipped = await runWith({}, "profile", "check", "--json", JSON.stringify({ profileId: "a", config, provision: { validate: { mcp: false, workspaces: false } } }));
+    const skipped = await runWith({}, "profile", "check", "--json", JSON.stringify({ ...profile, provision: { validate: { mcpServers: false, workspaces: false } } }));
     expect(JSON.parse(skipped.out)).toEqual({ valid: true, notes: [], warnings: [], errors: [] });
   });
 
-  it("looks at every environment it names", async () => {
+  it("looks at the environment it names", async () => {
     const { runWith } = await commandRuntime(profileCommand, {
       "environments/providers/list": () => ({ providers: [] }),
       "environments/read": ({ environmentId }) => ({ environment: { environmentId, state: "open", status: "paused", source: { type: "provisioned", providerId: "incus", templateId: "linux" } } }),
     });
-    const document = [{ profileId: "a", config: { features: { environments: { environments: [{ environmentId: "devbox", access: "edit" }] } } } }];
+    const document = [{ profileId: "a", environment: { environmentId: "devbox" }, environmentUse: { access: "edit" } }];
     expect(await runWith({}, "profile", "check", JSON.stringify(document))).toEqual({
       out: "Profile validation passed.\n", err: "note: profile a: environment devbox is paused; it wakes on use\nwarning: profile a: environment devbox: provider incus is not available to this universe\n",
     });
@@ -193,7 +218,7 @@ describe("checking what a profile refers to", () => {
 
 it("compares documents by what they mean", async () => {
   const { canonical } = await loadApiSchema();
-  const meaning = (value: unknown) => canonical(value, { $ref: "InlineAgentProfile" });
-  expect(meaning({ displayName: null, metadata: {}, unknown: 1, config: { features: { vfs: { version: 1, workspaces: [] }, environments: { selection: false } } } })).toEqual({ config: { features: { vfs: {}, environments: {} } } });
-  expect(meaning({ metadata: { a: "" }, instructions: { type: "text", text: "" }, config: { features: { vfs: { version: 2 } } } })).toEqual({ metadata: { a: "" }, instructions: { type: "text", text: "" }, config: { features: { vfs: { version: 2 } } } });
+  const meaning = (value: unknown) => canonical(value, { $ref: "AgentProfileInput" });
+  expect(meaning({ displayName: null, metadata: {}, unknown: 1, workspaces: { attached: [] }, tools: { webFetch: false, webSearch: {} }, environmentUse: null })).toEqual({ workspaces: {}, tools: { webSearch: {} } });
+  expect(meaning({ metadata: { a: "" }, instructions: "", environmentUse: { access: "read", skills: false } })).toEqual({ metadata: { a: "" }, instructions: "", environmentUse: { access: "read" } });
 });

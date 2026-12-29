@@ -140,7 +140,7 @@ powered-down targets (see below).
   `idle` policy. `memory` and `disk` must be whole Incus sizes such as
   `4GiB`; the provider converts them to bytes at startup.
 - Cloud-init sets `LIGHTSPEED_ENVD_STATE_DIR=/var/lib/lightspeed-envd`, so the
-  daemon key and job records live outside the agent's `/workspace`.
+  daemon key and records live outside the agent's `/workspace`.
 - Incus API failures answer `unavailable`, which the runtime retries.
 - The provider advertises `power`, and `ingress` when an `ingress` block is
   configured.
@@ -178,18 +178,22 @@ Every `idleCheckSeconds` (default 60) the provider visits each target with a
 policy:
 
 - A running target's idle time is envd's `env/getIdle` report, read over
-  the guest network. Running processes, jobs and processes a command left
+  the guest network. Running processes and processes a command left
   running hold it at zero, so they keep the target awake.
 - A paused or stopped target has no envd to ask. The provider continues
   from the idle time it measured when it powered the target down, kept in
   memory; after a provider restart, or for a target someone else powered
   down, it starts from zero.
-- A target with a data connection in progress, or with a dial waking it, is
-  never powered down or closed.
-- A target a dial woke is left alone for a grace of `idleCheckSeconds`, at
-  least 30 seconds, after that dial's connection ends. Unpausing does not
-  reset envd's idle time, so the grace keeps the next pass from pausing the
-  target again before the caller's first call arrives.
+- An open data connection does not keep a target awake, because Lightspeed
+  leaves connections open between two requests. Before the provider powers a
+  target down or closes it, it closes the target's data connections and reads
+  the idle time once more. A request that arrived until then keeps the target
+  as it is. The next request dials again, which wakes the target.
+- A target that is being dialed is never powered down or closed. If the dial
+  woke it, it is left alone for a grace of `idleCheckSeconds`, at least 30
+  seconds, after the dial was answered. Unpausing does not reset envd's idle
+  time, so the grace keeps the next pass from pausing the target again before
+  the caller's first call arrives.
 
 The most escalated threshold the idle time has reached is applied when it
 goes beyond the target's current power: pause, then stop, then close. An

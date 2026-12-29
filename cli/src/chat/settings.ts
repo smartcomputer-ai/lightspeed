@@ -1,4 +1,4 @@
-import type { FeaturesConfig, GenerationConfig, ModelConfig, RunStartConfig, SessionConfig } from "@lightspeed-ai/sdk";
+import type { AgentConfig, ModelConfig, RunModelOptions, RunStartConfig } from "@lightspeed-ai/sdk";
 import { CliError, UsageError } from "../output.js";
 
 /** What the person chose for this chat. Whatever is absent is left to the session, the model or the universe. */
@@ -8,7 +8,7 @@ export interface ChatSettings {
   maxTokens?: number;
   webSearch: boolean;
   webFetch: boolean;
-  /** Grant no features at all: the model and its runs only. */
+  /** Grant nothing at all: only the model. */
   bare: boolean;
 }
 
@@ -59,34 +59,30 @@ export function parseMaxTokens(value: string): number | undefined {
 }
 
 /**
- * Features are off on the server unless a client grants them. The chat grants
- * a useful set: files with prompts, web access and timers. File tools appear
- * once a workspace is attached.
+ * What a new session can do when neither a profile nor a configuration says so. On the
+ * server, everything is off unless a client grants it. The chat grants a useful
+ * set: web access, timers, and files with their instructions. Those are on the
+ * session's environment if it has one, and otherwise in workspaces that are
+ * attached later.
  */
-export function sessionConfig(settings: ChatSettings): SessionConfig {
-  const { webFetch } = settings;
-  const webSearch = settings.webSearch && (!settings.model || ["openai:responses", "anthropic:messages"].includes(settings.model.apiKind));
-  const features: FeaturesConfig = {
-    vfs: { prompts: {} },
-    timers: {},
-    ...(webFetch || webSearch ? { web: { ...(webFetch ? { fetch: {} } : {}), ...(webSearch ? { search: {} } : {}) } } : {}),
+export function defaultConfig(settings: ChatSettings, onEnvironment: boolean): AgentConfig {
+  const { model, webFetch, bare } = settings;
+  const webSearch = settings.webSearch && (!model || ["openai:responses", "anthropic:messages"].includes(model.apiKind));
+  return {
+    ...(model ? { model } : {}),
+    ...(bare ? {} : {
+      ...(onEnvironment ? { environmentUse: { access: "exec", instructions: true, skills: true } } : { workspaces: { instructions: true } }),
+      tools: { timers: true, ...(webFetch ? { webFetch } : {}), ...(webSearch ? { webSearch: {} } : {}) },
+    }),
   };
-  return { ...runConfig(settings), ...(settings.bare ? {} : { features }) };
 }
 
-/**
- * A profile decides what its agent may do. A section sent along would replace
- * the profile's own, so only a chosen model goes with it. Effort and token
- * limit go with each run.
- */
-export function profileOverrides({ model }: ChatSettings): SessionConfig | undefined {
-  return model && { model };
-}
-
-export function runConfig(settings: ChatSettings): RunStartConfig {
-  const generation: GenerationConfig = {
-    ...(settings.maxTokens === undefined ? {} : { maxOutputTokens: settings.maxTokens }),
-    ...(settings.effort === undefined ? {} : { reasoningEffort: settings.effort }),
+/** The choices travel with each run and change nothing about the session, which may use a profile. */
+export function runConfig({ model, effort, maxTokens }: ChatSettings): RunStartConfig | undefined {
+  const options: RunModelOptions = {
+    ...(maxTokens === undefined ? {} : { maxOutputTokens: maxTokens }),
+    ...(effort === undefined ? {} : { reasoningEffort: effort }),
   };
-  return { ...(settings.model ? { model: settings.model } : {}), generation };
+  const chosen = { ...(model ? { model } : {}), ...(Object.keys(options).length ? { options } : {}) };
+  return Object.keys(chosen).length ? chosen : undefined;
 }

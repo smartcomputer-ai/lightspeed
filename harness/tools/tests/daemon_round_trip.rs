@@ -7,20 +7,16 @@ use std::path::{Path, PathBuf};
 use environment_client::{ConnectOptions, DataClient};
 use environment_daemon::{DaemonRuntime, config::DaemonConfig, server};
 use environment_protocol::{
-    data::{
-        exec::{ExecState, ReturnOn, StoppedBy},
-        process::{ProcessSignal, ReadProcessParams, TerminateProcessParams},
-    },
-    error::ProtocolErrorKind,
     handshake::ImplementationInfo,
     ids::ProcessId,
     paths::{EnvironmentPath, PathConvention},
 };
 use tools::{
     environment::process::{
-        ContinueProcessRequest, ProcessExecutor, ProcessRequest, ProcessStatus,
+        ContinueProcessRequest, ProcessError, ProcessExecutor, ProcessHandle, ProcessRequest,
+        ProcessStatus,
     },
-    environment_protocol::RemoteEnvironmentConnection,
+    environment_protocol::{RemoteEnvironmentConnection, RemoteProcessExecutor},
 };
 
 fn wire_path(path: &Path) -> EnvironmentPath {
@@ -79,6 +75,12 @@ async fn connect(runtime: &DaemonRuntime) -> DataClient {
     client
 }
 
+fn executor(client: &DataClient) -> RemoteProcessExecutor {
+    RemoteEnvironmentConnection::new(client.clone())
+        .process_executor()
+        .expect("process capability")
+}
+
 /// A daemon over a fresh root, its state dir beside the root, and an
 /// initialized client connected to it through the real connection loop.
 struct Daemon {
@@ -105,6 +107,10 @@ impl Daemon {
             runtime,
             client,
         }
+    }
+
+    fn executor(&self) -> RemoteProcessExecutor {
+        executor(&self.client)
     }
 
     fn path(&self, relative: &str) -> EnvironmentPath {
@@ -182,11 +188,292 @@ async fn daemon_without_server_support_refuses_all_server_methods() {
     assert_eq!(idle.running_server_count, 0);
 }
 
+/// The command tools as a session calls them: a start creates a promise, and later
+/// calls name the command by it.
+mod commands {
+    use super::*;
+    use harness::{
+        BuiltinToolCallRuntime, BuiltinToolSpec, ContextEntryKind, ModelSelection, PromiseId,
+        PromiseSource, ProviderApiKind, RunId, SessionId, ToolBatchId, ToolCallId, ToolId,
+        ToolInvocationBatchRequest, ToolInvocationRequest, ToolInvocationResult, ToolName, TurnId,
+        storage::{BlobStore, InMemoryBlobStore},
+    };
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tools::{
+        environment::CommandCall,
+        runtime::{InlineToolRuntime, ToolCatalog},
+    };
+
+    const PROMISE: u64 = 7;
+
+    struct Session {
+        blobs: Arc<InMemoryBlobStore>,
+        runtime: InlineToolRuntime,
+        api: ProviderApiKind,
+        calls: u64,
+    }
+
+    struct Answer {
+        result: ToolInvocationResult,
+        text: String,
+        json: Value,
+    }
+
+    impl Session {
+        fn new(daemon: &Daemon, api: ProviderApiKind) -> Self {
+            let blobs = Arc::new(InMemoryBlobStore::new());
+            let (_, environment) = RemoteEnvironmentConnection::new(daemon.client.clone())
+                .into_contexts(blobs.clone());
+            Self {
+                runtime: InlineToolRuntime::with_environment(
+                    environment.with_environment_id("local"),
+                    ToolCatalog::new(),
+                ),
+                blobs,
+                api,
+                calls: 0,
+            }
+        }
+
+        /// Starts a command, or continues the one that `command` stands for.
+        async fn call(
+            &mut self,
+            command: Option<&CommandCall>,
+            tool: &str,
+            arguments: Value,
+        ) -> Answer {
+            self.calls += 1;
+            let arguments_ref = self
+                .blobs
+                .put_bytes(serde_json::to_vec(&arguments).unwrap())
+                .await
+                .unwrap();
+            let request = ToolInvocationBatchRequest {
+                session_id: SessionId::new("session-a"),
+                run_id: RunId::new(1),
+                turn_id: TurnId::new(self.calls),
+                batch_id: ToolBatchId::new(1),
+                promise_id_base: PROMISE,
+                environment: None,
+                environment_use: None,
+                subagents_policy: None,
+                code_mode_policy: None,
+                workspace_attachments: Vec::new(),
+                calls: vec![ToolInvocationRequest {
+                    builtin: Some(BuiltinToolCallRuntime {
+                        spec: BuiltinToolSpec {
+                            settings: json!({}),
+                        },
+                        model: ModelSelection {
+                            api_kind: self.api.clone(),
+                            provider_id: "provider".to_owned(),
+                            model: "model".to_owned(),
+                        },
+                    }),
+                    call_id: ToolCallId::new("call-1"),
+                    tool_id: Some(ToolId::new(match command {
+                        None => "env.run_process",
+                        Some(_) => harness::CONTINUE_PROCESS_TOOL_ID,
+                    })),
+                    tool_name: ToolName::new(tool),
+                    arguments_ref,
+                    workflow_tool: None,
+                    promise_control: None,
+                    remote_mcp: None,
+                    commands: Vec::new(),
+                }],
+            };
+            let mut runtime = self.runtime.clone().with_call_scope(&request);
+            if let Some(command) = command {
+                runtime = runtime.with_command(command.clone());
+            }
+            let result = runtime
+                .invoke_call(&request.calls[0])
+                .await
+                .expect("tool call");
+            assert_eq!(result.status, harness::ToolCallStatus::Succeeded);
+            let entry = &result.model_visible_context_entries[0];
+            assert!(matches!(entry.kind, ContextEntryKind::ToolResult { .. }));
+            let text = self.blobs.read_text(&entry.content.content_ref).await;
+            let output = result.output_ref.clone().expect("output");
+            let output = self.blobs.read_bytes(&output).await.unwrap();
+            Answer {
+                text: text.unwrap(),
+                json: serde_json::from_slice(&output).unwrap(),
+                result,
+            }
+        }
+    }
+
+    /// The command that a start left running, as its effect hands it to the session.
+    fn left_running(started: &Answer, text: &str) -> CommandCall {
+        let promise_id = PromiseId::from_number(PROMISE);
+        let [effect] = started.result.effects.as_slice() else {
+            panic!("one promise: {:?}", started.result.effects);
+        };
+        let process_id = effect.data["process_id"].clone();
+        assert_eq!(
+            *effect,
+            harness::promise_create_effect(
+                &promise_id,
+                &PromiseSource::Process {
+                    environment_id: harness::EnvironmentId::new("local"),
+                    process_id: process_id.clone(),
+                    command: text.split_whitespace().collect::<Vec<_>>().join(" "),
+                },
+                None,
+            )
+        );
+        assert_eq!(started.json["status"], "running");
+        assert_eq!(started.json["promise"], promise_id.as_str());
+        CommandCall {
+            process_id,
+            promise_id,
+        }
+    }
+
+    fn assert_settles(ended: &Answer, command: &CommandCall, summary: &str) {
+        assert_eq!(
+            ended.result.effects,
+            [harness::promise_settle_effect(
+                &command.promise_id,
+                ended.result.output_ref.clone().unwrap(),
+                summary.to_owned(),
+            )]
+        );
+        assert_eq!(ended.json["promise"], Value::Null);
+    }
+
+    /// ConPTY redraws lines, so exact texts are only expected of a POSIX terminal.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_running_command_is_read_typed_into_and_read_to_its_end() {
+        let daemon = Daemon::start().await;
+        let mut session = Session::new(&daemon, ProviderApiKind::OpenAiResponses);
+        let text = "printf 'name? '; read name; echo \"hello $name\"; exit 3";
+        let started = session
+            .call(
+                None,
+                "exec_command",
+                json!({"cmd": text, "tty": true, "yield_time_ms": 0}),
+            )
+            .await;
+        let command = left_running(&started, text);
+
+        let mut seen = started.json["stdout"].as_str().unwrap().to_owned();
+        while !seen.contains("name? ") {
+            let read = session
+                .call(
+                    Some(&command),
+                    "write_stdin",
+                    json!({"promise": "promise_7", "yield_time_ms": 100}),
+                )
+                .await;
+            assert!(read.result.effects.is_empty(), "it still runs");
+            assert!(
+                read.text.contains("Process running as promise_7\n"),
+                "{}",
+                read.text
+            );
+            seen.push_str(read.json["stdout"].as_str().unwrap());
+        }
+
+        let ended = session
+            .call(
+                Some(&command),
+                "write_stdin",
+                json!({"promise": "promise_7", "chars": "Ada\n", "yield_time_ms": 20_000}),
+            )
+            .await;
+        assert_eq!(
+            ended.json["stdout"], "Ada\r\nhello Ada\r\n",
+            "only what is new since the last read"
+        );
+        assert!(
+            ended.text.contains("Process exited with code 3\n"),
+            "{}",
+            ended.text
+        );
+        assert_settles(&ended, &command, "finished with exit code 3");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_timeout_of_bash_ends_the_wait_and_not_the_command() {
+        let daemon = Daemon::start().await;
+        let mut session = Session::new(&daemon, ProviderApiKind::AnthropicMessages);
+        let text = if cfg!(windows) {
+            // Short enough to be shown whole.
+            "while (!(Test-Path go)) { Start-Sleep -m 50 }; [Console]::Write('done')"
+        } else {
+            "while [ ! -e go ]; do sleep 0.05; done; printf done"
+        };
+        let started = session
+            .call(None, "Bash", json!({"command": text, "timeout": 100}))
+            .await;
+        let command = left_running(&started, text);
+        assert!(
+            started
+                .text
+                .starts_with("Command running in background with ID: promise_7."),
+            "{}",
+            started.text
+        );
+
+        let read = session
+            .call(
+                Some(&command),
+                "BashOutput",
+                json!({"bash_id": "promise_7", "timeout": 0}),
+            )
+            .await;
+        assert_eq!(read.text, "[still running]");
+        std::fs::write(daemon.root.join("go"), b"").expect("release the command");
+        let ended = session
+            .call(
+                Some(&command),
+                "BashOutput",
+                json!({"bash_id": "promise_7", "timeout": 20_000}),
+            )
+            .await;
+        assert_eq!(ended.text, "done\n[exited with code 0]");
+        assert_settles(&ended, &command, "finished with exit code 0");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_background_command_is_stopped_by_its_promise() {
+        let daemon = Daemon::start().await;
+        let mut session = Session::new(&daemon, ProviderApiKind::AnthropicMessages);
+        let text = if cfg!(windows) {
+            "Start-Sleep -Seconds 60"
+        } else {
+            "sleep 60"
+        };
+        let started = session
+            .call(
+                None,
+                "Bash",
+                json!({"command": text, "run_in_background": true}),
+            )
+            .await;
+        let command = left_running(&started, text);
+        let ended = session
+            .call(
+                Some(&command),
+                "KillShell",
+                json!({"shell_id": "promise_7"}),
+            )
+            .await;
+        assert_eq!(ended.text, "[killed]");
+        assert_settles(&ended, &command, "was stopped");
+    }
+}
+
 /// The actual model adapters edit, build and test in a native Windows cwd.
 /// This requires the Rust toolchain and MSVC build environment, like the suite.
 #[cfg(windows)]
 #[tokio::test(flavor = "current_thread")]
-async fn model_tools_edit_build_test_and_run_a_windows_job() {
+async fn model_tools_edit_build_and_test_on_windows() {
     windows_model_task(&[]).await;
 }
 
@@ -200,10 +487,7 @@ async fn model_tools_with_powershell_seven_and_git_bash() {
 
 #[cfg(windows)]
 async fn windows_model_task(required: &[environment_protocol::data::platform::ShellKind]) {
-    use environment_protocol::data::{
-        job::{JobReadEntry, JobReadRequest, JobStatus, ReadJobsParams},
-        platform::{OperatingSystem, ShellKind},
-    };
+    use environment_protocol::data::platform::{OperatingSystem, ShellKind};
     use harness::storage::InMemoryBlobStore;
     use serde_json::json;
     use std::sync::Arc;
@@ -218,14 +502,7 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
         .validate_platform()
         .expect("consistent discovery");
     assert_eq!(initialized.platform.os, OperatingSystem::Windows);
-    assert!(
-        initialized
-            .capabilities
-            .filesystem
-            .as_ref()
-            .unwrap()
-            .transfer
-    );
+    assert!(initialized.capabilities.filesystem.as_ref().unwrap().write);
     for kind in required {
         assert!(
             initialized
@@ -370,455 +647,416 @@ async fn windows_model_task(required: &[environment_protocol::data::platform::Sh
         unavailable,
         tools::error::ToolError::UnsupportedCapability { .. }
     ));
-    // Direct argv and durable jobs bypass shell selection entirely.
-    let direct = invoke(
-        Op::RunProcess,
-        Surface::Canonical,
-        json!({"argv": [project.join("tests.exe").to_str().unwrap(), "--nocapture"], "cwd": "."}),
-    )
-    .await;
-    assert_eq!(direct.output_json["exit_code"], 0, "{direct:?}");
-    invoke(Op::JobSubmit, Surface::Canonical, json!({"jobs": [{"job_id": "native-test", "argv": [project.join("tests.exe").to_str().unwrap(), "--nocapture"], "cwd": cwd.to_native()}]})).await;
-    let jobs = daemon
-        .client
-        .read_jobs(&ReadJobsParams {
-            jobs: vec![JobReadRequest {
-                job_id: environment_protocol::ids::JobId::new("native-test").unwrap(),
-                after: None,
-                tail_bytes: None,
-                max_bytes: None,
-            }],
-            max_bytes: 4096,
-            wait_ms: 10000,
-            return_on: ReturnOn::Exit,
+    // A command without a shell bypasses shell selection entirely.
+    let direct = daemon
+        .executor()
+        .run_process(ProcessRequest {
+            cwd: Some(tools::fs::FsPath::from_environment(cwd)),
+            ..ProcessRequest::argv([project.join("tests.exe").to_str().unwrap(), "--nocapture"])
         })
         .await
         .unwrap();
-    let JobReadEntry::Job { summary, output } = &jobs.jobs[0] else {
-        panic!("{jobs:?}")
-    };
-    assert_eq!(summary.status, JobStatus::Succeeded, "{summary:?}");
-    let bytes: Vec<_> = output
-        .chunks
-        .iter()
-        .flat_map(|chunk| chunk.data.as_slice().iter().copied())
-        .collect();
-    assert!(String::from_utf8(bytes).unwrap().contains("verified 雪"));
+    assert_eq!(direct.exit_code, Some(0), "{direct:?}");
+    assert!(direct.stdout.text_lossy().contains("verified 雪"));
     daemon.runtime.shutdown().cancel();
 }
 
-mod transfers {
+/// `write_file` with a reference, and `file_reference`: whole files between a machine and
+/// the blob store.
+mod contents {
     use super::*;
     use environment_client::ClientError;
     use environment_daemon::dispatch::{RequestContext, handle_request};
-    use environment_protocol::{
-        data::transfer::{TransferOnExisting, TransferPhase},
-        jsonrpc::Response,
-    };
-    use harness::storage::BlobStore;
+    use environment_protocol::jsonrpc::Response;
+    use harness::{BlobRef, storage::BlobStore};
     use serde_json::json;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
     };
     use tools::{
         builtin::{
             BuiltinTool, BuiltinToolContext, BuiltinToolOperation as Op,
             BuiltinToolSurface as Surface,
         },
-        transfer,
+        environment::EnvironmentToolContext,
+        error::ToolResult,
+        runtime::ToolInvocationOutput,
     };
 
-    /// A VFS tree survives materialize/capture and receipt retries. Unix tree
-    /// replacement reuses destination bytes; capture into an empty store moves
-    /// the missing content on both platforms.
-    #[tokio::test(flavor = "current_thread")]
-    async fn vfs_trees_round_trip_through_materialize_and_capture() {
-        let daemon = Daemon::start().await;
-        let cas = tempfile::tempdir().expect("cas");
-        let store = store_fs::FsBlobStore::open(cas.path())
-            .await
-            .expect("store");
-        // Larger than one content chunk, so content moves in several writes.
-        let size = 5 * 1024 * 1024 + 7;
-        let content: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
-        let blob = store.put_bytes(content.clone()).await.expect("blob");
-        let mut directory = vfs::VfsDirectory::default();
-        directory.entries.insert(
-            "run".into(),
-            vfs::VfsEntry::File(vfs::VfsFile {
-                blob_ref: blob.clone(),
-                size_bytes: size as u64,
-                media_type: None,
-                executable: cfg!(unix),
-            }),
-        );
-        directory.entries.insert(
-            "empty".into(),
-            vfs::VfsEntry::Directory(vfs::VfsDirectory::default()),
-        );
-        let selection = vfs::VfsEntry::Directory(directory);
-        std::fs::write(daemon.root.join("sibling"), b"preserved").expect("sibling");
+    /// Two full parts and a bit.
+    const LARGE: usize = 17 * 1024 * 1024 + 7;
 
-        let first = transfer::materialize(
-            &daemon.client,
-            &store,
-            "first",
-            &selection,
-            daemon.path("selected"),
-            TransferOnExisting::Replace,
-        )
-        .await
-        .expect("materialize");
-        assert_eq!(first.phase, TransferPhase::Complete);
-        assert_eq!(first.total_bytes, size as u64);
-        assert_eq!(first.transferred_bytes, size as u64);
-        assert_eq!(first.reused_bytes, 0);
-        let run = daemon.root.join("selected/run");
-        assert_eq!(std::fs::read(&run).expect("run"), content);
-        #[cfg(unix)]
-        assert_eq!(
-            std::fs::metadata(&run).expect("run").permissions().mode() & 0o111,
-            0o111
-        );
-        assert!(daemon.root.join("selected/empty").is_dir());
-
-        let retry = transfer::materialize(
-            &daemon.client,
-            &store,
-            "first",
-            &selection,
-            daemon.path("selected"),
-            TransferOnExisting::Replace,
-        )
-        .await
-        .expect("retry the receipt");
-        assert_eq!(retry, first);
-
-        #[cfg(unix)]
-        {
-            let again = transfer::materialize(
-                &daemon.client,
-                &store,
-                "again",
-                &selection,
-                daemon.path("selected"),
-                TransferOnExisting::Replace,
-            )
-            .await
-            .expect("materialize again");
-            assert_eq!(again.transferred_bytes, 0);
-            assert_eq!(again.reused_bytes, size as u64);
-        }
-
-        let captured = transfer::capture(
-            &daemon.client,
-            &store,
-            None,
-            "capture-known",
-            daemon.path("selected"),
-        )
-        .await
-        .expect("capture");
-        assert_eq!(captured.entry, selection);
-        assert_eq!(captured.status.transferred_bytes, 0);
-
-        let empty_cas = tempfile::tempdir().expect("empty cas");
-        let empty_store = store_fs::FsBlobStore::open(empty_cas.path())
-            .await
-            .expect("empty store");
-        let captured = transfer::capture(
-            &daemon.client,
-            &empty_store,
-            None,
-            "capture-missing",
-            daemon.path("selected"),
-        )
-        .await
-        .expect("capture into an empty store");
-        assert_eq!(captured.entry, selection);
-        assert_eq!(captured.status.transferred_bytes, size as u64);
-        assert!(empty_store.has_blob(&blob).await.expect("has blob"));
-        assert_eq!(
-            std::fs::read(daemon.root.join("sibling")).expect("sibling"),
-            b"preserved"
-        );
+    /// What becomes of an answer, after the daemon has done its work.
+    enum Answer {
+        Kept,
+        Lost,
+        Instead(serde_json::Value),
     }
 
-    /// A client whose every request is dispatched straight into `runtime`,
-    /// recording the largest frame either way, and able to lose the response
-    /// of the next `transfer/commit` after the daemon acted on it.
-    fn in_process_client(
-        runtime: DaemonRuntime,
-    ) -> (DataClient, Arc<AtomicUsize>, Arc<AtomicBool>) {
-        let largest = Arc::new(AtomicUsize::new(0));
-        let lose_commit = Arc::new(AtomicBool::new(false));
-        let initialize = runtime.initialize_response();
-        let client = DataClient::in_process(initialize, {
-            let largest = largest.clone();
-            let lose_commit = lose_commit.clone();
-            move |request| {
-                let runtime = runtime.clone();
-                let largest = largest.clone();
-                let lose_commit = lose_commit.clone();
-                Box::pin(async move {
-                    largest.fetch_max(request.to_text().len(), Ordering::Relaxed);
-                    let result = handle_request(
-                        &runtime,
-                        &RequestContext::detached(),
-                        &request.method,
-                        request.params.clone(),
-                    )
-                    .await;
-                    let response = match result {
-                        Ok(reply) => {
-                            let response = Response::success(request.id.clone(), &reply.value);
-                            if let Some(on_written) = reply.on_written {
-                                on_written();
-                            }
-                            response
-                        }
-                        Err(error) => Response::failure(Some(request.id.clone()), error),
-                    };
-                    if request.method == "transfer/commit"
-                        && lose_commit.swap(false, Ordering::Relaxed)
-                    {
-                        return Err(ClientError::Transport("response lost".to_owned()));
-                    }
-                    largest.fetch_max(response.to_text().len(), Ordering::Relaxed);
-                    Ok(response)
-                })
-            }
-        });
-        (client, largest, lose_commit)
+    /// Called with a method and how often it was answered.
+    type AfterRequest = Box<dyn Fn(&str, usize) -> Answer + Send + Sync>;
+
+    /// A machine whose requests go straight into the daemon.
+    struct Machine {
+        root: PathBuf,
+        client: DataClient,
+        answered: Arc<Mutex<BTreeMap<String, usize>>>,
+        _temp: tempfile::TempDir,
     }
 
-    /// The builtin `write_file` (from a blob reference) and `reference` tools
-    /// move large binary files through bounded transfer chunks on every tool
-    /// surface; a retried operation answers its first receipt, even after the
-    /// source changed, the file was edited, or the commit response was lost.
-    #[tokio::test(flavor = "current_thread")]
-    async fn blob_file_tools_stream_and_keep_receipts_across_retries() {
-        for surface in [
-            Surface::Canonical,
-            Surface::CodexLike,
-            Surface::ClaudeCodeLike,
-        ] {
+    impl Machine {
+        fn start(after: AfterRequest) -> Self {
             let temp = tempfile::tempdir().expect("tempdir");
             let base = temp.path().canonicalize().expect("canonical temp");
-            let base = std::path::PathBuf::from(wire_path(&base).to_native());
+            let base = PathBuf::from(wire_path(&base).to_native());
             let root = base.join("root");
             std::fs::create_dir_all(&root).expect("root");
             let runtime =
                 DaemonRuntime::new(daemon_config(&root, base.join("state"))).expect("runtime");
-            let cas = tempfile::tempdir().expect("cas");
-            let store = Arc::new(
-                store_fs::FsBlobStore::open(cas.path())
-                    .await
-                    .expect("store"),
-            );
-            // Larger than the daemon's content chunk and its whole-file read ceiling.
-            let size = 9 * 1024 * 1024 + 7;
-            let content = store.put_bytes(vec![0x83; size]).await.expect("blob");
-            let (client, largest, lose_commit) = in_process_client(runtime);
-            let (_, context) = RemoteEnvironmentConnection::new(client)
-                .with_cwd(tools::fs::FsPath::from_environment(wire_path(&root)))
-                .into_contexts(store.clone());
-            let context = context.with_environment_id("test-env");
-            let key = if surface == Surface::ClaudeCodeLike {
-                "file_path"
-            } else {
-                "path"
-            };
-            let write = BuiltinTool::environment(Op::WriteFile, surface);
-            let capture = BuiltinTool::environment(Op::Reference, surface);
+            let answered: Arc<Mutex<BTreeMap<String, usize>>> = Arc::default();
+            let after = Arc::new(after);
+            let client = DataClient::in_process(runtime.initialize_response(), {
+                let answered = answered.clone();
+                move |request| {
+                    let (runtime, answered, after) =
+                        (runtime.clone(), answered.clone(), after.clone());
+                    Box::pin(async move {
+                        let context = RequestContext::detached();
+                        let params = request.params.clone();
+                        let result =
+                            handle_request(&runtime, &context, &request.method, params).await;
+                        let count = {
+                            let mut answered = answered.lock().unwrap();
+                            let count = answered.entry(request.method.clone()).or_default();
+                            *count += 1;
+                            *count
+                        };
+                        match after(&request.method, count) {
+                            Answer::Kept => {}
+                            Answer::Lost => {
+                                return Err(ClientError::Transport("answer lost".to_owned()));
+                            }
+                            Answer::Instead(value) => {
+                                return Ok(Response::success(request.id.clone(), &value));
+                            }
+                        }
+                        Ok(match result {
+                            Ok(reply) => Response::success(request.id.clone(), &reply.value),
+                            Err(error) => Response::failure(Some(request.id.clone()), error),
+                        })
+                    })
+                }
+            });
+            Self {
+                root,
+                client,
+                answered,
+                _temp: temp,
+            }
+        }
 
-            let writer = context.clone().with_operation_id("write-binary");
-            let output = write
-                .invoke_json(
-                    BuiltinToolContext::Environment(&writer),
-                    json!({key: "nested/source.bin", "content_ref": content}),
-                )
-                .await
-                .expect("write from reference");
-            assert_eq!(output.output_json["bytes_written"], size);
-            assert_eq!(output.output_json["receipt"]["total_bytes"], size);
-            let source = root.join("nested/source.bin");
-            assert_eq!(
-                std::fs::metadata(&source).expect("written").len(),
-                size as u64
-            );
+        fn context(&self, store: &Store) -> EnvironmentToolContext {
+            self.context_over(store.blobs.clone())
+        }
 
-            let capture_cas = tempfile::tempdir().expect("capture cas");
-            let capture_store = Arc::new(
-                store_fs::FsBlobStore::open(capture_cas.path())
-                    .await
-                    .expect("capture store"),
-            );
-            let mut capture_context = context.clone().with_operation_id("capture-binary");
-            capture_context.blobs = capture_store.clone();
-            let captured = capture
-                .invoke_json(
-                    BuiltinToolContext::Environment(&capture_context),
-                    json!({"path": "nested/source.bin"}),
-                )
-                .await
-                .expect("capture");
-            assert_eq!(captured.output_json["content_ref"], content.to_string());
-            assert_eq!(captured.output_json["byte_len"], size);
-            assert_eq!(captured.output_json["source"]["id"], "test-env");
-            assert_eq!(captured.attachments.len(), 1);
-            assert_eq!(
-                capture_store
-                    .read_blob_range(&content, size as u64 - 7, 7)
-                    .await
-                    .expect("captured tail"),
-                vec![0x83; 7]
-            );
+        fn context_over(&self, blobs: Arc<dyn BlobStore>) -> EnvironmentToolContext {
+            let (_, context) = RemoteEnvironmentConnection::new(self.client.clone())
+                .with_cwd(tools::fs::FsPath::from_environment(wire_path(&self.root)))
+                .into_contexts(blobs);
+            context.with_environment_id("test-env")
+        }
 
-            std::fs::write(&source, b"changed live file").expect("change source");
-            let changed = capture
-                .invoke_json(
-                    BuiltinToolContext::Environment(&capture_context),
-                    json!({"path": "nested/source.bin"}),
-                )
-                .await
-                .expect("retry after change");
-            assert_eq!(
-                changed.output_json, captured.output_json,
-                "a retried capture answers the version it first captured"
-            );
-            std::fs::remove_file(&source).expect("remove source");
-            let deleted = capture
-                .invoke_json(
-                    BuiltinToolContext::Environment(&capture_context),
-                    json!({"path": "nested/source.bin"}),
-                )
-                .await
-                .expect("retry after delete");
-            assert_eq!(
-                deleted.output_json, captured.output_json,
-                "a completed capture never revisits the live path"
-            );
-
-            // A lost commit response leaves the write's receipt to answer the retry.
-            let result = root.join("result.bin");
-            std::fs::write(&result, b"original").expect("result");
-            #[cfg(unix)]
-            std::fs::set_permissions(&result, std::fs::Permissions::from_mode(0o751))
-                .expect("mode");
-            let writer = context.clone().with_operation_id("lost-write-receipt");
-            lose_commit.store(true, Ordering::Relaxed);
-            assert!(
-                write
-                    .invoke_json(
-                        BuiltinToolContext::Environment(&writer),
-                        json!({key: "result.bin", "content_ref": content}),
-                    )
-                    .await
-                    .is_err()
-            );
-            #[cfg(unix)]
-            assert_eq!(
-                std::fs::metadata(&result)
-                    .expect("result")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o751
-            );
-            std::fs::write(&result, b"later local edit").expect("edit");
-            let retry = write
-                .invoke_json(
-                    BuiltinToolContext::Environment(&writer),
-                    json!({key: "result.bin", "content_ref": content}),
-                )
-                .await
-                .expect("retry the write");
-            assert_eq!(retry.output_json["receipt"]["total_bytes"], size);
-            assert_eq!(std::fs::read(&result).expect("result"), b"later local edit");
-
-            std::fs::create_dir(root.join("directory")).expect("directory");
-            std::fs::write(root.join("directory/keep"), b"keep").expect("keep");
-            let writer = context.clone().with_operation_id("reject-directory-write");
-            assert!(
-                write
-                    .invoke_json(
-                        BuiltinToolContext::Environment(&writer),
-                        json!({key: "directory", "content_ref": content}),
-                    )
-                    .await
-                    .is_err()
-            );
-            assert_eq!(
-                std::fs::read(root.join("directory/keep")).expect("keep"),
-                b"keep"
-            );
-            let reader = context
-                .clone()
-                .with_operation_id("reject-directory-capture");
-            assert!(
-                capture
-                    .invoke_json(
-                        BuiltinToolContext::Environment(&reader),
-                        json!({"path": "directory"}),
-                    )
-                    .await
-                    .is_err()
-            );
-            assert!(
-                largest.load(Ordering::Relaxed) < 8 * 1024 * 1024,
-                "large binary transfers move in bounded chunks"
-            );
+        /// How often a method was answered since the last call.
+        fn answered(&self) -> BTreeMap<String, usize> {
+            std::mem::take(&mut *self.answered.lock().unwrap())
         }
     }
-}
 
-#[cfg(windows)]
-#[tokio::test(flavor = "current_thread")]
-async fn windows_transfers_advertise_support_and_refuse_existing_tree_replacement() {
-    let daemon = Daemon::start().await;
-    let filesystem = daemon
-        .client
-        .initialize_response()
-        .capabilities
-        .filesystem
-        .as_ref()
-        .expect("filesystem");
-    assert!(filesystem.write);
-    assert!(filesystem.transfer);
-    std::fs::create_dir(daemon.root.join("existing")).unwrap();
-    std::fs::write(daemon.root.join("existing/keep"), b"original").unwrap();
-    let error = daemon
-        .client
-        .transfer_begin(&environment_protocol::data::transfer::BeginTransferParams {
-            operation_id: environment_protocol::ids::TransferOperationId::new("unsupported")
-                .unwrap(),
-            selection: environment_protocol::data::transfer::TransferSelection::Materialize {
-                destination: daemon.path("existing"),
-                on_existing: environment_protocol::data::transfer::TransferOnExisting::Replace,
-            },
-            limits: environment_protocol::data::transfer::TransferLimits {
-                max_entries: 1,
-                max_depth: 1,
-                max_file_bytes: 1,
-                max_total_bytes: 1,
-                max_manifest_bytes: 1024,
-                max_duration_ms: 1000,
-            },
-        })
-        .await
-        .expect_err("existing tree replacement unavailable");
-    assert_eq!(
-        error.protocol_kind(),
-        Some(ProtocolErrorKind::CapabilityUnavailable)
-    );
-    assert_eq!(
-        std::fs::read(daemon.root.join("existing/keep")).unwrap(),
-        b"original"
-    );
+    struct Store {
+        blobs: Arc<store_fs::FsBlobStore>,
+        _directory: tempfile::TempDir,
+    }
+
+    impl Store {
+        async fn open() -> Self {
+            let directory = tempfile::tempdir().expect("store");
+            let blobs = store_fs::FsBlobStore::open(directory.path()).await;
+            Self {
+                blobs: Arc::new(blobs.expect("store")),
+                _directory: directory,
+            }
+        }
+    }
+
+    fn bytes(size: usize) -> Vec<u8> {
+        (0..size).map(|index| (index % 251) as u8).collect()
+    }
+
+    async fn write(
+        context: &EnvironmentToolContext,
+        surface: Surface,
+        path: &str,
+        content: &BlobRef,
+    ) -> ToolResult<ToolInvocationOutput> {
+        let key = if surface == Surface::ClaudeCodeLike {
+            "file_path"
+        } else {
+            "path"
+        };
+        BuiltinTool::environment(Op::WriteFile, surface)
+            .invoke_json(
+                BuiltinToolContext::Environment(context),
+                json!({key: path, "content_ref": content}),
+            )
+            .await
+    }
+
+    async fn reference(
+        context: &EnvironmentToolContext,
+        path: &str,
+    ) -> ToolResult<ToolInvocationOutput> {
+        BuiltinTool::environment(Op::Reference, Surface::Canonical)
+            .invoke_json(
+                BuiltinToolContext::Environment(context),
+                json!({ "path": path }),
+            )
+            .await
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn files_of_any_size_go_both_ways_and_only_if_they_are_missing() {
+        let machine = Machine::start(Box::new(|_, _| Answer::Kept));
+        for (index, surface) in [
+            Surface::Canonical,
+            Surface::CodexLike,
+            Surface::ClaudeCodeLike,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for size in [0, 5, LARGE] {
+                let store = Store::open().await;
+                let context = machine.context(&store);
+                let content = store.blobs.put_bytes(bytes(size)).await.expect("blob");
+                let path = format!("nested/{index}/{size}.bin");
+                machine.answered();
+
+                let written = write(&context, surface, &path, &content).await;
+                let written = written.expect("write from a reference");
+                assert_eq!(written.output_json["bytes_written"], size);
+                assert_eq!(
+                    std::fs::read(machine.root.join(&path)).expect("written"),
+                    bytes(size)
+                );
+                let parts = if size == LARGE { 3 } else { 1 };
+                assert_eq!(machine.answered()["fs/writeFile"], parts);
+
+                write(&context, surface, &path, &content)
+                    .await
+                    .expect("write the same again");
+                assert!(!machine.answered().contains_key("fs/writeFile"));
+
+                let known = reference(&context, &path).await.expect("a known file");
+                assert_eq!(known.output_json["content_ref"], content.to_string());
+                assert!(!machine.answered().contains_key("fs/readFile"));
+
+                let other = Store::open().await;
+                let stored = reference(&machine.context(&other), &path).await;
+                let stored = stored.expect("a file that the store misses");
+                assert_eq!(stored.output_json, known.output_json);
+                assert_eq!(stored.output_json["byte_len"], size);
+                assert_eq!(stored.output_json["source"]["id"], "test-env");
+                assert_eq!(stored.attachments.len(), 1);
+                let tail = size.min(7);
+                let end = other
+                    .blobs
+                    .read_blob_range(&content, (size - tail) as u64, 7)
+                    .await
+                    .expect("the end of the content");
+                assert_eq!(end, bytes(size)[size - tail..]);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_goes_on_after_a_lost_answer() {
+        let machine = Machine::start(Box::new(|method, count| {
+            if method == "fs/writeFile" && count == 2 {
+                Answer::Lost
+            } else {
+                Answer::Kept
+            }
+        }));
+        let store = Store::open().await;
+        let context = machine.context(&store);
+        let content = store.blobs.put_bytes(bytes(LARGE)).await.expect("blob");
+        std::fs::write(machine.root.join("file"), b"original").expect("file");
+
+        let lost = write(&context, Surface::Canonical, "file", &content).await;
+        assert!(lost.is_err());
+        assert_eq!(
+            std::fs::read(machine.root.join("file")).expect("file"),
+            b"original",
+            "nobody sees an incomplete file"
+        );
+        write(&context, Surface::Canonical, "file", &content)
+            .await
+            .expect("the next call");
+        assert_eq!(
+            std::fs::read(machine.root.join("file")).expect("file"),
+            bytes(LARGE)
+        );
+        // The first part again, and after its answer only the last one.
+        assert_eq!(machine.answered()["fs/writeFile"], 4);
+    }
+
+    /// A daemon that restarted, or had too many incomplete files.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_write_begins_again_if_the_machine_forgot_its_beginning() {
+        let forgotten = || Answer::Instead(json!({"receivedBytes": 0}));
+        let once = Machine::start(Box::new(move |method, count| match (method, count) {
+            ("fs/writeFile", 2) => forgotten(),
+            _ => Answer::Kept,
+        }));
+        let store = Store::open().await;
+        let content = store.blobs.put_bytes(bytes(LARGE)).await.expect("blob");
+        write(&once.context(&store), Surface::Canonical, "file", &content)
+            .await
+            .expect("a second beginning");
+        assert_eq!(
+            std::fs::read(once.root.join("file")).expect("file"),
+            bytes(LARGE)
+        );
+
+        let always = Machine::start(Box::new(move |method, _| match method {
+            "fs/writeFile" => forgotten(),
+            _ => Answer::Kept,
+        }));
+        let failed = write(
+            &always.context(&store),
+            Surface::Canonical,
+            "file",
+            &content,
+        )
+        .await;
+        assert!(failed.is_err(), "it does not go on forever");
+    }
+
+    /// Has the beginning of a content from an attempt that was interrupted.
+    struct HalfStored(harness::storage::InMemoryBlobStore);
+
+    #[async_trait::async_trait]
+    impl BlobStore for HalfStored {
+        async fn put_bytes(
+            &self,
+            bytes: Vec<u8>,
+        ) -> Result<BlobRef, harness::storage::BlobStoreError> {
+            self.0.put_bytes(bytes).await
+        }
+
+        async fn read_bytes(
+            &self,
+            blob: &BlobRef,
+        ) -> Result<Vec<u8>, harness::storage::BlobStoreError> {
+            self.0.read_bytes(blob).await
+        }
+
+        async fn has_blob(&self, blob: &BlobRef) -> Result<bool, harness::storage::BlobStoreError> {
+            self.0.has_blob(blob).await
+        }
+
+        async fn stat_blob(
+            &self,
+            blob: &BlobRef,
+        ) -> Result<harness::storage::BlobInfo, harness::storage::BlobStoreError> {
+            self.0.stat_blob(blob).await
+        }
+
+        async fn put_stream(
+            &self,
+            _: &BlobRef,
+            size: u64,
+            source: &mut dyn harness::storage::BlobSource,
+        ) -> Result<BlobRef, harness::storage::BlobStoreError> {
+            let mut content = bytes(size as usize / 2);
+            assert!(source.skip(content.len() as u64).await?);
+            loop {
+                let chunk = source.read_chunk(1024 * 1024).await?;
+                if chunk.is_empty() {
+                    return self.0.put_bytes(content).await;
+                }
+                content.extend(chunk);
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_store_that_has_the_beginning_gets_only_the_rest() {
+        let machine = Machine::start(Box::new(|_, _| Answer::Kept));
+        std::fs::write(machine.root.join("file"), bytes(LARGE)).expect("file");
+        let store = Arc::new(HalfStored(harness::storage::InMemoryBlobStore::new()));
+        reference(&machine.context_over(store.clone()), "file")
+            .await
+            .expect("the rest");
+        let content = BlobRef::from_bytes(&bytes(LARGE));
+        assert!(store.has_blob(&content).await.expect("has"));
+        assert_eq!(machine.answered()["fs/readFile"], 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_file_that_changes_while_it_is_read_is_stored_as_it_is_then() {
+        let changed = Arc::new(Mutex::new(None::<PathBuf>));
+        let machine = Machine::start(Box::new({
+            let changed = changed.clone();
+            move |method, count| {
+                if method == "fs/readFile"
+                    && count == 1
+                    && let Some(path) = &*changed.lock().unwrap()
+                {
+                    std::fs::write(path, b"changed").expect("change");
+                }
+                Answer::Kept
+            }
+        }));
+        let store = Store::open().await;
+        let path = machine.root.join("file");
+        std::fs::write(&path, bytes(LARGE)).expect("file");
+        *changed.lock().unwrap() = Some(path);
+        let stored = reference(&machine.context(&store), "file").await;
+        let expected = BlobRef::from_bytes(b"changed");
+        assert_eq!(
+            stored.expect("the later version").output_json["content_ref"],
+            expected.to_string()
+        );
+        assert_eq!(
+            store.blobs.read_bytes(&expected).await.expect("stored"),
+            b"changed"
+        );
+        let before = BlobRef::from_bytes(&bytes(LARGE));
+        assert!(!store.blobs.has_blob(&before).await.expect("has"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn directories_and_missing_files_are_refused() {
+        let machine = Machine::start(Box::new(|_, _| Answer::Kept));
+        let store = Store::open().await;
+        let context = machine.context(&store);
+        let content = store.blobs.put_bytes(bytes(5)).await.expect("blob");
+        std::fs::create_dir(machine.root.join("directory")).expect("directory");
+        std::fs::write(machine.root.join("directory/keep"), b"keep").expect("keep");
+        assert!(
+            write(&context, Surface::Canonical, "directory", &content)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read(machine.root.join("directory/keep")).expect("keep"),
+            b"keep"
+        );
+        assert!(reference(&context, "directory").await.is_err());
+        assert!(reference(&context, "missing").await.is_err());
+    }
 }
 
 /// Skill discovery over envd's per-root scans: installer layouts under two
@@ -829,7 +1067,7 @@ async fn skill_discovery_reads_installer_layouts_per_root() {
     use tools::skills::environment::{apply_cached_fingerprints, environment_skill_catalog};
     let daemon = Daemon::start().await;
     let project_root = daemon.root.join("project/.agents/skills");
-    let home_root = daemon.root.join("home/.codex/skills");
+    let home_root = daemon.root.join("home/.agents/skills");
     let review = project_root.join("review");
     for directory in [&review, &home_root.join("copy")] {
         std::fs::create_dir_all(directory).expect("skill directory");
@@ -837,18 +1075,8 @@ async fn skill_discovery_reads_installer_layouts_per_root() {
     let doc = "---\nname: review\ndescription: >-\n  Review code\n  carefully.\n---\nbody one";
     std::fs::write(review.join("SKILL.md"), doc).expect("review");
     std::fs::write(home_root.join("copy/SKILL.md"), doc).expect("copy");
-    let config = harness::EnvironmentSkillsConfig {
-        roots: Some(vec![
-            wire_path(&project_root).as_str().to_owned(),
-            wire_path(&home_root).as_str().to_owned(),
-        ]),
-    };
-    let mut query = tools::skills::environment::environment_skill_scan_query(
-        &config,
-        Some(wire_path(&daemon.root.join("project")).as_str()),
-        None,
-    )
-    .expect("query");
+    let folders = ["project", "home"].map(|folder| wire_path(&daemon.root.join(folder)));
+    let mut query = tools::environment::sources::scan_query(&folders, "skills").expect("query");
 
     let first = daemon.client.scan(&query).await.expect("scan");
     let catalog = environment_skill_catalog("machine-a", &first, None).expect("catalog");
@@ -895,134 +1123,256 @@ async fn skill_discovery_reads_installer_layouts_per_root() {
     );
 }
 
-/// Read a process by id until it exits. A start that has not landed yet answers
-/// `notFound`, so that is retried too.
-async fn read_until_exited(
-    client: &DataClient,
-    process_id: &ProcessId,
-) -> environment_protocol::data::process::ReadProcessResponse {
+/// Returns once the daemon runs this many commands.
+async fn until_running(client: &DataClient, count: u32) {
+    use environment_protocol::data::idle::GetIdleParams;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
+        let running = client
+            .get_idle(&GetIdleParams {})
+            .await
+            .expect("idle report")
+            .running_process_count;
+        if running == count {
+            return;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "{process_id} did not exit"
+            "{running} commands run instead of {count}"
         );
-        let read = client
-            .read_process(&ReadProcessParams {
-                process_id: process_id.clone(),
-                after: None,
-                tail_bytes: None,
-                ack: None,
-                max_bytes: 4096,
-                wait_ms: 250,
-                return_on: ReturnOn::Exit,
-            })
-            .await;
-        match read {
-            Ok(response) if response.state == ExecState::Exited => return response,
-            Ok(_) => {}
-            Err(error) if error.protocol_kind() == Some(ProtocolErrorKind::NotFound) => {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            Err(error) => panic!("read failed: {error}"),
-        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn dropping_a_run_process_call_terminates_only_a_command_with_no_handle() {
+async fn dropping_a_run_process_call_terminates_only_a_command_that_nobody_can_name() {
     let daemon = Daemon::start().await;
-    let executor = RemoteEnvironmentConnection::new(daemon.client.clone())
-        .process_executor()
-        .expect("process capability");
-    let run = |yield_ms| ProcessRequest {
+    let executor = daemon.executor();
+    let run = |process_id: Option<&str>, yield_ms| ProcessRequest {
+        process_id: process_id.map(str::to_owned),
         yield_ms,
-        ..ProcessRequest::argv(command("sleep 60", "Start-Sleep -Seconds 60"))
+        ..ProcessRequest::argv(waits_for_go())
+    };
+    let drop_once_running = async |request, count| {
+        let mut call = Box::pin(executor.run_process(request));
+        tokio::select! {
+            result = &mut call => panic!("the command waits: {result:?}"),
+            () = until_running(&daemon.client, count) => {}
+        }
     };
 
-    // A handle reached the caller, so this one is the caller's to stop. It also
-    // shows this executor's id sequence, which is the only way to name the next
-    // command: the handle of a dropped call never comes back.
-    let yielded = executor.run_process(run(Some(0))).await.expect("yielded");
-    let handle = yielded.handle.expect("still running");
-    let (prefix, sequence) = handle.as_str().rsplit_once('-').expect("sequenced id");
-    let sequence: u64 = sequence.parse().expect("sequence");
-    let next_id = |offset: u64| {
-        ProcessId::new(format!("{prefix}-{}", sequence + offset)).expect("process id")
-    };
+    // A handle reached the caller, so this one is the caller's to stop.
+    let yielded = executor
+        .run_process(run(None, Some(0)))
+        .await
+        .expect("yielded");
+    assert!(yielded.handle.is_some());
 
-    // Dropped during the first wait, once the start has landed.
-    let mut waiting = Box::pin(executor.run_process(run(None)));
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(200), &mut waiting)
-            .await
-            .is_err()
-    );
-    drop(waiting);
-    let stopped = read_until_exited(&daemon.client, &next_id(1)).await;
-    assert_eq!(stopped.stopped_by, Some(StoppedBy::Terminate));
+    drop_once_running(run(None, None), 2).await;
+    until_running(&daemon.client, 1).await;
 
-    // Dropped after one poll, with its start possibly still in flight.
-    let mut starting = Box::pin(executor.run_process(run(None)));
-    assert!(
-        tokio::time::timeout(std::time::Duration::ZERO, &mut starting)
-            .await
-            .is_err()
-    );
-    drop(starting);
-    let stopped = read_until_exited(&daemon.client, &next_id(2)).await;
-    assert_eq!(stopped.stopped_by, Some(StoppedBy::Terminate));
+    drop_once_running(run(Some("cmd-1"), None), 2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    until_running(&daemon.client, 2).await;
+    std::fs::write(daemon.root.join("go"), b"").expect("release the commands");
+    let again = executor
+        .run_process(run(Some("cmd-1"), None))
+        .await
+        .expect("another attempt finds it");
+    assert_eq!(again.status, ProcessStatus::Succeeded);
+    assert_eq!(again.stdout.text_lossy(), "before\nafter\n");
+}
 
-    let survivor = daemon
-        .client
-        .terminate_process(&TerminateProcessParams {
-            process_id: ProcessId::new(handle.as_str()).expect("process id"),
-            signal: ProcessSignal::Kill,
+/// An answer can be written to a connection that has already broken, and the daemon
+/// can't tell. Whoever repeats the call still gets its output.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repeated_read_brings_the_output_of_a_lost_answer_again() {
+    let daemon = Daemon::start().await;
+    let executor = daemon.executor();
+    executor
+        .run_process(ProcessRequest {
+            process_id: Some("cmd-1".to_owned()),
+            yield_ms: Some(0),
+            ..ProcessRequest::argv(waits_for_go())
         })
         .await
-        .expect("terminate");
-    assert!(survivor.running, "a command with a handle keeps running");
+        .expect("start");
+    std::fs::write(daemon.root.join("go"), b"").expect("release the command");
+    let read = async |call: &str| {
+        executor
+            .continue_process(ContinueProcessRequest {
+                series_id: Some(call.to_owned()),
+                ..ContinueProcessRequest::wait(ProcessHandle::new("cmd-1"), None)
+            })
+            .await
+            .expect("read")
+    };
+
+    let lost = read("call-1").await;
+    assert!(lost.stdout.text_lossy().ends_with("after\n"), "{lost:?}");
+    assert_eq!(read("call-1").await, lost);
+
+    let next = read("call-2").await;
+    assert_eq!(next.status, ProcessStatus::Succeeded);
+    assert!(next.stdout.bytes.is_empty(), "every other call goes on");
+}
+
+fn process_id(name: &str) -> ProcessId {
+    ProcessId::new(name).expect("process id")
+}
+
+/// Prints `before`, waits for the file `go` and prints `after`. Every run leaves a
+/// line in the file `runs`.
+fn waits_for_go() -> Vec<String> {
+    command(
+        "echo run >> runs; echo before; while [ ! -e go ]; do sleep 0.05; done; echo after",
+        "Add-Content runs run; [Console]::Write('before' + [char]10); while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; [Console]::Write('after' + [char]10)",
+    )
+}
+
+/// The worker loses the connection and tries again: the command runs once, and the
+/// second attempt gets its output from the beginning.
+#[tokio::test(flavor = "current_thread")]
+async fn a_start_repeated_over_another_connection_finds_its_command() {
+    let daemon = Daemon::start().await;
+    let start = || ProcessRequest {
+        process_id: Some("cmd-1".to_owned()),
+        ..ProcessRequest::argv(waits_for_go())
+    };
+    let doomed = connect(&daemon.runtime).await;
+    let first_attempt = executor(&doomed);
+    let (lost, _) = tokio::join!(first_attempt.run_process(start()), async {
+        while !daemon.root.join("runs").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        doomed.close().await
+    });
+    assert!(
+        matches!(lost, Err(ProcessError::ConnectionLost { .. })),
+        "{lost:?}"
+    );
+
+    let running = daemon
+        .executor()
+        .run_process(ProcessRequest {
+            yield_ms: Some(500),
+            ..start()
+        })
+        .await
+        .expect("the second attempt");
+    assert_eq!(running.status, ProcessStatus::Running);
+    assert_eq!(running.handle, Some(ProcessHandle::new("cmd-1")));
+    assert_eq!(running.stdout.text_lossy(), "before\n");
+
+    std::fs::write(daemon.root.join("go"), b"").expect("release the command");
+    let finished = daemon
+        .executor()
+        .continue_process(ContinueProcessRequest::wait(
+            ProcessHandle::new("cmd-1"),
+            None,
+        ))
+        .await
+        .expect("read to the end");
+    assert_eq!(finished.status, ProcessStatus::Succeeded);
+    assert_eq!(finished.stdout.text_lossy(), "after\n");
+
+    let again = daemon
+        .executor()
+        .run_process(start())
+        .await
+        .expect("a third attempt");
+    assert_eq!(again.status, ProcessStatus::Succeeded);
+    assert_eq!(again.stdout.text_lossy(), "before\nafter\n");
+    let runs = std::fs::read_to_string(daemon.root.join("runs")).expect("runs");
+    assert_eq!(runs.lines().count(), 1, "{runs:?}");
+}
+
+/// Whoever watches the commands of a session copies the end of one, and the agent
+/// that reads it later still gets its output.
+#[tokio::test(flavor = "current_thread")]
+async fn finished_output_takes_nothing_away_from_a_later_reader() {
+    use environment_protocol::data::process::{ProcessWaitEntry, WaitProcessesParams};
+    let daemon = Daemon::start().await;
+    let executor = daemon.executor();
+    let id = process_id("cmd-1");
+    let started = executor
+        .run_process(ProcessRequest {
+            process_id: Some("cmd-1".to_owned()),
+            yield_ms: Some(0),
+            ..ProcessRequest::argv(command(
+                "while [ ! -e go ]; do sleep 0.05; done; printf '%0100000d' 0; exit 3",
+                "while (!(Test-Path go)) { Start-Sleep -Milliseconds 50 }; [Console]::Write('0' * 100000); exit 3",
+            ))
+        })
+        .await
+        .expect("start");
+    assert_eq!(started.status, ProcessStatus::Running);
+    assert_eq!(
+        executor.finished_output(&id, 1000).await.expect("running"),
+        None
+    );
+
+    std::fs::write(daemon.root.join("go"), b"").expect("release the command");
+    let waited = daemon
+        .client
+        .wait_processes(&WaitProcessesParams {
+            process_ids: vec![id.clone()],
+            wait_ms: 20_000,
+        })
+        .await
+        .expect("wait");
+    assert!(
+        matches!(&waited.processes[..], [ProcessWaitEntry::Exited { .. }]),
+        "{waited:?}"
+    );
+
+    for (budget, shown, omitted) in [(1000, 1000, 99_000), (200_000, 100_000, 0)] {
+        let ended = executor
+            .finished_output(&id, budget)
+            .await
+            .expect("finished output")
+            .expect("it ended");
+        assert_eq!(ended.status, ProcessStatus::Failed);
+        assert_eq!(ended.exit_code, Some(3));
+        assert_eq!(ended.stdout.bytes.len(), shown);
+        assert_eq!(ended.omitted_bytes, omitted);
+    }
+
+    let read = |budget| ContinueProcessRequest {
+        max_output_bytes: Some(budget),
+        ..ContinueProcessRequest::wait(ProcessHandle::new("cmd-1"), None)
+    };
+    let later = executor
+        .continue_process(read(200_000))
+        .await
+        .expect("the later reader");
+    assert_eq!(later.stdout.bytes, vec![b'0'; 100_000]);
+    let rest = executor
+        .finished_output(&id, 1000)
+        .await
+        .expect("finished output")
+        .expect("still known");
+    assert_eq!(rest.exit_code, Some(3));
+    assert!(rest.stdout.bytes.is_empty(), "everything has been read");
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_connection_lost_during_the_first_wait_leaves_a_handle_another_connection_can_use() {
+async fn a_missing_working_directory_is_no_lost_result() {
     let daemon = Daemon::start().await;
-    let doomed = connect(&daemon.runtime).await;
-    let executor = RemoteEnvironmentConnection::new(doomed.clone())
-        .process_executor()
-        .expect("process capability");
-    let go = daemon.root.join("go");
-    let script = format!(
-        "echo before; while [ ! -e '{}' ]; do sleep 0.05; done; echo after",
-        go.display()
-    );
-    let windows = format!(
-        "[Console]::Write('before' + [char]10); while (-not (Test-Path -LiteralPath '{}')) {{ Start-Sleep -Milliseconds 50 }}; [Console]::Write('after' + [char]10)",
-        go.display().to_string().replace('\'', "''")
-    );
-
-    let (output, _) = tokio::join!(
-        executor.run_process(ProcessRequest::argv(command(&script, &windows))),
-        async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            doomed.close().await
-        }
-    );
-    let output = output.expect("a lost connection is not a failed command");
-    assert_eq!(output.status, ProcessStatus::Running);
-    assert!(output.pid.is_some());
-    assert!(output.failure.is_some());
-    let handle = output.handle.expect("the handle comes back");
-
-    std::fs::write(&go, b"").expect("release the command");
-    let finished = RemoteEnvironmentConnection::new(daemon.client.clone())
-        .process_executor()
-        .expect("process capability")
-        .continue_process(ContinueProcessRequest::wait(handle, None))
+    let missing = tools::fs::FsPath::from_environment(daemon.path("missing"));
+    let error = daemon
+        .executor()
+        .run_process(ProcessRequest {
+            process_id: Some("cmd-1".to_owned()),
+            cwd: Some(missing),
+            ..ProcessRequest::argv(command("true", "exit 0"))
+        })
         .await
-        .expect("the handle works on another connection");
-    assert_eq!(finished.status, ProcessStatus::Succeeded);
-    assert_eq!(finished.stdout.text_lossy(), "before\nafter\n");
+        .expect_err("nowhere to run");
+    assert!(
+        matches!(&error, ProcessError::InvalidRequest { message } if message.contains("missing")),
+        "{error}"
+    );
 }
 
 /// `glob` over a daemon and over an in-memory file system with the same tree selects
@@ -1054,10 +1404,13 @@ async fn generic_glob_selects_what_the_daemon_selects() {
         let on_disk = daemon.root.join(file);
         std::fs::create_dir_all(on_disk.parent().expect("parent")).expect("directory");
         std::fs::write(on_disk, contents).expect("file");
-        let directory = Path::new("/tree").join(file);
+        let directory = match file.rsplit_once('/') {
+            Some((directory, _)) => format!("/tree/{directory}"),
+            None => "/tree".to_owned(),
+        };
         memory
             .create_directory(
-                &FsPath::new(directory.parent().unwrap().to_str().unwrap()).expect("path"),
+                &FsPath::new(directory).expect("path"),
                 CreateDirectoryOptions::recursive(),
             )
             .await

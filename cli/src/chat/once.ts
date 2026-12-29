@@ -26,8 +26,8 @@ export async function sendOnce(chat: ChatSession, message: string, { json, stats
   const { runId } = await chat.send(message);
   const outcome = await finished(chat, runId, progress);
   chat.stop();
-  const reply = replyText(chat, runId);
   const { summary, request } = outcome;
+  const reply = replyText(chat, runId, summary);
   if (json) {
     printJson({
       sessionId: chat.id, runId, status: request ? "waiting" : summary?.status ?? "cancelled", reply,
@@ -82,8 +82,8 @@ function runEntries(chat: ChatSession, runId: string): TranscriptEntry[] {
   return chat.entries.filter(entry => "runId" in entry && entry.runId === runId);
 }
 
-/** The run's last message, which is its answer. */
-function replyText(chat: ChatSession, runId: string): string {
-  const last = runEntries(chat, runId).findLast(entry => entry.kind === "message" && entry.role === "assistant");
-  return last?.kind === "message" ? last.text : "";
+/** The message that the run recorded as its output. The agent can say more after it, for example about commands that still run. */
+function replyText(chat: ChatSession, runId: string, summary?: TranscriptRunSummary): string {
+  const messages = runEntries(chat, runId).flatMap(entry => entry.kind === "message" && entry.role === "assistant" ? [entry] : []);
+  return (messages.findLast(({ contentRef }) => contentRef === summary?.outputContentRef) ?? messages.at(-1))?.text ?? "";
 }

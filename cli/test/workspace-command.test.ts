@@ -63,6 +63,43 @@ describe("lightspeed workspace", () => {
   });
 });
 
+describe("lightspeed workspace revision", () => {
+  const revisions = [
+    { revision: 3, snapshotRef: "sha256:a", files: 2, bytes: 20, createdAtMs: 3_000, kind: "restore", sourceRevision: 1, author: { kind: "principal", id: "ada\x1b[2J" } },
+    { revision: 2, snapshotRef: "sha256:b", files: 1, bytes: 10, createdAtMs: 2_000, kind: "keptVersion", author: { kind: "system" } },
+  ];
+
+  async function revisionSetup() {
+    const runtime = new ChatRuntime();
+    const url = await runtime.start();
+    onTestFinished(() => runtime.stop());
+    const answers: Record<string, (params: any) => unknown> = {
+      "vfs/workspaces/revisions/list": ({ before }) => before ? { revisions: [] } : { revisions, nextBefore: 2 },
+      "vfs/workspaces/revisions/restore": ({ workspaceId }) => ({ workspace: { workspaceId, revision: 4 } }),
+    };
+    runtime.override = ({ operation, params }) => answers[operation] && { status: 200, body: answers[operation](params) };
+    const { dir, env } = await temporaryHome();
+    const workspace = (...args: string[]) => run(workspaceCommand, ["workspace", ...args], { env: { ...env, LIGHTSPEED_API_URL: url }, cwd: dir });
+    return { runtime, workspace };
+  }
+
+  it("lists earlier states and restores one", async () => {
+    const { runtime, workspace } = await revisionSetup();
+    expect(await workspace("revision", "list", "docs")).toBe(
+      "REVISION  TIME                      CHANGE        BY                      FILES  BYTES  SNAPSHOT\n"
+      + "3         1970-01-01T00:00:03.000Z  restore of 1  principal ada\\u{1b}[2J  2      20     sha256:a\n"
+      + "2         1970-01-01T00:00:02.000Z  kept version  system                  1      10     sha256:b\n"
+      + "Older ones: --before 2\n");
+    expect(await workspace("revisions", "list", "docs", "--before", "2", "--limit", "5")).toBe("No revisions found.\n");
+    expect(JSON.parse(await workspace("revision", "list", "docs", "--json"))).toEqual({ revisions, nextBefore: 2 });
+    expect(JSON.parse(await workspace("revision", "restore", "docs", "0", "--expected-revision", "3", "--json"))).toEqual({ workspaceId: "docs", revision: 4 });
+    await expect(workspace("revision", "restore", "docs", "last")).rejects.toThrow();
+    const calls = runtime.calls.filter(({ operation }) => operation.includes("revisions")).map(({ params }) => params);
+    expect(calls.at(1)).toMatchObject({ workspaceId: "docs" });
+    expect(calls.at(-1)).toMatchObject({ workspaceId: "docs", revision: "0", expectedRevision: 3 });
+  });
+});
+
 describe("lightspeed chat --upload", { timeout: 20_000 }, () => {
   const main = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 
@@ -74,7 +111,8 @@ describe("lightspeed chat --upload", { timeout: 20_000 }, () => {
     await mkdir(join(dir, "source"));
     await writeFile(join(dir, "source/a.txt"), "a");
     const other = { path: "/other", workspaceId: "other", access: "read" };
-    const session = runtime.create("s1", { features: { vfs: { workspaces: [other, { path: "/files", workspaceId: "old", access: "edit" }] } } });
+    const session = runtime.create("s1");
+    session.chosen = { configRevision: 4, config: { instructions: "Help.", workspaces: { skills: true, attached: [other, { path: "/files", workspaceId: "old", access: "edit" }] } } };
     const uploads: Record<string, (params: any) => unknown> = {
       "blobs/has": ({ blobRefs }) => ({ blobs: [blobRefs].flat().map((blobRef: string) => ({ blobRef, exists: false })) }),
       "blobs/put": () => ({ blobs: [{ blobRef: sha("a"), bytes: 1 }] }),
@@ -88,12 +126,19 @@ describe("lightspeed chat --upload", { timeout: 20_000 }, () => {
     });
     const source = join(dir, "source");
     expect(await chat("-s", "s1", "--json", "--upload", source, "--workspace-path", "/files", "--workspace-access", "read")).toEqual({ code: 0, stderr: "" });
-    expect(session.config.features).toEqual({ vfs: { workspaces: [other, { workspaceId: "from-sha256:uploaded", path: "/files", access: "read" }] } });
+    const attached = [other, { workspaceId: "from-sha256:uploaded", path: "/files", access: "read" }];
+    expect(runtime.calls.findLast(({ operation }) => operation === "session/config/put")!.params).toMatchObject({ expectedConfigRevision: 4, config: { instructions: "Help.", workspaces: { skills: true, attached } } });
+    // A session is never taken away from its profile, or its files mixed with those of an environment.
+    for (const [chosen, message] of [[{ profile: { profileId: "coder" } }, "uses the profile coder"], [{ config: { environmentUse: { access: "exec" } } }, "works on an environment"]] as const) {
+      session.chosen = { configRevision: 5, ...chosen };
+      expect(await chat("-s", "s1", "--json", "--workspace", "w1")).toMatchObject({ code: 1, stderr: expect.stringContaining(message) });
+    }
+    expect(session.chosen).toMatchObject({ configRevision: 5 });
 
     const before = runtime.calls.length;
     expect(await chat("-s", "new", "--json", "--upload", join(dir, "missing"))).toMatchObject({ code: 1, stderr: expect.stringContaining("no such file or directory") });
     expect(runtime.calls.slice(before).map(({ operation }) => operation)).not.toContain("session/start");
     expect((await chat("--upload", source, "--workspace", "w1", "hello")).code).toBe(2);
-    expect((await chat("--upload", source, "--env", "e", "--agent", "a", "hello")).code).toBe(2);
+    expect((await chat("--upload", source, "--environment", "e", "--agent", "a", "hello")).code).toBe(2);
   });
 });

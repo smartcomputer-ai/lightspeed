@@ -3,7 +3,7 @@
 
 use super::*;
 use environment_protocol::{
-    data::exec::{ExitStatus, LeftoverDisposition, OutputStream, StoppedBy},
+    data::exec::{ExitStatus, OutputStream, StoppedBy},
     error::ProtocolErrorKind,
 };
 use std::{
@@ -39,9 +39,12 @@ fn prepared(mode: &str, pty: bool, input: ExecInput) -> PreparedCommand {
             cwd: None,
             env: BTreeMap::from([(MODE.into(), mode.into())]),
             secret_env: BTreeMap::new(),
+            secret_files: None,
             input,
             timeout_ms: None,
+            folders: Vec::new(),
         },
+        crate::secrets::DeliveredSecrets::default(),
         std::env::current_dir().unwrap(),
         &[],
         pty.then_some(PtySize { rows: 24, cols: 80 }),
@@ -52,7 +55,6 @@ fn launch(
     mode: &str,
     pty: bool,
     input: ExecInput,
-    after_exit: AfterExit,
     timeout: Option<Duration>,
 ) -> Execution<Capture> {
     let execution = prepared(mode, pty, input)
@@ -61,7 +63,6 @@ fn launch(
             ExecOptions {
                 timeout,
                 terminate_grace: Duration::ZERO,
-                after_exit,
             },
             1024 * 1024,
         )
@@ -158,13 +159,7 @@ fn native_child() {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                let execution = launch(
-                    "tree_running",
-                    false,
-                    ExecInput::None {},
-                    AfterExit::Keep,
-                    None,
-                );
+                let execution = launch("tree_running", false, ExecInput::None {}, None);
                 output_contains(&execution, "CHILD:").await;
                 std::fs::write(
                     std::env::var("LIGHTSPEED_NATIVE_PID_FILE").unwrap(),
@@ -180,7 +175,7 @@ fn native_child() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_pipes_preserve_output_status_and_exact_input_bytes() {
-    let execution = launch("exit", false, ExecInput::None {}, AfterExit::Keep, None);
+    let execution = launch("exit", false, ExecInput::None {}, None);
     finished(&execution).await;
     assert_eq!(
         execution.with_state(|state| state.exit().cloned()),
@@ -194,7 +189,6 @@ async fn native_pipes_preserve_output_status_and_exact_input_bytes() {
         ExecInput::Bytes {
             data: bytes.clone().into(),
         },
-        AfterExit::Keep,
         None,
     );
     finished(&execution).await;
@@ -206,16 +200,14 @@ async fn native_pipes_preserve_output_status_and_exact_input_bytes() {
 #[tokio::test(flavor = "current_thread")]
 async fn natural_root_exit_keeps_pipe_and_terminal_descendants_until_explicit_kill() {
     for pty in [false, true] {
-        let execution = launch("tree", pty, ExecInput::None {}, AfterExit::Keep, None);
+        let execution = launch("tree", pty, ExecInput::None {}, None);
         finished(&execution).await;
         assert!(
             execution.group_alive(),
             "descendants must survive root exit (pty={pty})"
         );
         let child = child_pid(&execution);
-        let report = execution
-            .sample_leftovers(LeftoverDisposition::Kept)
-            .expect("leftovers");
+        let report = execution.sample_leftovers().expect("leftovers");
         assert!(report.processes.iter().any(|process| process.pid == child));
         let retained_group = execution.group();
         drop(execution);
@@ -235,12 +227,11 @@ async fn natural_root_exit_keeps_pipe_and_terminal_descendants_until_explicit_ki
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn timeout_and_job_cleanup_sweep_grandchildren() {
+async fn a_timeout_ends_grandchildren() {
     let execution = launch(
         "tree_running",
         false,
         ExecInput::None {},
-        AfterExit::Keep,
         Some(Duration::from_millis(500)),
     );
     finished(&execution).await;
@@ -249,28 +240,11 @@ async fn timeout_and_job_cleanup_sweep_grandchildren() {
         Some(StoppedBy::Timeout)
     );
     assert!(!execution.group_alive());
-    let job = launch("tree", false, ExecInput::None {}, AfterExit::Manual, None);
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        job.wait_until(|state| state.exited()),
-    )
-    .await
-    .unwrap();
-    assert!(job.sample_leftovers(LeftoverDisposition::Swept).is_some());
-    job.group().terminate(Duration::ZERO).await;
-    job.settle(true).await;
-    assert!(!job.group_alive());
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn conpty_input_resize_interrupt_and_eof_contract() {
-    let execution = launch(
-        "interactive",
-        true,
-        ExecInput::None {},
-        AfterExit::Keep,
-        None,
-    );
+    let execution = launch("interactive", true, ExecInput::None {}, None);
     output_contains(&execution, "READY").await;
     execution.offer_input("雪\n".as_bytes(), false).unwrap();
     output_contains(&execution, "LINE:雪").await;
@@ -292,7 +266,7 @@ async fn conpty_input_resize_interrupt_and_eof_contract() {
         execution.with_state(|state| state.stopped_by()).is_none(),
         "interrupt is not forced termination"
     );
-    let pipe = launch("sleep", false, ExecInput::None {}, AfterExit::Keep, None);
+    let pipe = launch("sleep", false, ExecInput::None {}, None);
     assert_eq!(
         pipe.interrupt().unwrap_err().kind(),
         ProtocolErrorKind::CapabilityUnavailable
@@ -372,7 +346,6 @@ async fn native_argv_round_trips_empty_unicode_quotes_and_trailing_backslashes()
             ExecOptions {
                 timeout: Some(Duration::from_secs(10)),
                 terminate_grace: Duration::ZERO,
-                after_exit: AfterExit::Keep,
             },
             1024,
         )
@@ -392,8 +365,10 @@ fn environment_override_names_collide_using_windows_case_rules() {
         cwd: None,
         env: BTreeMap::from([("Path".into(), "one".into()), ("PATH".into(), "two".into())]),
         secret_env: BTreeMap::new(),
+        secret_files: None,
         input: ExecInput::None {},
         timeout_ms: None,
+        folders: Vec::new(),
     };
     assert_eq!(
         validate_command(&command, "command").unwrap_err().kind(),
@@ -402,7 +377,7 @@ fn environment_override_names_collide_using_windows_case_rules() {
     command.env = BTreeMap::from([("Å".into(), "one".into())]);
     command.secret_env.insert(
         "å".into(),
-        environment_protocol::bytes::SecretString::new("secret"),
+        environment_protocol::data::secret::SecretVariable::value("secret"),
     );
     assert_eq!(
         validate_command(&command, "command").unwrap_err().kind(),

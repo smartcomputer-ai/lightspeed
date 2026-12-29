@@ -22,38 +22,22 @@ const HEAD_UPDATE_ATTEMPTS: usize = 8;
 
 #[derive(Clone)]
 pub struct VfsSnapshotFileSystem {
-    blobs: Arc<dyn BlobStore>,
     snapshot_ref: BlobRef,
-    manifest: Arc<::vfs::VfsSnapshotManifest>,
+    blobs: Arc<dyn BlobStore>,
+    trees: ::vfs::TreeReader,
 }
 
 impl VfsSnapshotFileSystem {
-    pub async fn new(
-        blobs: Arc<dyn BlobStore>,
-        snapshot_ref: BlobRef,
-    ) -> Result<Self, ::vfs::VfsError> {
-        let manifest = ::vfs::read_snapshot_manifest(blobs.as_ref(), &snapshot_ref).await?;
-        Ok(Self::from_manifest(blobs, snapshot_ref, manifest))
-    }
-
-    pub fn from_manifest(
-        blobs: Arc<dyn BlobStore>,
-        snapshot_ref: BlobRef,
-        manifest: ::vfs::VfsSnapshotManifest,
-    ) -> Self {
+    pub fn new(blobs: Arc<dyn BlobStore>, snapshot_ref: BlobRef) -> Self {
         Self {
-            blobs,
             snapshot_ref,
-            manifest: Arc::new(manifest),
+            trees: ::vfs::TreeReader::new(blobs.clone()),
+            blobs,
         }
     }
 
     pub fn snapshot_ref(&self) -> &BlobRef {
         &self.snapshot_ref
-    }
-
-    fn vfs_path(&self, path: &FsPath) -> FsResult<::vfs::VfsPath> {
-        fs_path_to_vfs_path(path)
     }
 
     fn deny_write(&self, path: &FsPath) -> FsError {
@@ -64,11 +48,13 @@ impl VfsSnapshotFileSystem {
 #[derive(Clone)]
 pub struct VfsWorkspaceFileSystem {
     blobs: Arc<dyn BlobStore>,
-    /// Records manifest-to-file edges on every head commit; absent for
-    /// stores without a reachability catalog.
+    trees: ::vfs::TreeReader,
+    /// Records the edges of the trees that a write stores; absent for stores
+    /// without a reachability catalog.
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
     workspace_store: Arc<dyn ::vfs::VfsWorkspaceStore>,
     workspace_id: ::vfs::VfsWorkspaceId,
+    author: ::vfs::RevisionAuthor,
     effects: ToolEffectLog,
 }
 
@@ -79,10 +65,12 @@ impl VfsWorkspaceFileSystem {
         workspace_id: ::vfs::VfsWorkspaceId,
     ) -> Self {
         Self {
+            trees: ::vfs::TreeReader::new(blobs.clone()),
             blobs,
             blob_graph: None,
             workspace_store,
             workspace_id,
+            author: ::vfs::RevisionAuthor::System,
             effects: ToolEffectLog::default(),
         }
     }
@@ -92,61 +80,49 @@ impl VfsWorkspaceFileSystem {
         self
     }
 
-    fn with_effect_log(
-        blobs: Arc<dyn BlobStore>,
-        blob_graph: Option<Arc<dyn BlobGraphStore>>,
-        workspace_store: Arc<dyn ::vfs::VfsWorkspaceStore>,
-        workspace_id: ::vfs::VfsWorkspaceId,
-        effects: ToolEffectLog,
-    ) -> Self {
-        Self {
-            blobs,
-            blob_graph,
-            workspace_store,
-            workspace_id,
-            effects,
-        }
+    /// Who the revisions made through this filesystem are from.
+    pub fn with_author(mut self, author: ::vfs::RevisionAuthor) -> Self {
+        self.author = author;
+        self
     }
 
     pub fn workspace_id(&self) -> &::vfs::VfsWorkspaceId {
         &self.workspace_id
     }
 
-    async fn read_head(&self) -> FsResult<(::vfs::VfsWorkspaceRecord, ::vfs::VfsSnapshotManifest)> {
-        let record = self
-            .workspace_store
+    async fn read_head(&self) -> FsResult<::vfs::VfsWorkspaceRecord> {
+        self.workspace_store
             .read_workspace(&self.workspace_id)
             .await
-            .map_err(map_vfs_catalog_error)?;
-        let manifest =
-            ::vfs::read_snapshot_manifest(self.blobs.as_ref(), &record.head_snapshot_ref)
-                .await
-                .map_err(|error| map_vfs_error(error, &FsPath::root()))?;
-        Ok((record, manifest))
+            .map_err(map_vfs_catalog_error)
     }
 
-    /// Publish `manifest` over `current`. `false` means another commit moved
-    /// the head first and nothing was published.
+    /// Publish `edits` over `current`. `false` means another commit moved the
+    /// head first and nothing was published. Edits that change nothing are done
+    /// without a new revision.
     async fn commit_head(
         &self,
         current: ::vfs::VfsWorkspaceRecord,
-        manifest: ::vfs::VfsSnapshotManifest,
+        edits: Vec<::vfs::TreeEdit>,
     ) -> FsResult<bool> {
-        let result = ::vfs::commit_snapshot_manifest(
+        let tree = ::vfs::edit_tree(
             self.blobs.as_ref(),
             self.blob_graph.as_deref(),
-            manifest,
+            Some(&current.head_snapshot_ref),
+            edits,
         )
         .await
         .map_err(|error| map_vfs_error(error, &FsPath::root()))?;
+        if tree.snapshot_ref == current.head_snapshot_ref {
+            return Ok(true);
+        }
         let updated = match self
             .workspace_store
-            .compare_and_set_head(::vfs::CompareAndSetVfsWorkspaceHead {
+            .commit_workspace(::vfs::CommitWorkspace {
                 workspace_id: current.workspace_id,
                 expected_revision: Some(current.revision),
                 display_name: None,
-                new_head_snapshot_ref: result.snapshot_ref,
-                new_head_totals: result.manifest.totals,
+                revisions: vec![::vfs::NewRevision::change(tree, self.author.clone())],
                 updated_at_ms: now_ms()?,
             })
             .await
@@ -159,18 +135,15 @@ impl VfsWorkspaceFileSystem {
         Ok(true)
     }
 
-    /// Apply `update` to the head and publish the result. The head's
-    /// compare-and-set covers the whole workspace, so a commit anywhere in the
-    /// window re-runs `update` on the new head instead of failing it, and
-    /// `update` judges its preconditions afresh each time.
-    async fn update_head<F>(&self, request_path: &FsPath, update: F) -> FsResult<()>
-    where
-        F: Fn(&mut ::vfs::VfsSnapshotManifest) -> FsResult<()>,
-    {
+    /// Apply `change` to the head and publish the result. A commit covers the
+    /// whole workspace, so another one in the meantime repeats the change on the
+    /// new head instead of failing it, and its preconditions are judged afresh
+    /// each time.
+    async fn update_head(&self, request_path: &FsPath, change: HeadChange<'_>) -> FsResult<()> {
         for _ in 0..HEAD_UPDATE_ATTEMPTS {
-            let (record, mut manifest) = self.read_head().await?;
-            update(&mut manifest)?;
-            if self.commit_head(record, manifest).await? {
+            let head = self.read_head().await?;
+            let edits = change.edits(&self.trees, &head.head_snapshot_ref).await?;
+            if self.commit_head(head, edits).await? {
                 return Ok(());
             }
         }
@@ -186,58 +159,249 @@ impl VfsWorkspaceFileSystem {
         file: &::vfs::VfsFile,
         options: RenameOptions,
     ) -> FsResult<()> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        self.update_head(path, |manifest| {
-            place_manifest_file(manifest, &vfs_path, path, file, options)
-        })
+        self.update_head(
+            path,
+            HeadChange::Place {
+                path,
+                file,
+                options,
+            },
+        )
         .await
     }
 }
 
-fn manifest_file<'a>(
-    manifest: &'a ::vfs::VfsSnapshotManifest,
-    path: &::vfs::VfsPath,
-) -> Option<&'a ::vfs::VfsFile> {
-    match ::vfs::lookup_snapshot_path(manifest, path) {
-        Ok(::vfs::VfsNode::File(file)) => Some(file),
-        _ => None,
+/// One change of a workspace, as the filesystem interface asks for it.
+#[derive(Clone, Copy)]
+enum HeadChange<'a> {
+    /// New contents. An overwrite leaves the mode alone.
+    Write {
+        path: &'a FsPath,
+        blob_ref: &'a BlobRef,
+        size_bytes: u64,
+        media_type: Option<&'a String>,
+        if_match: Option<&'a FsVersion>,
+    },
+    Place {
+        path: &'a FsPath,
+        file: &'a ::vfs::VfsFile,
+        options: RenameOptions,
+    },
+    CreateDirectory {
+        path: &'a FsPath,
+        options: CreateDirectoryOptions,
+    },
+    Remove {
+        path: &'a FsPath,
+        options: RemoveOptions,
+    },
+    Rename {
+        source: &'a FsPath,
+        destination: &'a FsPath,
+        options: RenameOptions,
+    },
+}
+
+impl HeadChange<'_> {
+    /// What to change in `tree`, or why the change isn't possible there.
+    async fn edits(
+        self,
+        trees: &::vfs::TreeReader,
+        tree: &BlobRef,
+    ) -> FsResult<Vec<::vfs::TreeEdit>> {
+        use ::vfs::{TreeEdit, TreeEntry, VfsError};
+        match self {
+            Self::Write {
+                path,
+                blob_ref,
+                size_bytes,
+                media_type,
+                if_match,
+            } => {
+                let vfs_path = fs_path_to_vfs_path(path)?;
+                let current = replaceable_file(trees, tree, &vfs_path, path).await;
+                if let Some(if_match) = if_match
+                    && !matches!(&current, Ok(Some(file)) if file.blob_ref.as_str() == if_match.as_str())
+                {
+                    return Err(FsError::Conflict { path: path.clone() });
+                }
+                let file = ::vfs::VfsFile {
+                    blob_ref: blob_ref.clone(),
+                    size_bytes,
+                    media_type: media_type.cloned(),
+                    executable: current?.is_some_and(|file| file.executable),
+                };
+                Ok(vec![TreeEdit::file(vfs_path, file)])
+            }
+            Self::Place {
+                path,
+                file,
+                options,
+            } => {
+                let vfs_path = fs_path_to_vfs_path(path)?;
+                if !options.overwrite && trees.lookup(tree, &vfs_path).await.is_ok() {
+                    return Err(FsError::AlreadyExists { path: path.clone() });
+                }
+                replaceable_file(trees, tree, &vfs_path, path).await?;
+                Ok(vec![TreeEdit::file(vfs_path, file.clone())])
+            }
+            Self::CreateDirectory { path, options } => {
+                let vfs_path = fs_path_to_vfs_path(path)?;
+                match trees.lookup(tree, &vfs_path).await {
+                    Ok(TreeEntry::Directory) if options.recursive => Ok(Vec::new()),
+                    Ok(TreeEntry::File(_)) if options.recursive => Err(map_vfs_error(
+                        VfsError::NotADirectory { path: vfs_path },
+                        path,
+                    )),
+                    Ok(_) => Err(FsError::AlreadyExists { path: path.clone() }),
+                    // The lookup names the first folder that is missing.
+                    Err(VfsError::NotFound { path: missing })
+                        if options.recursive || missing == vfs_path =>
+                    {
+                        ::vfs::check_new_path(&vfs_path)
+                            .map_err(|error| map_vfs_error(error, path))?;
+                        Ok(vec![TreeEdit::directory(vfs_path)])
+                    }
+                    Err(error) => Err(map_vfs_error(error, path)),
+                }
+            }
+            Self::Remove { path, options } => {
+                let vfs_path = fs_path_to_vfs_path(path)?;
+                if vfs_path.is_root() {
+                    return Err(FsError::InvalidInput {
+                        message: "cannot remove vfs root".to_owned(),
+                    });
+                }
+                match trees.lookup(tree, &vfs_path).await {
+                    Ok(TreeEntry::Directory)
+                        if !options.recursive
+                            && !trees
+                                .list_folder(tree, &vfs_path)
+                                .await
+                                .map_err(|error| map_vfs_error(error, path))?
+                                .is_empty() =>
+                    {
+                        Err(map_vfs_error(
+                            VfsError::DirectoryNotEmpty { path: vfs_path },
+                            path,
+                        ))
+                    }
+                    Ok(_) => Ok(vec![TreeEdit::remove(vfs_path)]),
+                    Err(VfsError::NotFound { .. }) if options.force => Ok(Vec::new()),
+                    Err(error) => Err(map_vfs_error(error, path)),
+                }
+            }
+            Self::Rename {
+                source,
+                destination,
+                options,
+            } => {
+                let source_path = fs_path_to_vfs_path(source)?;
+                let file = match trees.lookup(tree, &source_path).await {
+                    Ok(TreeEntry::File(file)) => file,
+                    Ok(TreeEntry::Directory) => return Err(only_files_move(source)),
+                    Err(error) => return Err(map_vfs_error(error, source)),
+                };
+                let destination_path = fs_path_to_vfs_path(destination)?;
+                if !options.overwrite && trees.lookup(tree, &destination_path).await.is_ok() {
+                    return Err(FsError::AlreadyExists {
+                        path: destination.clone(),
+                    });
+                }
+                replaceable_file(trees, tree, &destination_path, destination).await?;
+                Ok(vec![
+                    TreeEdit::remove(source_path),
+                    TreeEdit::file(destination_path, file),
+                ])
+            }
+        }
     }
 }
 
-/// Write a file's new contents. An overwrite changes the contents and leaves the
-/// mode alone; the caller decides the media type.
-fn write_keeping_mode(
-    manifest: &mut ::vfs::VfsSnapshotManifest,
-    path: &::vfs::VfsPath,
-    blob_ref: BlobRef,
-    size_bytes: u64,
-    media_type: Option<String>,
-) -> Result<(), ::vfs::VfsError> {
-    let executable = manifest_file(manifest, path).is_some_and(|file| file.executable);
-    ::vfs::write_manifest_file_ref(manifest, path, blob_ref, size_bytes, media_type, executable)
-}
-
-fn place_manifest_file(
-    manifest: &mut ::vfs::VfsSnapshotManifest,
+/// The file at `path`, or `None` if a new one can be created there: its folder
+/// exists, and it is not a folder itself.
+async fn replaceable_file(
+    trees: &::vfs::TreeReader,
+    tree: &BlobRef,
     path: &::vfs::VfsPath,
     request_path: &FsPath,
-    file: &::vfs::VfsFile,
-    options: RenameOptions,
-) -> FsResult<()> {
-    if !options.overwrite && ::vfs::lookup_snapshot_path(manifest, path).is_ok() {
-        return Err(FsError::AlreadyExists {
-            path: request_path.clone(),
-        });
+) -> FsResult<Option<::vfs::VfsFile>> {
+    if path.is_root() {
+        return Err(map_vfs_error(::vfs::VfsError::RootFile, request_path));
     }
-    ::vfs::write_manifest_file_ref(
-        manifest,
-        path,
-        file.blob_ref.clone(),
-        file.size_bytes,
-        file.media_type.clone(),
-        file.executable,
-    )
-    .map_err(|error| map_vfs_error(error, request_path))
+    match trees.lookup(tree, path).await {
+        Ok(::vfs::TreeEntry::File(file)) => Ok(Some(file)),
+        Ok(::vfs::TreeEntry::Directory) => Err(map_vfs_error(
+            ::vfs::VfsError::NotAFile { path: path.clone() },
+            request_path,
+        )),
+        // The lookup names the first folder that is missing.
+        Err(::vfs::VfsError::NotFound { path: missing }) if &missing == path => {
+            ::vfs::check_new_path(path).map_err(|error| map_vfs_error(error, request_path))?;
+            Ok(None)
+        }
+        Err(error) => Err(map_vfs_error(error, request_path)),
+    }
+}
+
+/// The file at `path`. Its content is in the store already.
+async fn stored_file(
+    trees: &::vfs::TreeReader,
+    tree: &BlobRef,
+    path: &FsPath,
+) -> FsResult<::vfs::VfsFile> {
+    let entry = trees
+        .lookup(tree, &fs_path_to_vfs_path(path)?)
+        .await
+        .map_err(|error| map_vfs_error(error, path))?;
+    entry.file().cloned().ok_or_else(|| FsError::InvalidInput {
+        message: format!("{path} is not a file"),
+    })
+}
+
+async fn file_metadata(
+    trees: &::vfs::TreeReader,
+    tree: &BlobRef,
+    path: &FsPath,
+) -> FsResult<FileMetadata> {
+    let entry = trees
+        .lookup(tree, &fs_path_to_vfs_path(path)?)
+        .await
+        .map_err(|error| map_vfs_error(error, path))?;
+    Ok(FileMetadata {
+        is_directory: entry.is_directory(),
+        is_file: !entry.is_directory(),
+        ..directory_metadata()
+    })
+}
+
+async fn directory_entries(
+    trees: &::vfs::TreeReader,
+    tree: &BlobRef,
+    path: &FsPath,
+) -> FsResult<Vec<ReadDirectoryEntry>> {
+    Ok(trees
+        .list_folder(tree, &fs_path_to_vfs_path(path)?)
+        .await
+        .map_err(|error| map_vfs_error(error, path))?
+        .into_iter()
+        .map(|(file_name, entry)| ReadDirectoryEntry {
+            file_name,
+            is_directory: entry.is_directory(),
+            is_file: !entry.is_directory(),
+        })
+        .collect())
+}
+
+async fn file_contents(
+    trees: &::vfs::TreeReader,
+    tree: &BlobRef,
+    path: &FsPath,
+) -> FsResult<(::vfs::VfsFile, Vec<u8>)> {
+    trees
+        .read_file(tree, &fs_path_to_vfs_path(path)?)
+        .await
+        .map_err(|error| map_vfs_error(error, path))
 }
 
 fn only_files_move(path: &FsPath) -> FsError {
@@ -249,6 +413,8 @@ fn only_files_move(path: &FsPath) -> FsError {
 #[derive(Clone)]
 pub struct AttachedVfsFileSystem {
     blobs: Arc<dyn BlobStore>,
+    trees: ::vfs::TreeReader,
+    author: ::vfs::RevisionAuthor,
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
     workspace_store: Arc<dyn ::vfs::VfsWorkspaceStore>,
     attachments: Arc<Vec<::vfs::ResolvedWorkspaceAttachment>>,
@@ -300,7 +466,9 @@ impl AttachedVfsFileSystem {
                 .then_with(|| left.path.cmp(&right.path))
         });
         Ok(Self {
+            trees: ::vfs::TreeReader::new(blobs.clone()),
             blobs,
+            author: ::vfs::RevisionAuthor::System,
             blob_graph: None,
             workspace_store,
             attachments: Arc::new(attachments),
@@ -308,11 +476,28 @@ impl AttachedVfsFileSystem {
         })
     }
 
-    /// Record manifest-to-file edges on workspace commits made through this
-    /// filesystem.
+    /// Record the edges of the trees that writes through this filesystem store.
     pub fn with_blob_graph(mut self, blob_graph: Option<Arc<dyn BlobGraphStore>>) -> Self {
         self.blob_graph = blob_graph;
         self
+    }
+
+    /// Who the revisions made through this filesystem are from.
+    pub fn with_author(mut self, author: ::vfs::RevisionAuthor) -> Self {
+        self.author = author;
+        self
+    }
+
+    fn workspace(&self, workspace: &::vfs::VfsWorkspaceRecord) -> VfsWorkspaceFileSystem {
+        VfsWorkspaceFileSystem {
+            blobs: self.blobs.clone(),
+            trees: self.trees.clone(),
+            blob_graph: self.blob_graph.clone(),
+            workspace_store: self.workspace_store.clone(),
+            workspace_id: workspace.workspace_id.clone(),
+            author: self.author.clone(),
+            effects: self.effects.clone(),
+        }
     }
 
     pub fn attachments(&self) -> &[::vfs::ResolvedWorkspaceAttachment] {
@@ -322,7 +507,7 @@ impl AttachedVfsFileSystem {
     fn route_attachment(&self, path: &FsPath) -> FsResult<Option<RoutedWorkspaceAttachment>> {
         let vfs_path = fs_path_to_vfs_path(path)?;
         for attachment in self.attachments.iter() {
-            if vfs_path_starts_with(&vfs_path, &attachment.path) {
+            if vfs_path.starts_with(&attachment.path) {
                 return Ok(Some(RoutedWorkspaceAttachment {
                     attachment: attachment.clone(),
                     inner_path: vfs_path_to_fs_path(&strip_attachment_path(
@@ -335,26 +520,14 @@ impl AttachedVfsFileSystem {
         Ok(None)
     }
 
-    async fn file_system_for_attachment(
+    fn file_system_for_attachment(
         &self,
         attachment: &::vfs::ResolvedWorkspaceAttachment,
         request_path: &FsPath,
     ) -> FsResult<Box<dyn FileSystem>> {
         match &attachment.target {
-            ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { snapshot_ref } => {
-                let fs = VfsSnapshotFileSystem::new(self.blobs.clone(), snapshot_ref.clone())
-                    .await
-                    .map_err(|error| map_vfs_error(error, request_path))?;
-                Ok(Box::new(fs))
-            }
             ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace } => {
-                Ok(Box::new(VfsWorkspaceFileSystem::with_effect_log(
-                    self.blobs.clone(),
-                    self.blob_graph.clone(),
-                    self.workspace_store.clone(),
-                    workspace.workspace_id.clone(),
-                    self.effects.clone(),
-                )))
+                Ok(Box::new(self.workspace(workspace)))
             }
             ::vfs::ResolvedWorkspaceAttachmentTarget::Unavailable { reason, .. } => {
                 Err(FsError::Unavailable {
@@ -377,18 +550,7 @@ impl AttachedVfsFileSystem {
         }
         match &attachment.target {
             ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace } => {
-                Ok(VfsWorkspaceFileSystem::with_effect_log(
-                    self.blobs.clone(),
-                    self.blob_graph.clone(),
-                    self.workspace_store.clone(),
-                    workspace.workspace_id.clone(),
-                    self.effects.clone(),
-                ))
-            }
-            ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { .. } => {
-                Err(FsError::PermissionDenied {
-                    path: request_path.clone(),
-                })
+                Ok(self.workspace(workspace))
             }
             ::vfs::ResolvedWorkspaceAttachmentTarget::Unavailable { reason, .. } => {
                 Err(FsError::Unavailable {
@@ -425,49 +587,6 @@ impl AttachedVfsFileSystem {
     }
 }
 
-fn selected_entry(
-    manifest: &::vfs::VfsSnapshotManifest,
-    path: &FsPath,
-) -> FsResult<::vfs::VfsEntry> {
-    Ok(
-        match ::vfs::lookup_snapshot_path(manifest, &fs_path_to_vfs_path(path)?)
-            .map_err(|e| map_vfs_error(e, path))?
-        {
-            ::vfs::VfsNode::File(file) => ::vfs::VfsEntry::File(file.clone()),
-            ::vfs::VfsNode::Directory(directory) => ::vfs::VfsEntry::Directory(directory.clone()),
-        },
-    )
-}
-struct WorkspaceCaptureTarget {
-    filesystem: VfsWorkspaceFileSystem,
-    current: ::vfs::VfsWorkspaceRecord,
-    manifest: ::vfs::VfsSnapshotManifest,
-    path: FsPath,
-}
-#[async_trait]
-impl crate::fs::VfsCaptureTarget for WorkspaceCaptureTarget {
-    fn blob_graph(&self) -> Option<Arc<dyn BlobGraphStore>> {
-        self.filesystem.blob_graph.clone()
-    }
-    async fn commit(&self, entry: ::vfs::VfsEntry) -> FsResult<()> {
-        let mut manifest = self.manifest.clone();
-        ::vfs::replace_manifest_entry(&mut manifest, &fs_path_to_vfs_path(&self.path)?, entry)
-            .map_err(|e| map_vfs_error(e, &self.path))?;
-        // Capture keeps its one revision check: it never merges with a concurrent edit.
-        if self
-            .filesystem
-            .commit_head(self.current.clone(), manifest)
-            .await?
-        {
-            Ok(())
-        } else {
-            Err(FsError::Conflict {
-                path: self.path.clone(),
-            })
-        }
-    }
-}
-
 #[async_trait]
 impl FileSystem for VfsSnapshotFileSystem {
     async fn write_file_ref(
@@ -477,8 +596,9 @@ impl FileSystem for VfsSnapshotFileSystem {
     ) -> FsResult<()> {
         Err(self.deny_write(path))
     }
-    async fn export_vfs(&self, path: &FsPath) -> FsResult<::vfs::VfsEntry> {
-        selected_entry(&self.manifest, path)
+
+    async fn store_file(&self, path: &FsPath) -> FsResult<::vfs::VfsFile> {
+        stored_file(&self.trees, &self.snapshot_ref, path).await
     }
 
     fn access_policy(&self) -> FileAccessPolicy {
@@ -486,10 +606,42 @@ impl FileSystem for VfsSnapshotFileSystem {
     }
 
     async fn read_file(&self, path: &FsPath) -> FsResult<Vec<u8>> {
-        let vfs_path = self.vfs_path(path)?;
-        ::vfs::read_snapshot_file(self.blobs.as_ref(), &self.manifest, &vfs_path)
+        Ok(file_contents(&self.trees, &self.snapshot_ref, path)
+            .await?
+            .1)
+    }
+
+    /// A file larger than `max_bytes` is not loaded as a whole.
+    async fn read_file_range(
+        &self,
+        path: &FsPath,
+        offset: u64,
+        max_bytes: Option<u64>,
+    ) -> FsResult<crate::fs::FsRangedRead> {
+        let entry = self
+            .trees
+            .lookup(&self.snapshot_ref, &fs_path_to_vfs_path(path)?)
             .await
-            .map_err(|error| map_vfs_error(error, path))
+            .map_err(|error| map_vfs_error(error, path))?;
+        if let (Some(file), Some(max)) = (entry.file(), max_bytes)
+            && file.size_bytes > max
+        {
+            let start = offset.min(file.size_bytes);
+            let length = usize::try_from(max)
+                .unwrap_or(usize::MAX)
+                .min(harness::storage::MAX_BLOB_RANGE_BYTES);
+            let range = self.blobs.read_blob_range(&file.blob_ref, start, length);
+            let bytes = range
+                .await
+                .map_err(|error| map_vfs_error(error.into(), path))?;
+            return Ok(crate::fs::FsRangedRead {
+                truncated: start + (bytes.len() as u64) < file.size_bytes,
+                bytes,
+                file_size: file.size_bytes,
+            });
+        }
+        let bytes = self.read_file(path).await?;
+        Ok(crate::fs::ranged_read_from_full(bytes, offset, max_bytes))
     }
 
     async fn write_file(&self, path: &FsPath, _contents: Vec<u8>) -> FsResult<()> {
@@ -505,32 +657,11 @@ impl FileSystem for VfsSnapshotFileSystem {
     }
 
     async fn get_metadata(&self, path: &FsPath) -> FsResult<FileMetadata> {
-        let vfs_path = self.vfs_path(path)?;
-        let metadata = ::vfs::stat_snapshot_path(&self.manifest, &vfs_path)
-            .map_err(|error| map_vfs_error(error, path))?;
-        Ok(FileMetadata {
-            is_directory: metadata.is_directory,
-            is_file: metadata.is_file,
-            is_symlink: false,
-            created_at_ms: 0,
-            modified_at_ms: 0,
-        })
+        file_metadata(&self.trees, &self.snapshot_ref, path).await
     }
 
     async fn read_directory(&self, path: &FsPath) -> FsResult<Vec<ReadDirectoryEntry>> {
-        let vfs_path = self.vfs_path(path)?;
-        ::vfs::list_snapshot_directory(&self.manifest, &vfs_path)
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|entry| ReadDirectoryEntry {
-                        file_name: entry.file_name,
-                        is_directory: entry.is_directory,
-                        is_file: entry.is_file,
-                    })
-                    .collect()
-            })
-            .map_err(|error| map_vfs_error(error, path))
+        directory_entries(&self.trees, &self.snapshot_ref, path).await
     }
 
     async fn remove(&self, path: &FsPath, _options: RemoveOptions) -> FsResult<()> {
@@ -545,51 +676,22 @@ impl FileSystem for VfsWorkspaceFileSystem {
         path: &FsPath,
         content: &crate::content::ContentDescriptor,
     ) -> FsResult<()> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        self.update_head(path, |manifest| {
-            write_keeping_mode(
-                manifest,
-                &vfs_path,
-                content.content_ref.clone(),
-                content.byte_len,
-                content.media_type.clone(),
-            )
-            .map_err(|error| map_vfs_error(error, path))
-        })
+        self.update_head(
+            path,
+            HeadChange::Write {
+                path,
+                blob_ref: &content.content_ref,
+                size_bytes: content.byte_len,
+                media_type: content.media_type.as_ref(),
+                if_match: None,
+            },
+        )
         .await
     }
-    async fn export_vfs(&self, path: &FsPath) -> FsResult<::vfs::VfsEntry> {
-        let (_, manifest) = self.read_head().await?;
-        selected_entry(&manifest, path)
-    }
-    async fn prepare_vfs_capture(
-        &self,
-        path: &FsPath,
-        replace: bool,
-    ) -> FsResult<Box<dyn crate::fs::VfsCaptureTarget>> {
-        let (current, mut manifest) = self.read_head().await?;
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        match ::vfs::lookup_snapshot_path(&manifest, &vfs_path) {
-            Ok(_) if !replace => return Err(FsError::AlreadyExists { path: path.clone() }),
-            Ok(_) | Err(::vfs::VfsError::NotFound { .. }) => (),
-            Err(e) => return Err(map_vfs_error(e, path)),
-        }
-        if !vfs_path.components().is_empty() {
-            let components = vfs_path.components();
-            let parent =
-                ::vfs::VfsPath::parse(format!("/{}", components[..components.len() - 1].join("/")))
-                    .map_err(|e| map_vfs_error(e.into(), path))?;
-            // Prepare parents in the private manifest; publish them together with
-            // captured content under the original workspace revision check.
-            ::vfs::create_manifest_directory(&mut manifest, &parent, true)
-                .map_err(|e| map_vfs_error(e, path))?;
-        }
-        Ok(Box::new(WorkspaceCaptureTarget {
-            filesystem: self.clone(),
-            current,
-            manifest,
-            path: path.clone(),
-        }))
+
+    async fn store_file(&self, path: &FsPath) -> FsResult<::vfs::VfsFile> {
+        let head = self.read_head().await?.head_snapshot_ref;
+        stored_file(&self.trees, &head, path).await
     }
 
     fn access_policy(&self) -> FileAccessPolicy {
@@ -597,23 +699,15 @@ impl FileSystem for VfsWorkspaceFileSystem {
     }
 
     async fn read_file(&self, path: &FsPath) -> FsResult<Vec<u8>> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        let (_record, manifest) = self.read_head().await?;
-        ::vfs::read_snapshot_file(self.blobs.as_ref(), &manifest, &vfs_path)
-            .await
-            .map_err(|error| map_vfs_error(error, path))
+        Ok(self.read_file_versioned(path).await?.bytes)
     }
 
     async fn read_file_versioned(&self, path: &FsPath) -> FsResult<VersionedRead> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        let (_record, manifest) = self.read_head().await?;
-        let bytes = ::vfs::read_snapshot_file(self.blobs.as_ref(), &manifest, &vfs_path)
-            .await
-            .map_err(|error| map_vfs_error(error, path))?;
+        let head = self.read_head().await?.head_snapshot_ref;
+        let (file, bytes) = file_contents(&self.trees, &head, path).await?;
         Ok(VersionedRead {
             bytes,
-            version: manifest_file(&manifest, &vfs_path)
-                .map(|file| FsVersion::new(file.blob_ref.as_str())),
+            version: Some(FsVersion::new(file.blob_ref.as_str())),
         })
     }
 
@@ -628,23 +722,22 @@ impl FileSystem for VfsWorkspaceFileSystem {
         contents: Vec<u8>,
         options: WriteOptions,
     ) -> FsResult<()> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
         let size_bytes = contents.len() as u64;
         let blob_ref = self
             .blobs
             .put_bytes(contents)
             .await
             .map_err(|error| map_vfs_error(error.into(), path))?;
-        self.update_head(path, |manifest| {
-            if let Some(if_match) = &options.if_match
-                && manifest_file(manifest, &vfs_path)
-                    .is_none_or(|file| file.blob_ref.as_str() != if_match.as_str())
-            {
-                return Err(FsError::Conflict { path: path.clone() });
-            }
-            write_keeping_mode(manifest, &vfs_path, blob_ref.clone(), size_bytes, None)
-                .map_err(|error| map_vfs_error(error, path))
-        })
+        self.update_head(
+            path,
+            HeadChange::Write {
+                path,
+                blob_ref: &blob_ref,
+                size_bytes,
+                media_type: None,
+                if_match: options.if_match.as_ref(),
+            },
+        )
         .await
     }
 
@@ -653,77 +746,41 @@ impl FileSystem for VfsWorkspaceFileSystem {
         path: &FsPath,
         options: CreateDirectoryOptions,
     ) -> FsResult<()> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        self.update_head(path, |manifest| {
-            ::vfs::create_manifest_directory(manifest, &vfs_path, options.recursive)
-                .map_err(|error| map_vfs_error(error, path))
-        })
-        .await
+        self.update_head(path, HeadChange::CreateDirectory { path, options })
+            .await
     }
 
     async fn get_metadata(&self, path: &FsPath) -> FsResult<FileMetadata> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        let (_record, manifest) = self.read_head().await?;
-        let metadata = ::vfs::stat_snapshot_path(&manifest, &vfs_path)
-            .map_err(|error| map_vfs_error(error, path))?;
-        Ok(FileMetadata {
-            is_directory: metadata.is_directory,
-            is_file: metadata.is_file,
-            is_symlink: false,
-            created_at_ms: 0,
-            modified_at_ms: 0,
-        })
+        let head = self.read_head().await?.head_snapshot_ref;
+        file_metadata(&self.trees, &head, path).await
     }
 
     async fn read_directory(&self, path: &FsPath) -> FsResult<Vec<ReadDirectoryEntry>> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        let (_record, manifest) = self.read_head().await?;
-        ::vfs::list_snapshot_directory(&manifest, &vfs_path)
-            .map(|entries| {
-                entries
-                    .into_iter()
-                    .map(|entry| ReadDirectoryEntry {
-                        file_name: entry.file_name,
-                        is_directory: entry.is_directory,
-                        is_file: entry.is_file,
-                    })
-                    .collect()
-            })
-            .map_err(|error| map_vfs_error(error, path))
+        let head = self.read_head().await?.head_snapshot_ref;
+        directory_entries(&self.trees, &head, path).await
     }
 
     async fn remove(&self, path: &FsPath, options: RemoveOptions) -> FsResult<()> {
-        let vfs_path = fs_path_to_vfs_path(path)?;
-        self.update_head(path, |manifest| {
-            ::vfs::remove_manifest_path(manifest, &vfs_path, options.recursive, options.force)
-                .map_err(|error| map_vfs_error(error, path))
-        })
-        .await
+        self.update_head(path, HeadChange::Remove { path, options })
+            .await
     }
 
     /// One commit: the source's entry moves unchanged, so its contents, mode and
     /// media type all arrive and no reader sees both or neither.
     async fn rename(
         &self,
-        source_path: &FsPath,
-        destination_path: &FsPath,
+        source: &FsPath,
+        destination: &FsPath,
         options: RenameOptions,
     ) -> FsResult<()> {
-        let source = fs_path_to_vfs_path(source_path)?;
-        let destination = fs_path_to_vfs_path(destination_path)?;
-        self.update_head(destination_path, |manifest| {
-            let file = match ::vfs::lookup_snapshot_path(manifest, &source) {
-                Ok(::vfs::VfsNode::File(file)) => file.clone(),
-                Ok(::vfs::VfsNode::Directory(_)) => return Err(only_files_move(source_path)),
-                Err(error) => return Err(map_vfs_error(error, source_path)),
-            };
-            place_manifest_file(manifest, &destination, destination_path, &file, options)?;
-            if source != destination {
-                ::vfs::remove_manifest_path(manifest, &source, false, false)
-                    .map_err(|error| map_vfs_error(error, source_path))?;
-            }
-            Ok(())
-        })
+        self.update_head(
+            destination,
+            HeadChange::Rename {
+                source,
+                destination,
+                options,
+            },
+        )
         .await
     }
 
@@ -746,29 +803,14 @@ impl FileSystem for AttachedVfsFileSystem {
             .write_file_ref(&resolved.inner_path, content)
             .await
     }
-    async fn export_vfs(&self, path: &FsPath) -> FsResult<::vfs::VfsEntry> {
-        let route = self
-            .route_attachment(path)?
-            .ok_or_else(|| FsError::InvalidInput {
-                message: "select one attached VFS workspace or snapshot".into(),
-            })?;
-        self.file_system_for_attachment(&route.attachment, path)
-            .await?
-            .export_vfs(&route.inner_path)
-            .await
-    }
-    async fn prepare_vfs_capture(
-        &self,
-        path: &FsPath,
-        replace: bool,
-    ) -> FsResult<Box<dyn crate::fs::VfsCaptureTarget>> {
-        let route = self
-            .route_attachment(path)?
-            .ok_or_else(|| FsError::InvalidInput {
-                message: "select one attached VFS workspace".into(),
-            })?;
-        self.writable_workspace_for_attachment(&route.attachment, path)?
-            .prepare_vfs_capture(&route.inner_path, replace)
+    async fn store_file(&self, path: &FsPath) -> FsResult<::vfs::VfsFile> {
+        let Some(route) = self.route_attachment(path)? else {
+            return Err(FsError::InvalidInput {
+                message: format!("{path} is not a file in an attached workspace or snapshot"),
+            });
+        };
+        self.file_system_for_attachment(&route.attachment, path)?
+            .store_file(&route.inner_path)
             .await
     }
 
@@ -786,9 +828,7 @@ impl FileSystem for AttachedVfsFileSystem {
 
     async fn read_file(&self, path: &FsPath) -> FsResult<Vec<u8>> {
         if let Some(resolved) = self.route_attachment(path)? {
-            let fs = self
-                .file_system_for_attachment(&resolved.attachment, path)
-                .await?;
+            let fs = self.file_system_for_attachment(&resolved.attachment, path)?;
             return fs.read_file(&resolved.inner_path).await;
         }
         if self.synthetic_metadata(path)?.is_some() {
@@ -801,9 +841,7 @@ impl FileSystem for AttachedVfsFileSystem {
 
     async fn read_file_versioned(&self, path: &FsPath) -> FsResult<VersionedRead> {
         if let Some(resolved) = self.route_attachment(path)? {
-            let fs = self
-                .file_system_for_attachment(&resolved.attachment, path)
-                .await?;
+            let fs = self.file_system_for_attachment(&resolved.attachment, path)?;
             return fs.read_file_versioned(&resolved.inner_path).await;
         }
         if self.synthetic_metadata(path)?.is_some() {
@@ -854,9 +892,7 @@ impl FileSystem for AttachedVfsFileSystem {
 
     async fn get_metadata(&self, path: &FsPath) -> FsResult<FileMetadata> {
         if let Some(resolved) = self.route_attachment(path)? {
-            let fs = self
-                .file_system_for_attachment(&resolved.attachment, path)
-                .await?;
+            let fs = self.file_system_for_attachment(&resolved.attachment, path)?;
             return fs.get_metadata(&resolved.inner_path).await;
         }
         if let Some(metadata) = self.synthetic_metadata(path)? {
@@ -867,9 +903,7 @@ impl FileSystem for AttachedVfsFileSystem {
 
     async fn read_directory(&self, path: &FsPath) -> FsResult<Vec<ReadDirectoryEntry>> {
         if let Some(resolved) = self.route_attachment(path)? {
-            let fs = self
-                .file_system_for_attachment(&resolved.attachment, path)
-                .await?;
+            let fs = self.file_system_for_attachment(&resolved.attachment, path)?;
             return fs.read_directory(&resolved.inner_path).await;
         }
         let entries = self.synthetic_directory_entries(path)?;
@@ -914,9 +948,10 @@ impl FileSystem for AttachedVfsFileSystem {
                 .rename(&source.inner_path, &destination.inner_path, options)
                 .await;
         }
-        let ::vfs::VfsEntry::File(file) = source_fs.export_vfs(&source.inner_path).await? else {
+        if !source_fs.get_metadata(&source.inner_path).await?.is_file {
             return Err(only_files_move(source_path));
-        };
+        }
+        let file = source_fs.store_file(&source.inner_path).await?;
         destination_fs
             .place_file(&destination.inner_path, &file, options)
             .await?;
@@ -988,27 +1023,12 @@ fn validate_attachments(attachments: &[::vfs::ResolvedWorkspaceAttachment]) -> F
                 message: format!("duplicate workspace attachment path: {}", attachment.path),
             });
         }
-        if attachment.is_writable()
-            && matches!(
-                attachment.target,
-                ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { .. }
-            )
-        {
-            return Err(FsError::InvalidInput {
-                message: format!(
-                    "snapshot workspace attachment cannot be writable: {}",
-                    attachment.path
-                ),
-            });
-        }
     }
 
     let attachments = attachments.iter().collect::<Vec<_>>();
     for (index, left) in attachments.iter().enumerate() {
         for right in attachments.iter().skip(index + 1) {
-            if vfs_path_starts_with(&left.path, &right.path)
-                || vfs_path_starts_with(&right.path, &left.path)
-            {
+            if left.path.starts_with(&right.path) || right.path.starts_with(&left.path) {
                 return Err(FsError::InvalidInput {
                     message: format!(
                         "nested workspace attachments are not supported: {} and {}",
@@ -1039,17 +1059,6 @@ fn immediate_attachment_child<'a>(
     } else {
         None
     }
-}
-
-fn vfs_path_starts_with(path: &::vfs::VfsPath, base: &::vfs::VfsPath) -> bool {
-    if base.is_root() {
-        return true;
-    }
-    path == base
-        || path
-            .as_str()
-            .strip_prefix(base.as_str())
-            .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
 fn directory_metadata() -> FileMetadata {
@@ -1093,9 +1102,6 @@ fn map_vfs_error(error: ::vfs::VfsError, request_path: &FsPath) -> FsError {
         ::vfs::VfsError::NotFound { .. } => FsError::NotFound {
             path: request_path.clone(),
         },
-        ::vfs::VfsError::AlreadyExists { .. } => FsError::AlreadyExists {
-            path: request_path.clone(),
-        },
         ::vfs::VfsError::NotAFile { path } => FsError::InvalidInput {
             message: format!("path is not a file: {path}"),
         },
@@ -1105,7 +1111,6 @@ fn map_vfs_error(error: ::vfs::VfsError, request_path: &FsPath) -> FsError {
         ::vfs::VfsError::DirectoryNotEmpty { path } => FsError::InvalidInput {
             message: format!("directory is not empty: {path}"),
         },
-        ::vfs::VfsError::InvalidOperation { message } => FsError::InvalidInput { message },
         ::vfs::VfsError::PathConflict { path, existing } => FsError::InvalidInput {
             message: format!("path conflicts with an existing {existing}: {path}"),
         },
@@ -1115,6 +1120,11 @@ fn map_vfs_error(error: ::vfs::VfsError, request_path: &FsPath) -> FsError {
         ::vfs::VfsError::BlobStore(error) => FsError::Failed {
             message: error.to_string(),
         },
+        error @ (::vfs::VfsError::RootFile | ::vfs::VfsError::LimitExceeded { .. }) => {
+            FsError::InvalidInput {
+                message: error.to_string(),
+            }
+        }
         ::vfs::VfsError::InvalidPath(error) => FsError::InvalidInput {
             message: error.to_string(),
         },
@@ -1142,6 +1152,9 @@ fn map_vfs_catalog_error(error: ::vfs::VfsCatalogError) -> FsError {
                 "vfs_workspace_revision_conflict: workspace {workspace_id}, expected revision {expected_revision}, actual revision {actual_revision}"
             ),
         },
+        error @ ::vfs::VfsCatalogError::Connected { .. } => FsError::Failed {
+            message: error.to_string(),
+        },
         ::vfs::VfsCatalogError::InvalidInput { message } => FsError::InvalidInput { message },
         ::vfs::VfsCatalogError::Store { message } => FsError::Failed { message },
     }
@@ -1149,7 +1162,6 @@ fn map_vfs_catalog_error(error: ::vfs::VfsCatalogError) -> FsError {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use ::vfs::VfsWorkspaceStore;
@@ -1172,16 +1184,16 @@ mod tests {
     use crate::runtime::ToolTarget;
     use crate::toolset::{ToolsetConfig, register_toolset};
 
-    #[derive(Debug, Default)]
+    #[derive(Default)]
     struct TestWorkspaceStore {
-        records: Mutex<BTreeMap<::vfs::VfsWorkspaceId, ::vfs::VfsWorkspaceRecord>>,
+        workspaces: ::vfs::InMemoryWorkspaceStore,
         forced_revision_conflicts: AtomicUsize,
-        /// The head another writer publishes during the next forced conflict.
-        rival_head: Mutex<Option<::vfs::VfsWorkspaceRecord>>,
+        /// What another writer publishes during the next forced conflict.
+        rival_commit: Mutex<Option<::vfs::CommitWorkspace>>,
     }
 
     impl TestWorkspaceStore {
-        /// Answer the next `count` head updates with a revision conflict.
+        /// Answer the next `count` commits with a revision conflict.
         fn with_forced_revision_conflicts(count: usize) -> Self {
             Self {
                 forced_revision_conflicts: AtomicUsize::new(count),
@@ -1196,236 +1208,71 @@ mod tests {
             &self,
             record: ::vfs::CreateVfsWorkspaceRecord,
         ) -> Result<::vfs::VfsWorkspaceRecord, ::vfs::VfsCatalogError> {
-            let mut records = self.records.lock().await;
-            if records.contains_key(&record.workspace_id) {
-                return Err(::vfs::VfsCatalogError::AlreadyExists {
-                    kind: "workspace",
-                    id: record.workspace_id.to_string(),
-                });
-            }
-            let record = ::vfs::VfsWorkspaceRecord {
-                workspace_id: record.workspace_id,
-                display_name: record.display_name,
-                base_snapshot_ref: record.base_snapshot_ref,
-                head_snapshot_ref: record.head_snapshot_ref,
-                head_totals: record.head_totals,
-                revision: 0,
-                created_at_ms: record.created_at_ms,
-                updated_at_ms: record.created_at_ms,
-            };
-            records.insert(record.workspace_id.clone(), record.clone());
-            Ok(record)
+            self.workspaces.create_workspace(record).await
         }
 
         async fn read_workspace(
             &self,
             workspace_id: &::vfs::VfsWorkspaceId,
         ) -> Result<::vfs::VfsWorkspaceRecord, ::vfs::VfsCatalogError> {
-            self.records
-                .lock()
-                .await
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| ::vfs::VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
+            self.workspaces.read_workspace(workspace_id).await
         }
 
         async fn list_workspaces(
             &self,
         ) -> Result<Vec<::vfs::VfsWorkspaceRecord>, ::vfs::VfsCatalogError> {
-            Ok(self.records.lock().await.values().cloned().collect())
+            self.workspaces.list_workspaces().await
         }
 
-        async fn compare_and_set_head(
+        async fn commit_workspace(
             &self,
-            request: ::vfs::CompareAndSetVfsWorkspaceHead,
+            request: ::vfs::CommitWorkspace,
         ) -> Result<::vfs::VfsWorkspaceRecord, ::vfs::VfsCatalogError> {
-            let mut records = self.records.lock().await;
-            let record = records.get_mut(&request.workspace_id).ok_or_else(|| {
-                ::vfs::VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                }
-            })?;
-            let revision_conflict = request
-                .expected_revision
-                .is_some_and(|expected_revision| record.revision != expected_revision);
             let forced = self
                 .forced_revision_conflicts
                 .load(Ordering::Relaxed)
-                .checked_sub(1)
-                .inspect(|left| {
-                    self.forced_revision_conflicts
-                        .store(*left, Ordering::Relaxed)
-                })
-                .is_some();
-            if forced && let Some(rival) = self.rival_head.lock().await.take() {
-                *record = rival;
+                .checked_sub(1);
+            let Some(left) = forced else {
+                return self.workspaces.commit_workspace(request).await;
+            };
+            self.forced_revision_conflicts
+                .store(left, Ordering::Relaxed);
+            if let Some(rival) = self.rival_commit.lock().await.take() {
+                self.workspaces.commit_workspace(rival).await?;
             }
-            if forced || revision_conflict {
-                return Err(::vfs::VfsCatalogError::RevisionConflict {
-                    workspace_id: request.workspace_id,
-                    expected_revision: request.expected_revision.unwrap_or(record.revision),
-                    actual_revision: record.revision + u64::from(forced),
-                });
-            }
-            if let Some(display_name) = request.display_name {
-                record.display_name = Some(display_name);
-            }
-            record.head_snapshot_ref = request.new_head_snapshot_ref;
-            record.head_totals = request.new_head_totals;
-            record.revision += 1;
-            record.updated_at_ms = request.updated_at_ms;
-            Ok(record.clone())
+            let expected_revision = request.expected_revision.unwrap_or_default();
+            Err(::vfs::VfsCatalogError::RevisionConflict {
+                workspace_id: request.workspace_id,
+                expected_revision,
+                actual_revision: expected_revision + 1,
+            })
+        }
+
+        async fn list_revisions(
+            &self,
+            workspace_id: &::vfs::VfsWorkspaceId,
+            before: Option<u64>,
+            limit: usize,
+        ) -> Result<Vec<::vfs::VfsWorkspaceRevision>, ::vfs::VfsCatalogError> {
+            self.workspaces
+                .list_revisions(workspace_id, before, limit)
+                .await
+        }
+
+        async fn read_revision(
+            &self,
+            workspace_id: &::vfs::VfsWorkspaceId,
+            revision: u64,
+        ) -> Result<::vfs::VfsWorkspaceRevision, ::vfs::VfsCatalogError> {
+            self.workspaces.read_revision(workspace_id, revision).await
         }
 
         async fn delete_workspace(
             &self,
             workspace_id: &::vfs::VfsWorkspaceId,
         ) -> Result<::vfs::VfsWorkspaceRecord, ::vfs::VfsCatalogError> {
-            self.records
-                .lock()
-                .await
-                .remove(workspace_id)
-                .ok_or_else(|| ::vfs::VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
+            self.workspaces.delete_workspace(workspace_id).await
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn capture_creates_missing_parents_only_with_successful_publication() {
-        let store = Arc::new(TestWorkspaceStore::default());
-        let (blobs, fs, _, _) = test_workspace_fs(
-            store,
-            vec![::vfs::InlineFile::new("sibling", b"keep".to_vec()).unwrap()],
-        )
-        .await;
-        let entry = ::vfs::VfsEntry::File(::vfs::VfsFile {
-            blob_ref: blobs.put_bytes(b"captured".to_vec()).await.unwrap(),
-            size_bytes: 8,
-            executable: true,
-            media_type: None,
-        });
-        let selected = FsPath::new("/created/nested/file").unwrap();
-        let parent = FsPath::new("/created").unwrap();
-        let before = fs.read_head().await.unwrap().0;
-        let target = fs.prepare_vfs_capture(&selected, false).await.unwrap();
-        assert_eq!(fs.read_head().await.unwrap().0.revision, before.revision);
-        assert!(matches!(
-            fs.get_metadata(&parent).await,
-            Err(FsError::NotFound { .. })
-        ));
-        fs.write_file(&FsPath::new("/sibling").unwrap(), b"concurrent".to_vec())
-            .await
-            .unwrap();
-        assert!(target.commit(entry.clone()).await.is_err());
-        assert!(matches!(
-            fs.get_metadata(&parent).await,
-            Err(FsError::NotFound { .. })
-        ));
-
-        let before = fs.read_head().await.unwrap().0;
-        fs.prepare_vfs_capture(&selected, false)
-            .await
-            .unwrap()
-            .commit(entry.clone())
-            .await
-            .unwrap();
-        assert_eq!(
-            fs.read_head().await.unwrap().0.revision,
-            before.revision + 1
-        );
-        assert_eq!(fs.export_vfs(&selected).await.unwrap(), entry);
-        assert_eq!(
-            fs.read_file(&FsPath::new("/sibling").unwrap())
-                .await
-                .unwrap(),
-            b"concurrent"
-        );
-        assert!(matches!(
-            fs.prepare_vfs_capture(&selected, false).await,
-            Err(FsError::AlreadyExists { .. })
-        ));
-        assert!(matches!(
-            fs.prepare_vfs_capture(&FsPath::new("/sibling/missing/file").unwrap(), true)
-                .await,
-            Err(FsError::InvalidInput { .. })
-        ));
-        let read_only = crate::fs::read_only::ReadOnlyFileSystem::new(fs.clone());
-        assert!(matches!(
-            read_only
-                .prepare_vfs_capture(&FsPath::new("/denied/missing/file").unwrap(), true)
-                .await,
-            Err(FsError::PermissionDenied { .. })
-        ));
-        assert!(matches!(
-            fs.get_metadata(&FsPath::new("/denied").unwrap()).await,
-            Err(FsError::NotFound { .. })
-        ));
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn capture_publication_replaces_boundary_and_rejects_concurrent_workspace_edits() {
-        let store = Arc::new(TestWorkspaceStore::default());
-        let (blobs, fs, _, _) = test_workspace_fs(
-            store,
-            vec![
-                ::vfs::InlineFile::new("selected/old", b"old".to_vec()).unwrap(),
-                ::vfs::InlineFile::new("sibling", b"keep".to_vec()).unwrap(),
-            ],
-        )
-        .await;
-        let blob = blobs.put_bytes(b"captured".to_vec()).await.unwrap();
-        let entry = ::vfs::VfsEntry::File(::vfs::VfsFile {
-            blob_ref: blob,
-            size_bytes: 8,
-            executable: true,
-            media_type: None,
-        });
-        let selected = FsPath::new("/selected").unwrap();
-        assert!(matches!(
-            fs.prepare_vfs_capture(&selected, false).await,
-            Err(FsError::AlreadyExists { .. })
-        ));
-        let target = fs.prepare_vfs_capture(&selected, true).await.unwrap();
-        fs.write_file(&FsPath::new("/sibling").unwrap(), b"concurrent".to_vec())
-            .await
-            .unwrap();
-        assert!(target.commit(entry.clone()).await.is_err());
-        assert_eq!(
-            fs.read_file(&FsPath::new("/selected/old").unwrap())
-                .await
-                .unwrap(),
-            b"old"
-        );
-        fs.prepare_vfs_capture(&selected, true)
-            .await
-            .unwrap()
-            .commit(entry.clone())
-            .await
-            .unwrap();
-        assert_eq!(fs.export_vfs(&selected).await.unwrap(), entry);
-        assert_eq!(
-            fs.read_file(&FsPath::new("/sibling").unwrap())
-                .await
-                .unwrap(),
-            b"concurrent"
-        );
-        let read_only = crate::fs::read_only::ReadOnlyFileSystem::new(fs.clone());
-        assert!(matches!(
-            read_only.prepare_vfs_capture(&selected, true).await,
-            Err(FsError::PermissionDenied { .. })
-        ));
-        assert_eq!(read_only.export_vfs(&selected).await.unwrap(), entry);
-        let root = fs.prepare_vfs_capture(&FsPath::root(), true).await.unwrap();
-        assert!(
-            root.commit(entry).await.is_err(),
-            "a workspace root cannot become a file"
-        );
     }
 
     async fn test_fs() -> VfsSnapshotFileSystem {
@@ -1441,7 +1288,7 @@ mod tests {
         .await
         .expect("create snapshot");
 
-        VfsSnapshotFileSystem::from_manifest(blobs, result.snapshot_ref, result.manifest)
+        VfsSnapshotFileSystem::new(blobs, result.snapshot_ref)
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1544,13 +1391,10 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(result.output_json["bytes_written"], bytes.len());
-                let vfs::VfsEntry::File(file) = fs
-                    .export_vfs(&FsPath::new(destination).unwrap())
+                let file = fs
+                    .store_file(&FsPath::new(destination).unwrap())
                     .await
-                    .unwrap()
-                else {
-                    panic!("expected file")
-                };
+                    .unwrap();
                 assert_eq!(file.blob_ref, reference);
                 assert_eq!(file.size_bytes, bytes.len() as u64);
             }
@@ -1717,7 +1561,8 @@ mod tests {
                 display_name: None,
                 base_snapshot_ref: Some(snapshot.snapshot_ref.clone()),
                 head_snapshot_ref: snapshot.snapshot_ref.clone(),
-                head_totals: snapshot.manifest.totals.clone(),
+                head_totals: snapshot.totals,
+                author: ::vfs::RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await
@@ -1729,7 +1574,7 @@ mod tests {
     async fn create_test_snapshot(
         blobs: &InMemoryBlobStore,
         files: Vec<::vfs::InlineFile>,
-    ) -> ::vfs::CreateVfsSnapshotResult {
+    ) -> ::vfs::EditedTree {
         ::vfs::create_inline_snapshot(blobs, None, ::vfs::CreateInlineSnapshotRequest::new(files))
             .await
             .expect("create snapshot")
@@ -1748,6 +1593,7 @@ mod tests {
                 base_snapshot_ref: Some(snapshot_ref.clone()),
                 head_snapshot_ref: snapshot_ref,
                 head_totals: ::vfs::VfsTotals::default(),
+                author: ::vfs::RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await
@@ -1795,14 +1641,21 @@ mod tests {
             .read_workspace(&workspace_id)
             .await
             .expect("workspace");
+        let skills = create_test_workspace(
+            store.as_ref(),
+            "workspace_skills",
+            skill_snapshot.snapshot_ref,
+        )
+        .await;
+        let skills = store.read_workspace(&skills).await.expect("skills");
         let fs = AttachedVfsFileSystem::new(
             blobs.clone(),
             store.clone(),
             vec![
                 resolved_attachment(
                     "/skills/rust",
-                    ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                        snapshot_ref: skill_snapshot.snapshot_ref,
+                    ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace {
+                        workspace: skills,
                     },
                     harness::WorkspaceAccess::Read,
                 ),
@@ -1836,14 +1689,14 @@ mod tests {
             .with_cwd(FsPath::new("/workspace/docs").unwrap());
         let mut catalog = ToolCatalog::new();
         catalog.insert(ToolBinding::new(
-            harness::ToolName::new("vfs_reference"),
+            harness::ToolName::new("file_reference"),
             "vfs.reference",
         ));
         let runtime =
             InlineToolRuntime::with_vfs_filesystem(ctx, catalog).with_vfs_attachments(mounts);
         let result = runtime
             .invoke_json(
-                &harness::ToolName::new("vfs_reference"),
+                &harness::ToolName::new("file_reference"),
                 serde_json::json!({"path":"report.md"}),
             )
             .await
@@ -1865,19 +1718,6 @@ mod tests {
             blobs.read_bytes(&file.content_ref).await.unwrap(),
             b"original"
         );
-        let snapshot = runtime
-            .invoke_json(
-                &harness::ToolName::new("vfs_reference"),
-                serde_json::json!({"path":"/skills/rust/SKILL.md"}),
-            )
-            .await
-            .unwrap();
-        let harness::Attachment::File(file) = &snapshot.attachments[0] else {
-            panic!("file attachment")
-        };
-        let source = file.source.as_ref().unwrap();
-        assert_eq!(source.kind, "vfs_snapshot");
-        assert_eq!(source.path, "SKILL.md");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2046,13 +1886,68 @@ mod tests {
         assert_eq!(record.revision, 2);
         assert_ne!(record.head_snapshot_ref, base_snapshot_ref);
 
-        let base_manifest = ::vfs::read_snapshot_manifest(blobs.as_ref(), &base_snapshot_ref)
-            .await
-            .expect("read base manifest");
         assert!(matches!(
-            ::vfs::lookup_snapshot_path(&base_manifest, &::vfs::VfsPath::parse("/src").unwrap()),
+            ::vfs::lookup_tree_path(
+                blobs.as_ref(),
+                &base_snapshot_ref,
+                &::vfs::VfsPath::parse("/src").unwrap()
+            )
+            .await,
             Err(::vfs::VfsError::NotFound { .. })
         ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_real_changes_make_a_revision_and_name_their_author() {
+        let store = Arc::new(TestWorkspaceStore::default());
+        let (_blobs, fs, workspace_id, _) = test_workspace_fs(
+            store.clone(),
+            vec![::vfs::InlineFile::new("src/lib.rs", b"one".to_vec()).unwrap()],
+        )
+        .await;
+        let author = ::vfs::RevisionAuthor::Session {
+            id: "session_1".into(),
+        };
+        let fs = fs.with_author(author.clone());
+        let file = FsPath::new("/src/lib.rs").unwrap();
+        fs.create_directory(
+            &FsPath::new("/src").unwrap(),
+            CreateDirectoryOptions::recursive(),
+        )
+        .await
+        .unwrap();
+        fs.write_file(&file, b"one".to_vec()).await.unwrap();
+        assert_eq!(fs.read_head().await.unwrap().revision, 0);
+        assert!(fs.drain_tool_effects().is_empty());
+
+        fs.write_file(&file, b"two".to_vec()).await.unwrap();
+        let revisions = store.list_revisions(&workspace_id, None, 10).await.unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].author, author);
+        assert_eq!(revisions[0].kind, ::vfs::RevisionKind::Change);
+        assert_eq!(fs.drain_tool_effects().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn new_entries_have_names_that_other_systems_can_store() {
+        let store = Arc::new(TestWorkspaceStore::default());
+        let (_blobs, fs, _, _) = test_workspace_fs(
+            store,
+            vec![::vfs::InlineFile::new("a", b"a".to_vec()).unwrap()],
+        )
+        .await;
+        let long = FsPath::new(format!("/{}", "n".repeat(256))).unwrap();
+        let below = FsPath::new(format!("{long}/file")).unwrap();
+        let from = FsPath::new("/a").unwrap();
+        for result in [
+            fs.write_file(&long, b"x".to_vec()).await,
+            fs.create_directory(&below, CreateDirectoryOptions::recursive())
+                .await,
+            fs.rename(&from, &long, RenameOptions::default()).await,
+        ] {
+            assert!(matches!(result, Err(FsError::InvalidInput { .. })));
+        }
+        assert_eq!(fs.read_head().await.unwrap().revision, 0);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2225,20 +2120,36 @@ mod tests {
         let notes = FsPath::new("/notes.md").unwrap();
         let read = fs.read_file_versioned(&notes).await.unwrap();
 
-        // Make the other writer's commit, then rewind so it lands inside the window
-        // between this write's first check and its compare-and-set.
-        let before_rival = store.read_workspace(&workspace_id).await.unwrap();
-        VfsWorkspaceFileSystem::new(blobs, store.clone(), workspace_id.clone())
-            .write_file(&notes, b"theirs\n".to_vec())
-            .await
-            .unwrap();
-        let rival = store.read_workspace(&workspace_id).await.unwrap();
-        store
-            .records
-            .lock()
-            .await
-            .insert(workspace_id.clone(), before_rival);
-        *store.rival_head.lock().await = Some(rival);
+        // The other writer's commit lands inside the window between this write's
+        // first check and its commit.
+        let head = store.read_workspace(&workspace_id).await.unwrap();
+        let theirs = ::vfs::VfsFile {
+            blob_ref: blobs.put_bytes(b"theirs\n".to_vec()).await.unwrap(),
+            size_bytes: 7,
+            media_type: None,
+            executable: false,
+        };
+        let tree = ::vfs::edit_tree(
+            blobs.as_ref(),
+            None,
+            Some(&head.head_snapshot_ref),
+            vec![::vfs::TreeEdit::file(
+                ::vfs::VfsPath::parse("/notes.md").unwrap(),
+                theirs,
+            )],
+        )
+        .await
+        .unwrap();
+        *store.rival_commit.lock().await = Some(::vfs::CommitWorkspace {
+            workspace_id,
+            expected_revision: None,
+            display_name: None,
+            revisions: vec![::vfs::NewRevision::change(
+                tree,
+                ::vfs::RevisionAuthor::System,
+            )],
+            updated_at_ms: 2,
+        });
         store.forced_revision_conflicts.store(1, Ordering::Relaxed);
 
         assert!(matches!(
@@ -2280,12 +2191,8 @@ mod tests {
         let fs = VfsWorkspaceFileSystem::new(blobs.clone(), store, workspace_id);
         let ctx = FsToolContext::new(Arc::new(fs.clone()), blobs.clone());
         let executable = async |path: &str| {
-            let ::vfs::VfsEntry::File(file) =
-                fs.export_vfs(&FsPath::new(path).unwrap()).await.unwrap()
-            else {
-                panic!("expected a file at {path}");
-            };
-            file.executable
+            let file = fs.store_file(&FsPath::new(path).unwrap()).await;
+            file.unwrap().executable
         };
         let script = FsPath::new("/run.sh").unwrap();
 
@@ -2375,7 +2282,7 @@ mod tests {
         let a = FsPath::new("/a.txt").unwrap();
         let b = FsPath::new("/b.txt").unwrap();
         let dir = FsPath::new("/dir").unwrap();
-        let before = fs.read_head().await.unwrap().0.revision;
+        let before = fs.read_head().await.unwrap().revision;
 
         assert!(matches!(
             fs.rename(&a, &b, RenameOptions::default()).await,
@@ -2403,18 +2310,18 @@ mod tests {
             .await,
             Err(FsError::NotFound { .. })
         ));
-        assert_eq!(fs.read_head().await.unwrap().0.revision, before);
+        assert_eq!(fs.read_head().await.unwrap().revision, before);
 
         fs.rename(&a, &a, RenameOptions { overwrite: true })
             .await
             .unwrap();
         assert_eq!(fs.read_file_text(&a).await.unwrap(), "a\n");
 
-        let before = fs.read_head().await.unwrap().0.revision;
+        let before = fs.read_head().await.unwrap().revision;
         fs.rename(&a, &b, RenameOptions { overwrite: true })
             .await
             .unwrap();
-        assert_eq!(fs.read_head().await.unwrap().0.revision, before + 1);
+        assert_eq!(fs.read_head().await.unwrap().revision, before + 1);
         assert_eq!(fs.read_file_text(&b).await.unwrap(), "a\n");
         assert!(matches!(
             fs.read_file(&a).await,
@@ -2469,9 +2376,7 @@ mod tests {
             .await
             .unwrap();
 
-        let ::vfs::VfsEntry::File(file) = fs.export_vfs(&to).await.unwrap() else {
-            panic!("expected a file");
-        };
+        let file = fs.store_file(&to).await.unwrap();
         assert!(file.executable);
         assert!(matches!(
             fs.read_file(&from).await,
@@ -2544,14 +2449,13 @@ mod tests {
         let result = CoreAgentTools::invoke_batch(
             &runtime,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session_1"),
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
@@ -2569,11 +2473,12 @@ mod tests {
                     }),
                     call_id: ToolCallId::new("call_1"),
                     tool_id: Some(ToolId::new("vfs.write_file")),
-                    tool_name: ToolName::new("vfs_write_file"),
+                    tool_name: ToolName::new("write_file"),
                     arguments_ref: args_ref,
                     workflow_tool: None,
                     promise_control: None,
                     remote_mcp: None,
+                    commands: Vec::new(),
                 }],
             },
         )
@@ -2696,6 +2601,7 @@ mod tests {
                 path: FsPath::new("src/lib.rs").unwrap().into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -2854,7 +2760,7 @@ mod tests {
             workspace_id: ::vfs::VfsWorkspaceId::new("workspace_1"),
             display_name: None,
             base_snapshot_ref: None,
-            head_snapshot_ref: snapshot_ref.clone(),
+            head_snapshot_ref: snapshot_ref,
             head_totals: ::vfs::VfsTotals::default(),
             revision: 0,
             created_at_ms: 1,
@@ -2871,7 +2777,9 @@ mod tests {
             ),
             resolved_attachment(
                 "/workspace",
-                ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace },
+                ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace {
+                    workspace: workspace.clone(),
+                },
                 harness::WorkspaceAccess::Edit,
             ),
         ];
@@ -2880,34 +2788,19 @@ mod tests {
             Err(FsError::InvalidInput { .. })
         ));
 
-        let nested = vec![
-            resolved_attachment(
-                "/skills",
-                ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                    snapshot_ref: snapshot_ref.clone(),
-                },
-                harness::WorkspaceAccess::Read,
-            ),
-            resolved_attachment(
-                "/skills/rust",
-                ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                    snapshot_ref: snapshot_ref.clone(),
-                },
-                harness::WorkspaceAccess::Read,
-            ),
-        ];
+        let nested = ["/skills", "/skills/rust"]
+            .map(|path| {
+                resolved_attachment(
+                    path,
+                    ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableWorkspace {
+                        workspace: workspace.clone(),
+                    },
+                    harness::WorkspaceAccess::Read,
+                )
+            })
+            .to_vec();
         assert!(matches!(
-            AttachedVfsFileSystem::new(blobs.clone(), store.clone(), nested),
-            Err(FsError::InvalidInput { .. })
-        ));
-
-        let writable_snapshot = vec![resolved_attachment(
-            "/skills/rust",
-            ::vfs::ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { snapshot_ref },
-            harness::WorkspaceAccess::Edit,
-        )];
-        assert!(matches!(
-            AttachedVfsFileSystem::new(blobs, store, writable_snapshot),
+            AttachedVfsFileSystem::new(blobs, store, nested),
             Err(FsError::InvalidInput { .. })
         ));
     }
@@ -2995,6 +2888,7 @@ mod tests {
                 path: FsPath::new("/skills/rust/SKILL.md").unwrap().into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await

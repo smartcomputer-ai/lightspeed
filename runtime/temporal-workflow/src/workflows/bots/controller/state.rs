@@ -2940,7 +2940,10 @@ mod tests {
             "other-workflow".to_owned(),
             "holder",
             PromiseId::new("promise_1"),
-            PromiseResolution::Resolved { payload_ref: None },
+            PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
         );
         assert_eq!(
             state.classify_emission(resolution),

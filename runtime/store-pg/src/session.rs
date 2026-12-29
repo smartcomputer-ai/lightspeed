@@ -19,11 +19,13 @@ use harness::{
         largest_safe_fork_seq, lifecycle_at_fork, validate_fork_point,
     },
 };
+use profiles::NewSessionConfig;
 use sqlx::{Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::{
     PgStore,
+    session_config::{PROFILE_COLUMNS, PROFILE_JOIN, copy_config, insert_config, listed_profile},
     shared::{
         event_seq_to_i64, i64_to_u64, session_position_from_i64, session_sql_error,
         session_store_error, u64_to_i64, usize_to_session_i64,
@@ -416,7 +418,7 @@ impl PgStore {
     pub async fn session_summaries_by_ids(
         &self,
         ids: &[String],
-    ) -> Result<Vec<(SessionRecord, api::ResourceAccessSummary)>, SessionStoreError> {
+    ) -> Result<Vec<crate::ListedSession>, SessionStoreError> {
         let columns = SESSION_COLUMNS
             .split(',')
             .map(str::trim)
@@ -431,9 +433,10 @@ impl PgStore {
             .join(", ");
         let access = crate::access::session_summary_columns();
         let root = crate::access::SESSION_ROOT_JOIN;
-        let query = format!("SELECT {columns}, to_jsonb(ss) AS summary_row, {access}
+        let query = format!("SELECT {columns}, to_jsonb(ss) AS summary_row, {access}, {PROFILE_COLUMNS}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id=s.universe_id AND ss.session_id=s.session_id
+            {PROFILE_JOIN}
             {root}
             WHERE s.universe_id=$1 AND s.session_id=ANY($2) AND s.deleted_at_ms IS NULL");
         let rows = sqlx::query(sqlx::AssertSqlSafe(query))
@@ -442,24 +445,17 @@ impl PgStore {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| session_sql_error("load changed session summaries", e))?;
-        rows.iter()
-            .map(|row| {
-                Ok((
-                    session_record_from_row(row)?,
-                    crate::access::summary_from_row(row).map_err(|e| SessionStoreError::Store {
-                        message: e.to_string(),
-                    })?,
-                ))
-            })
-            .collect()
+        rows.iter().map(listed_session_from_row).collect()
     }
 
     /// `list_sessions` narrowed by the audience of each session's root, with
-    /// the access summary each view carries.
+    /// the access summary each view carries. With `profile`, only sessions that use it now, on
+    /// whichever revision.
     pub async fn list_sessions_for(
         &self,
         request: ListSessions,
         filter: &crate::AccessFilter,
+        profile: Option<&api::ProfileId>,
     ) -> Result<crate::SessionListPageWithAccess, SessionStoreError> {
         if request.limit == 0 {
             return Err(SessionStoreError::InvalidLimit { limit: 0 });
@@ -497,6 +493,11 @@ impl PgStore {
             (false, false) => "AND s.metadata_json ?& $11",
             (false, true) => "",
         };
+        let profile_predicate = profile.map_or_else(String::new, |_| {
+            let metadata_binds =
+                usize::from(metadata_filter.is_some()) + usize::from(!metadata_keys.is_empty());
+            format!("AND st.profile_id = ${}", 11 + metadata_binds)
+        });
         // Yes/no filters are appended only when present, like metadata.
         let closed_predicate = match request.closed {
             Some(true) => "AND s.lifecycle_status = 'closed'",
@@ -521,9 +522,10 @@ impl PgStore {
             .join(", ");
         let query = format!(
             r#"
-            SELECT {session_columns}, to_jsonb(ss) AS summary_row, {summary_columns}
+            SELECT {session_columns}, to_jsonb(ss) AS summary_row, {summary_columns}, {PROFILE_COLUMNS}
             FROM sessions s
             LEFT JOIN session_summary ss ON ss.universe_id = s.universe_id AND ss.session_id = s.session_id
+            {PROFILE_JOIN}
             {root_join}
             WHERE s.universe_id = $1 AND s.deleted_at_ms IS NULL
               AND ($2::bigint IS NULL OR (s.updated_at_ms, s.session_id) < ($2, $3))
@@ -535,6 +537,7 @@ impl PgStore {
               AND (cardinality($10::text[]) = 0
                    OR COALESCE(s.origin_root_session_id, s.session_id) = ANY($10))
               {metadata_predicate}
+              {profile_predicate}
             ORDER BY s.updated_at_ms DESC, s.session_id DESC
             LIMIT $5
             "#,
@@ -561,6 +564,9 @@ impl PgStore {
         if !metadata_keys.is_empty() {
             sql = sql.bind(metadata_keys);
         }
+        if let Some(profile) = profile {
+            sql = sql.bind(profile.as_str().to_owned());
+        }
         let rows = sql
             .fetch_all(&self.pool)
             .await
@@ -568,20 +574,11 @@ impl PgStore {
 
         let mut sessions = rows
             .iter()
-            .map(|row| {
-                Ok((
-                    session_record_from_row(row)?,
-                    crate::access::summary_from_row(row).map_err(|error| {
-                        SessionStoreError::Store {
-                            message: error.to_string(),
-                        }
-                    })?,
-                ))
-            })
+            .map(listed_session_from_row)
             .collect::<Result<Vec<_>, SessionStoreError>>()?;
         let next_cursor = (sessions.len() > request.limit).then(|| {
             sessions.truncate(request.limit);
-            let (last, _) = sessions.last().expect("non-empty page");
+            let last = &sessions.last().expect("non-empty page").record;
             SessionListCursor {
                 updated_at_ms: last.updated_at_ms,
                 session_id: last.session_id.clone(),
@@ -594,18 +591,31 @@ impl PgStore {
     }
 }
 
+fn listed_session_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<crate::ListedSession, SessionStoreError> {
+    Ok(crate::ListedSession {
+        record: session_record_from_row(row)?,
+        access: crate::access::summary_from_row(row).map_err(|error| SessionStoreError::Store {
+            message: error.to_string(),
+        })?,
+        profile: listed_profile(row)?,
+    })
+}
+
 #[derive(Clone, Copy)]
-struct AssignmentClaim<'a> {
-    execution_id: &'a str,
-    submission_id: &'a harness::SubmissionId,
-    existing: bool,
+pub(crate) struct AssignmentClaim<'a> {
+    pub(crate) execution_id: &'a str,
+    pub(crate) submission_id: &'a harness::SubmissionId,
+    pub(crate) existing: bool,
 }
 
 impl PgStore {
-    async fn create_or_reserve_child(
+    pub(crate) async fn create_or_reserve_child(
         &self,
         request: CreateSession,
         engine: SessionEngine,
+        config: Option<NewSessionConfig>,
         assignment: Option<AssignmentClaim<'_>>,
     ) -> Result<SessionRecord, SessionStoreError> {
         let denied = || SessionStoreError::SubagentAssignmentConflict {
@@ -741,6 +751,16 @@ impl PgStore {
             });
         };
         let record = session_record_from_row(&row)?;
+        if let Some(config) = &config {
+            insert_config(
+                &mut tx,
+                self.config.universe_id,
+                &record.session_id,
+                config,
+                created_at_ms,
+            )
+            .await?;
+        }
         if let Some(origin) = &record.origin {
             if let Some(claim) = assignment {
                 self.claim_assignment(&mut tx, claim, origin, &record.session_id)
@@ -863,7 +883,8 @@ impl SessionStore for PgStore {
         request: CreateSession,
         engine: SessionEngine,
     ) -> Result<SessionRecord, SessionStoreError> {
-        self.create_or_reserve_child(request, engine, None).await
+        self.create_or_reserve_child(request, engine, None, None)
+            .await
     }
 
     async fn reserve_subagent_assignment(
@@ -877,6 +898,7 @@ impl SessionStore for PgStore {
         self.create_or_reserve_child(
             child,
             engine,
+            None,
             Some(AssignmentClaim {
                 execution_id,
                 submission_id,
@@ -1041,13 +1063,13 @@ impl SessionStore for PgStore {
         request: ListSessions,
     ) -> Result<SessionListPage, SessionStoreError> {
         let page = self
-            .list_sessions_for(request, &crate::AccessFilter::default())
+            .list_sessions_for(request, &crate::AccessFilter::default(), None)
             .await?;
         Ok(SessionListPage {
             sessions: page
                 .sessions
                 .into_iter()
-                .map(|(record, _)| record)
+                .map(|listed| listed.record)
                 .collect(),
             next_cursor: page.next_cursor,
         })
@@ -1363,6 +1385,13 @@ impl SessionStore for PgStore {
             });
         };
         let record = session_record_from_row(&row)?;
+        copy_config(
+            &mut tx,
+            self.config.universe_id,
+            &request.source_session_id,
+            &request.session_id,
+        )
+        .await?;
         let (record, _) = append_events_in_tx(
             &mut tx,
             self.config.universe_id,
@@ -1499,6 +1528,13 @@ impl SessionStore for PgStore {
             });
         };
         let mut record = session_record_from_row(&row)?;
+        copy_config(
+            &mut tx,
+            self.config.universe_id,
+            &request.source_session_id,
+            &request.session_id,
+        )
+        .await?;
         for entry in source_entries
             .iter()
             .filter(|entry| entry.position.seq <= request.source_seq)
@@ -2324,7 +2360,7 @@ async fn load_summary_in_tx(
     Ok(())
 }
 
-async fn lock_session_catalog(
+pub(crate) async fn lock_session_catalog(
     tx: &mut Transaction<'_, Postgres>,
     universe_id: Uuid,
     session_id: &SessionId,
@@ -2846,8 +2882,8 @@ async fn project_summary_in_tx(
         }
         let blob_ref = &message.content.content_ref;
         let prefix: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT substring(inline_bytes FROM 1 FOR 4096) FROM cas_blobs WHERE universe_id=$1 AND blob_ref=$2 AND inline_bytes IS NOT NULL",
-        ).bind(universe_id).bind(blob_ref.as_str()).fetch_optional(&mut **tx).await
+            "SELECT substring(inline_bytes FROM 1 FOR 4096) FROM cas_blobs WHERE universe_id=$1 AND digest=$2 AND inline_bytes IS NOT NULL",
+        ).bind(universe_id).bind(blob_ref.as_str().trim_start_matches("sha256:")).fetch_optional(&mut **tx).await
             .map_err(|error| session_sql_error("read message preview", error))?;
         if let Some(prefix) = prefix {
             let length =
@@ -2899,7 +2935,7 @@ async fn write_summary(
 }
 
 impl PgStore {
-    fn publish_session(&self, record: &SessionRecord, seq: Option<u64>) {
+    pub(crate) fn publish_session(&self, record: &SessionRecord, seq: Option<u64>) {
         let mut change = crate::changes::Change::new(
             self.config.universe_id,
             crate::changes::ChangeKind::Session,

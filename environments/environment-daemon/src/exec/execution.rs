@@ -10,16 +10,16 @@ use std::{
 };
 
 use environment_protocol::{
-    data::exec::{ExitStatus, LeftoverDisposition, LeftoverReport, OutputStream, StoppedBy},
+    data::exec::{ExitStatus, LeftoverReport, OutputStream, StoppedBy},
     error::ProtocolError,
 };
 use portable_pty::MasterPty;
+use tokio::sync::watch;
 #[cfg(not(windows))]
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _},
     process::{Child, ChildStderr, ChildStdout},
 };
-use tokio::{sync::watch, task::JoinHandle};
 
 use super::{input::Input, outcome};
 #[cfg(not(windows))]
@@ -36,24 +36,12 @@ pub(crate) trait OutputSink: Send + 'static {
     fn append(&mut self, stream: OutputStream, data: &[u8]);
 }
 
-/// What happens to the output readers once the root exits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AfterExit {
-    /// Processes: readers drain for a grace period, then stay on the pipes
-    /// discarding, so leftovers holding them never see `EPIPE`.
-    Keep,
-    /// Jobs: the owner sweeps the group first, then calls
-    /// [`Execution::settle`].
-    Manual,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ExecOptions {
     /// `timeoutMs`: stop with `SIGTERM`, the grace, then `SIGKILL`.
     pub timeout: Option<Duration>,
     /// Grace between `SIGTERM` and `SIGKILL` for terminate and timeout.
     pub terminate_grace: Duration,
-    pub after_exit: AfterExit,
 }
 
 /// A spawned root process. Cheap to clone.
@@ -79,8 +67,6 @@ struct Inner<S> {
     state: Mutex<State<S>>,
     /// Bumped on every change: output, exit, settlement, stop.
     version: watch::Sender<u64>,
-    /// Pipe reader tasks, aborted by a settle that abandons them.
-    readers: Mutex<Vec<JoinHandle<()>>>,
     /// The PTY master, for the terminal's foreground group.
     pty: Option<Mutex<Box<dyn MasterPty + Send>>>,
     input: Input,
@@ -206,7 +192,7 @@ impl<S: OutputSink> Execution<S> {
                     terminal.close_native_terminal();
                 });
             }
-            watched.observe_exit(status, options.after_exit).await;
+            watched.observe_exit(status).await;
         });
         execution.start_deadline(options.timeout);
         Ok(execution)
@@ -235,29 +221,19 @@ impl<S: OutputSink> Execution<S> {
             options,
         );
         let inner = &execution.inner;
-        let mut readers = Vec::new();
         if let Some(stdout) = stdout {
-            readers.push(tokio::spawn(read_pipe(
-                inner.clone(),
-                stdout,
-                OutputStream::Stdout,
-            )));
+            tokio::spawn(read_pipe(inner.clone(), stdout, OutputStream::Stdout));
         }
         if let Some(stderr) = stderr {
-            readers.push(tokio::spawn(read_pipe(
-                inner.clone(),
-                stderr,
-                OutputStream::Stderr,
-            )));
+            tokio::spawn(read_pipe(inner.clone(), stderr, OutputStream::Stderr));
         }
-        *lock(&inner.readers) = readers;
         let watched = execution.clone();
         tokio::spawn(async move {
             let status = {
                 let mut child = child;
                 child.wait().await
             };
-            watched.observe_exit(status, options.after_exit).await;
+            watched.observe_exit(status).await;
         });
         execution.start_deadline(options.timeout);
         execution
@@ -320,7 +296,7 @@ impl<S: OutputSink> Execution<S> {
                     .unwrap_or_else(|_| Err(std::io::Error::other("the PTY wait thread ended"))),
                 Err(error) => Err(error),
             };
-            watched.observe_exit(status, options.after_exit).await;
+            watched.observe_exit(status).await;
         });
         execution.start_deadline(options.timeout);
         execution
@@ -352,7 +328,6 @@ impl<S: OutputSink> Execution<S> {
                     settled_at: None,
                 }),
                 version: watch::Sender::new(0),
-                readers: Mutex::new(Vec::new()),
                 pty: pty.map(Mutex::new),
                 input,
                 terminate_grace: options.terminate_grace,
@@ -360,11 +335,7 @@ impl<S: OutputSink> Execution<S> {
         }
     }
 
-    async fn observe_exit(
-        &self,
-        status: std::io::Result<std::process::ExitStatus>,
-        after_exit: AfterExit,
-    ) {
+    async fn observe_exit(&self, status: std::io::Result<std::process::ExitStatus>) {
         {
             let mut state = self.state();
             state.exited = true;
@@ -382,9 +353,7 @@ impl<S: OutputSink> Execution<S> {
         }
         self.inner.input.shut();
         self.bump();
-        if after_exit == AfterExit::Keep {
-            self.settle(false).await;
-        }
+        self.settle().await;
     }
 
     fn start_deadline(&self, timeout: Option<Duration>) {
@@ -449,13 +418,12 @@ impl<S> Execution<S> {
         alive
     }
 
-    /// What is alive in the group now, as a report with `disposition`.
-    /// Absent when nothing is left or the platform cannot enumerate groups.
-    pub fn sample_leftovers(&self, disposition: LeftoverDisposition) -> Option<LeftoverReport> {
+    /// What is alive in the group now. Absent when nothing is left or the platform cannot enumerate groups.
+    pub fn sample_leftovers(&self) -> Option<LeftoverReport> {
         if !self.group_alive() {
             return None;
         }
-        outcome::leftover_report(self.inner.group.members(), disposition)
+        outcome::leftover_report(self.inner.group.members())
     }
 
     /// Runs `f` on the current state under the execution's lock.
@@ -501,8 +469,9 @@ impl<S> Execution<S> {
 
     /// Settles the output after the root exited: waits up to the drain
     /// grace for the readers to reach end of file, then discards what the
-    /// rest still read, and with `abort_readers` also abandons the pipes.
-    pub async fn settle(&self, abort_readers: bool) {
+    /// rest still read. They stay on the pipes, so leftovers that hold them
+    /// never see `EPIPE`.
+    async fn settle(&self) {
         let mut changes = self.subscribe();
         let deadline = tokio::time::Instant::now() + OUTPUT_DRAIN_GRACE;
         loop {
@@ -513,11 +482,6 @@ impl<S> Execution<S> {
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() { break },
                 _ = tokio::time::sleep_until(deadline) => break,
-            }
-        }
-        if abort_readers {
-            for reader in std::mem::take(&mut *lock(&self.inner.readers)) {
-                reader.abort();
             }
         }
         {

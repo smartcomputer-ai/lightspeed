@@ -27,10 +27,11 @@ use crate::{
 use super::{
     BuiltinTool, BuiltinToolContext, BuiltinToolOperation, BuiltinToolVariant,
     READ_FILE_MEDIA_SENTENCE, canonical,
-    process_output::encode_process_output,
+    process_output::encode_command_output,
     shared::{
-        ProcessPresentation, invalid_request, nullable_integer, nullable_string, object,
-        optional_boolean, optional_enum, string, visible_with_search_stop,
+        ProcessPresentation, SAME_TIME_SENTENCE, command_error, invalid_request, nullable_integer,
+        nullable_string, object, optional_boolean, optional_enum, running_process, string,
+        visible_with_search_stop,
     },
 };
 
@@ -64,28 +65,21 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> ToolResult<S
         (BuiltinToolOperation::EditFile, _) => "Performs exact string replacements in a file.",
         (BuiltinToolOperation::Grep, _) => "Searches file contents with a regular expression.",
         (BuiltinToolOperation::Glob, _) => "Finds files by glob pattern.",
-        (BuiltinToolOperation::RunProcess, _) if tool.one_shot() => {
-            "Executes command text in the selected environment shell and waits for it to finish, killing it at `timeout`. A command may leave services running; they keep running until stopped or the environment is closed."
-        }
         (BuiltinToolOperation::RunProcess, _) => {
-            "Executes command text in the selected environment shell. Waits for it to finish, killing it at `timeout`, unless `run_in_background` is true, in which case it returns at once with an ID for BashOutput and KillShell. A command may leave services running; they keep running until stopped or the environment is closed."
+            let command = if tool.one_shot() {
+                "Executes command text in the selected environment shell and waits for it to finish, killing it at `timeout`. A command may leave services running; they keep running until stopped or the environment is closed."
+            } else {
+                "Executes command text in the selected environment shell. A command that is still running after `timeout`, or that was started with `run_in_background`, continues in the background and returns a promise, which is also its ID: read on with BashOutput, stop it with KillShell, or await it, alone or with other promises. It ends with this run unless you detach it."
+            };
+            return Ok(format!("{command} {SAME_TIME_SENTENCE}"));
         }
         (BuiltinToolOperation::ContinueProcess, BuiltinToolVariant::Primary) => {
-            "Wait up to `timeout` for a background command to finish and return the output produced since the last call. Returns at once if it has already exited, with its exit code."
+            return Ok("Waits up to `timeout` for a background command to finish and returns the output produced since the last call. Returns at once if it has already exited, with its exit code.".to_owned());
         }
         (BuiltinToolOperation::ContinueProcess, BuiltinToolVariant::Kill) => {
-            "Kills a running background command by its ID and returns the output it produced since the last call."
+            return Ok("Kills a running background command by its ID and returns the output it produced since the last call.".to_owned());
         }
-        (
-            BuiltinToolOperation::Reference
-            | BuiltinToolOperation::Materialize
-            | BuiltinToolOperation::Capture
-            | BuiltinToolOperation::ListDir
-            | BuiltinToolOperation::JobSubmit
-            | BuiltinToolOperation::JobRun
-            | BuiltinToolOperation::JobRead,
-            _,
-        ) => {
+        (BuiltinToolOperation::Reference | BuiltinToolOperation::ListDir, _) => {
             return Ok(canonical::description(tool, scoped_paths));
         }
         (BuiltinToolOperation::ApplyPatch, _) => {
@@ -97,23 +91,26 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> ToolResult<S
 
 pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
     let schema = match (tool.operation(), tool.variant()) {
-        (BuiltinToolOperation::ReadFile, _) => object(
-            [
-                (
-                    "file_path",
-                    string("The absolute path to the file to read."),
-                ),
-                (
-                    "offset",
-                    nullable_integer("The line number to start reading from."),
-                ),
-                ("limit", nullable_integer("The number of lines to read.")),
-                (
-                    "pages",
-                    nullable_string("Page range for PDF files. Ignored by Lightspeed tools."),
-                ),
-            ],
-            ["file_path"],
+        (BuiltinToolOperation::ReadFile, _) => canonical::with_revision(
+            tool,
+            object(
+                [
+                    (
+                        "file_path",
+                        string("The absolute path to the file to read."),
+                    ),
+                    (
+                        "offset",
+                        nullable_integer("The line number to start reading from."),
+                    ),
+                    ("limit", nullable_integer("The number of lines to read.")),
+                    (
+                        "pages",
+                        nullable_string("Page range for PDF files. Ignored by Lightspeed tools."),
+                    ),
+                ],
+                ["file_path"],
+            ),
         ),
         (BuiltinToolOperation::WriteFile, _) => canonical::write_file_schema("file_path"),
         (BuiltinToolOperation::EditFile, _) => object(
@@ -234,10 +231,6 @@ pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
                     "description",
                     nullable_string("Clear, concise description of what this command does."),
                 ),
-                (
-                    "dangerouslyDisableSandbox",
-                    optional_boolean("Parsed and ignored by Lightspeed tools."),
-                ),
             ],
             ["command"],
         ),
@@ -254,7 +247,7 @@ pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
                 (
                     "timeout",
                     nullable_integer(
-                        "Optional kill deadline in milliseconds. Defaults to 60000. Ignored when run_in_background is true.",
+                        "Milliseconds to wait for the command to finish. If it is still running then, it continues in the background. Defaults to 60000, at most 1800000.",
                     ),
                 ),
                 (
@@ -264,12 +257,8 @@ pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
                 (
                     "run_in_background",
                     optional_boolean(
-                        "Run the command in the background and return its ID at once. Read its output with BashOutput and stop it with KillShell.",
+                        "Return at once and leave the command running in the background.",
                     ),
-                ),
-                (
-                    "dangerouslyDisableSandbox",
-                    optional_boolean("Parsed and ignored by Lightspeed tools."),
                 ),
             ],
             ["command"],
@@ -278,7 +267,7 @@ pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
             [
                 (
                     "bash_id",
-                    string("The ID of the background command to read output from."),
+                    string("The ID of the background command, e.g. promise_7."),
                 ),
                 (
                     "timeout",
@@ -286,30 +275,17 @@ pub(super) fn input_schema(tool: BuiltinTool) -> ToolResult<Value> {
                         "Milliseconds to wait for the command to finish before returning what it produced so far. Defaults to 60000.",
                     ),
                 ),
-                (
-                    "filter",
-                    nullable_string("Optional regular expression. Parsed but not applied."),
-                ),
             ],
             ["bash_id"],
         ),
         (BuiltinToolOperation::ContinueProcess, BuiltinToolVariant::Kill) => object(
             [(
                 "shell_id",
-                string("The ID of the background command to kill."),
+                string("The ID of the background command, e.g. promise_7."),
             )],
             ["shell_id"],
         ),
-        (
-            BuiltinToolOperation::Reference
-            | BuiltinToolOperation::Materialize
-            | BuiltinToolOperation::Capture
-            | BuiltinToolOperation::ListDir
-            | BuiltinToolOperation::JobSubmit
-            | BuiltinToolOperation::JobRun
-            | BuiltinToolOperation::JobRead,
-            _,
-        ) => {
+        (BuiltinToolOperation::Reference | BuiltinToolOperation::ListDir, _) => {
             return Ok(canonical::input_schema(tool));
         }
         (BuiltinToolOperation::ApplyPatch, _) => {
@@ -335,11 +311,8 @@ pub(super) async fn invoke_json(
         }
         (BuiltinToolOperation::WriteFile, _) => {
             let args: ClaudeCodeWriteArgs = decode_args(arguments)?;
-            let result = crate::fs::tools::write_file::invoke_builtin_write_file(
-                ctx,
-                args.try_into_write_file_args()?,
-            )
-            .await?;
+            let result =
+                invoke_write_file(ctx.filesystem()?, args.try_into_write_file_args()?).await?;
             let visible = format!(
                 "Wrote {} bytes to {}",
                 result.bytes_written, result.resolved_path
@@ -397,36 +370,53 @@ pub(super) async fn invoke_json(
         (BuiltinToolOperation::RunProcess, _) => {
             let args: ClaudeCodeBashArgs = decode_args(arguments)?;
             let env_ctx = ctx.environment()?;
-            let background = !tool.one_shot() && args.run_in_background.unwrap_or(false);
-            let request = args.into_run_process_args(background, env_ctx)?;
+            let command = args.command.clone();
+            let request = args.into_run_process_args(tool.one_shot(), env_ctx)?;
             let result = invoke_run_process(env_ctx, request).await?;
-            encode_process_output(result, ProcessPresentation::ClaudeBash { background })
+            encode_command_output(
+                env_ctx,
+                tool.operation(),
+                &command,
+                result,
+                ProcessPresentation::ClaudeBash,
+            )
         }
         (BuiltinToolOperation::ContinueProcess, BuiltinToolVariant::Primary) => {
             let args: ClaudeCodeBashOutputArgs = decode_args(arguments)?;
             let env_ctx = ctx.environment()?;
-            let result =
-                invoke_continue_process(env_ctx, args.into_continue_process_args(&env_ctx.limits))
-                    .await?;
-            encode_process_output(result, ProcessPresentation::ClaudeBashOutput)
+            let handle = running_process(env_ctx, &args.bash_id);
+            let result = invoke_continue_process(
+                env_ctx,
+                args.into_continue_process_args(handle, &env_ctx.limits),
+            )
+            .await
+            .map_err(|error| command_error(env_ctx, error))?;
+            encode_command_output(
+                env_ctx,
+                tool.operation(),
+                "",
+                result,
+                ProcessPresentation::ClaudeBashOutput,
+            )
         }
         (BuiltinToolOperation::ContinueProcess, BuiltinToolVariant::Kill) => {
             let args: ClaudeCodeKillShellArgs = decode_args(arguments)?;
             let env_ctx = ctx.environment()?;
-            let result =
-                invoke_continue_process(env_ctx, args.into_continue_process_args()).await?;
-            encode_process_output(result, ProcessPresentation::ClaudeKillShell)
+            let handle = running_process(env_ctx, &args.shell_id);
+            let result = invoke_continue_process(env_ctx, args.into_continue_process_args(handle))
+                .await
+                .map_err(|error| command_error(env_ctx, error))?;
+            encode_command_output(
+                env_ctx,
+                tool.operation(),
+                "",
+                result,
+                ProcessPresentation::ClaudeKillShell,
+            )
         }
-        (
-            BuiltinToolOperation::Reference
-            | BuiltinToolOperation::Materialize
-            | BuiltinToolOperation::Capture
-            | BuiltinToolOperation::ListDir
-            | BuiltinToolOperation::JobSubmit
-            | BuiltinToolOperation::JobRun
-            | BuiltinToolOperation::JobRead,
-            _,
-        ) => canonical::invoke_json(tool, ctx, arguments).await,
+        (BuiltinToolOperation::Reference | BuiltinToolOperation::ListDir, _) => {
+            canonical::invoke_json(tool, ctx, arguments).await
+        }
         (BuiltinToolOperation::ApplyPatch, _) => Err(unsupported(tool.operation())),
     }
 }
@@ -445,6 +435,7 @@ struct ClaudeCodeReadArgs {
     file_path: String,
     offset: Option<usize>,
     limit: Option<usize>,
+    revision: Option<u64>,
     #[allow(dead_code)]
     pages: Option<String>,
 }
@@ -455,6 +446,7 @@ impl ClaudeCodeReadArgs {
             path: parse_fs_path(self.file_path)?,
             offset: self.offset.map(|offset| offset.max(1)),
             limit: self.limit,
+            revision: self.revision,
         })
     }
 }
@@ -608,18 +600,14 @@ struct ClaudeCodeBashArgs {
     #[allow(dead_code)]
     description: Option<String>,
     run_in_background: Option<bool>,
-    #[allow(dead_code)]
-    #[serde(rename = "dangerouslyDisableSandbox")]
-    dangerously_disable_sandbox: Option<bool>,
 }
 
 impl ClaudeCodeBashArgs {
-    /// A background start is a zero yield with no kill deadline; a foreground
-    /// command waits to exit under `timeout` as a kill deadline, as in
-    /// Claude Code.
+    /// `timeout` only ends the wait, as in Claude Code, and a background start waits
+    /// for nothing. Without a way to continue a command, it is a kill deadline.
     fn into_run_process_args(
         self,
-        background: bool,
+        one_shot: bool,
         ctx: &crate::environment::EnvironmentToolContext,
     ) -> ToolResult<RunProcessArgs> {
         let limits = &ctx.limits;
@@ -630,13 +618,13 @@ impl ClaudeCodeBashArgs {
                 ..Default::default()
             },
         )?;
-        let (yield_ms, timeout_ms) = if background {
+        let timeout = self.timeout.unwrap_or(limits.default_process_timeout_ms);
+        let (yield_ms, timeout_ms) = if one_shot {
+            (None, Some(timeout))
+        } else if self.run_in_background.unwrap_or(false) {
             (Some(0), None)
         } else {
-            (
-                None,
-                Some(self.timeout.unwrap_or(limits.default_process_timeout_ms)),
-            )
+            (Some(timeout), None)
         };
         Ok(RunProcessArgs {
             argv,
@@ -655,14 +643,16 @@ impl ClaudeCodeBashArgs {
 struct ClaudeCodeBashOutputArgs {
     bash_id: String,
     timeout: Option<u64>,
-    #[allow(dead_code)]
-    filter: Option<String>,
 }
 
 impl ClaudeCodeBashOutputArgs {
-    fn into_continue_process_args(self, limits: &ToolLimits) -> ContinueProcessArgs {
+    fn into_continue_process_args(
+        self,
+        handle: ProcessHandle,
+        limits: &ToolLimits,
+    ) -> ContinueProcessArgs {
         ContinueProcessArgs::wait(
-            ProcessHandle::new(self.bash_id),
+            handle,
             Some(self.timeout.unwrap_or(limits.default_process_timeout_ms)),
         )
     }
@@ -674,9 +664,9 @@ struct ClaudeCodeKillShellArgs {
 }
 
 impl ClaudeCodeKillShellArgs {
-    fn into_continue_process_args(self) -> ContinueProcessArgs {
+    fn into_continue_process_args(self, handle: ProcessHandle) -> ContinueProcessArgs {
         ContinueProcessArgs {
-            handle: ProcessHandle::new(self.shell_id),
+            handle,
             input: None,
             close_stdin: false,
             signal: Some(ProcessSignal::Kill),
@@ -756,46 +746,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bash_maps_background_to_a_zero_yield_and_foreground_to_a_kill_deadline() {
+    fn bash_timeout_ends_the_wait_and_kills_only_in_the_one_shot_shape() {
         let limits = ToolLimits::default();
         let ctx = crate::environment::EnvironmentToolContext::new(
             None,
             std::sync::Arc::new(harness::storage::InMemoryBlobStore::new()),
         )
         .with_limits(limits);
-        let background: ClaudeCodeBashArgs =
-            decode_args(json!({ "command": "make", "run_in_background": true })).expect("args");
-        let args = background.into_run_process_args(true, &ctx).unwrap();
-        assert_eq!(args.argv, ["bash", "-lc", "make"]);
-        assert_eq!(args.yield_ms, Some(0));
-        assert_eq!(args.timeout_ms, None);
+        let map = |arguments, one_shot| {
+            decode_args::<ClaudeCodeBashArgs>(arguments)
+                .expect("args")
+                .into_run_process_args(one_shot, &ctx)
+                .expect("run arguments")
+        };
 
-        let foreground: ClaudeCodeBashArgs =
-            decode_args(json!({ "command": "make", "timeout": 5000 })).expect("args");
-        let args = foreground.into_run_process_args(false, &ctx).unwrap();
-        assert_eq!(args.yield_ms, None);
-        assert_eq!(args.timeout_ms, Some(5000));
+        let background = map(
+            json!({ "command": "make", "run_in_background": true, "timeout": 5000 }),
+            false,
+        );
+        assert_eq!(background.argv, ["bash", "-lc", "make"]);
+        assert_eq!(background.yield_ms, Some(0));
+        assert_eq!(background.timeout_ms, None);
 
-        let defaulted: ClaudeCodeBashArgs = decode_args(json!({ "command": "ls" })).expect("args");
-        let args = defaulted.into_run_process_args(false, &ctx).unwrap();
-        assert_eq!(args.timeout_ms, Some(limits.default_process_timeout_ms));
-        assert!(!args.tty);
+        let foreground = map(json!({ "command": "make", "timeout": 5000 }), false);
+        assert_eq!(foreground.yield_ms, Some(5000));
+        assert_eq!(foreground.timeout_ms, None);
+
+        let defaulted = map(json!({ "command": "ls" }), false);
+        assert_eq!(defaulted.yield_ms, Some(limits.default_process_timeout_ms));
+        assert_eq!(defaulted.timeout_ms, None);
+        assert!(!defaulted.tty);
+
+        // Nothing could continue a command here, so it neither stays in the
+        // background nor outlives its deadline.
+        let one_shot = map(
+            json!({ "command": "make", "run_in_background": true, "timeout": 5000 }),
+            true,
+        );
+        assert_eq!(one_shot.yield_ms, None);
+        assert_eq!(one_shot.timeout_ms, Some(5000));
+        let one_shot = map(json!({ "command": "make" }), true);
+        assert_eq!(one_shot.timeout_ms, Some(limits.default_process_timeout_ms));
+    }
+
+    #[test]
+    fn arguments_that_claude_code_has_and_we_do_not_are_ignored() {
+        let bash: ClaudeCodeBashArgs =
+            decode_args(json!({ "command": "ls", "dangerouslyDisableSandbox": true }))
+                .expect("args");
+        assert_eq!(bash.command, "ls");
+        let output: ClaudeCodeBashOutputArgs =
+            decode_args(json!({ "bash_id": "promise_3", "filter": "err" })).expect("args");
+        assert_eq!(output.bash_id, "promise_3");
     }
 
     #[test]
     fn bash_output_and_kill_shell_map_onto_continue_process() {
         let limits = ToolLimits::default();
+        let handle = || ProcessHandle::new("cmd-3");
         let output: ClaudeCodeBashOutputArgs =
-            decode_args(json!({ "bash_id": "proc-3", "filter": "err" })).expect("args");
-        let args = output.into_continue_process_args(&limits);
-        assert_eq!(args.handle.as_str(), "proc-3");
+            decode_args(json!({ "bash_id": "promise_3" })).expect("args");
+        let args = output.into_continue_process_args(handle(), &limits);
+        assert_eq!(args.handle, handle());
         assert_eq!(args.wait_ms, Some(limits.default_process_timeout_ms));
         assert_eq!(args.signal, None);
         assert_eq!(args.input, None);
 
         let kill: ClaudeCodeKillShellArgs =
-            decode_args(json!({ "shell_id": "proc-3" })).expect("args");
-        let args = kill.into_continue_process_args();
+            decode_args(json!({ "shell_id": "promise_3" })).expect("args");
+        let args = kill.into_continue_process_args(handle());
+        assert_eq!(args.handle, handle());
         assert_eq!(args.signal, Some(ProcessSignal::Kill));
         assert_eq!(args.wait_ms, Some(KILL_SHELL_WAIT_MS));
     }

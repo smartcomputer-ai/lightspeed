@@ -30,12 +30,12 @@ use uuid::Uuid;
 use crate::{
     WORKFLOW_TOOL_RECIPE_FINGERPRINT_PREFIX, WORKFLOW_TOOL_RECIPE_FORMAT_V1,
     WORKFLOW_TOOL_RECOVERY_QUERY, WorkflowToolRecipeV1, WorkflowToolRecoveryResult,
-    WorkflowToolStartArgs, compose_environment_job_workflow_id, compose_workflow_id,
-    split_workflow_id, workflow_tool_recipe_fingerprint,
+    WorkflowToolStartArgs, compose_workflow_id, split_workflow_id,
+    workflow_tool_recipe_fingerprint,
 };
 
 /// Layout version of the exported manifest (not of the protocol).
-pub const WORKFLOW_CONTRACT_VERSION: u32 = 2;
+pub const WORKFLOW_CONTRACT_VERSION: u32 = 3;
 
 /// The one signal every holder and receiver handles. The workflow attributes
 /// declare it as a literal (`#[signal(name = "deliver_emission")]`); this
@@ -119,8 +119,6 @@ const VECTOR_UNIVERSE: &str = "6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f";
 const VECTOR_SESSION: &str = "bot:v1:triage";
 const VECTOR_TOKEN: &str = "terminal-token-1";
 const VECTOR_PRODUCER: &str = "lightspeed.bots.v1/6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/triage";
-const VECTOR_ENVIRONMENT: &str = "env_1";
-const VECTOR_JOB_GROUP: &str = "job_1";
 
 fn manifest() -> Value {
     json!({
@@ -155,7 +153,6 @@ fn manifest() -> Value {
         "workflowIds": {
             "separator": "/",
             "session": "{universeId}/{sessionId}",
-            "environmentJob": "{universeId}/envjob-{environmentId}-{jobGroupId}",
             "workflowToolExecution": "{universeId}/{executionId}",
             "botController": "{universeId}/bot-{botId}",
             "botTriggerFire": "{universeId}/botfire-{botId}-{triggerId}",
@@ -188,8 +185,6 @@ fn vectors() -> Value {
     let promise_id = PromiseId::from_number(1);
     let invocation_id = WorkflowToolInvocationId::new(format!("wti:sha256:{}", "a".repeat(64)));
     let session_workflow_id = compose_workflow_id(universe, &session);
-    let job_workflow_id =
-        compose_environment_job_workflow_id(universe, VECTOR_ENVIRONMENT, VECTOR_JOB_GROUP);
     let (split_universe, split_session) =
         split_workflow_id(&session_workflow_id).expect("composed session workflow id splits");
     let recipe = WorkflowToolRecipeV1 {
@@ -225,7 +220,10 @@ fn vectors() -> Value {
     let recovery = WorkflowToolRecoveryResult {
         resolutions: BTreeMap::from([(
             REPLY_COMPLETION_KEY.to_owned(),
-            PromiseResolution::Resolved { payload_ref: None },
+            PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
         )]),
     };
     let envelopes = [
@@ -244,7 +242,10 @@ fn vectors() -> Value {
             VECTOR_PRODUCER.to_owned(),
             &session_workflow_id,
             promise_id.clone(),
-            PromiseResolution::Resolved { payload_ref: None },
+            PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
         ),
         EmissionEnvelope::tool_invocation(
             universe,
@@ -273,8 +274,6 @@ fn vectors() -> Value {
             "promiseId": promise_id.as_str(),
             "invocationId": invocation_id.as_str(),
             "completionKey": REPLY_COMPLETION_KEY,
-            "environmentId": VECTOR_ENVIRONMENT,
-            "jobGroupId": VECTOR_JOB_GROUP,
             "recipeJson": recipe_json,
         },
         "emissionIds": {
@@ -285,7 +284,6 @@ fn vectors() -> Value {
         },
         "workflowIds": {
             "session": session_workflow_id,
-            "environmentJob": job_workflow_id,
             "workflowToolExecution": crate::compose_workflow_tool_execution_id(universe, &start_args.execution_id),
             "split": { "universeId": split_universe.to_string(), "sessionId": split_session.as_str() },
         },
@@ -330,6 +328,7 @@ fn code_execution_vectors() -> Value {
         }),
         resolution: Some(PromiseResolution::Resolved {
             payload_ref: Some(BlobRef::from_bytes(b"compact-code-report")),
+            summary: None,
         }),
     };
     json!({ "descriptor": descriptor, "result": result, "snapshot": snapshot })
@@ -400,10 +399,9 @@ cargo run -p temporal-workflow --bin export-workflow-contract
 
 The Temporal signal `{signal}` carries emission facts in both directions.
 Its sole argument is an `EmissionEnvelope`: a deterministic
-`emission_id`, a `producer`, and a tagged `body`. `AgentSessionWorkflow` and
-`EnvironmentJobWorkflow` handle this signal; receivers register the same
-handler. Signal stable workflow ids, never run ids, so delivery survives
-continue-as-new.
+`emission_id`, a `producer`, and a tagged `body`. `AgentSessionWorkflow`
+handles this signal; receivers register the same handler. Signal stable
+workflow ids, never run ids, so delivery survives continue-as-new.
 
 Delivery reaches a running receiver and may repeat, so a receiver must
 persistently deduplicate by `emission_id` and treat a duplicate as a no-op. A

@@ -54,10 +54,16 @@ export type PromiseResolution =
   | {
       kind: "resolved";
       payload_ref?: string | null;
+      /**
+       * How the work ended, in a few words that follow its name, such as "finished
+       * with exit code 1".
+       */
+      summary?: string | null;
     }
   | {
       error_ref?: string | null;
       kind: "failed";
+      summary?: string | null;
     }
   | {
       kind: "cancelled";

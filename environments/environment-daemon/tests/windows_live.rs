@@ -6,17 +6,14 @@
 mod servers;
 #[path = "windows_live/support.rs"]
 mod support;
-#[path = "windows_live/transfers.rs"]
-mod transfers;
 
 use environment_client::{
     conformance::data::{DataConformance, run},
     shell::{ShellOptions, command_argv},
 };
 use environment_protocol::{
-    data::{exec::*, fs::*, idle::GetIdleParams, job::*, platform::ShellKind, process::*},
+    data::{exec::*, fs::*, idle::GetIdleParams, platform::ShellKind, process::*},
     error::ProtocolErrorKind,
-    ids::{JobId, JobRequestId},
 };
 use support::*;
 
@@ -33,6 +30,7 @@ async fn packaged_release_smoke() {
         .write_file(&WriteFileParams {
             path: daemon.path("smoke ü.txt"),
             data: content.into(),
+            part: None,
             create: WriteCondition::Always,
             if_match: None,
             executable: false,
@@ -260,23 +258,9 @@ async fn conpty_input_interrupt_and_eof_cross_the_wire() {
     );
 }
 
-fn jobs(request: &str, id: &str, command: CommandSpec) -> StartJobsParams {
-    StartJobsParams {
-        request_id: JobRequestId::new(request).unwrap(),
-        jobs: vec![JobSpec {
-            job_id: JobId::new(id).unwrap(),
-            name: None,
-            command,
-            depends_on: vec![],
-            dependency_policy: Default::default(),
-            queue_key: None,
-        }],
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "kills and restarts its own envd executable to verify OS ownership and durable jobs"]
-async fn abrupt_daemon_death_kills_leftovers_and_recovers_jobs() {
+#[ignore = "kills and restarts its own envd executable to verify OS ownership"]
+async fn abrupt_daemon_death_kills_commands_and_leftovers() {
     let mut daemon = Daemon::start(false).await;
     start(
         &daemon.client,
@@ -298,52 +282,17 @@ async fn abrupt_daemon_death_kills_leftovers_and_recovers_jobs() {
             .leftover_process_group_count,
         1
     );
-    let completed = jobs("complete-request", "complete", daemon.native("exit"));
-    daemon.client.start_jobs(&completed).await.unwrap();
-    let receipt = job(&daemon.client, "complete", true).await;
-    assert_eq!(receipt.0.status, JobStatus::Succeeded);
-    daemon
-        .client
-        .start_jobs(&jobs("running-request", "running", daemon.native("sleep")))
-        .await
-        .unwrap();
-    let running = tokio::time::timeout(DEADLINE, async {
-        loop {
-            let output = String::from_utf8(job(&daemon.client, "running", false).await.1).unwrap();
-            if output.contains("READY") {
-                break ObservedProcess::open(
-                    output
-                        .lines()
-                        .find_map(|line| line.strip_prefix("PID:"))
-                        .unwrap()
-                        .parse()
-                        .unwrap(),
-                );
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let running = start(&daemon.client, "running", daemon.native("sleep"), false).await;
+    contains(&daemon.client, "running", "READY").await;
+    let running = ObservedProcess::open(running);
     daemon.crash();
     descendant.dead().await;
     running.dead().await;
     daemon.restart().await;
-    assert_eq!(job(&daemon.client, "complete", true).await, receipt);
-    assert_eq!(
-        job(&daemon.client, "running", true).await.0.status,
-        JobStatus::Interrupted
-    );
-    daemon.client.start_jobs(&completed).await.unwrap();
-    assert_eq!(job(&daemon.client, "complete", true).await, receipt);
-    assert_eq!(
-        daemon
-            .client
-            .read_process(&read("background", 0))
-            .await
-            .unwrap_err()
-            .protocol_kind(),
-        Some(ProtocolErrorKind::NotFound)
-    );
+    for id in ["background", "running"] {
+        let error = daemon.client.read_process(&read(id, 0)).await.unwrap_err();
+        assert_eq!(error.protocol_kind(), Some(ProtocolErrorKind::NotFound));
+    }
     assert_eq!(
         daemon
             .client
@@ -357,7 +306,7 @@ async fn abrupt_daemon_death_kills_leftovers_and_recovers_jobs() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "exercises read-only capabilities on the actual Windows executable"]
-async fn read_only_filesystem_allows_capture_but_rejects_mutation() {
+async fn read_only_filesystem_rejects_mutation() {
     let daemon = Daemon::start(true).await;
     std::fs::write(daemon.root.join("existing"), b"original").unwrap();
     assert!(
@@ -385,6 +334,7 @@ async fn read_only_filesystem_allows_capture_but_rejects_mutation() {
         .write_file(&WriteFileParams {
             path: daemon.path("existing"),
             data: b"changed".as_slice().into(),
+            part: None,
             create: WriteCondition::Always,
             if_match: None,
             executable: false,
@@ -395,7 +345,6 @@ async fn read_only_filesystem_allows_capture_but_rejects_mutation() {
         error.protocol_kind(),
         Some(ProtocolErrorKind::CapabilityUnavailable)
     );
-    transfers::read_only(&daemon).await;
     assert_eq!(
         std::fs::read(daemon.root.join("existing")).unwrap(),
         b"original"

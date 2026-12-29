@@ -108,17 +108,18 @@ for the resolution rules.
 
 ## Assemble a turn from recorded inputs
 
-Before an idle session admits new run work, the session workflow refreshes
-material derived from its attached workspaces and selected environment. That
-includes enabled prompt sources, skill catalogs, the environment catalog, and
-the sub-agent menu. The
-gateway submits the run without first repeating this discovery. Session setup,
-configuration changes, and explicit skill reads retain their own refresh paths.
-The admission refresh occurs when no run is active or already queued; it is not
-an unconditional refresh before each previously queued task.
+When a run starts, and before its first turn, the session workflow refreshes
+material derived from its attached workspaces or its machine. That
+includes enabled instruction files, skill catalogs, the environment catalog, and
+the sub-agent menu. One lookup brings all of it, together with the run's tools and
+the facts about its model, and one append records it. A run that waited in the
+queue therefore sees what changed meanwhile. Submitting a run looks nothing up.
+The same step takes up a changed [profile or
+configuration](architecture.md#start-with-a-session). Explicit skill reads retain their own refresh
+path.
 
-Prompt discovery reads configured sources in VFS workspaces and the selected
-environment. It records an assembly report so readers can see where the
+Discovery of instructions reads the attached VFS workspaces or, on a machine, the
+session's directory, the home directory, and every connected workspace. It records an assembly report so readers can see where the
 instructions came from and which sources were omitted. An oversized source
 is omitted whole instead of becoming truncated instructions.
 
@@ -126,7 +127,7 @@ Skill discovery supplies a catalog of available skills. The model reads the
 chosen skill's document when it needs the procedure. Its body then follows
 ordinary conversation retention and compaction; the current catalog remains
 available. [Workspaces and skills](../using-lightspeed/workspaces-and-skills.md)
-explains the source locations and how to configure discovery.
+explains the source locations and how to turn discovery on.
 
 Once the refreshed inputs are admitted, the turn freezes the context revision
 it uses. Instructions are ordered first by key; other entries follow their
@@ -166,17 +167,18 @@ reconstructs either path, so fresh discovery diagnostics need not append an
 identical message or disrupt a cached prefix.
 
 Catalog text describes available resources rather than constantly changing
-status. The environment directory includes references, display names, default
-markers, and access; selection, lifecycle state, and working directories come
-from `environment_read`. Skills list names, descriptions, and `SKILL.md` paths,
-sorted by visible path. VFS mounts describe workspace or snapshot storage and
+status. The environment catalog has the session's machine, with its display name, access,
+and the folders of connected workspaces. After a move, it says that the session left another
+machine and that earlier paths meant that one. The lifecycle state and the state of the
+folders come from `environment_read`. Skills list names, descriptions, and `SKILL.md` paths,
+sorted by visible path. VFS mounts describe the storage and
 access without printing internal IDs or snapshot hashes. Revisions and
 discovery details remain structured provenance.
 
 Failed environment skill discovery can retain a matching prior catalog as
 stale, with API warnings, while leaving its rendered paths unchanged. Matching
-requires the same environment and configured discovery scope; changed roots,
-working directory, access, or a revoked attachment invalidate that fallback.
+requires the same environment and discovery scope; another machine, directory, or access
+invalidates that fallback.
 
 Active context retains at most five superseded versions per catalog. They follow
 conversation retention, so compaction removes only those inside the prefix it covers.
@@ -207,14 +209,14 @@ Automatic policy and an individual compaction operation are separate:
 
 | Setting | Automatic behavior |
 | --- | --- |
-| **Engine default** (omitted policy) | New sessions and configuration replacements resolve to harness-managed standalone compaction. |
+| **Engine default** (omitted policy) | The default of the model, else harness-managed standalone compaction. |
 | `providerStandalone` | The harness schedules standalone work at safe boundaries between generations, including during an active run. |
 | `providerTriggered` | Supported OpenAI Responses and Anthropic Messages routes compact inside generation. Chat Completions rejects this mode. |
 | `disabled` | No automatic compaction or context-limit recovery. Explicit API compaction remains available. |
 
 An explicit `compactThresholdTokens` controls the proactive trigger. Otherwise it uses
-80% of known usable input capacity. `context.inputLimitTokens` can supply an explicit
-capacity for the document's model; without one, the capacity the provider reports for
+80% of known usable input capacity. `inputLimitTokens` in the options of the model can
+supply an explicit capacity; without one, the capacity the provider reports for
 the run's model is resolved when each run is prepared. A failed lookup leaves that run
 on error-driven recovery, without inventing a numeric limit. Request occupancy and the
 effective model's capacity are recorded facts for the deterministic harness;
@@ -333,20 +335,30 @@ new copy.
 
 ## Build persistent files from immutable content
 
-The VFS uses the same storage primitive. A snapshot manifest describes a
-directory tree and references its files' immutable content. Editing one file
-creates new content and a new manifest while unchanged file blobs can be
-reused. This is similar to the useful part of a versioned source tree: a
-snapshot identifies a particular view without requiring every file to be
-copied again.
+The VFS uses the same storage primitive. Each folder has a list, stored under its
+hash, that names its files' immutable content and the lists of the folders in it.
+A snapshot is the hash of the top list. Editing one file creates new content and
+new lists from its folder up to the top, while everything else is reused. This is
+similar to the useful part of a versioned source tree: a snapshot identifies a
+particular view without requiring every file to be copied again. If two lists have
+the same hash, everything below them is equal, so comparing two snapshots reads
+only what differs.
 
 A workspace adds a named, mutable head over those snapshots. Updating that
 head uses a revision check so a writer does not silently overwrite another
-writer's move. A snapshot attachment pins a particular version; a workspace attachment
-resolves its current head at the relevant operation boundary.
+writer's move. An attached workspace resolves its current head at the relevant operation
+boundary.
 
-None of this overlays a machine filesystem. VFS file edits and environment
-process files remain distinct. [Workspaces and skills](../using-lightspeed/workspaces-and-skills.md)
+Each move of the head is recorded as a revision, with its snapshot, its time, and
+who made it. A revision retains its snapshot, so an earlier state can be restored
+until 30 days after another one has replaced it.
+
+None of this overlays a machine filesystem. A workspace that is [connected to a
+machine](../environments/connected-workspaces.md) is an ordinary folder there. The runtime
+compares both sides with the last state that they had in common, file by file, and
+brings changes over as new revisions of the workspace and as changed files on the
+machine. All other files of a machine remain distinct from VFS files. [Workspaces and
+skills](../using-lightspeed/workspaces-and-skills.md)
 describes their user-facing behavior.
 
 ## Retain bytes through recorded ownership
@@ -361,8 +373,8 @@ append, and constraints protect references attached concurrently with cleanup.
 Bot events, reducer checkpoints, and VFS records also retain the content they
 own.
 
-A container also records which content it retains: a snapshot keeps its file
-blobs, and an instruction assembly report keeps its sources. Formats must
+A container also records which content it retains: a folder list keeps its files
+and the lists below it, and an instruction assembly report keeps its sources. Formats must
 declare these relationships. A hash-shaped string in arbitrary payload bytes
 is not enough to keep the referenced content alive.
 
@@ -376,8 +388,7 @@ its roots; soft deletion retains them. Compaction also leaves roots intact
 because session history still records the original content. Reducing a model window and reclaiming disk
 space are therefore separate operations.
 
-Profiles borrow their content references rather than holding blobs indefinitely.
-Workflow state alone is not a holder either. Ordinary uncommitted activity
+Workflow state alone is not a holder. Ordinary uncommitted activity
 handoffs rely on the grace period; a handoff stalled beyond it can lose content
 and require resubmission. [Operations](../deployment/operations.md#manage-retention-and-blob-collection)
 documents the collection bounds and diagnostics.
@@ -399,7 +410,8 @@ outage.
 `session/list` reads a small projection maintained in the event append
 transaction. `sessions` holds the catalog, lifecycle, log head and visible
 revision. `session_summary` holds activity and its start time, the last run,
-a bounded message preview, selected environment and attachment IDs. The summary
+a bounded message preview, the profile with its applied revision, the environment and
+attachment IDs. The summary
 persists when idle; lists do not replay events or load message blobs. A history
 fork projects its inherited prefix, while a configuration clone starts from its
 own opening events.
@@ -440,9 +452,10 @@ input, a tool result, or a sub-agent result. The model sees a stable `media:`
 handle it can use to refer to the attachment; clients resolve that handle
 against the descriptors exposed by the API.
 
-Explicit VFS references use a separate `file:` handle and typed file
-descriptor. `vfs_reference` resolves an immutable file version; reads and
-writes do not implicitly publish file attachments. The descriptor travels
+Explicit references to files use a separate `file:` handle and typed file
+descriptor. `file_reference` resolves an immutable version of a workspace file, or
+stores a file of the machine as it is then. Reads and writes do not
+implicitly publish file attachments. The descriptor travels
 with a sub-agent result only when its successful final answer cites that
 known attachment. The receiving session records the descriptor and retains
 the bytes, without needing the child's workspace or session.

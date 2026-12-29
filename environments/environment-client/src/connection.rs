@@ -31,7 +31,7 @@ use environment_protocol::{
         self, CancelRequestParams, Id, Message as RpcMessage, Notification, Request, Response,
     },
     limits::MAX_MESSAGE_BYTES,
-    manifest::{self, CancelRequest, RequestMethod},
+    manifest::{self, CancelRequest, ProcessStart, RequestMethod},
 };
 use futures_util::{
     SinkExt, StreamExt,
@@ -86,6 +86,8 @@ struct Shared {
 struct State {
     pending: HashMap<i64, oneshot::Sender<Reply>>,
     terminated: Option<ClientError>,
+    /// An answer did not arrive in time.
+    overdue: bool,
 }
 
 impl Shared {
@@ -136,6 +138,13 @@ impl Shared {
 
     fn terminated(&self) -> Option<ClientError> {
         self.state().terminated.clone()
+    }
+
+    fn deadline_exceeded(&self, started: Instant) -> ClientError {
+        self.state().overdue = true;
+        ClientError::DeadlineExceeded {
+            elapsed_ms: elapsed_ms(started),
+        }
     }
 }
 
@@ -239,6 +248,10 @@ impl Connection {
         self.shared.terminated().is_some()
     }
 
+    pub(crate) fn is_overdue(&self) -> bool {
+        self.shared.state().overdue
+    }
+
     /// Close the connection: pending calls fail with `Closed`, a close
     /// frame is written (waiting at most a few seconds), and every later
     /// call fails. Closing again does nothing.
@@ -294,7 +307,7 @@ impl Connection {
 
     /// Run `initialize`: a `versionMismatch` answer, a response naming
     /// another plane or another `protocolVersion` fail with the typed
-    /// handshake errors before the response is decoded strictly.
+    /// handshake errors before the response is decoded.
     pub(crate) async fn initialize<P: Serialize, R: DeserializeOwned>(
         &self,
         method: &str,
@@ -356,6 +369,7 @@ impl Connection {
             return Err(error);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let reads = params.get("read").is_some();
         let request = Request {
             id: Id::Number(id),
             method: method.to_owned(),
@@ -370,8 +384,7 @@ impl Connection {
                     shared: &self.shared,
                     outgoing,
                     id,
-                    cancel: self.plane == Plane::Data
-                        && manifest::find(Plane::Data, method).is_some_and(|spec| spec.abortable),
+                    cancel: self.plane == Plane::Data && stops_on_cancel(method, reads),
                 };
                 if outgoing.send(Outgoing::Text(text)).is_err() {
                     return Err(self.ended());
@@ -381,11 +394,9 @@ impl Connection {
                     Some(timeout) => match tokio::time::timeout(timeout, &mut receiver).await {
                         Ok(reply) => reply.unwrap_or_else(|_| Err(self.ended())),
                         // A response that raced the deadline still counts.
-                        Err(_) => receiver.try_recv().unwrap_or_else(|_| {
-                            Err(ClientError::DeadlineExceeded {
-                                elapsed_ms: elapsed_ms(started),
-                            })
-                        }),
+                        Err(_) => receiver
+                            .try_recv()
+                            .unwrap_or_else(|_| Err(self.shared.deadline_exceeded(started))),
                     },
                 }
             }
@@ -393,13 +404,9 @@ impl Connection {
                 let call = handler(request);
                 let response = match timeout {
                     None => call.await?,
-                    Some(timeout) => {
-                        tokio::time::timeout(timeout, call).await.map_err(|_| {
-                            ClientError::DeadlineExceeded {
-                                elapsed_ms: elapsed_ms(started),
-                            }
-                        })??
-                    }
+                    Some(timeout) => tokio::time::timeout(timeout, call)
+                        .await
+                        .map_err(|_| self.shared.deadline_exceeded(started))??,
                 };
                 // The response crosses the same encoding a socket would
                 // apply, the server's message limit included.
@@ -423,10 +430,18 @@ impl Connection {
     }
 }
 
+/// Whether the daemon stops waiting for the data call when it is told to: an
+/// abortable method, or a `process/start` with a first read. Such a start
+/// still happens, and only its wait ends.
+fn stops_on_cancel(method: &str, reads: bool) -> bool {
+    (method == ProcessStart::NAME && reads)
+        || manifest::find(Plane::Data, method).is_some_and(|spec| spec.abortable)
+}
+
 /// A registered call. Dropping it (the call finished, ran past its
 /// deadline, or its future was dropped) removes the entry; an entry that
-/// was still unanswered gets `$/cancelRequest` when the method is
-/// abortable.
+/// was still unanswered gets `$/cancelRequest` when that ends a wait or a
+/// walk of the daemon.
 struct PendingCall<'a> {
     shared: &'a Shared,
     outgoing: &'a mpsc::UnboundedSender<Outgoing>,
@@ -681,10 +696,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn in_process_calls_decode_strictly() {
+    async fn in_process_calls_skip_later_members_and_refuse_wrong_ones() {
         let connection = Connection::in_process(
             Plane::Data,
-            idle_handler(serde_json::json!({"idleForMs": 5})),
+            idle_handler(serde_json::json!({"idleForMs": 5, "addedLater": {"any": "shape"}})),
         );
         let idle = connection
             .call::<EnvGetIdle>(&GetIdleParams {}, None)

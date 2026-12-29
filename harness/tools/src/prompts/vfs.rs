@@ -90,9 +90,6 @@ pub enum PromptVfsRootError {
     #[error("duplicate VFS prompt root id {root_id}")]
     DuplicateRootId { root_id: String },
 
-    #[error("invalid configured VFS prompt root {root}: {message}")]
-    InvalidConfiguredRoot { root: String, message: String },
-
     #[error("VFS prompt root {root_id} at {root_path} is not under a workspace attachment")]
     UnattachedRoot { root_id: String, root_path: VfsPath },
 
@@ -153,81 +150,24 @@ pub async fn resolve_attached_vfs_prompt_roots(
     })
 }
 
-pub fn conventional_vfs_prompt_root_specs(
+/// The folders with instructions in each attached workspace.
+pub fn workspace_prompt_root_specs(
     attachments: &[ResolvedWorkspaceAttachment],
 ) -> Vec<VfsPromptRootSpec> {
-    let mut specs = Vec::new();
-    let mut seen = BTreeSet::new();
-    for attachment in attachments {
-        push_spec(
-            &mut specs,
-            &mut seen,
-            workspace_prompt_root(&attachment.path, ".lightspeed/prompts"),
-        );
-        push_spec(
-            &mut specs,
-            &mut seen,
-            workspace_prompt_root(&attachment.path, ".agents/prompts"),
-        );
-    }
-    specs
-}
-
-pub fn configured_vfs_prompt_root_specs(
-    attachments: &[ResolvedWorkspaceAttachment],
-    roots: Option<&[String]>,
-) -> Result<Vec<VfsPromptRootSpec>, PromptVfsRootError> {
-    let Some(roots) = roots else {
-        return Ok(conventional_vfs_prompt_root_specs(attachments));
-    };
-    roots
+    attachments
         .iter()
-        .map(|root| {
-            let path = VfsPath::parse(root).map_err(|error| {
-                PromptVfsRootError::InvalidConfiguredRoot {
-                    root: root.clone(),
-                    message: error.to_string(),
-                }
-            })?;
-            Ok(VfsPromptRootSpec::new(
-                root_id_for_vfs_path("config", &path),
-                path,
-            ))
+        .flat_map(|attachment| {
+            [".lightspeed/prompts", ".agents/prompts"].map(|suffix| {
+                let path = append_vfs_path(&attachment.path, suffix);
+                VfsPromptRootSpec::new(format!("workspace-{}", path.components().join("-")), path)
+            })
         })
         .collect()
 }
 
-fn push_spec(
-    specs: &mut Vec<VfsPromptRootSpec>,
-    seen: &mut BTreeSet<String>,
-    spec: VfsPromptRootSpec,
-) {
-    if seen.insert(spec.root_id.clone()) {
-        specs.push(spec);
-    }
-}
-
-fn workspace_prompt_root(attachment_path: &VfsPath, suffix: &str) -> VfsPromptRootSpec {
-    let path = append_vfs_path(attachment_path, suffix);
-    VfsPromptRootSpec::new(root_id_for_vfs_path("workspace", &path), path)
-}
-
 fn append_vfs_path(base: &VfsPath, suffix: &str) -> VfsPath {
-    let path = if base.is_root() {
-        format!("/{suffix}")
-    } else {
-        format!("{}/{suffix}", base.as_str())
-    };
-    VfsPath::parse(path).expect("conventional VFS prompt root path")
-}
-
-fn root_id_for_vfs_path(prefix: &str, path: &VfsPath) -> String {
-    let suffix = path.components().join("-");
-    if suffix.is_empty() {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}-{suffix}")
-    }
+    VfsPath::parse(format!("{}/{suffix}", base.as_str().trim_end_matches('/')))
+        .expect("conventional VFS prompt root path")
 }
 
 fn validate_specs(specs: &[VfsPromptRootSpec]) -> Result<(), PromptVfsRootError> {
@@ -260,12 +200,6 @@ async fn resolve_root(
         }
     })?;
     let source = match &attachment.target {
-        ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { snapshot_ref } => {
-            PromptRootSource::AttachedSnapshot {
-                snapshot_ref: snapshot_ref.clone(),
-                attachment_path: attachment.path.clone(),
-            }
-        }
         ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace } => {
             PromptRootSource::AttachedWorkspace {
                 workspace_id: workspace.workspace_id.clone(),
@@ -291,29 +225,17 @@ fn attachment_for_root<'a>(
 ) -> Option<&'a ResolvedWorkspaceAttachment> {
     attachments
         .iter()
-        .find(|attachment| vfs_path_starts_with(root_path, &attachment.path))
-}
-
-fn vfs_path_starts_with(path: &VfsPath, base: &VfsPath) -> bool {
-    let path_components = path.components();
-    let base_components = base.components();
-    base_components.len() <= path_components.len()
-        && base_components
-            .iter()
-            .zip(path_components.iter())
-            .all(|(base, path)| base == path)
+        .find(|attachment| root_path.starts_with(&attachment.path))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
-    use async_trait::async_trait;
     use harness::{BlobRef, WorkspaceAccess, storage::InMemoryBlobStore};
     use vfs::{
-        CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-        InlineFile, ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget,
-        VfsCatalogError, VfsWorkspaceRecord, create_inline_snapshot,
+        CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord, InMemoryWorkspaceStore, InlineFile,
+        ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget, RevisionAuthor,
+        VfsWorkspaceRecord, create_inline_snapshot,
     };
 
     use super::*;
@@ -322,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn resolves_workspace_prompt_roots_and_reads_instructions() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let workspace_store = Arc::new(TestWorkspaceStore::default());
+        let workspace_store = Arc::new(InMemoryWorkspaceStore::default());
         let snapshot = create_inline_snapshot(
             blobs.as_ref(),
             None,
@@ -343,7 +265,8 @@ mod tests {
                 display_name: None,
                 base_snapshot_ref: Some(snapshot.snapshot_ref.clone()),
                 head_snapshot_ref: snapshot.snapshot_ref.clone(),
-                head_totals: snapshot.manifest.totals.clone(),
+                head_totals: snapshot.totals,
+                author: RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await
@@ -353,7 +276,7 @@ mod tests {
             ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace },
             WorkspaceAccess::Edit,
         )];
-        let specs = conventional_vfs_prompt_root_specs(&attachments);
+        let specs = workspace_prompt_root_specs(&attachments);
 
         let resolved =
             resolve_attached_vfs_prompt_roots(blobs.clone(), workspace_store, attachments, specs)
@@ -396,8 +319,8 @@ mod tests {
     }
 
     #[test]
-    fn conventional_prompt_roots_cover_workspace_and_snapshot_attachments() {
-        let roots = conventional_vfs_prompt_root_specs(&[
+    fn prompt_roots_cover_every_attached_workspace() {
+        let roots = workspace_prompt_root_specs(&[
             resolved_attachment(
                 "/workspace",
                 ResolvedWorkspaceAttachmentTarget::AvailableWorkspace {
@@ -406,9 +329,9 @@ mod tests {
                 WorkspaceAccess::Edit,
             ),
             resolved_attachment(
-                "/skills/system",
-                ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                    snapshot_ref: harness::BlobRef::from_bytes(b"snapshot"),
+                "/notes",
+                ResolvedWorkspaceAttachmentTarget::AvailableWorkspace {
+                    workspace: workspace_record("workspace_2", BlobRef::from_bytes(b"other")),
                 },
                 WorkspaceAccess::Read,
             ),
@@ -422,26 +345,9 @@ mod tests {
             vec![
                 "/workspace/.lightspeed/prompts",
                 "/workspace/.agents/prompts",
-                "/skills/system/.lightspeed/prompts",
-                "/skills/system/.agents/prompts"
+                "/notes/.lightspeed/prompts",
+                "/notes/.agents/prompts"
             ]
-        );
-    }
-
-    #[test]
-    fn configured_prompt_roots_replace_conventional_roots() {
-        let roots = configured_vfs_prompt_root_specs(
-            &[],
-            Some(&["/custom/prompts".to_owned(), "/shared/prompts".to_owned()]),
-        )
-        .expect("configured roots");
-
-        assert_eq!(
-            roots
-                .iter()
-                .map(|root| root.root_path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["/custom/prompts", "/shared/prompts"]
         );
     }
 
@@ -467,79 +373,6 @@ mod tests {
             revision: 0,
             created_at_ms: 1,
             updated_at_ms: 1,
-        }
-    }
-
-    #[derive(Default)]
-    struct TestWorkspaceStore {
-        workspaces: std::sync::Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-    }
-
-    #[async_trait]
-    impl VfsWorkspaceStore for TestWorkspaceStore {
-        async fn create_workspace(
-            &self,
-            record: CreateVfsWorkspaceRecord,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let workspace = VfsWorkspaceRecord {
-                workspace_id: record.workspace_id,
-                display_name: record.display_name,
-                base_snapshot_ref: record.base_snapshot_ref,
-                head_snapshot_ref: record.head_snapshot_ref,
-                head_totals: record.head_totals,
-                revision: 0,
-                created_at_ms: record.created_at_ms,
-                updated_at_ms: record.created_at_ms,
-            };
-            self.workspaces
-                .lock()
-                .expect("workspaces")
-                .insert(workspace.workspace_id.clone(), workspace.clone());
-            Ok(workspace)
-        }
-
-        async fn read_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspaces")
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.as_str().to_owned(),
-                })
-        }
-
-        async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-            Ok(self
-                .workspaces
-                .lock()
-                .expect("workspaces")
-                .values()
-                .cloned()
-                .collect())
-        }
-
-        async fn compare_and_set_head(
-            &self,
-            _request: CompareAndSetVfsWorkspaceHead,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            Err(VfsCatalogError::Store {
-                message: "not implemented".to_owned(),
-            })
-        }
-
-        async fn delete_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            Err(VfsCatalogError::NotFound {
-                kind: "workspace",
-                id: workspace_id.as_str().to_owned(),
-            })
         }
     }
 }

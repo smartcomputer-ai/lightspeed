@@ -374,7 +374,7 @@ pub enum AnthropicThinkingOff {
 /// Family and version of a Claude model id, e.g. `("opus", 5, 5)` for
 /// `claude-opus-5-5`. `None` for ids that are not recognizably Claude, such
 /// as models behind Anthropic-compatible endpoints.
-fn claude_model_version(model: &str) -> Option<(String, u16, u16)> {
+pub(crate) fn claude_model_version(model: &str) -> Option<(String, u16, u16)> {
     let normalized = model.to_ascii_lowercase();
     if !normalized.contains("claude") {
         return None;
@@ -394,17 +394,17 @@ fn claude_model_version(model: &str) -> Option<(String, u16, u16)> {
     Some(((*family).to_owned(), major, minor))
 }
 
-/// How `model` turns thinking off. Claude Opus 5.5 and the Fable and Mythos
-/// lines keep thinking on at every effort and reject `disabled`; Claude
-/// Sonnet 5.5 rejects `disabled` in favour of `between_tools`. Later
-/// versions of each line are assumed to keep that behavior; unrecognized
-/// ids keep `disabled`.
+/// How `model` turns thinking off. Claude Opus since 5.5, Sonnet since 5.6 and the
+/// Fable and Mythos lines keep thinking on at every effort and reject `disabled`.
+/// Sonnet 5.5 alone rejects it in favour of `between_tools`. Later versions of
+/// each line are assumed to keep that behavior; unrecognized ids keep `disabled`.
 pub fn anthropic_thinking_off(model: &str) -> AnthropicThinkingOff {
     match claude_model_version(model) {
         Some((family, major, minor)) => match family.as_str() {
             "fable" | "mythos" => AnthropicThinkingOff::LowestEffort,
             "opus" if (major, minor) >= (5, 5) => AnthropicThinkingOff::LowestEffort,
-            "sonnet" if (major, minor) >= (5, 5) => AnthropicThinkingOff::BetweenTools,
+            "sonnet" if (major, minor) > (5, 5) => AnthropicThinkingOff::LowestEffort,
+            "sonnet" if (major, minor) == (5, 5) => AnthropicThinkingOff::BetweenTools,
             _ => AnthropicThinkingOff::Disabled,
         },
         None => AnthropicThinkingOff::Disabled,
@@ -784,6 +784,8 @@ mod tests {
 
         for model in [
             "claude-opus-5-5",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "claude-fable-5-1",
             "claude-mythos-5-1",
             "anthropic.claude-opus-5-5",

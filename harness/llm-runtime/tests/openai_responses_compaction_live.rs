@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use harness::{
-    BlobRef, CompactionPolicy, ContextCompactionStatus, ContextCompactionTrigger, ContextConfig,
+    BlobRef, CompactionPolicy, ContextCompactionStatus, ContextCompactionTrigger,
     ContextEntryInput, ContextEntryKey, ContextEntryKind, ContextMessageRole, ContextRemovalReason,
     CoreAgentCommand, CoreAgentEvent, ModelSelection, OPENAI_RESPONSES_COMPACTION_PROVIDER_KIND,
     ProviderApiKind, RunConfig, RunStatus, SessionConfig, SessionId, TokenEstimate,
@@ -23,7 +23,7 @@ fn live_compaction_model() -> String {
     env_or_dotenv_var("OPENAI_RESPONSES_COMPACTION_MODEL")
         .or_else(|_| env_or_dotenv_var("OPENAI_RESPONSES_MODEL"))
         .or_else(|_| env_or_dotenv_var("OPENAI_LIVE_MODEL"))
-        .unwrap_or_else(|_| "gpt-6.1-terra".to_string())
+        .unwrap_or_else(|_| "gpt-6.2-sol".to_string())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -66,6 +66,7 @@ async fn openai_responses_live_harness_prunes_and_reuses_provider_compaction() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: session_config(model),
             },
             max_steps: Some(64),
@@ -90,6 +91,7 @@ async fn openai_responses_live_harness_prunes_and_reuses_provider_compaction() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(128),
         })
@@ -147,6 +149,7 @@ async fn openai_responses_live_harness_prunes_and_reuses_provider_compaction() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(128),
         })
@@ -187,6 +190,7 @@ async fn openai_responses_live_manual_standalone_compaction() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: standalone_session_config(live_model_selection(), None),
             },
             max_steps: Some(64),
@@ -269,6 +273,7 @@ async fn openai_responses_live_high_watermark_standalone_compaction() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: standalone_session_config(live_model_selection(), Some(10)),
             },
             max_steps: Some(64),
@@ -311,6 +316,7 @@ async fn openai_responses_live_high_watermark_standalone_compaction() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(128),
         })
@@ -389,22 +395,14 @@ fn live_model_selection() -> ModelSelection {
 
 fn session_config(model: ModelSelection) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(1024),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
-        },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
             compaction: Some(CompactionPolicy::ProviderTriggered {
                 compact_threshold_tokens: Some(2_000),
             }),
+            ..Default::default()
         },
-        features: Default::default(),
+        ..SessionConfig::new(model)
     }
 }
 
@@ -413,23 +411,15 @@ fn standalone_session_config(
     compact_threshold_tokens: Option<u32>,
 ) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(1024),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
-        },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
             compaction: Some(CompactionPolicy::ProviderStandalone {
                 compact_threshold_tokens,
                 target_tokens: Some(128),
             }),
+            ..Default::default()
         },
-        features: Default::default(),
+        ..SessionConfig::new(model)
     }
 }
 
@@ -602,14 +592,17 @@ async fn openai_responses_live_provider_triggered_without_threshold_override() {
     let session_id = SessionId::new("provider-default-threshold");
     let (runner, blobs) = live_runner(&session_id).await;
     let mut config = session_config(live_model_selection());
-    config.context.compaction = Some(CompactionPolicy::ProviderTriggered {
+    config.options.compaction = Some(CompactionPolicy::ProviderTriggered {
         compact_threshold_tokens: None,
     });
     let opened = runner
         .drive_command(DriveCommand {
             session_id: session_id.clone(),
             observed_at_ms: 10,
-            command: CoreAgentCommand::OpenSession { config },
+            command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
+                config,
+            },
             max_steps: Some(64),
         })
         .await
@@ -633,6 +626,7 @@ async fn openai_responses_live_provider_triggered_without_threshold_override() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
         })
         .await

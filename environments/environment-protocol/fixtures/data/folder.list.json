@@ -1,0 +1,36 @@
+{
+  "params": {},
+  "response": {
+    "folders": [
+      {
+        "folderId": "ws-skills",
+        "connection": 7,
+        "epoch": 41,
+        "path": "/workspace/skills",
+        "access": "edit",
+        "condition": "known",
+        "state": 18,
+        "changeCount": 1766840000003,
+        "watched": true
+      },
+      {
+        "folderId": "ws-data",
+        "connection": 9,
+        "epoch": 41,
+        "path": "/workspace/data",
+        "access": "read",
+        "condition": "unavailable",
+        "changeCount": 1766840000003,
+        "message": "/workspace/data: Permission denied"
+      }
+    ]
+  },
+  "error": {
+    "code": -32006,
+    "message": "this daemon does not serve connected folders",
+    "data": {
+      "kind": "capabilityUnavailable",
+      "capability": "folder"
+    }
+  }
+}

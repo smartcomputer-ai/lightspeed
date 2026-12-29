@@ -278,7 +278,7 @@ async fn run_migrate() -> anyhow::Result<()> {
         .await
         .map_err(explain_migration_error)?;
     println!("applied_schema_revision: {}", after.current_revision);
-    Ok(())
+    temporal_runtime::convert_configs::run(&pool).await
 }
 
 async fn run_schema_version() -> anyhow::Result<()> {
@@ -330,6 +330,7 @@ async fn run_cas_sweep(dry_run: bool) -> anyhow::Result<()> {
     println!("universes_scanned: {}", stats.universes_scanned);
     println!("rows_scanned: {}", stats.rows_scanned);
     println!("walks_completed: {}", stats.walks_completed);
+    println!("revisions_deleted: {}", stats.revisions_deleted);
     println!("leader_busy: {}", stats.leader_busy);
     println!("candidates: {}", stats.candidates);
     println!("rows_deleted: {}", stats.rows_deleted);
@@ -407,6 +408,7 @@ async fn run_roles(args: RunArgs, retired_provider_keys: &[&str]) -> anyhow::Res
     let stores = DeploymentStores::from_env()
         .await?
         .with_blob_cache(temporal_runtime::config::blob_cache_from_env()?);
+    temporal_runtime::convert_configs::check(stores.pool()).await?;
     let reaper_stores = stores.clone();
     let public_base_url = args
         .public_base_url
@@ -484,6 +486,9 @@ async fn run_roles(args: RunArgs, retired_provider_keys: &[&str]) -> anyhow::Res
             state.replica().clone().maintain(state.clone()),
         ));
         background.push(tokio::spawn(universes.clone().run_environment_reconciler()));
+        background.push(tokio::spawn(
+            temporal_runtime::environments::run_workspace_syncs(universes.clone()),
+        ));
         background.push(tokio::spawn(registration::run_registered_sweep(
             universes.clone(),
         )));
@@ -491,6 +496,15 @@ async fn run_roles(args: RunArgs, retired_provider_keys: &[&str]) -> anyhow::Res
     background.push(tokio::spawn(universes.clone().run_universe_invalidations()));
     if roles.has(Role::Sessions) {
         background.push(tokio::spawn(universes.clone().run_universe_deletion()));
+        workers.push((
+            Role::Sessions,
+            worker::command_watch_worker(
+                &runtime,
+                client.clone(),
+                &task_queues.sessions,
+                WorkerActivities::with_runtime(universes.clone()),
+            )?,
+        ));
         let activities = WorkerActivities::with_runtime(universes.clone());
         workers.push((
             Role::Sessions,

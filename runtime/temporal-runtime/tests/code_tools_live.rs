@@ -170,6 +170,7 @@ async fn code_tool_failure_preserves_siblings_and_scope_cancellation_reports_out
                     &job,
                     PromiseResolution::Failed {
                         error_ref: Some(error_ref),
+                        summary: None,
                     },
                 )
                 .await?;

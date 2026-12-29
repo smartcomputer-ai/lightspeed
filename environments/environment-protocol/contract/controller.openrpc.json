@@ -10,11 +10,12 @@
             "type": "string"
           },
           {
-            "const": "sourceChanged",
-            "description": "A file or directory changed while it was being read.",
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
             "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "BusyReason": {
         "description": "What limit a `busy` request hit.",
@@ -22,11 +23,6 @@
           {
             "const": "requestLimit",
             "description": "The connection's concurrent request limit.",
-            "type": "string"
-          },
-          {
-            "const": "transferCapacity",
-            "description": "The daemon's limit on active transfer operations.",
             "type": "string"
           },
           {
@@ -38,8 +34,14 @@
             "const": "capacityExhausted",
             "description": "A registration key's limit on active environments.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A limit this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "Capability": {
         "description": "A capability a request needed and the endpoint lacks.",
@@ -65,11 +67,6 @@
             "type": "string"
           },
           {
-            "const": "job",
-            "description": "The `job` family.",
-            "type": "string"
-          },
-          {
             "const": "server",
             "description": "The `server` family of supervised, journaled processes.",
             "type": "string"
@@ -83,8 +80,39 @@
             "const": "ingress",
             "description": "The controller's `ingress` capability.",
             "type": "string"
+          },
+          {
+            "const": "network",
+            "description": "The controller's `network` capability, or a template without\n`network`.",
+            "type": "string"
+          },
+          {
+            "const": "folder",
+            "description": "The `folder` family.",
+            "type": "string"
+          },
+          {
+            "const": "folderEdit",
+            "description": "`capabilities.folder.edit`.",
+            "type": "string"
+          },
+          {
+            "const": "secretFile",
+            "description": "`capabilities.secrets.file`.",
+            "type": "string"
+          },
+          {
+            "const": "secretHidden",
+            "description": "`capabilities.secrets.hidden`.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A capability this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "CloseTargetParams": {
         "additionalProperties": false,
@@ -100,11 +128,14 @@
         "type": "object"
       },
       "ControllerCapabilities": {
-        "additionalProperties": false,
         "description": "Optional controller methods. Calling an absent one is\n`capabilityUnavailable`.",
         "properties": {
           "ingress": {
             "description": "`ingress/ensure` and `ingress/remove` are served.",
+            "type": "boolean"
+          },
+          "network": {
+            "description": "`target/setNetwork` and the `network` of `target/create` are served.\nA template's `network` says what its targets can enforce.",
             "type": "boolean"
           },
           "power": {
@@ -115,11 +146,17 @@
         "type": "object"
       },
       "ControllerInitializeParams": {
-        "additionalProperties": false,
         "description": "`initialize` params on the controller plane.",
         "properties": {
           "clientInfo": {
             "$ref": "#/components/schemas/ImplementationInfo"
+          },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The client's `CONTROLLER_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "protocolVersion": {
             "description": "The client's `CONTROLLER_PROTOCOL_VERSION`.",
@@ -135,7 +172,6 @@
         "type": "object"
       },
       "ControllerInitializeResponse": {
-        "additionalProperties": false,
         "description": "`initialize` response on the controller plane.",
         "properties": {
           "capabilities": {
@@ -148,6 +184,13 @@
               }
             ],
             "description": "Always `controller`."
+          },
+          "protocolRevision": {
+            "default": 0,
+            "description": "The provider's `CONTROLLER_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           },
           "protocolVersion": {
             "format": "uint32",
@@ -186,6 +229,14 @@
             ],
             "description": "Overrides the template's `idle` for this target. A policy that does\nnot validate (`IdlePolicy::validate`) is `invalidParams`."
           },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetNetwork"
+              }
+            ],
+            "description": "The network the target starts with; absent means `open`. It is in\nplace before the target's first program runs. Sent only to a\nprovider with `capabilities.network`. A `restricted` network on a\ntemplate without `network` is `capabilityUnavailable`."
+          },
           "owner": {
             "$ref": "#/components/schemas/TargetOwner"
           },
@@ -200,10 +251,9 @@
         "type": "object"
       },
       "DataRouteRefusal": {
-        "description": "Body of the HTTP refusal a data route answers instead of upgrading, with\n`Content-Type: application/json`. A provider data route uses `waking`,\n`booting`, `gone` and `failed`; the gateway's worker route adds\n`provisioning`, `disconnected` and `away` and forwards a provider's\nrefusal unchanged. Every 503 carries `Retry-After` in whole seconds,\n1 to `RETRY_AFTER_MAX_SECS`.\nThe body is an HTTP refusal, not a JSON-RPC message, and is tagged by\n`state`.",
+        "description": "Body of the HTTP refusal a data route answers instead of upgrading, with\n`Content-Type: application/json`. A provider data route uses `waking`,\n`booting`, `capacity`, `gone` and `failed`; the gateway's worker route adds\n`provisioning`, `disconnected` and `away` and forwards a provider's\nrefusal unchanged. Every 503 carries `Retry-After` in whole seconds,\n1 to `RETRY_AFTER_MAX_SECS`.\nThe body is an HTTP refusal, not a JSON-RPC message, and is tagged by\n`state`. A state this side does not know yet is read by its HTTP status\n(`from_refused_upgrade`).",
         "oneOf": [
           {
-            "additionalProperties": false,
             "description": "503: resuming from a powered-down state.",
             "properties": {
               "state": {
@@ -217,7 +267,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "description": "503: running, envd not answering yet.",
             "properties": {
               "state": {
@@ -231,7 +280,19 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
+            "description": "503: the host has no room to start the target right now.",
+            "properties": {
+              "state": {
+                "const": "capacity",
+                "type": "string"
+              }
+            },
+            "required": [
+              "state"
+            ],
+            "type": "object"
+          },
+          {
             "description": "503 (gateway): the environment is still provisioning.",
             "properties": {
               "state": {
@@ -245,7 +306,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "description": "503 (gateway): the registered daemon is not connected.",
             "properties": {
               "state": {
@@ -259,7 +319,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "description": "410 (gateway): the registered daemon has been away past its\nreconnect bound.",
             "properties": {
               "state": {
@@ -273,7 +332,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "description": "410: the target no longer exists.",
             "properties": {
               "state": {
@@ -287,7 +345,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "description": "409: broken beyond the provider's recovery.",
             "properties": {
               "message": {
@@ -304,7 +361,8 @@
             ],
             "type": "object"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "byStatus"
       },
       "DescriptiveText": {
         "description": "A short human-readable text: 1 to 1024 bytes without control characters\nother than line feed and tab. Never parsed.",
@@ -312,6 +370,62 @@
         "minLength": 1,
         "pattern": "^[^\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F]+$",
         "type": "string"
+      },
+      "DestinationName": {
+        "description": "`name` of a network destination, chosen by the caller and unique\namong the destinations of one target.",
+        "maxLength": 128,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
+        "type": "string"
+      },
+      "DestinationObservation": {
+        "description": "One destination as realized.",
+        "properties": {
+          "message": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DescriptiveText"
+              }
+            ],
+            "description": "Why it is not active, or what is worth knowing if it is."
+          },
+          "name": {
+            "$ref": "#/components/schemas/DestinationName"
+          },
+          "state": {
+            "$ref": "#/components/schemas/DestinationState"
+          }
+        },
+        "required": [
+          "name",
+          "state"
+        ],
+        "type": "object"
+      },
+      "DestinationState": {
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "The rule is in place. Not a proof that the address answers.",
+            "type": "string"
+          },
+          {
+            "const": "pending",
+            "description": "Being applied; blocked until then.",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "Not applied and therefore blocked; see `message`.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A state this side does not know yet, read as not active.",
+            "type": "string"
+          }
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "DisplayName": {
         "description": "A display name: 1 to 128 bytes without control characters.",
@@ -349,8 +463,14 @@
         "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$",
         "type": "string"
       },
+      "EnvironmentPath": {
+        "description": "An absolute, normalized environment path: `/` or `C:/`, optionally followed\nby segments joined by `/`. Empty, `.` and `..` segments and a trailing `/`\nbelow the root are rejected, never rewritten. At most 4096 UTF-8 bytes.\nEquality and ordering are exact lexical comparisons, not file identity or\nauthorization. Windows confinement must use native handles and identity;\nneither case folding nor these lexical helpers establish confinement.\n`defaultCwd`, `homeDirectory`, every `cwd` and every path parameter use\nthis type; see the module's path model and confinement rule.",
+        "maxLength": 4096,
+        "minLength": 1,
+        "pattern": "^(/|(/(?!\\.\\.?(/|$))[^/\\u0000]+)+|[A-Z]:/((?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9¹²³]|[lL][pP][tT][1-9¹²³]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$) *(?:\\.|/|$))[^/\\\\<>:\"|?*\\u0000-\\u001f]*[^/\\\\<>:\"|?*\\u0000-\\u001f .](/(?!(?:[cC][oO][nN]|[pP][rR][nN]|[aA][uU][xX]|[nN][uU][lL]|[cC][oO][mM][1-9¹²³]|[lL][pP][tT][1-9¹²³]|[cC][oO][nN][iI][nN]\\$|[cC][oO][nN][oO][uU][tT]\\$) *(?:\\.|/|$))[^/\\\\<>:\"|?*\\u0000-\\u001f]*[^/\\\\<>:\"|?*\\u0000-\\u001f .])*)?)(?![\\s\\S])",
+        "type": "string"
+      },
       "EnvironmentTemplate": {
-        "additionalProperties": false,
         "description": "A template targets are created from.",
         "properties": {
           "deprecated": {
@@ -367,6 +487,10 @@
           "displayName": {
             "$ref": "#/components/schemas/DisplayName"
           },
+          "hiddenSecrets": {
+            "description": "The data route of this template's targets keeps `as: hidden` secrets\naway from their programs.",
+            "type": "boolean"
+          },
           "idle": {
             "anyOf": [
               {
@@ -382,6 +506,14 @@
               }
             ],
             "description": "Provider-specific display facts, such as an image fingerprint."
+          },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NetworkSupport"
+              }
+            ],
+            "description": "What the network rules of this template's targets can express;\nabsent when the provider cannot enforce any."
           },
           "powerStates": {
             "description": "Power states `target/setPower` can move this template's targets to.\nEmpty when the provider offers no power control beyond create and\nclose.",
@@ -412,10 +544,9 @@
         "type": "object"
       },
       "ErrorData": {
-        "description": "The `data` member of an error object: the kind and its typed fields.\n\nKinds without fields are empty struct variants rather than unit\nvariants: serde does not apply `deny_unknown_fields` to the unit\nvariants of an internally tagged enum, and every kind must refuse\nunknown members.",
+        "description": "The `data` member of an error object: the kind and its typed fields.\n`ProtocolError` says how a kind this side does not know yet is read.",
         "oneOf": [
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "parseError",
@@ -428,7 +559,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "invalidRequest",
@@ -441,7 +571,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "methodNotFound",
@@ -454,7 +583,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "ceiling": {
                 "description": "The advertised ceiling the value exceeded.",
@@ -477,7 +605,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "notInitialized",
@@ -490,7 +617,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "expected": {
                 "description": "The version of the peer that sent this error.",
@@ -517,7 +643,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "notFound",
@@ -537,7 +662,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "alreadyExists",
@@ -550,7 +674,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "failedPrecondition",
@@ -567,7 +690,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "permissionDenied",
@@ -587,7 +709,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "capability": {
                 "$ref": "#/components/schemas/Capability"
@@ -604,7 +725,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "busy",
@@ -630,7 +750,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "deadlineExceeded",
@@ -643,7 +762,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "expired",
@@ -656,7 +774,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "aborted",
@@ -676,7 +793,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "payloadTooLarge",
@@ -701,11 +817,18 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "processFailed",
                 "type": "string"
+              },
+              "reason": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/StartFailure"
+                  }
+                ],
+                "description": "Set when a start failed for a reason that the system names."
               }
             },
             "required": [
@@ -714,7 +837,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "unavailable",
@@ -732,7 +854,6 @@
             "type": "object"
           },
           {
-            "additionalProperties": false,
             "properties": {
               "kind": {
                 "const": "internal",
@@ -744,7 +865,8 @@
             ],
             "type": "object"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "internal"
       },
       "GetTargetParams": {
         "additionalProperties": false,
@@ -760,7 +882,6 @@
         "type": "object"
       },
       "IdlePolicy": {
-        "additionalProperties": false,
         "description": "Staged idle policy. Each set threshold is measured against envd\n`env/getIdle` `idleForMs`, and the set thresholds are non-decreasing in\nthe order pause → suspend → stop → close. Every stage is optional; a\npolicy sets at least one.",
         "properties": {
           "closeAfterMs": {
@@ -791,7 +912,6 @@
         "type": "object"
       },
       "ImplementationInfo": {
-        "additionalProperties": false,
         "description": "What a peer says about its own build: `clientInfo`, `serverInfo` and a\ndaemon's registration `implementation`. Descriptive only; the protocol\nversion alone decides whether two peers can talk, and nothing here\nselects, authenticates or gates. Every field is 1 to 256 bytes without control characters,\nchecked on decode and by every constructor, so a value that would be\nrefused can never be built or sent.",
         "properties": {
           "gitSha": {
@@ -829,7 +949,6 @@
         "type": "object"
       },
       "IngressObservation": {
-        "additionalProperties": false,
         "description": "Realized ingress of a target.",
         "properties": {
           "endpoint": {
@@ -872,7 +991,6 @@
         "type": "object"
       },
       "ListTemplatesResponse": {
-        "additionalProperties": false,
         "description": "`template/list` response.",
         "properties": {
           "templates": {
@@ -903,6 +1021,109 @@
         },
         "type": "object"
       },
+      "MountAccess": {
+        "enum": [
+          "readOnly",
+          "readWrite"
+        ],
+        "type": "string"
+      },
+      "NetworkAccess": {
+        "oneOf": [
+          {
+            "const": "open",
+            "description": "Everything the provider's installation allows.",
+            "type": "string"
+          },
+          {
+            "const": "restricted",
+            "description": "The listed destinations only.",
+            "type": "string"
+          }
+        ]
+      },
+      "NetworkDestination": {
+        "additionalProperties": false,
+        "description": "One destination.",
+        "properties": {
+          "host": {
+            "$ref": "#/components/schemas/NetworkHost"
+          },
+          "name": {
+            "$ref": "#/components/schemas/DestinationName"
+          },
+          "ports": {
+            "description": "TCP ports, 1 to `MAX_DESTINATION_PORTS` of them, each from 1.",
+            "items": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "host",
+          "ports"
+        ],
+        "type": "object"
+      },
+      "NetworkHost": {
+        "description": "Where a destination is: a DNS name (`db.example.com`), every name below\none (`*.example.com`), an IP address, or a range in CIDR notation\n(`10.20.0.0/16`). Lowercase; a range names its first address.",
+        "maxLength": 255,
+        "minLength": 1,
+        "pattern": "^[0-9a-z*][0-9a-z.:/_-]{0,254}$",
+        "type": "string"
+      },
+      "NetworkObservation": {
+        "description": "The network of a target as realized. A target that was told to be\n`restricted` is never more open than its list, whatever a destination's\nstate says.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/NetworkAccess"
+          },
+          "destinations": {
+            "description": "One entry per destination of a `restricted` network, in its order.",
+            "items": {
+              "$ref": "#/components/schemas/DestinationObservation"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "The revision these facts are about.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "access"
+        ],
+        "type": "object"
+      },
+      "NetworkSupport": {
+        "description": "What a template's targets can enforce.",
+        "oneOf": [
+          {
+            "const": "addresses",
+            "description": "`restricted` with addresses and ranges. A destination given by name\nis reported `blocked`.",
+            "type": "string"
+          },
+          {
+            "const": "names",
+            "description": "`restricted` with addresses, ranges and names.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Something this side does not know yet, read as `addresses`.",
+            "type": "string"
+          }
+        ],
+        "x-lightspeed-unknown-value": "unknown"
+      },
       "NotFoundReason": {
         "description": "Why a handle, path or identity was not found.",
         "oneOf": [
@@ -925,8 +1146,14 @@
             "const": "unknownDaemon",
             "description": "A daemon identity the gateway has never admitted presented no\nregistration key.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "PermissionReason": {
         "description": "Why a `permissionDenied` request was refused.",
@@ -960,8 +1187,14 @@
             "const": "registrationKeyRevoked",
             "description": "The registration key was revoked.",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "Plane": {
         "description": "The plane a connection serves. Each `initialize` response names its\nplane, so a client that reached the wrong socket fails at the handshake.",
@@ -1054,7 +1287,7 @@
           },
           {
             "const": "symlinkRejected",
-            "description": "A capture met a symlink that leaves the selection, or one the\nselection's symlink policy rejects.",
+            "description": "The system does not follow this link.",
             "type": "string"
           },
           {
@@ -1073,33 +1306,28 @@
             "type": "string"
           },
           {
-            "const": "jobIdInUse",
-            "description": "A job id is in use by a job with another `requestId` or spec; choose\na new job id.",
-            "type": "string"
-          },
-          {
             "const": "serverInstanceIdInUse",
             "description": "An `server/start` with different input already reserved this `instanceId`.",
             "type": "string"
           },
           {
             "const": "operationIdInUse",
-            "description": "A transfer or server send already reserved this `operationId` for different input.",
-            "type": "string"
-          },
-          {
-            "const": "transferPhase",
-            "description": "The transfer action is not valid in the operation's current phase.",
-            "type": "string"
-          },
-          {
-            "const": "transferOffset",
-            "description": "A transfer write's `offset` is not the digest's next expected offset.",
+            "description": "A server send already reserved this `operationId` for different input.",
             "type": "string"
           },
           {
             "const": "digestMismatch",
             "description": "Uploaded bytes do not hash to their digest.",
+            "type": "string"
+          },
+          {
+            "const": "folderSuperseded",
+            "description": "A folder is connected under a higher number, or a later sync of it has\nstarted.",
+            "type": "string"
+          },
+          {
+            "const": "folderNotReady",
+            "description": "A folder that a command relies on is not connected, or not in the state the\ncommand needs. Nothing was started; sync it and start again. Or a folder\nwas replaced while it was synced: begin with another scan.",
             "type": "string"
           },
           {
@@ -1131,12 +1359,17 @@
             "const": "targetNotActive",
             "description": "A power change on a target whose `phase` is not `active`\n(provisioning, closing, closed or failed).",
             "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A state this side does not know yet.",
+            "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "ProtocolError": {
-        "additionalProperties": false,
-        "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`.",
+        "description": "A protocol error: one kind, its typed data and a message.\n\nSerializes as an `ErrorObject`. Displays as `{kind}: {message}`. An\nerror object of a kind this side does not know yet decodes as the kind its\n`code` stands for, or else as `internal`.",
         "properties": {
           "code": {
             "description": "Fixed by `data.kind`; see `ProtocolErrorKind::code`.",
@@ -1185,6 +1418,23 @@
         ],
         "type": "object"
       },
+      "SetTargetNetworkParams": {
+        "additionalProperties": false,
+        "description": "`target/setNetwork` params: replace the network of a target that stays.\nIdempotent per revision. The answer reports what is active so far; a\nchange that takes longer is followed with `target/get`. Connections that\nare already open may outlive the change.",
+        "properties": {
+          "network": {
+            "$ref": "#/components/schemas/TargetNetwork"
+          },
+          "target": {
+            "$ref": "#/components/schemas/TargetRef"
+          }
+        },
+        "required": [
+          "target",
+          "network"
+        ],
+        "type": "object"
+      },
       "SetTargetPowerParams": {
         "additionalProperties": false,
         "description": "`target/setPower` params: move the target to `power`. Requires\n`capabilities.power`. A target already in, or moving toward, that state\nis observed without further action. Resuming may replace the underlying\nhost process. A state outside the template's `powerStates` is\n`invalidParams`; a target whose `phase` is not `active` is\n`failedPrecondition` (`targetNotActive`). The provider stays the owner\nof power afterwards: its own idle policy may move the target again.",
@@ -1207,8 +1457,92 @@
         ],
         "type": "object"
       },
-      "TargetObservation": {
+      "StartFailure": {
+        "description": "Why a command could not be started.",
+        "oneOf": [
+          {
+            "const": "commandNotFound",
+            "description": "There is no such program.",
+            "type": "string"
+          },
+          {
+            "const": "notExecutable",
+            "description": "The program is there, but the system refuses to run it: a missing\npermission, or a format it does not know.",
+            "type": "string"
+          },
+          {
+            "const": "workingDirectory",
+            "description": "`cwd` does not exist or is not a directory.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "A reason this side does not know yet.",
+            "type": "string"
+          }
+        ],
+        "x-lightspeed-unknown-value": "unknown"
+      },
+      "TargetMount": {
+        "description": "A folder of the host, as a target sees it.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/MountAccess"
+          },
+          "guestPath": {
+            "$ref": "#/components/schemas/EnvironmentPath"
+          },
+          "hostPath": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DescriptiveText"
+              }
+            ],
+            "description": "Where the folder is on the host, if the provider tells."
+          },
+          "share": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DisplayName"
+              }
+            ],
+            "description": "The provider's name for the shared folder."
+          }
+        },
+        "required": [
+          "guestPath",
+          "access"
+        ],
+        "type": "object"
+      },
+      "TargetNetwork": {
         "additionalProperties": false,
+        "description": "The complete network of a target. Applying one replaces the one before.",
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/NetworkAccess"
+          },
+          "destinations": {
+            "description": "What a `restricted` target may reach, and nothing else. On an `open`\ntarget they only say what it is meant to reach. Names are unique;\nat most `MAX_NETWORK_DESTINATIONS`.",
+            "items": {
+              "$ref": "#/components/schemas/NetworkDestination"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "description": "Counts the caller's changes. The provider reports the revision it\napplied and ignores one older than that.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "access"
+        ],
+        "type": "object"
+      },
+      "TargetObservation": {
         "description": "What the provider observes about a target. Every target and ingress\nmethod answers with one; Lightspeed records it for display only.",
         "properties": {
           "ingress": {
@@ -1226,6 +1560,21 @@
               }
             ],
             "description": "Why the target is `failed` or `unknown`, or what a transition waits\nfor. Providers build it with `DescriptiveText::lossy` from\nwhatever their backend reports."
+          },
+          "mounts": {
+            "description": "Folders of the host that the target sees. Whoever can read the\nenvironment sees these values.",
+            "items": {
+              "$ref": "#/components/schemas/TargetMount"
+            },
+            "type": "array"
+          },
+          "network": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NetworkObservation"
+              }
+            ],
+            "description": "The network as realized; absent when the target's template enforces\nnone."
           },
           "owner": {
             "allOf": [
@@ -1262,7 +1611,6 @@
         "type": "object"
       },
       "TargetOwner": {
-        "additionalProperties": false,
         "description": "The Lightspeed environment a target belongs to. A provider owns at most\none target per owner.",
         "properties": {
           "environmentId": {
@@ -1308,10 +1656,11 @@
           },
           {
             "const": "unknown",
-            "description": "The provider cannot tell; see `message`.",
+            "description": "The provider cannot tell; see `message`. A phase this side does not\nknow yet reads as this one.",
             "type": "string"
           }
-        ]
+        ],
+        "x-lightspeed-unknown-value": "unknown"
       },
       "TargetRef": {
         "additionalProperties": false,
@@ -1334,7 +1683,6 @@
         "type": "object"
       },
       "TargetResponse": {
-        "additionalProperties": false,
         "description": "Response of every target method and both ingress methods.",
         "properties": {
           "target": {
@@ -1354,7 +1702,6 @@
         "type": "string"
       },
       "TemplateResources": {
-        "additionalProperties": false,
         "description": "Compute a template's targets get, in provider-neutral units. Each\nfield is absent when the provider does not fix it.",
         "properties": {
           "diskBytes": {
@@ -1385,9 +1732,9 @@
     }
   },
   "info": {
-    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 5. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
+    "description": "JSON-RPC 2.0 over WebSocket text frames of at most 16777216 bytes. Exact-match protocolVersion 6. Errors carry code, message and data.kind; see x-lightspeed-error-kinds.",
     "title": "Lightspeed environment controller plane",
-    "version": "5"
+    "version": "6.0"
   },
   "methods": [
     {
@@ -1399,6 +1746,17 @@
           "required": true,
           "schema": {
             "$ref": "#/components/schemas/ImplementationInfo"
+          }
+        },
+        {
+          "name": "protocolRevision",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "The client's `CONTROLLER_PROTOCOL_REVISION`; never compared.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         {
@@ -1476,6 +1834,18 @@
               }
             ],
             "description": "Overrides the template's `idle` for this target. A policy that does\nnot validate (`IdlePolicy::validate`) is `invalidParams`."
+          }
+        },
+        {
+          "name": "network",
+          "required": false,
+          "schema": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TargetNetwork"
+              }
+            ],
+            "description": "The network the target starts with; absent means `open`. It is in\nplace before the target's first program runs. Sent only to a\nprovider with `capabilities.network`. A `restricted` network on a\ntemplate without `network` is `capabilityUnavailable`."
           }
         },
         {
@@ -1567,6 +1937,39 @@
       "x-lightspeed-family": "target",
       "x-lightspeed-kind": "request",
       "x-lightspeed-params-type": "SetTargetPowerParams",
+      "x-lightspeed-result-type": "TargetResponse"
+    },
+    {
+      "name": "target/setNetwork",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "name": "network",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TargetNetwork"
+          }
+        },
+        {
+          "name": "target",
+          "required": true,
+          "schema": {
+            "$ref": "#/components/schemas/TargetRef"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/TargetResponse"
+        }
+      },
+      "summary": "Replace where a target may connect to.",
+      "x-lightspeed-capability": "network",
+      "x-lightspeed-direction": "clientToServer",
+      "x-lightspeed-family": "target",
+      "x-lightspeed-kind": "request",
+      "x-lightspeed-params-type": "SetTargetNetworkParams",
       "x-lightspeed-result-type": "TargetResponse"
     },
     {
@@ -1770,5 +2173,7 @@
   "x-lightspeed-idle-policy": {
     "$ref": "#/components/schemas/IdlePolicy"
   },
-  "x-lightspeed-plane": "controller"
+  "x-lightspeed-plane": "controller",
+  "x-lightspeed-protocol-revision": 0,
+  "x-lightspeed-protocol-version": 6
 }

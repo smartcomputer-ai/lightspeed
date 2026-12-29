@@ -34,6 +34,7 @@ pub(super) async fn initialize(
                 display_name: args.display_name.clone(),
                 metadata: args.metadata.clone(),
                 delete_after_close_ms: args.delete_after_close_ms,
+                chosen_config: args.chosen_config.clone(),
                 observed_at_ms,
             },
             activity_options(),
@@ -63,6 +64,7 @@ pub(super) async fn initialize(
             state.ready = continuation.ready;
             state.operation_outcomes = continuation.operation_outcomes.clone();
             state.pending_execution_cancels = continuation.pending_execution_cancels.clone();
+            state.pending_command_stops = continuation.pending_command_stops.clone();
         }
         state.initialized = true;
     });
@@ -77,40 +79,49 @@ async fn open_new_session(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
     args: AgentSessionArgs,
 ) -> anyhow::Result<()> {
+    let (key, text) = match args.instructions {
+        Some(text) => (crate::CONFIG_INSTRUCTIONS_CONTEXT_KEY, text),
+        None => (
+            "instructions.000.default",
+            default_instructions().to_owned(),
+        ),
+    };
     let instructions_ref = ctx
         .execute_activity(
             WorkflowActivities::put_blob,
             PutBlobRequest {
-                bytes: default_instructions().as_bytes().to_vec(),
+                bytes: text.into_bytes(),
             },
             activity_options(),
         )
         .await
         .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let session_config = args.session_config;
-
     let mut drive = drive_from_state(ctx)?;
-    let open_command = match args.workflow_tools {
+    let mut opening = preparation_candidate::PreparationCandidate::new(&drive);
+    let now = workflow_time_ms(ctx);
+    let open = match args.workflow_tools {
         Some(workflow_tools) => CoreAgentCommand::OpenDeclaredSession {
-            config: session_config,
+            config: args.session_config,
+            origin: args.config_origin,
             session_universe_id: args.universe_id,
             workflow_tools,
         },
         None => CoreAgentCommand::OpenSession {
-            config: session_config,
+            config: args.session_config,
+            origin: args.config_origin,
         },
     };
-    append_command(ctx, &mut drive, open_command).await?;
-    append_command(
-        ctx,
-        &mut drive,
+    opening.push(open, now)?;
+    opening.push(
         CoreAgentCommand::UpsertContext {
             expected_revision: None,
-            key: ContextEntryKey::new("instructions.000.default"),
-            entry: instruction_context_input(instructions_ref),
+            key: ContextEntryKey::new(key),
+            entry: crate::config_instructions_input(instructions_ref),
         },
-    )
-    .await?;
+        now,
+    )?;
+    let batch = opening.finish(&drive)?;
+    drive::append_events(ctx, &mut drive, batch.expected_head, batch.events).await?;
     Ok(())
 }
 
@@ -150,16 +161,5 @@ pub(super) fn validate_session_creation_identity(
         (Some(_), Some(_)) => {
             anyhow::bail!("declared session creation fingerprint conflicts with durable state")
         }
-    }
-}
-
-fn instruction_context_input(content_ref: BlobRef) -> ContextEntryInput {
-    ContextEntryInput {
-        kind: ContextEntryKind::Instructions,
-        content: harness::ContentRef::text(content_ref),
-        preview: None,
-        origin: None,
-        provenance_ref: None,
-        token_estimate: None,
     }
 }

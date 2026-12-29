@@ -48,9 +48,12 @@ pub(super) fn session_store_failure(error: SessionStoreError) -> ActivityError {
 /// in-flight work is dropped — the provider request or tool execution is
 /// abandoned — and the activity completes as cancelled. Dropping the future
 /// is the abort: provider clients and tool runtimes must not hold work alive
-/// past their future, and `run_process` terminates a command whose handle never
-/// came back. That needs a live worker. A worker that dies runs none of this, so
-/// its command may keep running, and the workflow's boundary failure says so.
+/// past their future.
+///
+/// A command of an environment is not such work. This also ends an attempt that Temporal
+/// has replaced, because its heartbeat came too late, and by then the next attempt
+/// may have found the command. So `run_process` leaves a command with a name running,
+/// and the session, which knows whether it still wants the command, has it stopped.
 pub(super) async fn cancellable<T>(
     ctx: &ActivityContext,
     work: impl Future<Output = Result<T, ActivityError>>,

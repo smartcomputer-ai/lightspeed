@@ -1,15 +1,6 @@
 use super::*;
 
 impl GatewayAgentApi {
-    pub(super) async fn validate_workspace_attachment_targets(
-        &self,
-        features: &harness::FeaturesConfig,
-    ) -> Result<(), AgentApiError> {
-        self.preparation_service()
-            .validate_workspace_attachment_targets(features)
-            .await
-    }
-
     pub(super) async fn create_vfs_workspace_record(
         &self,
         params: VfsWorkspaceCreateParams,
@@ -17,20 +8,19 @@ impl GatewayAgentApi {
         let (snapshot_ref, head_totals) = match params.snapshot_ref {
             Some(snapshot_ref) => {
                 let snapshot_ref = parse_blob_ref(&snapshot_ref)?;
-                let manifest = vfs::read_snapshot_manifest(self.store.as_ref(), &snapshot_ref)
-                    .await
-                    .map_err(map_vfs_read_error)?;
-                (snapshot_ref, manifest.totals)
+                let totals = self.admit_vfs_snapshot(&snapshot_ref).await?;
+                (snapshot_ref, totals)
             }
             None => {
-                let result = vfs::commit_snapshot_manifest(
+                let empty = vfs::edit_tree(
                     self.store.as_ref(),
                     Some(self.store.as_ref()),
-                    vfs::VfsSnapshotManifest::empty(),
+                    None,
+                    Vec::new(),
                 )
                 .await
                 .map_err(map_vfs_commit_error)?;
-                (result.snapshot_ref, result.manifest.totals)
+                (empty.snapshot_ref, empty.totals)
             }
         };
         self.record_vfs_snapshot_if_missing(
@@ -53,10 +43,21 @@ impl GatewayAgentApi {
                 base_snapshot_ref: Some(snapshot_ref.clone()),
                 head_snapshot_ref: snapshot_ref,
                 head_totals,
+                author: request_author(),
                 created_at_ms: now_ms()?,
             })
             .await
             .map_err(map_vfs_catalog_error)
+    }
+
+    /// A caller can name any blob as a snapshot, also lists that it made itself.
+    async fn admit_vfs_snapshot(
+        &self,
+        snapshot_ref: &BlobRef,
+    ) -> Result<vfs::VfsTotals, AgentApiError> {
+        vfs::admit_tree(self.store.as_ref(), self.store.as_ref(), snapshot_ref)
+            .await
+            .map_err(map_vfs_read_error)
     }
 
     pub(super) async fn read_vfs_workspace_record(
@@ -85,9 +86,7 @@ impl GatewayAgentApi {
     ) -> Result<VfsWorkspaceRecord, AgentApiError> {
         let workspace_id = parse_vfs_workspace_id(params.workspace_id)?;
         let snapshot_ref = parse_blob_ref(&params.snapshot_ref)?;
-        let manifest = vfs::read_snapshot_manifest(self.store.as_ref(), &snapshot_ref)
-            .await
-            .map_err(map_vfs_read_error)?;
+        let totals = self.admit_vfs_snapshot(&snapshot_ref).await?;
         self.record_vfs_snapshot_if_missing(
             snapshot_ref.clone(),
             VfsSnapshotSource::new("api_workspace_update").with_subject("vfs/workspaces/update"),
@@ -95,12 +94,17 @@ impl GatewayAgentApi {
         )
         .await?;
         self.store
-            .compare_and_set_head(CompareAndSetVfsWorkspaceHead {
+            .commit_workspace(CommitWorkspace {
                 workspace_id,
                 expected_revision: params.expected_revision,
                 display_name: params.display_name,
-                new_head_snapshot_ref: snapshot_ref,
-                new_head_totals: manifest.totals,
+                revisions: vec![vfs::NewRevision {
+                    snapshot_ref,
+                    totals,
+                    kind: vfs::RevisionKind::Change,
+                    author: request_author(),
+                    source_revision: None,
+                }],
                 updated_at_ms: now_ms()?,
             })
             .await
@@ -169,14 +173,13 @@ pub(super) async fn commit_vfs_snapshot(
         .validate()
         .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
     validate_vfs_manifest_blob_refs(store, &manifest).await?;
-    let totals = manifest.totals.clone();
-    let result = vfs::commit_snapshot_manifest(store, blob_graph, manifest)
+    let result = vfs::commit_snapshot_manifest(store, blob_graph, &manifest)
         .await
         .map_err(map_vfs_commit_error)?;
     Ok(VfsSnapshotCommitResponse {
         snapshot_ref: result.snapshot_ref.as_str().to_owned(),
-        files: totals.files,
-        bytes: totals.bytes,
+        files: result.totals.files,
+        bytes: result.totals.bytes,
     })
 }
 
@@ -185,6 +188,15 @@ pub(super) async fn read_vfs_snapshot(
     params: VfsSnapshotReadParams,
 ) -> Result<VfsSnapshotReadResponse, AgentApiError> {
     let snapshot_ref = parse_blob_ref(&params.snapshot_ref)?;
+    let info = store
+        .stat_blob(&snapshot_ref)
+        .await
+        .map_err(map_blob_read_error)?;
+    if info.byte_len > vfs::MAX_LIST_BYTES {
+        return Err(AgentApiError::invalid_request(format!(
+            "blob {snapshot_ref} is too large for a snapshot"
+        )));
+    }
     let manifest = vfs::read_snapshot_manifest(store, &snapshot_ref)
         .await
         .map_err(map_vfs_read_error)?;
@@ -211,6 +223,100 @@ pub(in crate::gateway) fn vfs_workspace_view(record: VfsWorkspaceRecord) -> VfsW
         revision: record.revision,
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
+    }
+}
+
+/// Who a change through the API is from: the actor that the caller named.
+pub(super) fn request_author() -> vfs::RevisionAuthor {
+    match crate::gateway::request_context::request_attribution() {
+        Ok(api::Attribution::Actor { id }) => vfs::RevisionAuthor::Principal { id },
+        _ => vfs::RevisionAuthor::System,
+    }
+}
+
+const DEFAULT_REVISION_LIMIT: u32 = 50;
+const MAX_REVISION_LIMIT: u32 = 200;
+
+pub(super) async fn list_vfs_workspace_revisions(
+    workspaces: &dyn vfs::VfsWorkspaceStore,
+    params: VfsWorkspaceRevisionListParams,
+) -> Result<VfsWorkspaceRevisionListResponse, AgentApiError> {
+    let workspace_id = parse_vfs_workspace_id(params.workspace_id)?;
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_REVISION_LIMIT)
+        .clamp(1, MAX_REVISION_LIMIT) as usize;
+    // One more tells whether there is another page.
+    let mut revisions = workspaces
+        .list_revisions(&workspace_id, params.before, limit + 1)
+        .await
+        .map_err(map_vfs_catalog_error)?;
+    let next_before = (revisions.len() > limit).then(|| {
+        revisions.truncate(limit);
+        revisions.last().map(|revision| revision.revision)
+    });
+    Ok(VfsWorkspaceRevisionListResponse {
+        revisions: revisions.into_iter().map(revision_view).collect(),
+        next_before: next_before.flatten(),
+    })
+}
+
+pub(super) async fn restore_vfs_workspace_revision(
+    blobs: &dyn BlobStore,
+    workspaces: &dyn vfs::VfsWorkspaceStore,
+    author: vfs::RevisionAuthor,
+    params: VfsWorkspaceRevisionRestoreParams,
+) -> Result<VfsWorkspaceRecord, AgentApiError> {
+    let workspace_id = parse_vfs_workspace_id(params.workspace_id)?;
+    let source = workspaces
+        .read_revision(&workspace_id, params.revision)
+        .await
+        .map_err(map_vfs_catalog_error)?;
+    // The revision may be deleted while it is restored. Its state then has to
+    // outlast the sweep until the new one is there.
+    blobs
+        .retain_blob(&source.snapshot_ref)
+        .await
+        .map_err(map_blob_store_error)?;
+    workspaces
+        .commit_workspace(CommitWorkspace {
+            workspace_id,
+            expected_revision: params.expected_revision,
+            display_name: None,
+            revisions: vec![vfs::NewRevision {
+                snapshot_ref: source.snapshot_ref,
+                totals: source.totals,
+                kind: vfs::RevisionKind::Restore,
+                author,
+                source_revision: Some(params.revision),
+            }],
+            updated_at_ms: now_ms()?,
+        })
+        .await
+        .map_err(map_vfs_catalog_error)
+}
+
+fn revision_view(revision: vfs::VfsWorkspaceRevision) -> VfsWorkspaceRevisionView {
+    VfsWorkspaceRevisionView {
+        revision: revision.revision,
+        snapshot_ref: revision.snapshot_ref.as_str().to_owned(),
+        files: revision.totals.files,
+        bytes: revision.totals.bytes,
+        created_at_ms: revision.created_at_ms,
+        kind: match revision.kind {
+            vfs::RevisionKind::Change => VfsWorkspaceRevisionKind::Change,
+            vfs::RevisionKind::KeptVersion => VfsWorkspaceRevisionKind::KeptVersion,
+            vfs::RevisionKind::Restore => VfsWorkspaceRevisionKind::Restore,
+        },
+        author: match revision.author {
+            vfs::RevisionAuthor::Principal { id } => VfsWorkspaceRevisionAuthor::Principal { id },
+            vfs::RevisionAuthor::Session { id } => VfsWorkspaceRevisionAuthor::Session { id },
+            vfs::RevisionAuthor::Environment { id } => {
+                VfsWorkspaceRevisionAuthor::Environment { id }
+            }
+            vfs::RevisionAuthor::System => VfsWorkspaceRevisionAuthor::System,
+        },
+        source_revision: revision.source_revision,
     }
 }
 

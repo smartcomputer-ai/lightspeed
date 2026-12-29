@@ -23,6 +23,9 @@ pub struct ReadFileArgs {
     pub path: crate::fs::PathInput,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
+    /// The file as it was in this revision of the connected workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -94,20 +97,29 @@ pub async fn invoke_read_file(
         return Err(invalid_request("read_file limit must be 1 or greater"));
     }
 
+    // Paths in the answer stay those of the folder.
+    let (fs, source) = match (args.revision, &ctx.revisions) {
+        (None, _) => (ctx.fs.clone(), resolved_path.clone()),
+        (Some(revision), Some(revisions)) => revisions.open(&resolved_path, revision).await?,
+        (Some(_), None) => {
+            return Err(invalid_request(
+                "revision only works for files in the folder of a connected workspace",
+            ));
+        }
+    };
+
     // Ranged read: an oversized file is truncated at the source (when the
     // backend supports ranges) and rejected with its true size instead of
     // being transferred in full.
     // A backend that bounds one read (an environment's advertised ceiling)
     // lowers the limit; a file over it is refused, never shown short.
-    let max_bytes = ctx
-        .fs
+    let max_bytes = fs
         .max_read_bytes()
         .map_or(ctx.limits.max_file_read_bytes, |ceiling| {
             ceiling.min(ctx.limits.max_file_read_bytes)
         });
-    let read = ctx
-        .fs
-        .read_file_range(&resolved_path, 0, Some(max_bytes.saturating_add(1)))
+    let read = fs
+        .read_file_range(&source, 0, Some(max_bytes.saturating_add(1)))
         .await?;
     if read.truncated || read.file_size > max_bytes {
         return Err(invalid_request(format!(
@@ -239,6 +251,7 @@ mod tests {
                 path: FsPath::new("file.txt").expect("relative path").into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -269,6 +282,7 @@ mod tests {
                 path: FsPath::new("/file.txt").expect("path").into(),
                 offset: Some(2),
                 limit: Some(2),
+                revision: None,
             },
         )
         .await
@@ -302,6 +316,7 @@ mod tests {
                 path: FsPath::new("/file.txt").expect("path").into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -391,6 +406,7 @@ mod tests {
                 path: FsPath::new("/huge.bin").expect("path").into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -419,6 +435,7 @@ mod tests {
                 path: FsPath::new("/file.txt").expect("path").into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -457,6 +474,7 @@ mod tests {
                 path: FsPath::new(path).expect("path").into(),
                 offset: None,
                 limit: None,
+                revision: None,
             },
         )
         .await
@@ -568,6 +586,7 @@ mod tests {
                 path: FsPath::new("/photo.png").expect("path").into(),
                 offset: Some(3),
                 limit: Some(2),
+                revision: None,
             },
         )
         .await

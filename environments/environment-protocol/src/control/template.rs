@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    control::target::PowerState,
+    control::{network::NetworkSupport, target::PowerState},
     idle::IdlePolicy,
     ids::{TemplateId, UniverseId},
     metadata::{DescriptiveText, DisplayName, Metadata},
@@ -22,7 +22,7 @@ pub struct ListTemplatesParams {
 /// `template/list` response.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct ListTemplatesResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub templates: Vec<EnvironmentTemplate>,
@@ -31,7 +31,7 @@ pub struct ListTemplatesResponse {
 /// A template targets are created from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct EnvironmentTemplate {
     pub template_id: TemplateId,
     pub display_name: DisplayName,
@@ -45,6 +45,14 @@ pub struct EnvironmentTemplate {
     /// Targets of this template can serve public ingress.
     #[serde(default, skip_serializing_if = "is_false")]
     pub public_ingress: bool,
+    /// What the network rules of this template's targets can express;
+    /// absent when the provider cannot enforce any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkSupport>,
+    /// The data route of this template's targets keeps `as: hidden` secrets
+    /// away from their programs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden_secrets: bool,
     /// Idle policy targets get when `target/create` names none; absent when
     /// the provider applies none by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,7 +71,7 @@ pub struct EnvironmentTemplate {
 /// field is absent when the provider does not fix it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateResources {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vcpus: Option<u32>,

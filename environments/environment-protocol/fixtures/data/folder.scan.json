@@ -1,0 +1,86 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "epoch": 42,
+    "all": true,
+    "complete": true,
+    "cursor": "c-1",
+    "limit": 10000
+  },
+  "response": {
+    "status": {
+      "folderId": "ws-skills",
+      "connection": 7,
+      "epoch": 42,
+      "path": "/workspace/skills",
+      "access": "edit",
+      "condition": "known",
+      "state": 18,
+      "changeCount": 1766840000003,
+      "watched": true
+    },
+    "entries": [
+      {
+        "path": "notes",
+        "current": {
+          "kind": "directory"
+        }
+      },
+      {
+        "path": "notes/today.md",
+        "common": {
+          "kind": "file",
+          "sizeBytes": 5,
+          "digest": "sha256:abababababababababababababababababababababababababababababababab"
+        },
+        "current": {
+          "kind": "file",
+          "sizeBytes": 9,
+          "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      },
+      {
+        "path": "run.sh",
+        "common": {
+          "kind": "file",
+          "sizeBytes": 12,
+          "executable": true,
+          "digest": "sha256:efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
+        }
+      },
+      {
+        "path": "storable-again.md"
+      }
+    ],
+    "nextCursor": "c-2",
+    "leftBehind": [
+      {
+        "path": "video.mov",
+        "reason": "tooLarge",
+        "fileCount": 1,
+        "unreportedChange": true
+      },
+      {
+        "path": ".venv",
+        "reason": "generated",
+        "fileCount": 12431
+      },
+      {
+        "path": "out",
+        "reason": "tooManyNew",
+        "fileCount": 100000,
+        "fileCountTruncated": true
+      }
+    ],
+    "unreportedCount": 1
+  },
+  "error": {
+    "code": -32007,
+    "message": "a later sync of ws-skills has started",
+    "data": {
+      "kind": "failedPrecondition",
+      "reason": "folderSuperseded"
+    }
+  }
+}

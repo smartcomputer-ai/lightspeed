@@ -1,0 +1,37 @@
+{
+  "params": {
+    "folderId": "ws-skills",
+    "connection": 7,
+    "files": [
+      {
+        "path": "notes/today.md",
+        "digest": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+      },
+      {
+        "path": "model.bin",
+        "digest": "sha256:efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "offset": 8388608
+      }
+    ],
+    "maxBytes": 8388608
+  },
+  "response": {
+    "contents": [
+      {
+        "kind": "data",
+        "data": "aGVsbG8gYWxs",
+        "truncated": true
+      },
+      {
+        "kind": "changed"
+      }
+    ]
+  },
+  "error": {
+    "code": -32004,
+    "message": "folder ws-skills is not connected",
+    "data": {
+      "kind": "notFound"
+    }
+  }
+}

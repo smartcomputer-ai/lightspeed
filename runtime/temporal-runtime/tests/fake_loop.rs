@@ -6,9 +6,7 @@ use harness::{
     ToolKind, ToolParallelism, ToolSpec,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
-use temporal_runtime::worker::{
-    FAKE_TOOL_NAME, FakeLlm, FakeTools, default_run_config, default_session_config,
-};
+use temporal_runtime::worker::{FAKE_TOOL_NAME, FakeLlm, FakeTools, default_run_config};
 use test_support::{DriveCommand, RunnerQuiescence, RunnerStores, SessionRunner};
 
 fn model() -> ModelSelection {
@@ -62,15 +60,18 @@ async fn assert_tool_loop(builtin: bool) {
         .put_bytes(fake_tool_input_schema())
         .await
         .expect("store schema");
-    let mut config = default_session_config(model());
-    config.generation.tool_choice = Some(ToolChoice::Auto);
-    config.generation.parallel_tool_use = Some(false);
+    let mut config = harness::SessionConfig::new(model());
+    config.options.tool_choice = Some(ToolChoice::Auto);
+    config.options.parallel_tool_use = Some(false);
 
     let opened = runner
         .drive_command(DriveCommand {
             session_id: session_id.clone(),
             observed_at_ms: 10,
-            command: CoreAgentCommand::OpenSession { config },
+            command: CoreAgentCommand::OpenSession {
+                config,
+                origin: Default::default(),
+            },
             max_steps: Some(64),
         })
         .await
@@ -117,6 +118,7 @@ async fn assert_tool_loop(builtin: bool) {
                 },
                 run_config: default_run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(64),
         })
@@ -141,7 +143,7 @@ async fn assert_tool_loop(builtin: bool) {
         "the fake must execute a tool before its final answer"
     );
     let (id, name) = if builtin {
-        ("vfs.read_file", "vfs_read_file")
+        ("vfs.read_file", "read_file")
     } else {
         (FAKE_TOOL_NAME, FAKE_TOOL_NAME)
     };

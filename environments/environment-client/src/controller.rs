@@ -4,13 +4,13 @@
 use std::{sync::Arc, time::Duration};
 
 use environment_protocol::{
-    CONTROLLER_PROTOCOL_VERSION,
+    CONTROLLER_PROTOCOL_REVISION, CONTROLLER_PROTOCOL_VERSION,
     control::handshake::{ControllerInitializeParams, ControllerInitializeResponse},
     handshake::Plane,
     jsonrpc::{Request, Response},
     manifest::{
         ControllerInitialize, IngressEnsure, IngressRemove, RequestMethod, TargetClose,
-        TargetCreate, TargetGet, TargetSetPower, TemplateList,
+        TargetCreate, TargetGet, TargetSetNetwork, TargetSetPower, TemplateList,
     },
 };
 use futures_util::future::BoxFuture;
@@ -86,7 +86,8 @@ impl ControllerClient {
         }
     }
 
-    /// The controller's `initialize` response: its capabilities.
+    /// The controller's `initialize` response: its protocol revision and
+    /// capabilities.
     pub fn initialize_response(&self) -> &ControllerInitializeResponse {
         &self.inner.initialize
     }
@@ -128,6 +129,8 @@ impl ControllerClient {
         get_target => TargetGet;
         /// `target/setPower`.
         set_target_power => TargetSetPower;
+        /// `target/setNetwork`.
+        set_target_network => TargetSetNetwork;
         /// `target/close`.
         close_target => TargetClose;
         /// `ingress/ensure`.
@@ -157,6 +160,7 @@ pub(crate) async fn initialize(
             ControllerInitialize::NAME,
             &ControllerInitializeParams {
                 protocol_version: CONTROLLER_PROTOCOL_VERSION,
+                protocol_revision: CONTROLLER_PROTOCOL_REVISION,
                 client_info: options.client_info.clone(),
             },
             CONTROLLER_PROTOCOL_VERSION,

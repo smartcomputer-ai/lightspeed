@@ -41,6 +41,12 @@ async def configure_mcp_server(client: AsyncLightspeedClient) -> None:
     )
 
 
+async def set_variables(client: AsyncLightspeedClient) -> None:
+    # A field whose name is a Python keyword stays usable as a key.
+    key_file: Api.EnvironmentVariableInput = {"source": {"type": "credential", "credentialId": "deploy-key"}, "as": "file"}
+    assert_type(await client.put_environment_variables("machine", variables={"SSH_KEY_FILE": key_file}, create_only=True), Api.EnvironmentVariablePutResponse)
+
+
 def failure_message(event: SessionEventView) -> str | None:
     kind = event["kind"]
     if kind["type"] == "runFailed":

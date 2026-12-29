@@ -156,6 +156,8 @@ fn build() -> DaemonBuild {
         version: Some("test".to_owned()),
         git_sha: None,
         protocol_version: environment_protocol::ENVD_PROTOCOL_VERSION,
+        protocol_revision: 0,
+        os: Some(environments::DaemonOs::Linux),
     }
 }
 

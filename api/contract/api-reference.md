@@ -66,13 +66,13 @@ Reads bytes at a path in the current workspace head.
 
 **Start a session**
 
-Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
+Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.
 
 - HTTP: `POST /api/v1/universes/{universe}/sessions`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `engine`, `integration`, `metadata`, `profile`, `sessionId`
+- Request body: JSON object: `access`, `config`, `deleteAfterCloseMs`, `displayName`, `environment`, `integration`, `metadata`, `profile`, `sessionId`
 - Access: `{"action":"createSession","kind":"universe"}`
 - Group: `session`
 - Role: `contributor`
@@ -102,40 +102,87 @@ Returns a cursor-paginated summary list ordered by most recent update, optionall
 - HTTP: `GET /api/v1/universes/{universe}/sessions`
 - Success: `200`
 - Transfer: `json`
-- Query: `closed`, `cursor`, `lifecycleControlled`, `limit`, `metadata`, `parent`, `subagent`, `trees`, `visibleTo`
+- Query: `closed`, `cursor`, `lifecycleControlled`, `limit`, `metadata`, `parent`, `subagent`, `profileId`, `trees`, `visibleTo`
 - Request body: none
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `session`
 - Role: `viewer`
 
-### `session/config/options`
-
-**Discover external session settings**
-
-Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
-
-- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/config/options`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `sessionId` → `sessionId`
-- Request body: empty JSON object or no body
-- Access: `{"action":"configureSession","kind":"universe"}`
-- Group: `session`
-- Role: `operator`
-
 ### `session/config/put`
 
-**Replace session configuration**
+**Configure a session**
 
-Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
+Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.
 
 - HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/config`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `sessionId` → `sessionId`
-- Request body: JSON object: `config`, `expectedConfigRevision`
+- Request body: JSON object: `config`, `environment`, `expectedConfigRevision`, `profile`
+- Access: `{"action":"configureSession","kind":"universe"}`
+- Group: `session`
+- Role: `operator`
+
+### `session/environment/put`
+
+**Choose where a session works**
+
+Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.
+
+- HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/environment`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: JSON object: `environment`, `expectedConfigRevision`
+- Access: `{"action":"configureSession","kind":"universe"}`
+- Group: `session`
+- Role: `operator`
+
+### `session/external/start`
+
+**Start an external session**
+
+Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.
+
+- HTTP: `POST /api/v1/universes/{universe}/external-sessions`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Request body: JSON object: `access`, `agentId`, `deleteAfterCloseMs`, `directory`, `displayName`, `environmentId`, `metadata`, `options`, `sessionId`
+- Access: `{"action":"createSession","kind":"universe"}`
+- Group: `session`
+- Role: `contributor`
+
+### `session/external/read`
+
+**Read an external agent's options**
+
+Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.
+
+- HTTP: `GET /api/v1/universes/{universe}/sessions/{sessionId}/external`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: none
+- Access: `{"action":"configureSession","kind":"universe"}`
+- Group: `session`
+- Role: `operator`
+
+### `session/external/put`
+
+**Set an external agent's options**
+
+Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.
+
+- HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/external`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `sessionId` → `sessionId`
+- Request body: JSON object: `expectedRevision`, `options`
 - Access: `{"action":"configureSession","kind":"universe"}`
 - Group: `session`
 - Role: `operator`
@@ -477,98 +524,130 @@ Returns separate VFS and environment catalogs with source, reference, availabili
 - Group: `session`
 - Role: `viewer`
 
-### `session/profiles/apply`
+### `environments/variables/put`
 
-**Apply a profile to a session**
+**Set environment variables**
 
-Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.
+Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.
 
-- HTTP: `POST /api/v1/universes/{universe}/sessions/{sessionId}/profiles/apply`
+- HTTP: `PUT /api/v1/universes/{universe}/environments/{environmentId}/variables`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Path input fields: `sessionId` → `sessionId`
-- Request body: JSON object: `expectedConfigRevision`, `expectedToolsRevision`, `profile`
-- Access: `{"action":"configureSession","kind":"universe"}`
-- Group: `session`
-- Role: `operator`
-
-### `session/environments/activate`
-
-**Activate a session environment**
-
-Selects an attached, live universe environment for environment-targeted tools while the session is idle.
-
-- HTTP: `PUT /api/v1/universes/{universe}/sessions/{sessionId}/active-environment`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `sessionId` → `sessionId`
-- Request body: JSON object: `environmentId`
-- Access: `{"action":"configureSession","kind":"universe"}`
-- Group: `session`
-- Role: `operator`
-
-### `session/environments/deactivate`
-
-**Deactivate the session environment**
-
-Clears active environment selection without changing or closing the universe environment.
-
-- HTTP: `DELETE /api/v1/universes/{universe}/sessions/{sessionId}/active-environment`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `sessionId` → `sessionId`
-- Request body: none
-- Access: `{"action":"configureSession","kind":"universe"}`
-- Group: `session`
-- Role: `operator`
-
-### `environments/credentials/bind`
-
-**Bind a credential into an environment**
-
-Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
-
-- HTTP: `PUT /api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `environmentId` → `environmentId`, `envName` → `envName`
-- Request body: JSON object: `source`
+- Path input fields: `environmentId` → `environmentId`
+- Request body: JSON object: `createOnly`, `variables`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `environments`
 - Role: `operator`
 
-### `environments/credentials/list`
+### `environments/variables/list`
 
-**List environment credential bindings**
+**List environment variables**
 
-Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.
+Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.
 
-- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/credentials`
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/variables`
 - Success: `200`
 - Transfer: `json`
 - Query: none
 - Path input fields: `environmentId` → `environmentId`
 - Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `environments`
+- Role: `viewer`
+
+### `environments/variables/delete`
+
+**Delete an environment variable**
+
+Removes one variable without touching the credential or provider it names. Running programs keep what they have.
+
+- HTTP: `DELETE /api/v1/universes/{universe}/environments/{environmentId}/variables/{name}`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`, `name` → `name`
+- Request body: none
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `environments`
 - Role: `operator`
 
-### `environments/credentials/unbind`
+### `environments/workspaces/put`
 
-**Unbind an environment credential**
+**Connect workspaces to an environment**
 
-Removes one variable-to-credential mapping without deleting the credential or provider it names.
+Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.
 
-- HTTP: `DELETE /api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}`
+- HTTP: `PUT /api/v1/universes/{universe}/environments/{environmentId}/workspaces`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Path input fields: `environmentId` → `environmentId`, `envName` → `envName`
+- Path input fields: `environmentId` → `environmentId`
+- Request body: JSON object: `createOnly`, `force`, `workspaces`
+- Access: `{"action":"configureResource","kind":"universe"}`
+- Group: `environments`
+- Role: `operator`
+
+### `environments/workspaces/list`
+
+**List an environment's connected workspaces**
+
+Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.
+
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/workspaces`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
 - Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `environments`
+- Role: `viewer`
+
+### `environments/workspaces/delete`
+
+**Disconnect a workspace from an environment**
+
+Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.
+
+- HTTP: `DELETE /api/v1/universes/{universe}/environments/{environmentId}/workspaces/{workspaceId}`
+- Success: `200`
+- Transfer: `json`
+- Query: `force`
+- Path input fields: `environmentId` → `environmentId`, `workspaceId` → `workspaceId`
+- Request body: none
+- Access: `{"action":"configureResource","kind":"universe"}`
+- Group: `environments`
+- Role: `operator`
+
+### `environments/network/read`
+
+**Read an environment's network**
+
+Returns where the environment's programs may connect to, and what its provider last reported as active.
+
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/network`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `environments`
+- Role: `viewer`
+
+### `environments/network/update`
+
+**Change an environment's network**
+
+Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.
+
+- HTTP: `PATCH /api/v1/universes/{universe}/environments/{environmentId}/network`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
+- Request body: JSON object: `access`, `createOnly`, `destinations`, `removeDestinations`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `environments`
 - Role: `operator`
@@ -577,13 +656,13 @@ Removes one variable-to-credential mapping without deleting the credential or pr
 
 **Create an environment**
 
-Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.
+Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.
 
 - HTTP: `POST /api/v1/universes/{universe}/environments`
 - Success: `200`
 - Transfer: `json`
 - Query: none
-- Request body: JSON object: `displayName`, `environmentId`, `idle`, `metadata`, `providerId`, `requestId`, `templateId`
+- Request body: JSON object: `displayName`, `environmentId`, `idle`, `metadata`, `network`, `providerId`, `requestId`, `templateId`, `variables`, `workspaces`
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `environments`
 - Role: `operator`
@@ -702,7 +781,7 @@ Declares a fixed machine as an open environment with a chosen id before its daem
 
 **Release a declared environment's daemon**
 
-Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
+Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
 
 - HTTP: `POST /api/v1/universes/{universe}/environments/{environmentId}/release`
 - Success: `200`
@@ -746,6 +825,54 @@ Synchronously moves an open provisioned environment's target to running, paused,
 - Group: `environments`
 - Role: `operator`
 
+### `environments/commands/start`
+
+**Start a command**
+
+Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.
+
+- HTTP: `POST /api/v1/universes/{universe}/environments/{environmentId}/commands`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`
+- Request body: JSON object: `argv`, `commandId`, `cwd`, `env`, `maxBytes`, `secrets`, `stdin`, `timeoutMs`, `waitMs`, `wake`
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `environments`
+- Role: `contributor`
+
+### `environments/commands/read`
+
+**Read a command**
+
+Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.
+
+- HTTP: `GET /api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}`
+- Success: `200`
+- Transfer: `json`
+- Query: `after`, `maxBytes`, `tailBytes`, `waitMs`, `wake`
+- Path input fields: `environmentId` → `environmentId`, `commandId` → `commandId`
+- Request body: none
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `environments`
+- Role: `contributor`
+
+### `environments/commands/cancel`
+
+**Cancel a command**
+
+Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.
+
+- HTTP: `POST /api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}/cancel`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `environmentId` → `environmentId`, `commandId` → `commandId`
+- Request body: JSON object: `force`
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `environments`
+- Role: `contributor`
+
 ### `environments/providers/list`
 
 **List available environment providers**
@@ -781,7 +908,7 @@ Returns one provider this universe may create environments from; not found when 
 
 **List environment templates**
 
-Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.
+Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.
 
 - HTTP: `GET /api/v1/universes/{universe}/environment-providers/{providerId}/templates`
 - Success: `200`
@@ -808,52 +935,6 @@ Returns one template, read live from the controller of a provider available to t
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `environments`
 - Role: `viewer`
-
-### `environments/jobs/create`
-
-**Create environment jobs**
-
-Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.
-
-- HTTP: `POST /api/v1/universes/{universe}/environments/{environmentId}/jobs`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Path input fields: `environmentId` → `environmentId`
-- Request body: JSON object: `jobs`, `requestId`
-- Access: `{"action":"useResource","kind":"universe"}`
-- Group: `environments`
-- Role: `contributor`
-
-### `environments/jobs/read`
-
-**Read environment jobs**
-
-Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.
-
-- HTTP: `GET /api/v1/universes/{universe}/environment-jobs`
-- Success: `200`
-- Transfer: `json`
-- Query: `after`, `jobs`, `maxBytes`, `tailBytes`
-- Request body: none
-- Access: `{"action":"read","kind":"universe"}`
-- Group: `environments`
-- Role: `viewer`
-
-### `environments/jobs/cancel`
-
-**Cancel environment jobs**
-
-Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.
-
-- HTTP: `POST /api/v1/universes/{universe}/environment-jobs/cancel`
-- Success: `200`
-- Transfer: `json`
-- Query: none
-- Request body: JSON object: `force`, `jobs`, `scope`
-- Access: `{"action":"useResource","kind":"universe"}`
-- Group: `environments`
-- Role: `contributor`
 
 ### `environments/registration-keys/create`
 
@@ -1077,12 +1158,12 @@ Creates a new universe-scoped reusable profile document; use profiles/put for cr
 
 **Read an agent profile**
 
-Returns the complete profile document and current revision.
+Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.
 
 - HTTP: `GET /api/v1/universes/{universe}/profiles/{profileId}`
 - Success: `200`
 - Transfer: `json`
-- Query: none
+- Query: `revision`
 - Path input fields: `profileId` → `profileId`
 - Request body: none
 - Access: `{"action":"read","kind":"universe"}`
@@ -1108,7 +1189,7 @@ Returns lightweight summaries of universe-scoped reusable profiles.
 
 **Create or replace an agent profile**
 
-Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
+Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
 
 - HTTP: `PUT /api/v1/universes/{universe}/profiles/{profileId}`
 - Success: `200`
@@ -1124,7 +1205,7 @@ Stores the complete profile document. Use expectedRevision from profiles/read wh
 
 **Delete an agent profile**
 
-Deletes the catalog document; sessions previously created or configured from it retain their materialized state.
+Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.
 
 - HTTP: `DELETE /api/v1/universes/{universe}/profiles/{profileId}`
 - Success: `200`
@@ -1135,6 +1216,22 @@ Deletes the catalog document; sessions previously created or configured from it 
 - Access: `{"action":"manageProfile","kind":"universe"}`
 - Group: `profiles`
 - Role: `operator`
+
+### `profiles/revisions/list`
+
+**List the revisions of an agent profile**
+
+Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.
+
+- HTTP: `GET /api/v1/universes/{universe}/profiles/{profileId}/revisions`
+- Success: `200`
+- Transfer: `json`
+- Query: `before`, `limit`
+- Path input fields: `profileId` → `profileId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `profiles`
+- Role: `viewer`
 
 ### `blobs/put`
 
@@ -1279,7 +1376,7 @@ Lists the mutable universe workspaces with head snapshots, sizes, and revisions.
 
 **Update a VFS workspace**
 
-Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.
+Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.
 
 - HTTP: `PATCH /api/v1/universes/{universe}/vfs/workspaces/{workspaceId}`
 - Success: `200`
@@ -1287,6 +1384,22 @@ Moves the workspace head to an existing snapshot, which requires use of the work
 - Query: none
 - Path input fields: `workspaceId` → `workspaceId`
 - Request body: JSON object: `displayName`, `expectedRevision`, `snapshotRef`
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `vfs`
+- Role: `contributor`
+
+### `vfs/workspaces/files/update`
+
+**Change files of a VFS workspace**
+
+Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.
+
+- HTTP: `PATCH /api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/files`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `workspaceId` → `workspaceId`
+- Request body: JSON object: `changes`, `expectedRevision`
 - Access: `{"action":"useResource","kind":"universe"}`
 - Group: `vfs`
 - Role: `contributor`
@@ -1306,6 +1419,54 @@ Deletes the mutable workspace record; immutable snapshots and blobs remain conte
 - Access: `{"action":"configureResource","kind":"universe"}`
 - Group: `vfs`
 - Role: `operator`
+
+### `vfs/workspaces/environments/list`
+
+**List the environments a VFS workspace is connected to**
+
+Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.
+
+- HTTP: `GET /api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/environments`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `workspaceId` → `workspaceId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `vfs`
+- Role: `viewer`
+
+### `vfs/workspaces/revisions/list`
+
+**List earlier states of a VFS workspace**
+
+Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.
+
+- HTTP: `GET /api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions`
+- Success: `200`
+- Transfer: `json`
+- Query: `before`, `limit`
+- Path input fields: `workspaceId` → `workspaceId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `vfs`
+- Role: `viewer`
+
+### `vfs/workspaces/revisions/restore`
+
+**Restore an earlier state of a VFS workspace**
+
+Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.
+
+- HTTP: `POST /api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions/{revision}/restore`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Path input fields: `workspaceId` → `workspaceId`, `revision` → `revision`
+- Request body: JSON object: `expectedRevision`
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `vfs`
+- Role: `contributor`
 
 ### `mcp/servers/put`
 

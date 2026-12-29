@@ -1,19 +1,29 @@
 import { resolve } from "node:path";
-import { Argument, Command, Option } from "commander";
+import { Argument, Command, InvalidArgumentError, Option } from "commander";
+import { LightspeedApiError, type LightspeedClient } from "@lightspeed-ai/sdk";
 import type {
-  EnvironmentIdentityModeView, EnvironmentIngressAccess, EnvironmentPowerStateView, EnvironmentRegistrationKeyUpdateParams, EnvironmentRegistrationKeyView,
+  EnvironmentDestinationInput, EnvironmentIdentityModeView, EnvironmentIngressAccess, EnvironmentNetworkInput, EnvironmentNetworkView, EnvironmentPowerStateView,
+  EnvironmentRegistrationKeyUpdateParams, EnvironmentRegistrationKeyView, EnvironmentVariableDeliveryView, EnvironmentVariableInput, EnvironmentVariableSourceView, EnvironmentVariableView,
+  EnvironmentWorkspaceAccess, EnvironmentWorkspaceInput, EnvironmentWorkspaceLeftBehindReason, EnvironmentWorkspaceSyncView, EnvironmentWorkspaceView,
 } from "@lightspeed-ai/sdk";
 import { errorText } from "../chat/session.js";
 import { openConnection, readCredential, type ConnectionOptions } from "../connection.js";
 import { CliError, escapeControls, printJson, printLine, printRecord, printTable, UsageError, type Host } from "../output.js";
 import { id, metadataOption } from "./resource.js";
-import { durationMs, generateSecret, openUniverse, readSecret, secretOptions, subcommand, wantsJson, wholeNumber, type SecretSource } from "./shared.js";
+import { durationMs, generateSecret, keyValue, openUniverse, readSecret, secretOptions, subcommand, wantsJson, wholeNumber, type SecretSource } from "./shared.js";
 
 type Metadata = Record<string, string>;
+type Destinations = Record<string, EnvironmentDestinationInput>;
 interface ListFlags { provider?: string; registrationKey?: string; includeClosed?: boolean; limit?: number; after?: string; metadata?: Metadata }
 interface NewEnvironment { id?: string; requestId: string; displayName?: string; metadata?: Metadata }
 interface DeclareFlags { key: string; registrationName: string; displayName?: string; metadata?: Metadata }
-interface BindFlags { envName: string; credential?: string; providerId?: string; vault?: string }
+interface NetworkFlags { restrictNetwork?: boolean; allow?: Destinations }
+interface CreateFlags extends NewEnvironment, NetworkFlags { provider: string; template: string; variable?: Record<string, string>; workspace?: Workspaces; editWorkspace?: Workspaces }
+type Workspaces = Record<string, string | undefined>;
+interface SourceFlags { value?: string; credential?: string; providerId?: string; vault?: string }
+interface VariableFlags extends SourceFlags { as?: EnvironmentVariableDeliveryView; description?: string; createOnly?: boolean }
+interface ConnectFlags { access: EnvironmentWorkspaceAccess; path?: string; description?: string; exclude?: string[]; maxNewFiles?: number; maxNewBytes?: number; maxFileBytes?: number; metadata?: Metadata; createOnly?: boolean; force?: boolean }
+interface AllowFlags { host: string; port?: number[]; description?: string; createOnly?: boolean }
 interface ProviderFlags { controllerEndpoint: string; displayName?: string; dataRouteBase?: string; credentialFile?: string; credentialEnv?: string; credentialStdin?: boolean; clearCredential?: boolean }
 interface PolicyFlags { displayName: string; maxActive?: number; grace?: number; offlineCloseAfter?: number; declaredOnly?: boolean; expiresIn?: number }
 interface ModeFlag { mode: EnvironmentIdentityModeView }
@@ -27,6 +37,14 @@ export function environmentCommand(globals: () => ConnectionOptions, host: Host 
   const print = <T extends object>(command: Command, response: T, text: (response: T) => void = response => printRecord(response, stdout)) => {
     if (wantsJson(command)) printJson(response, stdout);
     else text(response);
+  };
+  const showWorkspaces = ({ workspaces }: { workspaces: EnvironmentWorkspaceView[] }) => {
+    const rows = workspaces.map(({ sync, disconnecting, folderPath, path, ...rest }) => ({
+      ...rest, folder: folderPath ?? path, state: disconnecting ? "disconnecting" : SYNC_STATES[sync.status], since: new Date(sync.sinceMs).toISOString(), revision: sync.revision, message: sync.message ?? undefined,
+    }));
+    printTable(rows, [["workspaceId", "WORKSPACE"], ["folder", "FOLDER"], ["access", "ACCESS"], ["state", "STATE"], ["since", "SINCE"], ["revision", "REVISION"], ...column(rows, "message", "REASON"), ...column(rows, "description", "DESCRIPTION")],
+      "No workspaces are connected to this environment.", stdout);
+    for (const { workspaceId, sync } of workspaces) for (const text of exceptions(workspaceId, sync)) line(text);
   };
   const group = (name: string, description: string) => environment.command(name).alias(`${name}s`).description(description);
 
@@ -58,9 +76,22 @@ export function environmentCommand(globals: () => ConnectionOptions, host: Host 
     .requiredOption("--template <id>", "Template of that provider")
     .requiredOption("--request-id <id>", "Your ID for this request; repeat it when you retry")
     .option("--display-name <name>", "Name shown to people")
-    .action(async ({ id: environmentId, provider: providerId, template: templateId, ...rest }: NewEnvironment & { provider: string; template: string }, command: Command) => {
-      const { environment } = await (await open()).createEnvironment({ environmentId, providerId, templateId, ...rest });
-      if (!wantsJson(command)) line("Provisioning requested. Follow it with `lightspeed environment read`.");
+    .option("--variable <name=value>", "Plain setting for its commands, which everyone who sees the environment can read (repeatable). For a secret, use `environment variable set`", keyValue)
+    .option("--workspace <workspace[=folder]>", "Workspace that is a folder on it with access read; the folder has the workspace's name when omitted (repeatable)", workspaceFolder)
+    .option("--edit-workspace <workspace[=folder]>", "The same with access edit: changes on the machine go to the workspace too (repeatable)", workspaceFolder)
+    .option("--restrict-network", "Let it reach only its destinations; refused if the template cannot enforce that")
+    .option("--allow <name=host[:port,...]>", "Destination that it may reach, on port 443 when omitted (repeatable). Put an IPv6 address in brackets to give a port: db=[fd00::5]:5432", destination)
+    .action(async ({ id: environmentId, provider: providerId, template: templateId, variable, workspace, editWorkspace, restrictNetwork, allow, ...rest }: CreateFlags, command: Command) => {
+      const variables = variable && Object.fromEntries(Object.entries(variable).map(([name, value]) => [name, { source: { type: "value" as const, value } }]));
+      const twice = Object.keys(workspace ?? {}).find(name => Object.hasOwn(editWorkspace ?? {}, name));
+      if (twice !== undefined) throw new UsageError(`Give ${twice} to --workspace or to --edit-workspace, not to both.`);
+      const workspaces = (workspace || editWorkspace) && { ...folders(workspace, "read"), ...folders(editWorkspace, "edit") };
+      const network: EnvironmentNetworkInput | undefined = restrictNetwork || allow ? { access: restrictNetwork ? "restricted" : "open", destinations: allow } : undefined;
+      const { environment } = await (await open()).createEnvironment({ environmentId, providerId, templateId, variables, workspaces, network, ...rest });
+      if (!wantsJson(command)) {
+        line("Provisioning requested. Follow it with `lightspeed environment read`.");
+        if (network?.access === "open") line("Its network is open: without --restrict-network, --allow only notes what it is meant to reach.");
+      }
       print(command, environment);
     });
 
@@ -144,27 +175,97 @@ export function environmentCommand(globals: () => ConnectionOptions, host: Host 
     .requiredOption("--provider <id>", "Provider of the template", id)
     .action(async (templateId: string, { provider }: { provider: string }, command: Command) => print(command, (await (await open()).readEnvironmentTemplate(provider, templateId)).template));
 
-  const credential = group("credential", "Supply an environment's variables from stored credentials");
-  subcommand(credential, "bind", "Supply a variable from a credential, or from the API key of a model provider")
+  const variable = group("variable", "Set the variables that the commands on an environment get: plain settings, and secrets from stored credentials");
+  subcommand(variable, "set", "Set a variable, or replace it. Commands that start later get it")
     .argument("<environment>", "environment ID", id)
-    .requiredOption("--env-name <variable>", "Name of the environment variable", id)
+    .argument("<name>", "name of the variable", id)
+    .addOption(new Option("--value <text>", "Plain setting. Everyone who sees the environment can read it, so never a secret").conflicts(["credential", "providerId", "vault"]))
     .addOption(new Option("--credential <id>", "Credential with retrievable exposure; commands on the machine get its value").conflicts("providerId"))
     .option("--provider-id <id>", "Model provider whose stored API key is supplied")
-    .option("--vault <vault>", "Vault that holds it, by handle or UUID; searched in the universe's vaults when omitted")
-    .action(async (environmentId: string, { envName, credential: credentialId, providerId, vault }: BindFlags, command: Command) => {
-      if (credentialId === undefined && providerId === undefined) throw new CliError("Say what to supply: --credential or --provider-id.");
-      const source = credentialId === undefined ? { type: "providerKey" as const, providerId: providerId!, vault } : { type: "credential" as const, credentialId, vault };
-      print(command, await (await open()).bindEnvironmentCredential(environmentId, envName, { source }), ({ credential }) => printRecord(credential, stdout));
+    .option("--vault <vault>", "Vault that holds the credential or provider, by handle or UUID; searched in the universe's vaults when omitted")
+    .addOption(new Option("--as <delivery>", "value: the variable holds the content, which is the default; file: it holds the path of a private file with the content").choices(["value", "file"]))
+    .option("--description <text>", "What it is for, shown to people and to agents that run commands on the machine")
+    .option("--create-only", "Refuse to replace a variable that exists")
+    .action(async (environmentId: string, name: string, { as, description, createOnly, ...from }: VariableFlags, command: Command) => {
+      const input: EnvironmentVariableInput = { source: variableSource(from), as, description };
+      print(command, await (await open()).putEnvironmentVariables(environmentId, { variables: { [name]: input }, createOnly }), ({ variables }) => printRecord(variables, stdout));
     });
-  subcommand(credential, "list", "List the variables supplied to an environment")
+  subcommand(variable, "list", "List the variables of an environment. Secrets are never shown")
     .argument("<environment>", "environment ID", id)
     .action(async (environmentId: string, _flags: unknown, command: Command) =>
-      print(command, await (await open()).listEnvironmentCredentials(environmentId), ({ credentials = [] }) => credentials.length ? printRecord(credentials, stdout) : line("No credentials bound to this environment.")));
-  subcommand(credential, "unbind", "Stop supplying a variable")
+      print(command, await (await open()).listEnvironmentVariables(environmentId), ({ variables }) => {
+        const rows = variables.map(variable => ({ ...variable, from: describeSource(variable) }));
+        printTable(rows, [["name", "NAME"], ["from", "FROM"], ...column(rows, "description", "DESCRIPTION"), ...column(rows, "problem", "PROBLEM")], "This environment has no variables.", stdout);
+      }));
+  subcommand(variable, "delete", "Delete a variable; the credential or provider that it names stays")
     .argument("<environment>", "environment ID", id)
-    .requiredOption("--env-name <variable>", "Name of the environment variable", id)
-    .action(async (environmentId: string, { envName }: { envName: string }, command: Command) =>
-      print(command, await (await open()).unbindEnvironmentCredential(environmentId, envName), ({ credential }) => printRecord(credential, stdout)));
+    .argument("<name>", "name of the variable", id)
+    .action(async (environmentId: string, name: string, _flags: unknown, command: Command) =>
+      print(command, await (await open()).deleteEnvironmentVariable(environmentId, name), ({ variable }) => line(`Deleted ${variable.name}. Running programs keep what they have.`)));
+
+  const workspace = group("workspace", "Connect workspaces to an environment: each is a folder there, and Lightspeed keeps both sides the same");
+  metadataOption(subcommand(workspace, "connect", "Connect a workspace, or change its connection; what you omit gets its default again, except the folder"), "Descriptive metadata")
+    .argument("<environment>", "environment ID", id)
+    .argument("<workspace>", "workspace ID", id)
+    .addOption(new Option("--access <access>", "read: changes in the workspace go to the machine; edit: changes on the machine go to the workspace too").choices(["read", "edit"]).default("read"))
+    .option("--path <folder>", "Folder on the machine, new or empty: an absolute path, or one below the directory that commands start in. It has the workspace's name when omitted, and cannot change later")
+    .option("--description <text>", "What it is for, shown to people and to agents that use the machine")
+    .option("--exclude <pattern>", "What stays on the machine, as in a .gitignore; !pattern brings something back (repeatable)", (value: string, previous: string[] = []) => [...previous, value])
+    .option("--max-new-files <number>", "Hold a folder back that has more new files; 5000 when omitted", wholeNumber)
+    .option("--max-new-bytes <number>", "Hold a folder back that has more new bytes; 2 GiB when omitted", wholeNumber)
+    .option("--max-file-bytes <number>", "Hold a new file back that is larger; 1 GiB when omitted", wholeNumber)
+    .option("--create-only", "Refuse to change a workspace that is connected")
+    .option("--force", "Switch from edit to read without a last sync, such as when the machine is away. When it comes back, its versions of the workspace's files are kept as a revision, and its other files stay there")
+    .action(async (environmentId: string, workspaceId: string, { exclude: patterns, maxNewFiles, maxNewBytes, maxFileBytes, createOnly, force, ...settings }: ConnectFlags, command: Command) => {
+      const limits = [maxNewFiles, maxNewBytes, maxFileBytes].some(limit => limit !== undefined) ? { maxNewFiles, maxNewBytes, maxFileBytes } : undefined;
+      const client = await open();
+      const connected = client.putEnvironmentWorkspaces(environmentId, { workspaces: { [workspaceId]: { ...settings, patterns, limits } }, createOnly, force });
+      print(command, await connected.catch(async error => {
+        throw settings.access === "read" && !force && await staysEditable(client, environmentId, workspaceId, error)
+          ? new CliError(`${errorText(error)}\nTo switch to read without this last sync, run the command again with --force.`, { cause: error }) : error;
+      }), showWorkspaces);
+    });
+  subcommand(workspace, "list", "List the connected workspaces, how far each is synced, and what stays only on the machine")
+    .argument("<environment>", "environment ID", id)
+    .action(async (environmentId: string, _flags: unknown, command: Command) => print(command, await (await open()).listEnvironmentWorkspaces(environmentId), showWorkspaces));
+  subcommand(workspace, "disconnect", "Sync a last time and disconnect. The folder stays on the machine as an ordinary one")
+    .argument("<environment>", "environment ID", id)
+    .argument("<workspace>", "workspace ID", id)
+    .option("--force", "Disconnect without a last sync, such as when the machine is gone. Changes that were not synced stay only there")
+    .action(async (environmentId: string, workspaceId: string, { force }: { force?: boolean }, command: Command) =>
+      print(command, await (await open()).deleteEnvironmentWorkspace(environmentId, workspaceId, { force }), ({ workspace: { folderPath, path } }) =>
+        line(`Disconnected ${workspaceId}. ${folderPath ?? path} stays on the machine as an ordinary folder.`)));
+
+  const network = environment.command("network").description("Say where an environment may connect to: anywhere, or only to its destinations");
+  const showNetwork = ({ network }: { network: EnvironmentNetworkView }) => {
+    line(describeNetwork(network));
+    line();
+    const rows = network.destinations.map(({ ports, ...rest }) => ({ ...rest, ports: ports.join(",") }));
+    printTable(rows, [["name", "NAME"], ["host", "HOST"], ["ports", "PORTS"], ...column(rows, "state", "STATE"), ...column(rows, "description", "DESCRIPTION"), ...column(rows, "message", "MESSAGE")], "No destinations.", stdout);
+  };
+  subcommand(network, "show", "Show the destinations of an environment, and whether a restriction is enforced")
+    .argument("<environment>", "environment ID", id)
+    .action(async (environmentId: string, _flags: unknown, command: Command) => print(command, await (await open()).readEnvironmentNetwork(environmentId), showNetwork));
+  for (const [name, access, description] of [
+    ["open", "open", "Block nothing. The destinations then only say what the machine is meant to reach"], ["restrict", "restricted", "Let the machine reach its destinations and nothing else"],
+  ] as const) {
+    subcommand(network, name, description)
+      .argument("<environment>", "environment ID", id)
+      .action(async (environmentId: string, _flags: unknown, command: Command) => print(command, await (await open()).updateEnvironmentNetwork(environmentId, { access }), showNetwork));
+  }
+  subcommand(network, "allow", "Add a destination, or replace the one with this name")
+    .argument("<environment>", "environment ID", id)
+    .argument("<name>", "name of the destination, such as ledger-db", id)
+    .requiredOption("--host <host>", "DNS name, *.name for everything below it, IP address, or range such as 10.20.0.0/16")
+    .option("--port <number>", "TCP port, 443 when omitted (repeatable)", (value: string, previous: number[] = []) => [...previous, port(value)])
+    .option("--description <text>", "What it is for")
+    .option("--create-only", "Refuse to replace a destination that exists")
+    .action(async (environmentId: string, name: string, { host: address, port: ports, description, createOnly }: AllowFlags, command: Command) =>
+      print(command, await (await open()).updateEnvironmentNetwork(environmentId, { destinations: { [name]: { host: address, ports, description } }, createOnly }), showNetwork));
+  subcommand(network, "remove", "Remove a destination")
+    .argument("<environment>", "environment ID", id)
+    .argument("<name>", "name of the destination", id)
+    .action(async (environmentId: string, name: string, _flags: unknown, command: Command) => print(command, await (await open()).updateEnvironmentNetwork(environmentId, { removeDestinations: [name] }), showNetwork));
 
   // The deployment's side, which needs a deployment key and mostly no universe.
   const openDeployment = async () => (await openConnection(globals(), host.env)).client;
@@ -287,4 +388,101 @@ function policy({ displayName, maxActive, grace, offlineCloseAfter, declaredOnly
     displayName, maxActiveEnvironments: maxActive, ephemeralDisconnectGraceMs: grace, offlineCloseAfterMs: offlineCloseAfter, declaredOnly,
     expiresAtMs: expiresIn === undefined ? undefined : Date.now() + expiresIn,
   };
+}
+
+function variableSource({ value, credential: credentialId, providerId, vault }: SourceFlags): EnvironmentVariableSourceView {
+  if (value !== undefined) return { type: "value", value };
+  if (credentialId !== undefined) return { type: "credential", credentialId, vault };
+  if (providerId !== undefined) return { type: "providerKey", providerId, vault };
+  throw new UsageError("Say what the variable holds: --value, --credential or --provider-id.");
+}
+
+const SHOWN_VALUE = 40;
+
+function describeSource({ source, as }: EnvironmentVariableView): string {
+  const from = source.type === "credential" ? `credential ${source.credentialId}` : source.type === "providerKey" ? `provider ${source.providerId}`
+    : `value ${source.value.length > SHOWN_VALUE ? `${source.value.slice(0, SHOWN_VALUE)}…` : source.value}`;
+  return as === "file" ? `${from} (as file)` : from;
+}
+
+/** Whether a switch to read was refused because the machine could not sync a last time. The runtime has no code of its own for it. */
+async function staysEditable(client: LightspeedClient, environmentId: string, workspaceId: string, error: unknown): Promise<boolean> {
+  if (!(error instanceof LightspeedApiError) || error.kind !== "rejected") return false;
+  // The refusal says more than a failure of this question would.
+  const { workspaces } = await client.listEnvironmentWorkspaces(environmentId).catch(() => ({ workspaces: [] }));
+  return workspaces.some(connection => connection.workspaceId === workspaceId && connection.access === "edit");
+}
+
+const SYNC_STATES: Record<EnvironmentWorkspaceSyncView["status"], string> = { upToDate: "up to date", syncing: "syncing", waiting: "waiting", stopped: "stopped" };
+
+const LEFT_BEHIND: Record<EnvironmentWorkspaceLeftBehindReason, string> = {
+  generated: "generated by a program",
+  ignored: "excluded by an ignore file or a pattern",
+  tooManyNew: "too many new files at once; exclude them, or let them through with --exclude '!pattern' or a higher limit",
+  tooLarge: "too large",
+  changesTooOften: "changes too often, so it is saved only now and then",
+  notAFile: "a link or a device",
+  unsupportedName: "its name cannot be saved",
+  unreadable: "cannot be read",
+  notStorable: "this machine cannot store it",
+  other: "held back by the machine",
+};
+
+/** What is not the same on both sides, although the sync works. */
+function exceptions(workspaceId: string, { leftBehind = [], refused = [] }: EnvironmentWorkspaceSyncView): string[] {
+  return [
+    ...leftBehind.length ? ["", `Only on the machine, not saved in ${workspaceId}:`] : [],
+    ...leftBehind.map(({ path, files, filesTruncated, reason }) => `  ${path}: ${filesTruncated ? "more than " : ""}${files.toLocaleString("en-US")} ${files === 1 ? "file" : "files"} (${LEFT_BEHIND[reason]})`),
+    ...refused.length ? ["", `Files of ${workspaceId} that the machine could not take:`] : [],
+    ...refused.map(({ path, message }) => `  ${path}: ${message}`),
+  ];
+}
+
+function folders(workspaces: Workspaces = {}, access: EnvironmentWorkspaceAccess): Record<string, EnvironmentWorkspaceInput> {
+  return Object.fromEntries(Object.entries(workspaces).map(([workspaceId, path]) => [workspaceId, { access, path }]));
+}
+
+/** Collects `workspace` and `workspace=folder`. */
+function workspaceFolder(text: string, previous: Workspaces = {}): Workspaces {
+  const [, name, path] = /^([^=]+)(?:=(.+))?$/s.exec(text) ?? [];
+  if (name === undefined) throw new InvalidArgumentError("Use workspace or workspace=folder.");
+  if (Object.hasOwn(previous, name)) throw new InvalidArgumentError(`${name} is there twice. A workspace has one folder on a machine.`);
+  return { ...previous, [name]: path };
+}
+
+function describeNetwork({ access, enforcement }: EnvironmentNetworkView): string {
+  if (access === "open") return "Open: Lightspeed blocks nothing. The destinations only say what the machine is meant to reach.";
+  const more = enforcement && "message" in enforcement && enforcement.message ? ` ${sentence(enforcement.message)}` : "";
+  switch (enforcement?.status) {
+    case "enforced": return "Restricted and enforced: the machine reaches its destinations and nothing else.";
+    case "pending": return `Restricted, but the latest change is pending. Until it is applied, the rules from before it are in place.${more}`;
+    default: return `Restricted, but NOT ENFORCED: the machine can still connect to other addresses.${more}`;
+  }
+}
+
+/** The server gives a reason without a capital letter and a full stop. */
+function sentence(reason: string): string {
+  return `${reason.charAt(0).toUpperCase()}${reason.slice(1)}${/[.!?]$/.test(reason) ? "" : "."}`;
+}
+
+/** A table column that is left out while it is empty for every row. */
+function column<Row extends object, Key extends keyof Row & string>(rows: readonly Row[], key: Key, title: string): [Key, string][] {
+  return rows.some(row => row[key] !== undefined) ? [[key, title]] : [];
+}
+
+function port(value: string): number {
+  const number = wholeNumber(value);
+  if (number < 1 || number > 65_535) throw new InvalidArgumentError("A port is a number from 1 to 65535.");
+  return number;
+}
+
+/** Collects `name=host[:port,port]`. Only an IPv6 address has several colons, and it needs brackets if ports follow. */
+function destination(rule: string, previous: Destinations = {}): Destinations {
+  const split = rule.indexOf("=");
+  const name = rule.slice(0, split);
+  const target = rule.slice(split + 1);
+  const [, host, ports] = /^\[([^\]]+)\](?::(.*))?$/.exec(target) ?? /^([^:]+)(?::([^:]*))?$/.exec(target) ?? /^([^[\]]*:[^[\]]*:[^[\]]*)$/.exec(target) ?? [];
+  if (split < 1 || !host) throw new InvalidArgumentError("Use name=host or name=host:port,port, with an IPv6 address in brackets.");
+  if (Object.hasOwn(previous, name)) throw new InvalidArgumentError(`${name} is there twice. Give every destination a name of its own.`);
+  return { ...previous, [name]: { host, ports: ports?.split(",").map(port) } };
 }

@@ -12,10 +12,9 @@ cargo run -p temporal-workflow --bin export-workflow-contract
 
 The Temporal signal `deliver_emission` carries emission facts in both directions.
 Its sole argument is an `EmissionEnvelope`: a deterministic
-`emission_id`, a `producer`, and a tagged `body`. `AgentSessionWorkflow` and
-`EnvironmentJobWorkflow` handle this signal; receivers register the same
-handler. Signal stable workflow ids, never run ids, so delivery survives
-continue-as-new.
+`emission_id`, a `producer`, and a tagged `body`. `AgentSessionWorkflow`
+handles this signal; receivers register the same handler. Signal stable
+workflow ids, never run ids, so delivery survives continue-as-new.
 
 Delivery reaches a running receiver and may repeat, so a receiver must
 persistently deduplicate by `emission_id` and treat a duplicate as a no-op. A

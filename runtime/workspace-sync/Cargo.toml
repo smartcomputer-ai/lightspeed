@@ -1,0 +1,21 @@
+[package]
+name = "workspace-sync"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = "0.1"
+environment-client = { path = "../../environments/environment-client" }
+environment-protocol = { path = "../../environments/environment-protocol" }
+futures-util = "0.3"
+harness = { path = "../../harness/harness" }
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", features = ["macros"] }
+tokio-util = "0.7"
+vfs = { path = "../../harness/vfs" }
+
+[dev-dependencies]
+environment-daemon = { path = "../../environments/environment-daemon" }
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "rt", "time"] }

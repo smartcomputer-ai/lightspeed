@@ -10,7 +10,7 @@
   "scripts": {
     "build": "npm run build --workspace @lightspeed-ai/sdk && npm run build --workspace @lightspeed-ai/cli",
     "check": "npm run check:docs && npm run check:dev && npm run check:generated --workspace @lightspeed-ai/sdk && npm run check:openapi && npm run typecheck && npm run test && npm run test:scripts && npm run build",
-    "check:dev": "bash -n dev.sh scripts/dev/env.sh scripts/dev/lib/common.sh scripts/dev/infra/*.sh && node --test scripts/dev/*.test.mjs",
+    "check:dev": "bash -n dev.sh scripts/dev/env.sh scripts/dev/lib/common.sh scripts/dev/infra/*.sh && node --test scripts/dev/*.test.mjs scripts/bench/*.test.mjs",
     "check:docs": "node scripts/ci/check-links.mjs",
     "check:openapi": "redocly lint api/contract/openapi.json",
     "dev": "./dev.sh",

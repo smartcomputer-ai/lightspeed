@@ -2,11 +2,11 @@ use super::provider_controllers::ControllerError;
 use super::*;
 
 use ::environments::{
-    DaemonBuild, EnvironmentCloseReason, EnvironmentDisplayStatus,
+    DaemonBuild, DaemonOs, EnvironmentCloseReason, EnvironmentDisplayStatus,
     EnvironmentProviderBindingRecord, EnvironmentProviderBindingStore, EnvironmentProviderId,
     EnvironmentProviderRecord, EnvironmentProviderStore, EnvironmentRecord,
     EnvironmentRegistryError, EnvironmentSource, EnvironmentState, IdlePolicy, IngressAccess,
-    ObservedTarget, PowerState, TargetPhase,
+    MountAccess, NetworkSupport, ObservedTarget, PowerState, TargetMount, TargetPhase,
 };
 use environment_protocol::{
     control::template::{EnvironmentTemplate, ListTemplatesParams},
@@ -205,6 +205,7 @@ pub(crate) fn environment_template_view(
             .as_ref()
             .map(|description| description.to_string()),
         public_ingress: template.public_ingress,
+        network: template.network.map(network_support_view),
         deprecated: template.deprecated,
         resources: template
             .resources
@@ -222,6 +223,17 @@ pub(crate) fn environment_template_view(
             .collect(),
         idle: template.idle.as_ref().map(idle_policy_view),
         metadata: template.metadata.as_map().clone(),
+    }
+}
+
+/// Support that a newer provider describes in a way this runtime does not
+/// know includes at least addresses.
+fn network_support_view(support: NetworkSupport) -> EnvironmentNetworkSupportView {
+    match support {
+        NetworkSupport::Addresses | NetworkSupport::Unknown => {
+            EnvironmentNetworkSupportView::Addresses
+        }
+        NetworkSupport::Names => EnvironmentNetworkSupportView::Names,
     }
 }
 
@@ -265,6 +277,16 @@ pub(crate) fn environment_view(record: &EnvironmentRecord) -> EnvironmentView {
         close_reason: record.close_reason.map(close_reason_view),
         state_changed_at_ms: record.state_changed_at_ms,
         daemon: record.daemon_build.as_ref().map(daemon_view),
+        os: record
+            .daemon_build
+            .as_ref()
+            .and_then(|build| build.os)
+            .map(|os| match os {
+                DaemonOs::Linux => EnvironmentOsView::Linux,
+                DaemonOs::Macos => EnvironmentOsView::Macos,
+                DaemonOs::Windows => EnvironmentOsView::Windows,
+                DaemonOs::Other => EnvironmentOsView::Other,
+            }),
         metadata: record.metadata.clone(),
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
@@ -284,7 +306,20 @@ fn observed_target_view(observed: &ObservedTarget) -> EnvironmentObservedTargetV
         },
         power: observed.power.map(power_state_view),
         message: observed.message.clone(),
+        mounts: observed.mounts.iter().map(mount_view).collect(),
         observed_at_ms: observed.observed_at_ms,
+    }
+}
+
+fn mount_view(mount: &TargetMount) -> EnvironmentMountView {
+    EnvironmentMountView {
+        guest_path: mount.guest_path.to_string(),
+        access: match mount.access {
+            MountAccess::ReadOnly => EnvironmentMountAccessView::ReadOnly,
+            MountAccess::ReadWrite => EnvironmentMountAccessView::ReadWrite,
+        },
+        share: mount.share.as_ref().map(ToString::to_string),
+        host_path: mount.host_path.as_ref().map(ToString::to_string),
     }
 }
 
@@ -293,6 +328,7 @@ fn daemon_view(build: &DaemonBuild) -> EnvironmentDaemonView {
         version: build.version.clone(),
         git_sha: build.git_sha.clone(),
         protocol_version: build.protocol_version,
+        protocol_revision: build.protocol_revision,
     }
 }
 
@@ -436,13 +472,22 @@ pub(crate) fn environment_provider_view(
     }
 }
 
+/// What people call a record of the environment registry.
+fn registry_name(kind: &str) -> String {
+    match kind {
+        "environment_variable" => "variable".to_owned(),
+        "environment_destination" => "network destination".to_owned(),
+        kind => format!("environment registry {kind}"),
+    }
+}
+
 pub(crate) fn map_environments_error(error: EnvironmentRegistryError) -> AgentApiError {
     match error {
         EnvironmentRegistryError::AlreadyExists { kind, id } => {
-            AgentApiError::conflict(format!("environment registry {kind} already exists: {id}"))
+            AgentApiError::conflict(format!("{} already exists: {id}", registry_name(kind)))
         }
         EnvironmentRegistryError::NotFound { kind, id } => {
-            AgentApiError::not_found(format!("environment registry {kind} not found: {id}"))
+            AgentApiError::not_found(format!("{} not found: {id}", registry_name(kind)))
         }
         EnvironmentRegistryError::InvalidInput { message } => {
             AgentApiError::invalid_request(message)
@@ -453,6 +498,7 @@ pub(crate) fn map_environments_error(error: EnvironmentRegistryError) -> AgentAp
         refused @ EnvironmentRegistryError::RegistrationCapacityExhausted { .. } => {
             AgentApiError::rejected(refused.to_string())
         }
+        EnvironmentRegistryError::Busy { message } => AgentApiError::rejected(message),
         EnvironmentRegistryError::Store { message } => AgentApiError::internal(message),
     }
 }
@@ -532,6 +578,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_template_says_what_its_network_rules_can_express() {
+        let view = |network: Option<&str>| {
+            let mut template = serde_json::json!({"templateId": "t", "displayName": "T"});
+            if let Some(network) = network {
+                template["network"] = network.into();
+            }
+            environment_template_view(
+                &EnvironmentProviderId::new("provider"),
+                &serde_json::from_value(template).unwrap(),
+            )
+            .network
+        };
+        assert_eq!(view(None), None);
+        assert_eq!(
+            view(Some("addresses")),
+            Some(EnvironmentNetworkSupportView::Addresses)
+        );
+        assert_eq!(
+            view(Some("names")),
+            Some(EnvironmentNetworkSupportView::Names)
+        );
+        // What a newer provider calls it includes at least addresses.
+        assert_eq!(
+            view(Some("applications")),
+            Some(EnvironmentNetworkSupportView::Addresses)
+        );
+    }
+
+    #[test]
+    fn an_observation_shows_the_folders_of_the_host() {
+        let mounts = serde_json::from_value(serde_json::json!([
+            {"guestPath": "/shared", "access": "readOnly", "share": "downloads"},
+            {"guestPath": "/work", "access": "readWrite", "hostPath": "/srv/work"},
+        ]))
+        .unwrap();
+        let view = observed_target_view(&ObservedTarget {
+            phase: TargetPhase::Active,
+            power: None,
+            message: None,
+            mounts,
+            network: None,
+            observed_at_ms: 1,
+        });
+        assert_eq!(
+            view.mounts,
+            [
+                EnvironmentMountView {
+                    guest_path: "/shared".to_owned(),
+                    access: EnvironmentMountAccessView::ReadOnly,
+                    share: Some("downloads".to_owned()),
+                    host_path: None,
+                },
+                EnvironmentMountView {
+                    guest_path: "/work".to_owned(),
+                    access: EnvironmentMountAccessView::ReadWrite,
+                    share: None,
+                    host_path: Some("/srv/work".to_owned()),
+                },
+            ]
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_provisioned_view_carries_state_status_and_the_create_inputs() {
         let store = InMemoryEnvironmentRegistryStore::new();
@@ -569,6 +678,9 @@ mod tests {
                 idle: Some(idle.clone()),
                 display_name: None,
                 metadata: BTreeMap::new(),
+                variables: BTreeMap::new(),
+                network: None,
+                workspaces: BTreeMap::new(),
                 created_at_ms: 10,
             })
             .await

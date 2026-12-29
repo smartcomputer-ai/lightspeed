@@ -1,12 +1,10 @@
-//! The execution primitive processes and jobs share.
+//! How a command runs.
 //!
 //! One [`Execution`] is one root process spawned from a
 //! [`CommandSpec`]: it runs as the leader of its own process group, its
 //! stdout, stderr or PTY output is redacted and captured into a byte-offset
 //! [`OutputSink`], its input is fed by a writer of its own, and its exit is
-//! observed independently of its pipes. `process/*` and `job/*` differ only
-//! in what they do around it: processes keep a daemon cursor and leave
-//! leftovers running; jobs persist their output and sweep their group.
+//! observed independently of its pipes. What it leaves running stays.
 //!
 //! Start order: validate, spawn, attach the output readers, the exit
 //! watcher and the deadline, and only then start the input writer, so no
@@ -14,7 +12,6 @@
 
 mod execution;
 mod input;
-pub(crate) mod job_store;
 pub(crate) mod log;
 pub(crate) mod outcome;
 pub(crate) mod spawn_record;
@@ -25,28 +22,38 @@ mod windows_tests;
 
 #[cfg(not(windows))]
 use std::process::Stdio;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 use environment_protocol::{
-    bytes::SecretString,
-    data::exec::{CommandSpec, ExecInput, PtySize},
-    error::ProtocolError,
+    bytes::{SecretString, encode_hex},
+    data::{
+        exec::{CommandSpec, ExecInput, PtySize},
+        secret::SecretVariable,
+    },
+    error::{ErrorData, PreconditionReason, ProtocolError, StartFailure},
+    paths::EnvironmentPath,
 };
 #[cfg(not(windows))]
 use portable_pty::{CommandBuilder, native_pty_system};
+use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 #[cfg(not(windows))]
 use tokio::process::Command;
 
 #[cfg(not(windows))]
 use crate::process_group;
-use crate::redaction::redactions_for_secret_env;
+use crate::secrets::{self, DeliveredSecrets};
 
-pub(crate) use execution::{AfterExit, ExecOptions, Execution, OutputSink};
+pub(crate) use execution::{ExecOptions, Execution, OutputSink};
 #[cfg(not(windows))]
 use input::{Input, InputSink};
 
 /// Checks a command before anything runs. `field` is the wire path of the
-/// command, such as `command` or `jobs[2].command`.
+/// command, such as `command`.
 pub(crate) fn validate_command(spec: &CommandSpec, field: &str) -> Result<(), ProtocolError> {
     if spec.argv.is_empty() {
         return Err(ProtocolError::invalid_field(
@@ -66,39 +73,12 @@ pub(crate) fn validate_command(spec: &CommandSpec, field: &str) -> Result<(), Pr
             "arguments must not contain NUL",
         ));
     }
-    for (name, value) in &spec.env {
-        validate_env_name(name, &format!("{field}.env"))?;
-        if value.contains('\0') {
-            return Err(ProtocolError::invalid_field(
-                format!("{field}.env"),
-                format!("value of {name} contains NUL"),
-            ));
-        }
-    }
-    for (name, value) in &spec.secret_env {
-        validate_secret_env_entry(name, value, &format!("{field}.secretEnv"))?;
-        if spec.env.contains_key(name) {
-            return Err(ProtocolError::invalid_field(
-                format!("{field}.secretEnv"),
-                format!("{name} is also set in env"),
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        let names: Vec<_> = spec.env.keys().chain(spec.secret_env.keys()).collect();
-        for (index, name) in names.iter().enumerate() {
-            if names[..index]
-                .iter()
-                .any(|other| windows::same_env_name(name, other))
-            {
-                return Err(ProtocolError::invalid_field(
-                    format!("{field}.env"),
-                    "Windows environment variable names collide ignoring case",
-                ));
-            }
-        }
-    }
+    validate_variables(
+        &spec.env,
+        &spec.secret_env,
+        spec.secret_files.as_deref(),
+        &format!("{field}."),
+    )?;
     if spec.timeout_ms == Some(0) {
         return Err(ProtocolError::invalid_field(
             format!("{field}.timeoutMs"),
@@ -108,19 +88,76 @@ pub(crate) fn validate_command(spec: &CommandSpec, field: &str) -> Result<(), Pr
     Ok(())
 }
 
-pub(crate) fn validate_secret_env_entry(
-    name: &str,
-    value: &SecretString,
+/// Tells a repeated start from another command under the same id. Input
+/// bytes enter only as their digest. Variables are left out, plain and secret
+/// ones: they follow the settings of the environment, which may change between
+/// a start and its retry.
+pub(crate) fn command_hash(command: &CommandSpec) -> String {
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Material<'a> {
+        argv: &'a [String],
+        cwd: Option<&'a EnvironmentPath>,
+        input: String,
+        timeout_ms: Option<u64>,
+    }
+    let digest = |bytes: &[u8]| encode_hex(&Sha256::digest(bytes));
+    let material = Material {
+        argv: &command.argv,
+        cwd: command.cwd.as_ref(),
+        input: match &command.input {
+            ExecInput::None {} => "none".to_owned(),
+            ExecInput::Bytes { data } => format!("bytes:{}", digest(data.as_slice())),
+            ExecInput::Pipe {} => "pipe".to_owned(),
+        },
+        timeout_ms: command.timeout_ms,
+    };
+    digest(&serde_json::to_vec(&material).expect("hash material encodes"))
+}
+
+/// Checks the `env`, `secretEnv` and `secretFiles` of a command or a server
+/// start. `field` is the wire path of the object that carries them, with a
+/// final dot unless it is the request itself.
+pub(crate) fn validate_variables(
+    env: &BTreeMap<String, String>,
+    secret_env: &BTreeMap<String, SecretVariable>,
+    secret_files: Option<&[String]>,
     field: &str,
 ) -> Result<(), ProtocolError> {
-    validate_env_name(name, field)?;
-    if value.expose().contains('\0') {
-        return Err(ProtocolError::invalid_field(
-            field,
-            format!("value of {name} contains NUL"),
-        ));
+    for (name, value) in env {
+        validate_env_name(name, &format!("{field}env"))?;
+        if value.contains('\0') {
+            return Err(ProtocolError::invalid_field(
+                format!("{field}env"),
+                format!("value of {name} contains NUL"),
+            ));
+        }
     }
-    Ok(())
+    for name in secret_env.keys() {
+        validate_env_name(name, &format!("{field}secretEnv"))?;
+        if env.contains_key(name) {
+            return Err(ProtocolError::invalid_field(
+                format!("{field}secretEnv"),
+                format!("{name} is also set in env"),
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let names: Vec<_> = env.keys().chain(secret_env.keys()).collect();
+        for (index, name) in names.iter().enumerate() {
+            if names[..index]
+                .iter()
+                .any(|other| windows::same_env_name(name, other))
+            {
+                return Err(ProtocolError::invalid_field(
+                    format!("{field}env"),
+                    "Windows environment variable names collide ignoring case",
+                ));
+            }
+        }
+    }
+    secrets::validate(secret_env, secret_files, field)
 }
 
 #[cfg(windows)]
@@ -131,7 +168,7 @@ pub(crate) fn same_env_name(left: &str, right: &str) -> bool {
     left == right
 }
 
-fn validate_env_name(name: &str, field: &str) -> Result<(), ProtocolError> {
+pub(crate) fn validate_env_name(name: &str, field: &str) -> Result<(), ProtocolError> {
     if name.is_empty() || name.contains('=') || name.contains('\0') {
         return Err(ProtocolError::invalid_field(
             field,
@@ -139,6 +176,39 @@ fn validate_env_name(name: &str, field: &str) -> Result<(), ProtocolError> {
         ));
     }
     Ok(())
+}
+
+/// The error of a program that the system did not start in `cwd`.
+pub(crate) fn spawn_error(message: String, error: &io::Error, cwd: &Path) -> ProtocolError {
+    /// `ENOEXEC`, or `ERROR_BAD_EXE_FORMAT`.
+    const UNKNOWN_FORMAT: i32 = if cfg!(windows) { 193 } else { 8 };
+    let reason = match error.kind() {
+        // The system reports a missing directory like a missing program.
+        _ if !cwd.is_dir() => Some(StartFailure::WorkingDirectory),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => {
+            Some(StartFailure::CommandNotFound)
+        }
+        io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => {
+            Some(StartFailure::NotExecutable)
+        }
+        _ if error.raw_os_error() == Some(UNKNOWN_FORMAT) => Some(StartFailure::NotExecutable),
+        _ => None,
+    };
+    ProtocolError::start_failed(reason, message)
+}
+
+/// The error of a command whose `cwd` was refused with `error`.
+pub(crate) fn cwd_error(error: ProtocolError) -> ProtocolError {
+    match error.data {
+        ErrorData::NotFound { reason: None }
+        | ErrorData::FailedPrecondition {
+            reason: PreconditionReason::NotDirectory,
+        } => ProtocolError::start_failed(
+            Some(StartFailure::WorkingDirectory),
+            format!("working directory: {}", error.message),
+        ),
+        _ => error,
+    }
 }
 
 #[cfg(windows)]
@@ -180,7 +250,10 @@ pub(crate) struct PreparedCommand {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
+    /// Variables that hold a secret, or the path of its file.
     pub secret_env: BTreeMap<String, SecretString>,
+    /// What the output must not show.
+    pub redactions: Vec<Vec<u8>>,
     /// Daemon variables no child inherits.
     pub scrubbed_env: Vec<String>,
     pub input: ExecInput,
@@ -188,8 +261,10 @@ pub(crate) struct PreparedCommand {
 }
 
 impl PreparedCommand {
+    /// `secrets` are those of `spec`, delivered.
     pub fn new(
         spec: CommandSpec,
+        secrets: DeliveredSecrets,
         cwd: PathBuf,
         scrubbed_env: &[String],
         pty: Option<PtySize>,
@@ -198,7 +273,8 @@ impl PreparedCommand {
             argv: spec.argv,
             cwd,
             env: spec.env,
-            secret_env: spec.secret_env,
+            secret_env: secrets.env,
+            redactions: secrets.redactions,
             scrubbed_env: scrubbed_env.to_vec(),
             input: spec.input,
             pty,
@@ -208,12 +284,12 @@ impl PreparedCommand {
     /// Spawns the root and starts capture, exit watching and the deadline.
     /// The input writer starts with [`Execution::start_input`].
     pub fn spawn<S: OutputSink>(
-        self,
+        mut self,
         sink: S,
         options: ExecOptions,
         input_queue_bytes: u64,
     ) -> Result<Execution<S>, ProtocolError> {
-        let redactions = redactions_for_secret_env(&self.secret_env);
+        let redactions = std::mem::take(&mut self.redactions);
         #[cfg(windows)]
         return windows::spawn(self, sink, options, redactions, input_queue_bytes);
         #[cfg(not(windows))]
@@ -253,7 +329,11 @@ impl PreparedCommand {
         }
         process_group::spawn_in_own_group(&mut command);
         let mut child = command.spawn().map_err(|error| {
-            ProtocolError::process_failed(format!("spawn {:?}: {error}", self.argv[0]))
+            spawn_error(
+                format!("spawn {:?}: {error}", self.argv[0]),
+                &error,
+                &self.cwd,
+            )
         })?;
         let pid = child
             .id()
@@ -313,8 +393,7 @@ impl PreparedCommand {
         let reader = master
             .try_clone_reader()
             .map_err(|error| ProtocolError::process_failed(format!("PTY reader: {error}")))?;
-        let writer = master
-            .take_writer()
+        let writer = pty_writer(master.as_ref())
             .map_err(|error| ProtocolError::process_failed(format!("PTY writer: {error}")))?;
         let mut child = pair.slave.spawn_command(command).map_err(|error| {
             ProtocolError::process_failed(format!("spawn {:?} on a PTY: {error}", self.argv[0]))
@@ -333,7 +412,7 @@ impl PreparedCommand {
             ExecInput::None {} | ExecInput::Pipe {} => None,
         };
         let input = Input::new(
-            InputSink::Pty(writer),
+            InputSink::Pty(Box::new(writer)),
             initial,
             false,
             true,
@@ -343,6 +422,19 @@ impl PreparedCommand {
             pid, child, master, reader, input, sink, redactions, options,
         ))
     }
+}
+
+/// A plain writer to the terminal. The one from `take_writer` types a newline
+/// and `VEOF` when it is dropped. After the command exited, that would show
+/// up in its output and reach whatever it left running on the terminal.
+#[cfg(not(windows))]
+fn pty_writer(master: &dyn portable_pty::MasterPty) -> io::Result<std::fs::File> {
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| io::Error::other("the PTY has no descriptor"))?;
+    // SAFETY: `master` owns the descriptor and outlives this borrow.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    Ok(fd.try_clone_to_owned()?.into())
 }
 
 #[cfg(test)]
@@ -357,8 +449,10 @@ pub(crate) fn test_native_command(mode: &str) -> CommandSpec {
         cwd: None,
         env: BTreeMap::from([(windows_tests::MODE.into(), mode.into())]),
         secret_env: BTreeMap::new(),
+        secret_files: None,
         input: ExecInput::None {},
         timeout_ms: Some(10_000),
+        folders: Vec::new(),
     }
 }
 
@@ -393,10 +487,12 @@ mod tests {
             cwd: None,
             env: BTreeMap::new(),
             secret_env: BTreeMap::new(),
+            secret_files: None,
             input: ExecInput::Bytes {
                 data: ByteChunk::from(b"x".as_slice()),
             },
             timeout_ms: None,
+            folders: Vec::new(),
         }
     }
 
@@ -410,15 +506,15 @@ mod tests {
     #[test]
     fn commands_are_validated_with_wire_field_paths() {
         assert!(validate_command(&spec(&["true"]), "command").is_ok());
-        let error = validate_command(&spec(&[]), "jobs[1].command").unwrap_err();
+        let error = validate_command(&spec(&[]), "command").unwrap_err();
         assert_eq!(error.kind(), ProtocolErrorKind::InvalidParams);
-        assert_eq!(field(&error), Some("jobs[1].command.argv"));
+        assert_eq!(field(&error), Some("command.argv"));
 
         let mut collides = spec(&["true"]);
         collides.env.insert("TOKEN".to_owned(), "plain".to_owned());
         collides
             .secret_env
-            .insert("TOKEN".to_owned(), SecretString::new("secret"));
+            .insert("TOKEN".to_owned(), SecretVariable::value("secret"));
         let error = validate_command(&collides, "command").unwrap_err();
         assert_eq!(field(&error), Some("command.secretEnv"));
 

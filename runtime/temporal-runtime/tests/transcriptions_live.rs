@@ -4,9 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use api::{
     AgentApiService, BlobPutItem, BlobPutParams, ContextEntryKindView, ContextMessageRoleView,
-    InputItem, RunStartParams, RunStartSource, RunStatus, SessionConfig, SessionStartParams,
+    InputItem, RunStartParams, RunStartSource, RunStatus, SessionStartParams,
 };
-use api_projection::model_to_api;
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use harness::SessionId;
@@ -88,18 +87,12 @@ async fn run_audio_transcription_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,
@@ -209,18 +202,12 @@ async fn run_transcodable_audio_transcription_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
+        config: Some(support::live::config_with_model(&model)),
+        environment: None,
         profile: None,
         delete_after_close_ms: None,
         integration: None,

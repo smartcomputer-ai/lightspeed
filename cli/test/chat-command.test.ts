@@ -20,9 +20,11 @@ function run(...args: string[]): Promise<{ code: number; stdout: string; stderr:
 describe("chat from the shell", { timeout: 20_000 }, () => {
   it("ends with 2 when flags are wrong or do not go together", async () => {
     const results = await Promise.all([
-      ["--nonsense"], ["--env", "devbox"], ["--agent", "codex"], ["--env", "e", "--agent", "a", "--resume"], ["--env", "e", "--agent", "a", "--bare"],
-      ["--env", "e", "--agent", "a", "--effort", "high"], ["--resume", "--new"], ["--model", "m", "hello"],
-      ["--profile", "p", "--bare"], ["--profile", "p", "--no-web-search"], ["--profile-json", "{}", "--no-web-fetch"],
+      ["--nonsense"], ["--agent", "codex"], ["--agent", "codex", "--directory", "d"], ["--environment", "e", "--agent", "a", "--resume"], ["--environment", "e", "--agent", "a", "--bare"],
+      ["--environment", "e", "--agent", "a", "--effort", "high"], ["--environment", "e", "--agent", "a", "--profile", "p"], ["--resume", "--new"], ["--model", "m", "hello"],
+      ["--profile", "p", "--bare"], ["--profile", "p", "--no-web-search"], ["--config", "{}", "--no-web-fetch"],
+      ["--follow"], ["--profile", "p", "--workspace", "w"], ["--environment", "e", "--workspace", "w"], ["--environment", "e", "--bare"], ["--resume", "--environment", "e"],
+      ["--config", '{"model":{"providerId":"a","apiKind":"b","model":"c"}}', "--provider", "a", "--api-kind", "b", "--model", "d"],
     ].map(async args => [args.join(" "), (await run("chat", ...args)).code]));
     expect(results.filter(([, code]) => code !== 2)).toEqual([]);
     expect((await run("chat", "--help")).code).toBe(0);
@@ -42,6 +44,10 @@ describe("chat from the shell", { timeout: 20_000 }, () => {
     runtime.create("here");
     const before = starts();
     expect((await run("chat", "-s", "here", "--json")).code).toBe(0);
+    // What a session starts with cannot be asked for when it is there already.
+    for (const flags of [["--profile", "p"], ["--profile", "p", "--follow"], ["--config", "{}"], ["--environment", "e"], ["--directory", "d"]]) {
+      expect(await run("chat", "-s", "here", "--json", ...flags), flags.join(" ")).toMatchObject({ code: 2, stderr: expect.stringContaining("Session here exists already") });
+    }
     expect(starts()).toBe(before);
     expect((await run("chat", "-s", "unused", "--json")).code).toBe(0);
     expect(starts()).toBe(before + 1);
@@ -52,21 +58,41 @@ describe("chat from the shell", { timeout: 20_000 }, () => {
       expect((await run("chat", "-s", id, "--json", ...args)).code).toBe(0);
       return runtime.calls.findLast(({ operation }) => operation === "session/start")!.params;
     };
-    const profile = { kind: "named", profileId: "editor" };
+    const profile = { profileId: "editor" };
     const model = { providerId: "openai", apiKind: "openai:responses", model: "gpt-test" };
-    expect(await started("plain")).toMatchObject({ config: { features: { vfs: {}, web: {} } } });
-    expect(await started("saved", "--profile", "editor", "--effort", "high")).toEqual({ universe: expect.any(String), sessionId: "saved", profile });
-    expect(await started("model", "--profile", "editor", "--provider", "openai", "--api-kind", "openai:responses", "--model", "gpt-test")).toMatchObject({ profile, config: { model } });
-    expect(runtime.calls.findLast(({ operation }) => operation === "session/start")!.params.config).toEqual({ model });
+    const flags = ["--provider", "openai", "--api-kind", "openai:responses", "--model", "gpt-test"];
+    const tools = { timers: true, webFetch: true, webSearch: {} };
+    const universe = expect.any(String);
+    expect(await started("plain")).toEqual({ universe, sessionId: "plain", config: { workspaces: { instructions: true }, tools } });
+    expect(await started("chosen", ...flags)).toEqual({ universe, sessionId: "chosen", config: { model, workspaces: { instructions: true }, tools } });
+    expect(await started("machine", "--environment", "devbox")).toEqual({ universe, sessionId: "machine", environment: { environmentId: "devbox" }, config: { environmentUse: { access: "exec", instructions: true, skills: true }, tools } });
+    expect(await started("own", "--config", '{"instructions":"Help."}')).toEqual({ universe, sessionId: "own", config: { instructions: "Help." } });
+    // Effort and model go with each run, so the session keeps its profile.
+    expect(await started("saved", "--profile", "editor", "--follow", "--directory", "work", "--effort", "high")).toEqual({ universe, sessionId: "saved", profile: { ...profile, follow: true }, environment: { directory: "work" } });
+    runtime.override = ({ operation }) => operation === "profiles/read" ? { status: 200, body: { profile: { ...profile, model } } } : undefined;
+    expect(await started("model", "--profile", "editor", ...flags)).toEqual({ universe, sessionId: "model", profile });
+    const before = runtime.calls.length;
+    expect(await run("chat", "-s", "other", "--json", "--profile", "editor", "--provider", "anthropic", "--api-kind", "anthropic:messages", "--model", "m")).toMatchObject({ code: 1, stderr: expect.stringContaining("The profile editor uses openai (openai:responses)") });
+    expect(runtime.calls.slice(before).map(({ operation }) => operation)).not.toContain("session/start");
+    // Without a model, the universe's default stands in for it.
+    const usesDefault = (agentRun?: object) => ({ operation }: { operation: string }) => operation === "profiles/read" ? { status: 200, body: { profile } }
+      : operation === "models/defaults/read" ? { status: 200, body: { defaults: { revision: 1, agentRun } } } : undefined;
+    runtime.override = usesDefault({ ...model, providerId: "router" });
+    expect(await run("chat", "-s", "other", "--json", "--profile", "editor", ...flags)).toMatchObject({ code: 1, stderr: expect.stringContaining("the universe's default model, from router (openai:responses)") });
+    expect(runtime.sessions.has("other")).toBe(false);
+    runtime.override = usesDefault();
+    expect(await started("nodefault", "--profile", "editor", ...flags)).toMatchObject({ profile });
+    runtime.override = () => undefined;
+    expect(await started("ownmodel", "--config", '{"instructions":"Help."}', ...flags)).toEqual({ universe, sessionId: "ownmodel", config: { instructions: "Help.", model } });
   });
 
   it("starts an installed agent and keeps a conflict visible", async () => {
     runtime.create("taken");
-    expect(await run("chat", "-s", "taken", "--env", "devbox", "--agent", "codex", "--json")).toMatchObject({ code: 1, stderr: expect.stringContaining("session exists") });
-    const started = await run("chat", "-s", "agent", "--env", "devbox", "--agent", "codex", "--cwd", "/work", "--json");
+    expect(await run("chat", "-s", "taken", "--environment", "devbox", "--agent", "codex", "--json")).toMatchObject({ code: 1, stderr: expect.stringContaining("session exists") });
+    const started = await run("chat", "-s", "agent", "--environment", "devbox", "--agent", "codex", "--directory", "work", "--json");
     expect(started.code).toBe(0);
-    const params = runtime.calls.findLast(({ operation }) => operation === "session/start")!.params;
-    expect(params.engine).toEqual({ type: "external", environmentId: "devbox", agentId: "codex", cwd: "/work" });
-    expect(params).not.toHaveProperty("config");
+    expect(runtime.calls.findLast(({ operation }) => operation.endsWith("/start"))).toEqual({
+      operation: "session/external/start", params: { universe: expect.any(String), sessionId: "agent", environmentId: "devbox", agentId: "codex", directory: "work" },
+    });
   });
 });

@@ -13,6 +13,8 @@ use sqlx::{PgPool, postgres::PgListener};
 use tokio::sync::{broadcast, mpsc, watch};
 use uuid::Uuid;
 
+/// How long [`gather`] waits for changes that come together.
+const GATHER: Duration = Duration::from_millis(100);
 const CHANNEL: &str = "lightspeed_changes";
 const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_PAYLOAD: usize = 7_500;
@@ -25,6 +27,9 @@ pub enum ChangeKind {
     SessionDraft,
     Bot,
     Environment,
+    /// How far the connected workspaces of an environment are. Each sync has several
+    /// steps, and nothing about the environment itself changes with them.
+    EnvironmentSync,
     Workspace,
 }
 
@@ -64,6 +69,28 @@ struct Batch {
 }
 
 type Key = (Uuid, ChangeKind, String);
+
+/// The next change of `kind` in the whole deployment, or the news that some were
+/// missed. For loops that then look for whatever there is to do.
+pub async fn next_change_of(kind: ChangeKind, changes: &mut broadcast::Receiver<Option<Change>>) {
+    loop {
+        match changes.recv().await {
+            Ok(Some(change)) if change.kind != kind => {}
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Err(broadcast::error::RecvError::Closed) => return std::future::pending().await,
+        }
+    }
+}
+
+/// Wait a moment and forget what has arrived by then, so that changes that come
+/// together cause one look. Look after this, whatever else ends the wait.
+pub async fn gather(changes: &mut broadcast::Receiver<Option<Change>>) {
+    tokio::time::sleep(GATHER).await;
+    while !matches!(
+        changes.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed)
+    ) {}
+}
 
 /// `None` on the broadcast feed means every subscriber must re-read its state.
 /// A lagged broadcast receiver must do the same. Row subscriptions retain a
@@ -343,5 +370,24 @@ mod tests {
                 .sum::<usize>(),
             200
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_loop_looks_once_for_changes_of_its_kind_that_come_together() {
+        let bus = ChangeBus::default();
+        let mut changes = bus.subscribe_all();
+        let publish = |kind| bus.publish(Change::new(Uuid::nil(), kind, "machine"));
+        let later = Duration::from_millis(100);
+        publish(ChangeKind::EnvironmentSync);
+        let next = next_change_of(ChangeKind::Environment, &mut changes);
+        assert!(tokio::time::timeout(later, next).await.is_err());
+
+        (0..50).for_each(|_| publish(ChangeKind::Environment));
+        next_change_of(ChangeKind::Environment, &mut changes).await;
+        gather(&mut changes).await;
+        let next = next_change_of(ChangeKind::Environment, &mut changes);
+        assert!(tokio::time::timeout(later, next).await.is_err());
+        publish(ChangeKind::Environment);
+        next_change_of(ChangeKind::Environment, &mut changes).await;
     }
 }

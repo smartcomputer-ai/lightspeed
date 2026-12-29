@@ -29,6 +29,7 @@ mod runtime_instances;
 mod s3;
 mod session;
 pub use session::PurgeSessionError;
+mod session_config;
 mod shared;
 mod vaults;
 mod vfs;
@@ -52,10 +53,18 @@ pub use azure::{
 pub use model_defaults::ModelDefaultsStoreError;
 pub use s3::{S3ObjectStoreConfig, build_s3_object_store};
 
-/// A session page with the access summary each view carries.
+/// A session with what its view shows beside its own record.
+#[derive(Clone, Debug)]
+pub struct ListedSession {
+    pub record: harness::storage::SessionRecord,
+    pub access: api::ResourceAccessSummary,
+    /// The profile that the session uses now. Its next run may still have to take it.
+    pub profile: Option<api::SessionProfile>,
+}
+
 #[derive(Clone, Debug)]
 pub struct SessionListPageWithAccess {
-    pub sessions: Vec<(harness::storage::SessionRecord, api::ResourceAccessSummary)>,
+    pub sessions: Vec<ListedSession>,
     pub next_cursor: Option<harness::storage::SessionListCursor>,
 }
 
@@ -64,6 +73,8 @@ pub const VFS_SCHEMA_SQL: &str = include_str!("../migrations/002_vfs.sql");
 pub const CREDENTIALS_SCHEMA_SQL: &str = include_str!("../migrations/003_credentials.sql");
 pub const MCP_SCHEMA_SQL: &str = include_str!("../migrations/004_mcp.sql");
 pub const ENVIRONMENT_SCHEMA_SQL: &str = include_str!("../migrations/005_environments.sql");
+pub const ENVIRONMENT_VARIABLES_AND_NETWORK_SCHEMA_SQL: &str =
+    include_str!("../migrations/019_environment_variables_and_network.sql");
 pub const PROFILE_SCHEMA_SQL: &str = include_str!("../migrations/006_agent_profiles.sql");
 pub const BOTS_SCHEMA_SQL: &str = include_str!("../migrations/007_bots.sql");
 pub const CREDENTIAL_VAULTS_SCHEMA_SQL: &str =
@@ -431,9 +442,10 @@ pub use deployment::{
     resolve_universe_reference, update_universe_deletion,
 };
 pub use environment::{
-    ApplicationRouteTarget, list_revoked_environment_routes, list_universes_with_environment_work,
-    list_universes_with_open_provisioned_environments, list_universes_with_registered_environments,
-    repair_registered_connections,
+    ApplicationRouteTarget, UnsyncedMachine, acquire_sync_lease, list_revoked_environment_routes,
+    list_universes_with_environment_work, list_universes_with_open_provisioned_environments,
+    list_universes_with_registered_environments, list_unsynced_machines, release_sync_lease,
+    renew_sync_leases, repair_registered_connections,
 };
 pub use environment_registration::{
     find_registered_environment_universe, find_registration_key_universe,

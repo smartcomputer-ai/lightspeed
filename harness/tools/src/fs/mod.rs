@@ -63,6 +63,11 @@ pub enum FsError {
 
     #[error("filesystem failure: {message}")]
     Failed { message: String },
+
+    /// Nobody knows whether the call arrived. Only one that changes nothing can be
+    /// repeated without another look.
+    #[error("the connection to the environment was lost before it answered: {message}")]
+    ConnectionLost { message: String },
 }
 
 impl FsError {
@@ -266,16 +271,6 @@ pub struct FsRangedRead {
     pub truncated: bool,
 }
 
-/// Prepared workspace publication. Preparation captures the expected revision before
-/// any environment bytes move; commit never merges concurrent workspace edits.
-#[async_trait]
-pub trait VfsCaptureTarget: Send + Sync {
-    fn blob_graph(&self) -> Option<Arc<dyn harness::storage::BlobGraphStore>> {
-        None
-    }
-    async fn commit(&self, entry: ::vfs::VfsEntry) -> FsResult<()>;
-}
-
 #[async_trait]
 pub trait FileSystem: Send + Sync {
     fn access_policy(&self) -> FileAccessPolicy;
@@ -288,21 +283,6 @@ pub trait FileSystem: Send + Sync {
         }
         cwd.map_or(Ok(path.clone()), |cwd| {
             cwd.join_path(&path).map_err(Into::into)
-        })
-    }
-
-    async fn export_vfs(&self, _path: &FsPath) -> FsResult<::vfs::VfsEntry> {
-        Err(FsError::Unsupported {
-            message: "filesystem is not a VFS source".into(),
-        })
-    }
-    async fn prepare_vfs_capture(
-        &self,
-        _path: &FsPath,
-        _replace: bool,
-    ) -> FsResult<Box<dyn VfsCaptureTarget>> {
-        Err(FsError::Unsupported {
-            message: "filesystem is not a writable VFS target".into(),
         })
     }
 
@@ -340,7 +320,15 @@ pub trait FileSystem: Send + Sync {
         self.write_file(path, contents).await
     }
 
-    /// Link existing immutable content without loading its bytes into the tool worker.
+    /// Makes sure that the blob store has the file as it is now, whatever its size, and
+    /// says what it is there. A folder is refused.
+    async fn store_file(&self, _path: &FsPath) -> FsResult<::vfs::VfsFile> {
+        Err(FsError::Unsupported {
+            message: "filesystem does not support content references".into(),
+        })
+    }
+
+    /// Writes a stored content, whatever its size, without having all of it in memory.
     async fn write_file_ref(
         &self,
         _path: &FsPath,
@@ -453,6 +441,15 @@ pub fn ranged_read_from_full(bytes: Vec<u8>, offset: u64, max_bytes: Option<u64>
     }
 }
 
+/// Opens files as they were in an earlier revision of the workspace that is connected to
+/// their folder.
+#[async_trait]
+pub trait FileRevisions: Send + Sync {
+    /// Where `path` can be read as it was in `revision`. Says what is wrong with one of
+    /// them as [`FsError::InvalidInput`].
+    async fn open(&self, path: &FsPath, revision: u64) -> FsResult<(Arc<dyn FileSystem>, FsPath)>;
+}
+
 #[derive(Clone)]
 pub struct FsToolContext {
     pub fs: Arc<dyn FileSystem>,
@@ -460,6 +457,8 @@ pub struct FsToolContext {
     pub limits: ToolLimits,
     pub fs_cwd: Option<FsPath>,
     pub content_resolver: crate::content::ContentResolver,
+    /// Absent if no folder of `fs` can have revisions.
+    pub revisions: Option<Arc<dyn FileRevisions>>,
 }
 
 impl FsToolContext {
@@ -470,6 +469,7 @@ impl FsToolContext {
             blobs,
             limits: ToolLimits::default(),
             fs_cwd: None,
+            revisions: None,
         }
     }
 
@@ -480,6 +480,11 @@ impl FsToolContext {
 
     pub fn with_limits(mut self, limits: ToolLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    pub fn with_revisions(mut self, revisions: Arc<dyn FileRevisions>) -> Self {
+        self.revisions = Some(revisions);
         self
     }
 

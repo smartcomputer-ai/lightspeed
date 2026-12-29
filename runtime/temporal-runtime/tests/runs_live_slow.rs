@@ -70,13 +70,13 @@ async fn run_llm_timeout_live_client(
         .build();
 
     api.start_session(SessionStartParams {
-        engine: None,
         access: None,
         metadata: Default::default(),
         session_id: Some(session_id.as_str().to_owned()),
         display_name: None,
-        config: None,
         profile: None,
+        config: None,
+        environment: None,
         delete_after_close_ms: None,
         integration: None,
     })

@@ -2,7 +2,6 @@
 //! The forked child waits before exec. Losing the parent closes the gate.
 
 use std::{
-    collections::BTreeMap,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
@@ -10,7 +9,6 @@ use std::{
 };
 
 use environment_protocol::{
-    bytes::SecretString,
     data::server::SERVER_KEY_ENV,
     error::ProtocolError,
     ids::{ServerInstanceId, ServerKey},
@@ -24,7 +22,7 @@ use crate::{
 };
 
 use super::{
-    super::{ServerConfig, store::ServerStore},
+    super::{ServerConfig, store::ServerStore, variables::ServerVariables},
     Child,
 };
 
@@ -36,7 +34,7 @@ pub(in crate::servers) async fn spawn(
     cwd: &Path,
     config: &ServerConfig,
     key: Option<&ServerKey>,
-    secret_env: &BTreeMap<String, SecretString>,
+    variables: &ServerVariables,
     instance: &ServerInstanceId,
     store: &ServerStore,
 ) -> Result<(Child, Group), ProtocolError> {
@@ -53,12 +51,13 @@ pub(in crate::servers) async fn spawn(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for name in &config.scrubbed_env {
+    for name in config.scrubbed_env.iter().chain(&variables.unset) {
         command.env_remove(name);
     }
-    command.envs(&definition.env);
+    command.envs(&variables.plain);
     command.envs(
-        secret_env
+        variables
+            .secret
             .iter()
             .map(|(name, value)| (name, value.expose())),
     );

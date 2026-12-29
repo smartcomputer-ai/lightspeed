@@ -28,22 +28,25 @@ continuity between the two tasks.
 A **session** is that continuing conversation and execution state. A **run**
 is one admitted task within it. Completing a run does not discard the session;
 another task can use the same configuration, workspace attachments, and accumulated
-context. A **profile** supplies reusable setup when creating or configuring a
-session. It is resolved by the hosted runtime, outside the deterministic core.
+context. A **profile** supplies a reusable configuration for sessions. It is resolved by the
+hosted runtime, outside the deterministic core.
 
-The session workflow prepares configuration, profiles, and instructions before
-work begins. A configuration change is committed as one operation after all
-its parts validate; failed preparation leaves the previous setup in place.
-When a new run is submitted, the workflow also reads the current tool
-configuration and grants. Changes take effect at safe turn boundaries.
+What a session should have is stored beside its log: a profile at one revision, a profile
+that it follows, or a configuration of its own, and the environment that it chose. When a run
+starts, the workflow compares the revision numbers of that with those that its
+active configuration was made from. Only if they differ, it loads the document, resolves and
+checks it, and records the complete new active configuration before the first turn. A run
+only knows that one. If the new one does not fit, the refusal is recorded,
+and the session continues with the last one that did.
+In the same step, the workflow reads the current tool configuration and
+grants, so a run that waited in the queue sees what changed meanwhile.
 
-Environments have independent lifecycles. A session's configuration lists
-which machines it may use and what it may do on each. Selecting a machine
-makes it active for subsequent tool calls. Use checks readiness; the
+Environments have independent lifecycles. A session's active configuration has
+at most one machine, the directory to work in, and what the agent may do there. Use checks
+readiness; the
 connection to a sleeping provisioned machine wakes it, and a disconnected
 registered machine must reconnect. Closing or deleting the session leaves
-the environment available for other work, unless a profile created that
-environment for the session alone. Lightspeed decides only when a
+the environment available for other work. Lightspeed decides only when a
 provisioned machine is created and closed; its provider runs power and idle
 policy in between.
 
@@ -168,7 +171,8 @@ The **VFS** stores persistent agent files through snapshots and workspace
 heads. The **execution environment** exposes the files and processes of a
 machine. These are separate filesystem domains. Selecting an environment does
 not copy the workspace onto it, and writing a machine file does not update the
-VFS. Transfer the files needed for the task explicitly.
+VFS, unless the workspace is connected to the machine. A session works in one of
+the two.
 
 An environment can be a directly reachable daemon, a machine registered
 outbound through the environment gateway, or compute managed through a provider
@@ -179,7 +183,7 @@ to Lightspeed's database or agent internals.
 
 This separation also defines a failure boundary. A session workflow can resume
 after a worker restart without implying that a process on a failed machine is
-still running. Machine storage, daemon identity, and job state have their own
+still running. Machine storage and daemon identity have their own
 lifecycle. [Environments](../environments/overview.md) explains how to choose
 and operate those resources.
 
@@ -194,12 +198,15 @@ separating them lets the deployment give different work different capacity.
 | Role | Responsibility |
 | --- | --- |
 | `gateway` | Public API admission and reads, and bot webhooks. |
-| `sessions` | Session, sub-agent, and environment-job workflows and their activities, plus session and blob maintenance. |
+| `sessions` | Session and sub-agent workflows and their activities, waiting for commands on machines, plus session and blob maintenance. |
 | `bots` | Bot controllers, trigger workflows, and related activities. |
 | `code` | Code Mode workflows and JavaScript execution activities. |
 | `environment-gateway` | Live outbound daemon connections, worker routes, and the reconciliation that creates and closes provisioned environments. |
 
-The session, bot, and code roles poll their own task queues. Cross-subsystem
+The session, bot, and code roles poll their own task queues. The session role also
+polls a second one, with `-watch` at the end of its name, for requests that only wait
+until a command on a machine has ended. They can wait for a long time, and must not
+take capacity from model and tool calls. Cross-subsystem
 work uses workflow starts and signals rather than relying on one role executing
 another role's activities.
 

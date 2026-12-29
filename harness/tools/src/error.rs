@@ -3,7 +3,6 @@ use thiserror::Error;
 use harness::storage::BlobStoreError;
 
 use crate::{
-    environment::jobs::JobError,
     environment::process::ProcessError,
     fs::{
         FsError, FsPath,
@@ -23,9 +22,6 @@ pub enum ToolError {
 
     #[error(transparent)]
     Process(#[from] ProcessError),
-
-    #[error(transparent)]
-    Job(#[from] JobError),
 
     #[error(transparent)]
     BlobStore(#[from] BlobStoreError),

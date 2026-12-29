@@ -1,7 +1,7 @@
 //! Live proof: workflow plugins run in their own Temporal worker
 //! and are reached only through data — an opaque bound endpoint or a
 //! CAS-backed start recipe. The session worker registers no plugin workflow
-//! type (`sessions_worker` is used unchanged); the plugin workflows
+//! type (the workers of the `sessions` role are used unchanged); the plugin workflows
 //! below are registered on a second worker with its own task queue.
 //!
 //! Run serially against the local stack:
@@ -36,7 +36,7 @@ use support::live::{
 use temporal_runtime::{
     gateway::GatewayAgentApi,
     pg_store_from_env,
-    worker::{ActivityState, SessionTools, WorkerActivities, sessions_worker, worker_runtime},
+    worker::{ActivityState, SessionTools, WorkerActivities, worker_runtime},
 };
 use temporal_workflow::{
     AgentSessionWorkflow, TemporalConnectionConfig, WORKFLOW_TOOL_RECOVERY_QUERY,
@@ -129,7 +129,10 @@ impl TestBoundPluginWorkflow {
                                 ctx.workflow_id().to_owned(),
                                 &holder,
                                 promise_id.clone(),
-                                PromiseResolution::Resolved { payload_ref: None },
+                                PromiseResolution::Resolved {
+                                    payload_ref: None,
+                                    summary: None,
+                                },
                             );
                             // Deliver twice: the second copy must be an
                             // end-to-end no-op at the holder.
@@ -255,6 +258,7 @@ impl TestSelfReceiverControllerWorkflow {
                                 promise_id.clone(),
                                 PromiseResolution::Resolved {
                                     payload_ref: args.reply_payload_ref.clone(),
+                                    summary: None,
                                 },
                             );
                             // First-terminal-writer semantics make the second
@@ -342,7 +346,10 @@ impl TestStartPluginWorkflow {
             .into());
         }
         for (key, promise_id) in args.invocation.completion_promises.iter().flatten() {
-            let resolution = PromiseResolution::Resolved { payload_ref: None };
+            let resolution = PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            };
             ctx.state_mut(|state| {
                 state
                     .recovery
@@ -397,7 +404,10 @@ impl TestSilentStartPluginWorkflow {
             ctx.state_mut(|state| {
                 state.recovery.resolutions.insert(
                     key.clone(),
-                    PromiseResolution::Resolved { payload_ref: None },
+                    PromiseResolution::Resolved {
+                        payload_ref: None,
+                        summary: None,
+                    },
                 );
             });
         }
@@ -465,7 +475,10 @@ impl TestSlowStartPluginWorkflow {
             }
         }
         for (key, promise_id) in args.invocation.completion_promises.iter().flatten() {
-            let resolution = PromiseResolution::Resolved { payload_ref: None };
+            let resolution = PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            };
             ctx.state_mut(|state| {
                 state
                     .recovery
@@ -878,10 +891,14 @@ where
         ActivityState::from_pg_store(store.clone(), llm, tools)
             .with_workflow_tool_executions(client.clone()),
     );
-    let mut session_worker =
-        sessions_worker(&runtime, client.clone(), session_queue.clone(), activities)?;
+    let mut session_worker = support::live::SessionsWorkers::new(
+        &runtime,
+        client.clone(),
+        session_queue.clone(),
+        activities,
+    )?;
     let shutdown_session_worker = session_worker.shutdown_handle();
-    let session_worker_future = async { session_worker.run().await.map_err(anyhow::Error::from) };
+    let session_worker_future = session_worker.run();
     tokio::pin!(session_worker_future);
 
     let plugin_worker_options = WorkerOptions::new(plugin_queue.clone())
@@ -947,7 +964,7 @@ async fn start_integrated_session_and_run(
     declarations: Vec<WorkflowToolDeclaration>,
     call_tool: &str,
 ) -> anyhow::Result<api::RunView> {
-    api.start_integrated_session_for_workflow_with_profile(
+    api.start_integrated_session_for_workflow(
         session_id,
         false,
         None,
@@ -983,7 +1000,7 @@ async fn start_integrated_session_and_hold_run(
     declarations: Vec<WorkflowToolDeclaration>,
     call_tool: &str,
 ) -> anyhow::Result<String> {
-    api.start_integrated_session_for_workflow_with_profile(
+    api.start_integrated_session_for_workflow(
         session_id,
         false,
         None,
@@ -1192,7 +1209,7 @@ async fn workflow_tool_controller_self_receiver_resolves_before_run_terminal() -
             "plugin.message.send.v1",
         )
         .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,
@@ -1468,7 +1485,7 @@ async fn workflow_tool_controller_self_receiver_deadline_breaks_stalled_reply() 
             "plugin.message.send.v1",
         )
         .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,
@@ -1571,7 +1588,10 @@ fn malformed_emissions(
         "plugin/any".to_owned(),
         &temporal_workflow::compose_workflow_id(universe_id, session_id),
         harness::PromiseId::new(promise_id),
-        PromiseResolution::Resolved { payload_ref: None },
+        PromiseResolution::Resolved {
+            payload_ref: None,
+            summary: None,
+        },
     ))
     .expect("encode envelope");
     let with = |pointer: &str, value: serde_json::Value| {
@@ -1644,7 +1664,7 @@ async fn workflow_tool_reply_requires_exact_stored_producer() -> anyhow::Result<
             "lightspeed.test.approval.v1",
         )
         .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,
@@ -1797,7 +1817,10 @@ async fn workflow_tool_reply_requires_exact_stored_producer() -> anyhow::Result<
                         "plugin/imposter".to_owned(),
                         &temporal_workflow::compose_workflow_id(universe_id, &session_id),
                         harness::PromiseId::new(promise_id.clone()),
-                        PromiseResolution::Resolved { payload_ref: None },
+                        PromiseResolution::Resolved {
+                            payload_ref: None,
+                            summary: None,
+                        },
                     )),
                     temporalio_client::WorkflowSignalOptions::default(),
                 )
@@ -1828,7 +1851,10 @@ async fn workflow_tool_reply_requires_exact_stored_producer() -> anyhow::Result<
             "plugin/imposter".to_owned(),
             &temporal_workflow::compose_workflow_id(universe_id, &session_id),
             harness::PromiseId::new(promise_id.clone()),
-            PromiseResolution::Resolved { payload_ref: None },
+            PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
         );
         session_handle
             .signal(
@@ -1877,7 +1903,10 @@ async fn workflow_tool_reply_requires_exact_stored_producer() -> anyhow::Result<
             receiver_id.clone(),
             &temporal_workflow::compose_workflow_id(universe_id, &session_id),
             harness::PromiseId::new(promise_id),
-            PromiseResolution::Resolved { payload_ref: None },
+            PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
         );
         session_handle
             .signal(
@@ -2215,7 +2244,7 @@ async fn workflow_tool_dead_receiver_fails_promise_terminally() -> anyhow::Resul
                 "lightspeed.test.approval.v1",
             )
             .await?;
-            api.start_integrated_session_for_workflow_with_profile(
+            api.start_integrated_session_for_workflow(
                 &session_id,
                 false,
                 None,
@@ -2380,7 +2409,7 @@ async fn workflow_tool_reply_schema_gates_resolutions() -> anyhow::Result<()> {
             "lightspeed.test.approval.v1",
         )
         .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,
@@ -2466,6 +2495,7 @@ async fn workflow_tool_reply_schema_gates_resolutions() -> anyhow::Result<()> {
         };
         let resolved = |payload_ref| PromiseResolution::Resolved {
             payload_ref: Some(payload_ref),
+            summary: None,
         };
 
         // Schema-invalid payload -> the keyed promise fails.
@@ -2480,6 +2510,7 @@ async fn workflow_tool_reply_schema_gates_resolutions() -> anyhow::Result<()> {
         resolve_run(resolved(unstored.clone()), "failed").await?;
         let failed_with_unstored = PromiseResolution::Failed {
             error_ref: Some(unstored),
+            summary: None,
         };
         resolve_run(failed_with_unstored, "failed").await?;
 
@@ -2720,7 +2751,7 @@ async fn workflow_tool_run_terminal_auto_cancel_notifies_bound_receiver() -> any
             "lightspeed.test.approval.v1",
         )
         .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,
@@ -2965,7 +2996,7 @@ async fn workflow_tool_auto_cancel_cancels_started_execution() -> anyhow::Result
         let definition =
             tool_definition(&blobs, "launch", LAUNCH_JOB_TOOL, "lightspeed.test.launch.v1")
                 .await?;
-        api.start_integrated_session_for_workflow_with_profile(
+        api.start_integrated_session_for_workflow(
             &session_id,
             false,
             None,

@@ -182,15 +182,19 @@ impl PgStore {
         daemon_build: &DaemonBuild,
         daemon_public_key: &str,
     ) -> Result<bool, PgStoreError> {
-        let protocol_version =
-            i32::try_from(daemon_build.protocol_version).map_err(|_| PgStoreError::Store {
+        let stored = |number: u32| {
+            i32::try_from(number).map_err(|_| PgStoreError::Store {
                 message: "daemon protocol version is out of range".to_owned(),
-            })?;
+            })
+        };
+        let protocol_version = stored(daemon_build.protocol_version)?;
+        let protocol_revision = stored(daemon_build.protocol_revision)?;
         let result = sqlx::query(
             r#"
             UPDATE environments SET owner_instance_id = $3, control_connection_id = $4,
                 connected = true,
                 daemon_version = $5, daemon_git_sha = $6, daemon_protocol_version = $7,
+                daemon_protocol_revision = $9, daemon_os = $10,
                 connection_changed_at_ms = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
                 last_seen_at_ms = (extract(epoch FROM clock_timestamp()) * 1000)::bigint,
                 updated_at_ms = GREATEST(updated_at_ms, (extract(epoch FROM clock_timestamp()) * 1000)::bigint)
@@ -208,6 +212,8 @@ impl PgStore {
         .bind(daemon_build.git_sha.as_deref())
         .bind(protocol_version)
         .bind(daemon_public_key)
+        .bind(protocol_revision)
+        .bind(daemon_build.os.map(environments::DaemonOs::as_str))
         .execute(&self.pool)
         .await?;
         Ok(self.connection_changed(environment_id, result.rows_affected()))

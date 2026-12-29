@@ -1,5 +1,6 @@
 //! Session creation, recovery, and preparation at the gateway boundary.
 use super::*;
+use ::profiles::SessionConfigStore as _;
 use harness::AdmittedDeclaredSessionWorkflowTools;
 use temporalio_client::WorkflowIdReusePolicy;
 
@@ -90,16 +91,9 @@ impl SessionLifecycleIo for GatewayAgentApi {
         // The row exists, so the store ignores name, metadata and retention, and the
         // log holds the config and integration. Only a sub-agent's row says what the
         // caller would have passed: it has nobody to ask for approvals.
-        let mut args = self.workflow_args(
-            session_id.clone(),
-            None,
-            BTreeMap::new(),
-            None,
-            session_config,
-            None,
-            false,
-            loaded.record.origin.is_some(),
-        );
+        let origin = loaded.state.lifecycle.origin.clone().unwrap_or_default();
+        let mut args = self.workflow_args(session_id.clone(), session_config, origin);
+        args.auto_reject_approvals = loaded.record.origin.is_some();
         args.restart = true;
         let started = self
             .client
@@ -339,60 +333,108 @@ impl<T: SessionLifecycleIo> SessionLifecycle<'_, T> {
 }
 
 impl GatewayAgentApi {
-    fn allocate_session_id(engine: Option<&SessionEngineInput>) -> SessionId {
-        let prefix = match engine {
-            Some(SessionEngineInput::External { .. }) => "session_ext_",
-            _ => "session_",
-        };
+    fn allocate_session_id(prefix: &str) -> SessionId {
         SessionId::new(format!("{prefix}{}", uuid::Uuid::new_v4().simple()))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The id that a start asks for, or a new one with `prefix`, and the session that has it
+    /// already. Retrying an existing one needs the same authority as `configure`.
+    pub(super) async fn admit_session_start(
+        &self,
+        requested: Option<String>,
+        prefix: &str,
+        configure: &str,
+    ) -> Result<(SessionId, Option<harness::storage::SessionRecord>), AgentApiError> {
+        let Some(requested) = requested else {
+            return Ok((Self::allocate_session_id(prefix), None));
+        };
+        // System workflow ids share the `{universe}/…` namespace
+        // with sessions; their segments are reserved.
+        if let Some(prefix) = ::bots::ids::RESERVED_SESSION_ID_PREFIXES
+            .iter()
+            .find(|prefix| requested.starts_with(*prefix))
+        {
+            return Err(AgentApiError::invalid_request(format!(
+                "session id prefix `{prefix}` is reserved for system workflows"
+            )));
+        }
+        let session_id = SessionId::try_new(requested).map_err(|error| {
+            AgentApiError::invalid_request(format!("invalid session id: {error}"))
+        })?;
+        // Bot sessions and delegated children are the runtime's to create.
+        if self.current_controller().is_none()
+            && ["bot:v1:", temporal_workflow::SUBAGENT_SESSION_ID_PREFIX]
+                .iter()
+                .any(|prefix| session_id.as_str().starts_with(prefix))
+        {
+            return Err(AgentApiError::forbidden());
+        }
+        if self.current_controller().is_some() {
+            let target = ResourceRef::Session(session_id.as_str().to_owned());
+            if self.target_access(&target).await?.is_some() {
+                self.authorize_method(configure, Some(target)).await?;
+            }
+        }
+        if self
+            .store
+            .session_is_deleted(session_id.as_str())
+            .await
+            .map_err(map_session_store_error)?
+        {
+            return Err(AgentApiError::not_found(format!(
+                "session not found: {session_id}"
+            )));
+        }
+        let existing = self
+            .store
+            .load_session(&session_id)
+            .await
+            .map_err(map_session_store_error)?;
+        Ok((session_id, existing))
+    }
+
+    /// Everything that only a new session has is left empty.
     fn workflow_args(
         &self,
         session_id: SessionId,
-        display_name: Option<String>,
-        metadata: BTreeMap<String, String>,
-        delete_after_close_ms: Option<u64>,
         session_config: SessionConfig,
-        workflow_tools: Option<DeclaredSessionWorkflowTools>,
-        close_on_terminal: bool,
-        auto_reject_approvals: bool,
+        config_origin: harness::ConfigOrigin,
     ) -> AgentSessionArgs {
         AgentSessionArgs {
-            setup: None,
             universe_id: self.universe_id(),
             session_id,
-            display_name_source: authorization::session_name_source(display_name.as_deref()),
-            display_name,
-            metadata,
-            delete_after_close_ms,
+            display_name_source: None,
+            display_name: None,
+            metadata: BTreeMap::new(),
+            delete_after_close_ms: None,
             session_config,
-            workflow_tools,
+            config_origin,
+            instructions: None,
+            chosen_config: None,
+            workflow_tools: None,
             continue_as_new_history_threshold: self.continue_as_new_history_threshold,
-            close_on_terminal,
-            auto_reject_approvals,
+            close_on_terminal: false,
+            auto_reject_approvals: false,
             restart: false,
             continuation_state: None,
         }
     }
 
     /// Sub-agent child creation: the child's store row already
-    /// exists with its origin (the execution's reservation); this opens its
-    /// workflow with the pinned profile applied.
+    /// exists with its origin and its configuration (the execution's reservation); this opens its
+    /// workflow with that configuration.
     pub(crate) async fn start_session_for_subagent(
         &self,
         session_id: &SessionId,
-        profile: ProfileSource,
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
-                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
+                profile: None,
                 config: None,
-                profile: Some(profile),
+                environment: None,
                 // Delegated children inherit their retention root and never
                 // apply a profile's root-session default.
                 delete_after_close_ms: Some(None),
@@ -416,9 +458,10 @@ impl GatewayAgentApi {
         target: &harness::SubagentExternalConfig,
         working_directory: Option<&str>,
     ) -> Result<(), AgentApiError> {
-        self.authorize_method(METHOD_SESSION_START, None).await?;
+        self.authorize_method(METHOD_SESSION_EXTERNAL_START, None)
+            .await?;
         self.authorize_method(
-            METHOD_SESSION_CONFIG_PUT,
+            METHOD_SESSION_EXTERNAL_PUT,
             Some(ResourceRef::Session(session_id.to_string())),
         )
         .await?;
@@ -436,29 +479,25 @@ impl GatewayAgentApi {
                 "mismatched external child reservation",
             ));
         }
+        let environment = harness::EnvironmentId::try_new(target.environment_id.clone())
+            .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
+        let mut args = temporal_workflow::ExternalSessionArgs::new(
+            self.universe_id(),
+            session_id.clone(),
+            environment,
+            target.agent_id.clone(),
+            working_directory.map(str::to_owned),
+        );
         if record.head.is_some() {
             self.retry_external_session(
                 &record,
-                Some(&SessionEngineInput::External {
-                    environment_id: target.environment_id.clone(),
-                    agent_id: target.agent_id.clone(),
-                    cwd: working_directory.map(str::to_owned),
-                }),
+                &external::ExternalBinding::of(&args),
                 None,
                 StoppedExecution::Report,
             )
             .await?;
         } else {
             self.require_current_delegation_grant(origin).await?;
-            let environment = harness::EnvironmentId::try_new(target.environment_id.clone())
-                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
-            let mut args = temporal_workflow::ExternalSessionArgs::new(
-                self.universe_id(),
-                session_id.clone(),
-                environment,
-                target.agent_id.clone(),
-                working_directory.map(str::to_owned),
-            );
             args.parent_session_id = Some(origin.parent_session_id.clone());
             self.create_external_session(args, None, StoppedExecution::Report)
                 .await?;
@@ -543,21 +582,21 @@ impl GatewayAgentApi {
 
     /// Trusted in-process workflow-plugin entry point. The main API exposes
     /// the same immutable target and completion vocabulary through wire DTOs.
-    pub async fn start_integrated_session_for_workflow_with_profile(
+    pub async fn start_integrated_session_for_workflow(
         &self,
         session_id: &SessionId,
         close_on_terminal: bool,
-        profile: Option<ProfileSource>,
+        config: Option<api::AgentConfig>,
         workflow_tools: DeclaredSessionWorkflowTools,
     ) -> Result<(), AgentApiError> {
         self.start_session_internal(
             SessionStartParams {
-                engine: None,
                 metadata: Default::default(),
                 session_id: Some(session_id.as_str().to_owned()),
                 display_name: None,
-                config: None,
-                profile,
+                profile: None,
+                config,
+                environment: None,
                 delete_after_close_ms: None,
                 access: None,
                 integration: None,
@@ -585,10 +624,49 @@ impl GatewayAgentApi {
             stopped_execution: StoppedExecution::Restart,
         };
         let (loaded, restarted) = lifecycle.restart_requested(session_id).await?;
+        let config_revision = self.config_revision(session_id).await?;
         Ok(SessionRestartResponse {
-            session: self.session_mutation_view(&loaded),
+            session: session_mutation_view(&loaded, config_revision),
             restarted,
         })
+    }
+
+    /// Whether a message that failed with `error` should be sent again, because the session has
+    /// a new execution now. Only for one that Temporal doesn't know at all, as after a move to
+    /// another namespace: nothing is wrong with it. One that failed or was terminated stays
+    /// stopped until somebody looks at it, and controllers decide about their own sessions.
+    pub(super) async fn restarted_if_missing(
+        &self,
+        session_id: &str,
+        error: &AgentApiError,
+    ) -> Result<bool, AgentApiError> {
+        if error.kind != AgentApiErrorKind::SessionExecutionStopped {
+            return Ok(false);
+        }
+        let session_id = SessionId::new(session_id);
+        if self.execution_liveness(&session_id).await? != ExecutionLiveness::Missing {
+            return Ok(false);
+        }
+        let record = self.load_session_record(&session_id).await?;
+        if record.origin.is_some() {
+            return Ok(false);
+        }
+        if record.engine == harness::storage::SessionEngine::External {
+            self.restart_external_session(&record).await?;
+            return Ok(true);
+        }
+        let loaded = self.load_core_state(record).await?;
+        if loaded
+            .state
+            .workflow_tools
+            .declared_creation_fingerprint
+            .is_some()
+        {
+            return Ok(false);
+        }
+        self.restart_session_from_log(&session_id).await?;
+        tracing::info!(%session_id, "restarted a session without an execution for a new message");
+        Ok(true)
     }
 
     pub(super) async fn start_session_internal(
@@ -601,12 +679,12 @@ impl GatewayAgentApi {
     ) -> Result<SessionStartResponse, AgentApiError> {
         self.authorize_method(METHOD_SESSION_START, None).await?;
         let SessionStartParams {
-            engine,
             session_id,
             display_name,
             metadata,
-            config,
             profile,
+            config,
+            environment,
             delete_after_close_ms,
             access,
             // The public start already turned this into `trusted_workflow_tools`.
@@ -618,40 +696,14 @@ impl GatewayAgentApi {
         }
         let workflow_tools = trusted_workflow_tools;
         let client_supplied_id = session_id.is_some();
-        let session_id = match session_id {
-            Some(session_id) => {
-                // System workflow ids share the `{universe}/…` namespace
-                // with sessions; their segments are reserved.
-                if let Some(prefix) = ::bots::ids::RESERVED_SESSION_ID_PREFIXES
-                    .iter()
-                    .find(|prefix| session_id.starts_with(*prefix))
-                {
-                    return Err(AgentApiError::invalid_request(format!(
-                        "session id prefix `{prefix}` is reserved for system workflows"
-                    )));
-                }
-                SessionId::try_new(session_id).map_err(|error| {
-                    AgentApiError::invalid_request(format!("invalid session id: {error}"))
-                })?
-            }
-            None => Self::allocate_session_id(engine.as_ref()),
-        };
-        // Bot sessions and delegated children are the runtime's to create.
-        if self.current_controller().is_none()
-            && ["bot:v1:", temporal_workflow::SUBAGENT_SESSION_ID_PREFIX]
-                .iter()
-                .any(|prefix| session_id.as_str().starts_with(prefix))
+        let (session_id, existing) = self
+            .admit_session_start(session_id, "session_", METHOD_SESSION_CONFIG_PUT)
+            .await?;
+        if existing.is_some_and(|record| record.engine == harness::storage::SessionEngine::External)
         {
-            return Err(AgentApiError::forbidden());
-        }
-        // Creating a new session uses CreateSession above. Retrying a named
-        // session also needs authority over the existing row.
-        if self.current_controller().is_some() {
-            let target = ResourceRef::Session(session_id.as_str().to_owned());
-            if self.target_access(&target).await?.is_some() {
-                self.authorize_method(METHOD_SESSION_CONFIG_PUT, Some(target))
-                    .await?;
-            }
+            return Err(AgentApiError::conflict(format!(
+                "session {session_id} exists and belongs to an external agent"
+            )));
         }
         let visibility = access.and_then(|access| access.visibility);
         let admitted = workflow_tools
@@ -670,88 +722,6 @@ impl GatewayAgentApi {
             server_allocated_id: !client_supplied_id,
             stopped_execution,
         };
-        if self
-            .store
-            .session_is_deleted(session_id.as_str())
-            .await
-            .map_err(map_session_store_error)?
-        {
-            return Err(AgentApiError::not_found(format!(
-                "session not found: {session_id}"
-            )));
-        }
-        if client_supplied_id
-            && let Some(record) = self
-                .store
-                .load_session(&session_id)
-                .await
-                .map_err(map_session_store_error)?
-        {
-            if record.engine == harness::storage::SessionEngine::External {
-                if matches!(config, Some(SessionConfigDocument::Core(_))) {
-                    return Err(external::config_engine_mismatch());
-                }
-                if admitted.is_some() {
-                    return Err(AgentApiError::conflict(
-                        "external session has no lifecycle integration",
-                    ));
-                }
-                return self
-                    .retry_external_session(&record, engine.as_ref(), visibility, stopped_execution)
-                    .await;
-            }
-            if matches!(engine, Some(SessionEngineInput::External { .. })) {
-                return Err(AgentApiError::conflict(
-                    "session already uses the core engine",
-                ));
-            }
-        }
-        if let Some(SessionEngineInput::External {
-            environment_id,
-            agent_id,
-            cwd,
-        }) = engine
-        {
-            if profile.is_some() || admitted.is_some() || close_on_terminal || auto_reject_approvals
-            {
-                return Err(AgentApiError::new(
-                    AgentApiErrorKind::SessionCapabilityUnavailable,
-                    "external sessions do not support Lightspeed profiles or lifecycle integrations",
-                ));
-            }
-            let delete_after_close_ms = delete_after_close_ms.flatten();
-            validate_delete_after_close_ms(delete_after_close_ms)?;
-            let target = harness::EnvironmentId::try_new(environment_id)
-                .map_err(|e| AgentApiError::invalid_request(e.to_string()))?;
-            let mut args = temporal_workflow::ExternalSessionArgs::new(
-                self.universe_id(),
-                session_id,
-                target,
-                agent_id,
-                cwd,
-            );
-            args.options = match config {
-                Some(SessionConfigDocument::External(config)) => external::parse_config(config)?,
-                Some(SessionConfigDocument::Core(_)) => {
-                    return Err(external::config_engine_mismatch());
-                }
-                None => BTreeMap::new(),
-            };
-            args.display_name_source = authorization::session_name_source(display_name.as_deref());
-            args.display_name = display_name;
-            args.metadata = metadata;
-            args.delete_after_close_ms = delete_after_close_ms;
-            return self
-                .create_external_session(args, visibility, stopped_execution)
-                .await;
-        }
-        let config = config
-            .map(|document| {
-                document
-                    .into_core()
-                    .ok_or_else(external::config_engine_mismatch)
-            })
-            .transpose()?;
         // Recover the original intent before resolving a mutable named profile.
         if client_supplied_id
             && let Some(loaded) = lifecycle
@@ -759,67 +729,73 @@ impl GatewayAgentApi {
                 .await?
         {
             self.record_session_creator(&session_id, visibility).await?;
-            return Ok(self.session_start_response(&loaded));
+            return self.session_start_response(&loaded).await;
         }
-        let resolved_profile = match profile {
-            Some(source) => Some(self.resolve_profile_source(source).await?),
-            None => None,
+        // A child is reserved with its configuration, and a start that never got to open its
+        // session has written it too.
+        let reserved = self
+            .store
+            .read_session_config(&session_id)
+            .await
+            .map_err(session_configs::map_session_config_error)?;
+        let (reserved_revision, start) = match reserved {
+            Some(record) => (
+                Some(record.revision),
+                session_configs::StartConfig {
+                    chosen: ::profiles::NewSessionConfig {
+                        source: record.source,
+                        environment: record.environment,
+                        model: record.model,
+                    },
+                    profile: None,
+                },
+            ),
+            None => (None, self.start_config(profile, config, environment).await?),
         };
+        let profile = start.profile.as_ref();
         let effective_metadata = profiles::merge_profile_start_metadata(
-            resolved_profile.as_ref().map(|profile| &profile.metadata),
+            profile.map(|profile| &profile.metadata),
             metadata,
         );
         validate_caller_metadata(&effective_metadata)?;
         let effective_delete_after_close_ms = profiles::merge_profile_start_retention(
-            resolved_profile
-                .as_ref()
-                .and_then(|profile| profile.retention.as_ref())
-                .map(|retention| retention.delete_after_close_ms),
+            profile
+                .and_then(|profile| profile.lifecycle.as_ref())
+                .and_then(|lifecycle| lifecycle.delete_after_close_ms),
             delete_after_close_ms,
         );
         validate_delete_after_close_ms(effective_delete_after_close_ms)?;
-        // Explicit features replace the profile's whole, so they are all the
-        // caller's own; anything else in the document came from a profile.
-        let request_names_features = config
-            .as_ref()
-            .is_some_and(|config| config.features.is_some());
-        let start_config = Self::merge_profile_start_config(
-            resolved_profile
-                .as_ref()
-                .and_then(|profile| profile.config.clone()),
-            config,
-        );
-        let session_config = self
-            .session_config_for_start(start_config, request_names_features)
+        let service = self.preparation_service();
+        let chosen = start.chosen;
+        let named = matches!(chosen.source, ::profiles::SessionSource::Config { .. });
+        let configuration = service
+            .configuration(
+                reserved_revision.unwrap_or(1),
+                &chosen.source,
+                chosen.environment.as_ref(),
+                &chosen.model,
+                None,
+            )
             .await?;
-        let setup_environment = profiles::default_environment_id(&session_config.features)?;
+        service
+            .validate_configuration(&configuration.config, None, named)
+            .await?;
+        let session_config = configuration.config;
 
         if let Some(admitted) = admitted.as_ref() {
             self.validate_session_integration_materialization(&session_config, admitted)
                 .await?;
         }
-        let mut args = self.workflow_args(
-            session_id.clone(),
-            display_name,
-            effective_metadata,
-            effective_delete_after_close_ms,
-            session_config,
-            workflow_tools,
-            close_on_terminal,
-            auto_reject_approvals,
-        );
-        args.setup = match resolved_profile.as_ref() {
-            Some(profile) => {
-                let mut intent = Self::profile_intent(profile, None)?;
-                intent.environment = setup_environment;
-                Some(intent)
-            }
-            None => setup_environment.map(|environment| temporal_workflow::SessionProfileIntent {
-                config: None,
-                instructions: None,
-                environment: Some(environment),
-            }),
-        };
+        let mut args = self.workflow_args(session_id.clone(), session_config, configuration.origin);
+        args.display_name_source = authorization::session_name_source(display_name.as_deref());
+        args.display_name = display_name;
+        args.metadata = effective_metadata;
+        args.delete_after_close_ms = effective_delete_after_close_ms;
+        args.instructions = configuration.instructions;
+        args.chosen_config = Some(chosen);
+        args.workflow_tools = workflow_tools;
+        args.close_on_terminal = close_on_terminal;
+        args.auto_reject_approvals = auto_reject_approvals;
         self.refresh_input_blob_grace(&args).await?;
         let started = self
             .client
@@ -843,7 +819,7 @@ impl GatewayAgentApi {
                     .recover_conflict(&session_id, admitted.as_ref())
                     .await?;
                 self.record_session_creator(&session_id, visibility).await?;
-                return Ok(self.session_start_response(&loaded));
+                return self.session_start_response(&loaded).await;
             }
             Err(error) => return Err(error),
         }
@@ -852,13 +828,17 @@ impl GatewayAgentApi {
         // The workflow created the row; the stamp is first-wins, so a retry
         // keeps the audience the session was created with.
         self.record_session_creator(&session_id, visibility).await?;
-        Ok(self.session_start_response(&loaded))
+        self.session_start_response(&loaded).await
     }
 
-    fn session_start_response(&self, loaded: &LoadedSession) -> SessionStartResponse {
-        SessionStartResponse {
-            session: self.session_mutation_view(loaded),
-        }
+    async fn session_start_response(
+        &self,
+        loaded: &LoadedSession,
+    ) -> Result<SessionStartResponse, AgentApiError> {
+        let config_revision = self.config_revision(&loaded.record.session_id).await?;
+        Ok(SessionStartResponse {
+            session: session_mutation_view(loaded, config_revision),
+        })
     }
 
     async fn validate_session_integration_materialization(
@@ -902,30 +882,23 @@ impl GatewayAgentApi {
             }
         }
 
-        let materialized_bindings = admitted
-            .bindings
-            .iter()
-            .filter(|binding| !is_core_environment_job_binding(binding))
-            .collect::<Vec<_>>();
+        let materialized_bindings = &admitted.bindings;
 
-        let mut config = Self::session_toolset_config(session_config, false, false);
+        let mut config = Self::session_toolset_config(session_config);
         config.session_rename = true;
-        enable_concurrency_for_workflow_tools(&mut config, materialized_bindings.iter().copied());
+        enable_concurrency_for_workflow_tools(&mut config, materialized_bindings);
         let mut toolset = register_toolset(&config).map_err(|error| {
             AgentApiError::invalid_request(format!("build session tools: {error}"))
         })?;
-        register_workflow_tools(&mut toolset, materialized_bindings.iter().copied()).map_err(
-            |error| {
-                AgentApiError::invalid_request(format!("materialize workflow tool tools: {error}"))
-            },
-        )?;
+        register_workflow_tools(&mut toolset, materialized_bindings).map_err(|error| {
+            AgentApiError::invalid_request(format!("materialize workflow tool tools: {error}"))
+        })?;
         let inventory = self
             .preparation_service()
-            .mcp_inventory(&session_config.features)
+            .mcp_inventory(session_config)
             .await?;
         if let Some(colliding) = materialized_bindings
             .iter()
-            .copied()
             .map(|binding| &binding.definition.tool.id)
             .find(|tool_name| inventory.tools.contains_key(*tool_name))
         {
@@ -981,7 +954,7 @@ impl GatewayAgentApi {
         &self,
         session_id: &SessionId,
         operation: temporal_workflow::SessionOperation,
-    ) -> Result<api::ProfileApplySummary, AgentApiError> {
+    ) -> Result<(), AgentApiError> {
         let request = temporal_workflow::SessionOperationRequest {
             operation_id: format!("prepare_{}", uuid::Uuid::new_v4().simple()),
             submitted_at_ms: u64::try_from(now_ms()?)
@@ -1081,24 +1054,6 @@ fn validate_session_integration_retry(
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
-
-    #[test]
-    fn allocated_session_ids_distinguish_external_sessions() {
-        let external = SessionEngineInput::External {
-            environment_id: "devbox".into(),
-            agent_id: "codex".into(),
-            cwd: None,
-        };
-        for (engine, prefix) in [
-            (None, "session_"),
-            (Some(&SessionEngineInput::Core), "session_"),
-            (Some(&external), "session_ext_"),
-        ] {
-            let session_id = GatewayAgentApi::allocate_session_id(engine);
-            let suffix = session_id.as_str().strip_prefix(prefix).unwrap();
-            uuid::Uuid::parse_str(suffix).expect("a UUID follows the session prefix");
-        }
-    }
 
     enum Step {
         Load(Result<Box<LoadedSession>, AgentApiError>),

@@ -34,63 +34,41 @@ pub(crate) async fn refresh(
     }) {
         return Ok(None);
     }
-    let Some((feature, config, environment_id)) = discovery
-        .feature
-        .and_then(|f| Some((f, f.skills.as_ref()?, discovery.environment_id?)))
-    else {
+    let Some((machine, _)) = discovery.machine.filter(|(_, granted)| granted.skills) else {
         return Ok(tools::catalog::clear_catalog_command(
             current,
             ENVIRONMENT_SKILL_CATALOG_CONTEXT_KEY,
         ));
     };
-    let scope = serde_json::to_string(&(
-        config,
-        feature
-            .attachment(environment_id.as_str())
-            .map(|attachment| (attachment.working_directory.as_deref(), attachment.access)),
-    ))
-    .expect("serialize discovery scope");
+    let environment_id = machine.environment_id.as_str();
+    let scope = serde_json::to_string(machine).expect("serialize discovery scope");
     let attempt = async {
         let connection = discovery
             .connection()
             .await
             .map_err(|error| error.to_string())?;
-        let query = environment_skill_scan_query(
-            config,
-            Some(connection.cwd.as_str()),
-            connection
-                .initialized
-                .home_directory
-                .as_ref()
-                .map(|home| home.as_str()),
-        )?;
-        let cache_key = serde_json::to_string(&(
-            session_id,
-            environment_id,
-            feature,
-            &connection.identity,
-            &query,
-        ))
-        .map_err(|e| e.to_string())?;
+        let query = tools::environment::sources::scan_query(&connection.places.folders, "skills")?;
+        let cache_key = serde_json::to_string(&(session_id, machine, &connection.identity, &query))
+            .map_err(|e| e.to_string())?;
         let cached = observations()
             .lock()
             .expect("observation lock")
             .get(&cache_key)
             .cloned();
-        let catalog = {
+        let mut catalog = {
             let _timer = PhaseTimer::new("skills_scan");
             let mut cached_query = query.clone();
             if let Some(previous) = &cached {
                 apply_cached_fingerprints(&mut cached_query, previous);
             }
             let scan = connection.scan(cached_query).await?;
-            match environment_skill_catalog(environment_id.as_str(), &scan, cached.as_ref()) {
+            match environment_skill_catalog(environment_id, &scan, cached.as_ref()) {
                 Ok(catalog) => catalog,
                 // A root answered unchanged against an observation the
                 // catalog cannot reuse: observe every root in full.
                 Err(_) if cached.is_some() => {
-                    let scan = connection.scan(query).await?;
-                    environment_skill_catalog(environment_id.as_str(), &scan, None)?
+                    let scan = connection.scan(query.clone()).await?;
+                    environment_skill_catalog(environment_id, &scan, None)?
                 }
                 Err(error) => return Err(error),
             }
@@ -100,6 +78,15 @@ pub(crate) async fn refresh(
             cache.clear();
         }
         cache.insert(cache_key, catalog.clone());
+        // The cache keeps all of them, because the first one may go away.
+        let roots: Vec<_> = query.roots.iter().map(|root| root.path.as_str()).collect();
+        keep_first_of_each_name(&mut catalog, &roots);
+        catalog.incomplete = connection
+            .places
+            .incomplete
+            .iter()
+            .map(|folder| folder.as_str().to_owned())
+            .collect();
         Ok::<_, String>(catalog)
     };
     let mut catalog = match tokio::time::timeout(Duration::from_secs(4), attempt).await {
@@ -107,12 +94,34 @@ pub(crate) async fn refresh(
         failure => {
             discovery.discard_connection();
             tracing::debug!(?failure, %environment_id, "environment skill discovery unavailable");
-            unavailable_observation(blobs, current, environment_id.as_str(), &scope).await?
+            unavailable_observation(blobs, current, environment_id, &scope).await?
         }
     };
     catalog.discovery_scope = Some(scope);
     let _timer = PhaseTimer::new("skills_publication");
     publish_environment_skill_catalog(blobs, current, &catalog).await
+}
+
+/// Only the first skill with a name counts, in the order of `roots`.
+fn keep_first_of_each_name(catalog: &mut EnvironmentSkillCatalog, roots: &[&str]) {
+    catalog
+        .skills
+        .sort_by_cached_key(|skill| roots.iter().position(|root| *root == skill.root));
+    let mut first = BTreeMap::new();
+    let warnings = &mut catalog.warnings;
+    catalog.skills.retain(|skill| {
+        let kept = first
+            .entry(skill.name.clone())
+            .or_insert_with(|| skill.skill_doc_path.clone());
+        let is_first = *kept == skill.skill_doc_path;
+        if !is_first {
+            warnings.push(format!(
+                "{}: {} is not used, because {kept} has the same name",
+                skill.root, skill.skill_doc_path
+            ));
+        }
+        is_first
+    });
 }
 
 async fn unavailable_observation(
@@ -149,6 +158,34 @@ async fn unavailable_observation(
 mod tests {
     use super::*;
     use harness::storage::InMemoryBlobStore;
+
+    #[test]
+    fn the_first_skill_with_a_name_counts() {
+        let skill = |root: &str, folder: &str, name: &str| EnvironmentSkill {
+            root: root.into(),
+            skill_id: tools::skills::SkillId::new(folder),
+            name: name.into(),
+            description: "A skill".into(),
+            short_description: None,
+            skill_dir_path: format!("{root}/{folder}"),
+            skill_doc_path: format!("{root}/{folder}/SKILL.md"),
+        };
+        let mut catalog = EnvironmentSkillCatalog::unavailable("machine");
+        catalog.skills = vec![
+            skill("/home", "review", "review"),
+            skill("/home", "test", "test"),
+            skill("/work", "a", "review"),
+            skill("/work", "b", "review"),
+        ];
+        keep_first_of_each_name(&mut catalog, &["/work", "/home"]);
+        let kept: Vec<_> = catalog
+            .skills
+            .iter()
+            .map(|skill| skill.skill_dir_path.as_str())
+            .collect();
+        assert_eq!(kept, ["/work/a", "/home/test"]);
+        assert_eq!(catalog.warnings.len(), 2);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn failed_discovery_preserves_only_the_same_persisted_scope() {

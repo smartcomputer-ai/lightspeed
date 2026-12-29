@@ -1,14 +1,27 @@
-//! Agent profile registry contracts and validation helpers.
+//! Agent profiles, and how sessions are configured.
 //!
-//! Profile wire DTOs live in `api` so clients and gateways share one contract.
-//! This crate owns the runtime registry/store boundary around those DTOs.
+//! The wire types live in `api` so clients and gateways share one contract. This crate owns
+//! the stores around them, and the rules that need no database.
+
+mod config;
+mod session_config;
 
 use api::{
-    AgentProfile, AgentProfileInput, AgentProfileSummary, EnvironmentAttachment,
-    InlineAgentProfile, ProfileDocument, ProfileId, ProfileInstructions, ProfileSource,
+    AgentProfile, AgentProfileInput, AgentProfileRevisionSummary, AgentProfileSummary,
+    ProfileDocument, ProfileId, ProfileLifecycle, SessionProfile,
 };
 use async_trait::async_trait;
 use thiserror::Error;
+
+pub use config::{
+    ResolvedConfig, resolve_config, validate_config, validate_environment_choice,
+    validate_session_environment, validate_session_profile,
+};
+use config::{invalid, validate_text};
+pub use session_config::{
+    NewSessionConfig, ProfileFollowers, SessionConfigError, SessionConfigRecord,
+    SessionConfigStore, SessionSource, WantedRevisions,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProfileError {
@@ -18,6 +31,12 @@ pub enum ProfileError {
     #[error("agent profile not found: {profile_id}")]
     NotFound { profile_id: ProfileId },
 
+    #[error("agent profile {profile_id} has no revision {revision}")]
+    RevisionNotFound {
+        profile_id: ProfileId,
+        revision: u64,
+    },
+
     #[error("agent profile revision conflict for {profile_id}: expected {expected}, got {actual}")]
     RevisionConflict {
         profile_id: ProfileId,
@@ -25,97 +44,131 @@ pub enum ProfileError {
         actual: u64,
     },
 
-    #[error("invalid agent profile: {message}")]
+    /// The stored document is not one that this version can read. Saving the profile again
+    /// replaces it.
+    #[error("revision {revision} of agent profile {profile_id} cannot be read: {message}")]
+    Unreadable {
+        profile_id: ProfileId,
+        revision: u64,
+        message: String,
+    },
+
+    /// A profile, a configuration or an environment that breaks a rule.
+    #[error("{message}")]
     InvalidInput { message: String },
 
     #[error("agent profile store failure: {message}")]
     Store { message: String },
 }
 
+/// The current revision after a save.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedAgentProfile {
+    pub profile: AgentProfile,
+    /// Whether the save added this revision.
+    pub added: bool,
+}
+
 #[async_trait]
 pub trait ProfileStore: Send + Sync {
+    /// Refuses an ID that is in use. One whose profile was deleted continues its numbering.
     async fn create_agent_profile(
         &self,
         profile: AgentProfileInput,
-        created_at_ms: i64,
+        now_ms: i64,
     ) -> Result<AgentProfile, ProfileError>;
 
-    /// Create the profile when absent, otherwise replace the whole document
-    /// and bump the revision. `expected_revision` is checked only when the
-    /// profile already exists; `None` replaces unconditionally.
+    /// Save the whole document as a new revision. If nothing in it changed, the current
+    /// revision stays. `expected_revision` is checked only if the profile exists; `None`
+    /// saves unconditionally.
     async fn put_agent_profile(
         &self,
         profile: AgentProfileInput,
         expected_revision: Option<u64>,
         now_ms: i64,
-    ) -> Result<AgentProfile, ProfileError>;
+    ) -> Result<SavedAgentProfile, ProfileError>;
 
+    /// The current revision. A deleted profile is not found.
     async fn read_agent_profile(
         &self,
         profile_id: &ProfileId,
     ) -> Result<AgentProfile, ProfileError>;
 
+    /// One revision, also of a profile that was deleted since.
+    async fn read_agent_profile_revision(
+        &self,
+        profile_id: &ProfileId,
+        revision: u64,
+    ) -> Result<AgentProfile, ProfileError>;
+
+    /// The document for a session that starts to use `profile`: the revision it names, else
+    /// the current one. A deleted profile is not found, whichever revision is named.
+    async fn read_session_profile(
+        &self,
+        profile: &SessionProfile,
+    ) -> Result<AgentProfile, ProfileError> {
+        validate_session_profile(profile)?;
+        let current = self.read_agent_profile(&profile.profile_id).await?;
+        match profile.revision {
+            Some(revision) if revision != current.revision => {
+                self.read_agent_profile_revision(&profile.profile_id, revision)
+                    .await
+            }
+            _ => Ok(current),
+        }
+    }
+
     async fn list_agent_profiles(&self) -> Result<Vec<AgentProfileSummary>, ProfileError>;
 
+    /// Newest first, also of a profile that was deleted since. `before` leaves out that
+    /// revision and later ones.
+    async fn list_agent_profile_revisions(
+        &self,
+        profile_id: &ProfileId,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<AgentProfileRevisionSummary>, ProfileError>;
+
+    /// Hide the profile. Its revisions stay for the sessions that use them.
     async fn delete_agent_profile(
         &self,
         profile_id: &ProfileId,
+        now_ms: i64,
     ) -> Result<AgentProfile, ProfileError>;
 }
 
 pub trait AgentProfileInputExt {
-    fn into_record(self, created_at_ms: i64) -> AgentProfile;
+    /// Whether saving this would change nothing in `current`.
+    fn is_same_as(&self, current: &AgentProfile) -> bool;
 
-    /// Whole-document replacement of `current`: identity and `created_at_ms`
-    /// are preserved, the revision bumps, and everything else comes from the
-    /// input.
-    fn into_replacement(
+    fn into_record(
         self,
-        current: &AgentProfile,
+        revision: u64,
+        created_at_ms: i64,
         updated_at_ms: i64,
     ) -> Result<AgentProfile, ProfileError>;
 }
 
 impl AgentProfileInputExt for AgentProfileInput {
-    fn into_record(self, created_at_ms: i64) -> AgentProfile {
-        AgentProfile {
-            profile_id: self.profile_id,
-            display_name: self.display_name,
-            description: self.description,
-            revision: 1,
-            document: self.document,
-            created_at_ms,
-            updated_at_ms: created_at_ms,
-        }
+    fn is_same_as(&self, current: &AgentProfile) -> bool {
+        self.display_name == current.display_name
+            && self.description == current.description
+            && self.document == current.document
     }
 
-    fn into_replacement(
+    fn into_record(
         self,
-        current: &AgentProfile,
+        revision: u64,
+        created_at_ms: i64,
         updated_at_ms: i64,
     ) -> Result<AgentProfile, ProfileError> {
-        if self.profile_id != current.profile_id {
-            return Err(ProfileError::InvalidInput {
-                message: format!(
-                    "replacement profile id {} does not match current {}",
-                    self.profile_id, current.profile_id
-                ),
-            });
-        }
-        let revision =
-            current
-                .revision
-                .checked_add(1)
-                .ok_or_else(|| ProfileError::InvalidInput {
-                    message: "profile revision exhausted".to_owned(),
-                })?;
         let profile = AgentProfile {
             profile_id: self.profile_id,
             display_name: self.display_name,
             description: self.description,
             revision,
             document: self.document,
-            created_at_ms: current.created_at_ms,
+            created_at_ms,
             updated_at_ms,
         };
         profile.validate()?;
@@ -147,109 +200,34 @@ impl AgentProfileExt for AgentProfile {
     }
 }
 
-pub trait ProfileSourceExt {
-    fn validate(&self) -> Result<(), ProfileError>;
-}
-
-impl ProfileSourceExt for ProfileSource {
-    fn validate(&self) -> Result<(), ProfileError> {
-        match self {
-            ProfileSource::Named { .. } => Ok(()),
-            ProfileSource::Inline { profile } => validate_inline_profile(profile),
-        }
-    }
-}
-
 pub fn validate_profile_document(document: &ProfileDocument) -> Result<(), ProfileError> {
-    environment_protocol::metadata::validate_caller_metadata(&document.metadata).map_err(
-        |error| ProfileError::InvalidInput {
-            message: format!("invalid metadata: {error}"),
-        },
-    )?;
-    if let Some(value) = document
-        .retention
-        .as_ref()
-        .map(|retention| retention.delete_after_close_ms)
-        && !(1..=api::MAX_SESSION_DELETE_AFTER_CLOSE_MS).contains(&value)
-    {
-        return Err(ProfileError::InvalidInput {
-            message: format!(
-                "deleteAfterCloseMs must be 1..={}",
-                api::MAX_SESSION_DELETE_AFTER_CLOSE_MS
-            ),
-        });
+    let ProfileDocument {
+        config,
+        environment,
+        metadata,
+        lifecycle,
+    } = document;
+    validate_config(config)?;
+    if let Some(environment) = environment {
+        validate_environment_choice(config, environment)?;
     }
-    if let Some(instructions) = &document.instructions {
-        validate_profile_instructions(instructions)?;
-    }
-    if let Some(attachments) = document
-        .config
-        .as_ref()
-        .and_then(|config| config.features.as_ref())
-        .and_then(|features| features.environments.as_ref())
-        .map(|environments| environments.environments.as_slice())
+    environment_protocol::metadata::validate_caller_metadata(metadata)
+        .map_err(|error| invalid(format!("invalid metadata: {error}")))?;
+    if let Some(ProfileLifecycle {
+        delete_after_close_ms: Some(delete_after_close_ms),
+    }) = lifecycle
+        && !(1..=api::MAX_SESSION_DELETE_AFTER_CLOSE_MS).contains(delete_after_close_ms)
     {
-        validate_environment_attachments(attachments)?;
+        return Err(invalid(format!(
+            "lifecycle.deleteAfterCloseMs must be 1..={}",
+            api::MAX_SESSION_DELETE_AFTER_CLOSE_MS
+        )));
     }
     Ok(())
-}
-
-/// The profile-level attachment rules: each attachment names exactly one
-/// machine (an id or `inherit`) and at most one attachment inherits. The
-/// harness validates the concrete list (unique ids, one default, absolute
-/// working directories) once the document is applied to a session.
-pub fn validate_environment_attachments(
-    attachments: &[EnvironmentAttachment],
-) -> Result<(), ProfileError> {
-    let mut inherits = 0;
-    for attachment in attachments {
-        match (&attachment.environment_id, attachment.inherit) {
-            (Some(_), true) | (None, false) => {
-                return Err(ProfileError::InvalidInput {
-                    message: "each environment attachment must set exactly one of environmentId and inherit".to_owned(),
-                });
-            }
-            (None, true) => inherits += 1,
-            (Some(_), false) => {}
-        }
-    }
-    if inherits > 1 {
-        return Err(ProfileError::InvalidInput {
-            message: "at most one environment attachment may inherit".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_inline_profile(profile: &InlineAgentProfile) -> Result<(), ProfileError> {
-    validate_nonempty_optional("displayName", profile.display_name.as_deref())?;
-    validate_nonempty_optional("description", profile.description.as_deref())?;
-    validate_profile_document(&profile.document)
-}
-
-fn validate_profile_instructions(instructions: &ProfileInstructions) -> Result<(), ProfileError> {
-    match instructions {
-        ProfileInstructions::Text { text } => validate_nonempty_string("instructions.text", text),
-        ProfileInstructions::TextRef { blob_ref } => {
-            validate_nonempty_string("instructions.blobRef", blob_ref)
-        }
-    }
 }
 
 fn validate_nonempty_optional(name: &str, value: Option<&str>) -> Result<(), ProfileError> {
-    if let Some(value) = value {
-        validate_nonempty_string(name, value)?;
-    }
-    Ok(())
-}
-
-fn validate_nonempty_string(name: &str, value: &str) -> Result<(), ProfileError> {
-    if value.trim().is_empty() {
-        return Err(ProfileError::InvalidInput {
-            message: format!("{name} must not be empty"),
-        });
-    }
-    Ok(())
+    value.map_or(Ok(()), |value| validate_text(name, value))
 }
 
 fn validate_nonnegative_i64(name: &str, value: i64) -> Result<(), ProfileError> {
@@ -265,178 +243,89 @@ fn validate_nonnegative_i64(name: &str, value: i64) -> Result<(), ProfileError> 
 mod tests {
     use std::collections::BTreeMap;
 
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
     fn input_into_record_stamps_registry_metadata() {
-        let record = AgentProfileInput {
+        let input = AgentProfileInput {
             profile_id: ProfileId::new("support"),
             display_name: Some("Support".to_owned()),
             description: None,
             document: ProfileDocument::default(),
-        }
-        .into_record(42);
+        };
+        let record = input.clone().into_record(1, 42, 42).unwrap();
 
         assert_eq!(record.profile_id.as_str(), "support");
         assert_eq!(record.revision, 1);
         assert_eq!(record.created_at_ms, 42);
         assert_eq!(record.updated_at_ms, 42);
+
+        assert!(input.is_same_as(&record));
+        let mut renamed = input.clone();
+        renamed.display_name = None;
+        assert!(!renamed.is_same_as(&record));
+        let mut described = input.clone();
+        described.description = Some("Answers customers".to_owned());
+        assert!(!described.is_same_as(&record));
+        let mut changed = input;
+        changed.document.metadata = BTreeMap::from([("team".to_owned(), "a".to_owned())]);
+        assert!(!changed.is_same_as(&record));
+    }
+
+    fn document(value: Value) -> ProfileDocument {
+        serde_json::from_value(value).expect("profile document")
     }
 
     #[test]
-    fn document_validation_checks_environment_attachment_identity() {
-        fn document(environments: Vec<EnvironmentAttachment>) -> ProfileDocument {
-            ProfileDocument {
-                config: Some(api::SessionConfig {
-                    features: Some(api::FeaturesConfig {
-                        environments: Some(api::EnvironmentsFeature {
-                            version: api::CURRENT_FEATURE_VERSION,
-                            selection: false,
-                            prompts: None,
-                            skills: None,
-                            environments,
-                        }),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                ..ProfileDocument::default()
-            }
-        }
-        fn attachment(id: Option<&str>, inherit: bool) -> EnvironmentAttachment {
-            EnvironmentAttachment {
-                environment_id: id.map(str::to_owned),
-                inherit,
-                default: false,
-                access: api::EnvironmentAccess::Read,
-                working_directory: None,
-            }
-        }
-        assert!(
-            validate_profile_document(&document(vec![
-                attachment(Some("env_a"), false),
-                attachment(None, true),
-            ]))
-            .is_ok()
-        );
-        for invalid in [
-            vec![attachment(Some("env_a"), true)],
-            vec![attachment(None, false)],
-            vec![attachment(None, true), attachment(None, true)],
+    fn a_profile_adds_its_own_rules_to_those_of_a_config() {
+        for valid in [
+            json!({}),
+            json!({"environmentUse": {"access": "exec"}, "environment": {"environmentId": "build", "directory": "shop"}}),
+            json!({"environmentUse": {"access": "exec"}, "environment": {"directory": "shop"}}),
+            json!({"metadata": {"campaign": "release-42"}}),
+            json!({"lifecycle": {}}),
+            json!({"lifecycle": {"deleteAfterCloseMs": 1}}),
+            json!({"lifecycle": {"deleteAfterCloseMs": api::MAX_SESSION_DELETE_AFTER_CLOSE_MS}}),
         ] {
-            assert!(matches!(
-                validate_profile_document(&document(invalid)),
-                Err(ProfileError::InvalidInput { .. })
-            ));
+            validate_profile_document(&document(valid.clone()))
+                .unwrap_or_else(|error| panic!("{valid}: {error}"));
         }
-    }
-
-    #[test]
-    fn document_validation_applies_session_metadata_bounds() {
-        let valid = ProfileDocument {
-            metadata: BTreeMap::from([("campaign".to_owned(), "release-42".to_owned())]),
-            ..ProfileDocument::default()
-        };
-        assert!(validate_profile_document(&valid).is_ok());
-
-        let reserved = ProfileDocument {
-            metadata: BTreeMap::from([("lightspeed.internal".to_owned(), "value".to_owned())]),
-            ..ProfileDocument::default()
-        };
-        assert!(matches!(
-            validate_profile_document(&reserved),
-            Err(ProfileError::InvalidInput { message })
-                if message.contains("invalid metadata") && message.contains("lightspeed.")
-        ));
-    }
-
-    #[test]
-    fn document_validation_checks_session_retention_default() {
-        let valid = ProfileDocument {
-            retention: Some(api::ProfileSessionRetention {
-                delete_after_close_ms: 86_400_000,
-            }),
-            ..ProfileDocument::default()
-        };
-        assert!(validate_profile_document(&valid).is_ok());
-
-        let zero = ProfileDocument {
-            retention: Some(api::ProfileSessionRetention {
-                delete_after_close_ms: 0,
-            }),
-            ..ProfileDocument::default()
-        };
-        assert!(matches!(
-            validate_profile_document(&zero),
-            Err(ProfileError::InvalidInput { message }) if message.contains("deleteAfterCloseMs")
-        ));
-    }
-
-    #[test]
-    fn inline_source_validation_rejects_empty_instruction_text() {
-        let source = ProfileSource::Inline {
-            profile: Box::new(InlineAgentProfile {
-                display_name: None,
-                description: None,
-                document: ProfileDocument {
-                    instructions: Some(ProfileInstructions::Text {
-                        text: " ".to_owned(),
-                    }),
-                    ..ProfileDocument::default()
-                },
-            }),
-        };
-
-        assert!(matches!(
-            source.validate(),
-            Err(ProfileError::InvalidInput { message })
-                if message.contains("instructions.text")
-        ));
-    }
-
-    #[test]
-    fn replacement_preserves_identity_and_bumps_revision() {
-        let current = AgentProfile {
-            profile_id: ProfileId::new("support"),
-            display_name: Some("Support".to_owned()),
-            description: Some("Old description".to_owned()),
-            revision: 7,
-            document: ProfileDocument {
-                instructions: Some(ProfileInstructions::Text {
-                    text: "Old instructions".to_owned(),
-                }),
-                ..ProfileDocument::default()
-            },
-            created_at_ms: 10,
-            updated_at_ms: 15,
-        };
-
-        let replaced = AgentProfileInput {
-            profile_id: ProfileId::new("support"),
-            display_name: Some("Support v2".to_owned()),
-            description: None,
-            document: ProfileDocument::default(),
+        for (wrong, named) in [
+            (
+                json!({"tools": {"codeMode": {"maxToolCalls": 0}}}),
+                "maxToolCalls",
+            ),
+            (
+                json!({"environment": {"environmentId": "build"}}),
+                "environmentUse",
+            ),
+            (
+                json!({"workspaces": {}, "environment": {"environmentId": "build"}}),
+                "environmentUse",
+            ),
+            (
+                json!({"environmentUse": {"access": "exec"}, "environment": {}}),
+                "environmentId",
+            ),
+            (
+                json!({"metadata": {"lightspeed.internal": "value"}}),
+                "invalid metadata",
+            ),
+            (
+                json!({"lifecycle": {"deleteAfterCloseMs": 0}}),
+                "deleteAfterCloseMs",
+            ),
+            (
+                json!({"lifecycle": {"deleteAfterCloseMs": api::MAX_SESSION_DELETE_AFTER_CLOSE_MS + 1}}),
+                "deleteAfterCloseMs",
+            ),
+        ] {
+            match validate_profile_document(&document(wrong.clone())) {
+                Err(ProfileError::InvalidInput { message }) if message.contains(named) => {}
+                other => panic!("{wrong}: {other:?}"),
+            }
         }
-        .into_replacement(&current, 20)
-        .expect("replacement should apply");
-
-        assert_eq!(replaced.revision, 8);
-        assert_eq!(replaced.created_at_ms, 10);
-        assert_eq!(replaced.updated_at_ms, 20);
-        assert_eq!(replaced.display_name.as_deref(), Some("Support v2"));
-        assert_eq!(replaced.description, None);
-        assert_eq!(replaced.document, ProfileDocument::default());
-
-        let mismatched = AgentProfileInput {
-            profile_id: ProfileId::new("other"),
-            display_name: None,
-            description: None,
-            document: ProfileDocument::default(),
-        }
-        .into_replacement(&current, 20);
-        assert!(matches!(
-            mismatched,
-            Err(ProfileError::InvalidInput { message }) if message.contains("does not match")
-        ));
     }
 }

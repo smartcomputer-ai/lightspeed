@@ -14,8 +14,11 @@ pub const METHOD_INITIALIZE: &str = "initialize";
 pub const METHOD_SESSION_START: &str = "session/start";
 pub const METHOD_SESSION_READ: &str = "session/read";
 pub const METHOD_SESSION_LIST: &str = "session/list";
-pub const METHOD_SESSION_CONFIG_OPTIONS: &str = "session/config/options";
 pub const METHOD_SESSION_CONFIG_PUT: &str = "session/config/put";
+pub const METHOD_SESSION_ENVIRONMENT_PUT: &str = "session/environment/put";
+pub const METHOD_SESSION_EXTERNAL_START: &str = "session/external/start";
+pub const METHOD_SESSION_EXTERNAL_READ: &str = "session/external/read";
+pub const METHOD_SESSION_EXTERNAL_PUT: &str = "session/external/put";
 pub const METHOD_SESSION_RENAME: &str = "session/rename";
 pub const METHOD_SESSION_METADATA_PUT: &str = "session/metadata/put";
 pub const METHOD_SESSION_RETENTION_PUT: &str = "session/retention/put";
@@ -44,17 +47,16 @@ pub const METHOD_SESSION_RUNS_STEER: &str = "session/runs/steer";
 
 pub const METHOD_SESSION_SKILLS_LIST: &str = "session/skills/list";
 
-// ── Sessions: bindings to universe resources ───────────────────────────────
+// ── Environments ────────────────────────────────────────────────────────────
 
-pub const METHOD_SESSION_PROFILES_APPLY: &str = "session/profiles/apply";
-
-// ── Sessions: environments ──────────────────────────────────────────────────
-
-pub const METHOD_SESSION_ENVIRONMENTS_ACTIVATE: &str = "session/environments/activate";
-pub const METHOD_SESSION_ENVIRONMENTS_DEACTIVATE: &str = "session/environments/deactivate";
-pub const METHOD_ENVIRONMENTS_CREDENTIALS_BIND: &str = "environments/credentials/bind";
-pub const METHOD_ENVIRONMENTS_CREDENTIALS_LIST: &str = "environments/credentials/list";
-pub const METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND: &str = "environments/credentials/unbind";
+pub const METHOD_ENVIRONMENTS_VARIABLES_PUT: &str = "environments/variables/put";
+pub const METHOD_ENVIRONMENTS_VARIABLES_LIST: &str = "environments/variables/list";
+pub const METHOD_ENVIRONMENTS_VARIABLES_DELETE: &str = "environments/variables/delete";
+pub const METHOD_ENVIRONMENTS_WORKSPACES_PUT: &str = "environments/workspaces/put";
+pub const METHOD_ENVIRONMENTS_WORKSPACES_LIST: &str = "environments/workspaces/list";
+pub const METHOD_ENVIRONMENTS_WORKSPACES_DELETE: &str = "environments/workspaces/delete";
+pub const METHOD_ENVIRONMENTS_NETWORK_READ: &str = "environments/network/read";
+pub const METHOD_ENVIRONMENTS_NETWORK_UPDATE: &str = "environments/network/update";
 
 // ── Universe: agent profile catalog ─────────────────────────────────────────
 
@@ -69,6 +71,7 @@ pub const METHOD_PROFILES_READ: &str = "profiles/read";
 pub const METHOD_PROFILES_LIST: &str = "profiles/list";
 pub const METHOD_PROFILES_PUT: &str = "profiles/put";
 pub const METHOD_PROFILES_DELETE: &str = "profiles/delete";
+pub const METHOD_PROFILES_REVISIONS_LIST: &str = "profiles/revisions/list";
 
 // ── Universe: content-addressed storage and VFS ─────────────────────────────
 
@@ -82,9 +85,13 @@ pub const METHOD_VFS_SNAPSHOTS_READ: &str = "vfs/snapshots/read";
 pub const METHOD_VFS_WORKSPACES_CREATE: &str = "vfs/workspaces/create";
 pub const METHOD_VFS_WORKSPACES_READ: &str = "vfs/workspaces/read";
 pub const METHOD_VFS_WORKSPACES_FILES_READ: &str = "vfs/workspaces/files/read";
+pub const METHOD_VFS_WORKSPACES_FILES_UPDATE: &str = "vfs/workspaces/files/update";
 pub const METHOD_VFS_WORKSPACES_LIST: &str = "vfs/workspaces/list";
 pub const METHOD_VFS_WORKSPACES_UPDATE: &str = "vfs/workspaces/update";
 pub const METHOD_VFS_WORKSPACES_DELETE: &str = "vfs/workspaces/delete";
+pub const METHOD_VFS_WORKSPACES_ENVIRONMENTS_LIST: &str = "vfs/workspaces/environments/list";
+pub const METHOD_VFS_WORKSPACES_REVISIONS_LIST: &str = "vfs/workspaces/revisions/list";
+pub const METHOD_VFS_WORKSPACES_REVISIONS_RESTORE: &str = "vfs/workspaces/revisions/restore";
 
 // ── Universe: MCP server catalog ────────────────────────────────────────────
 
@@ -107,13 +114,13 @@ pub const METHOD_ENVIRONMENTS_REGISTERED_PUT: &str = "environments/registered/pu
 pub const METHOD_ENVIRONMENTS_REGISTERED_RELEASE: &str = "environments/registered/release";
 pub const METHOD_ENVIRONMENTS_INGRESS_PUT: &str = "environments/ingress/put";
 pub const METHOD_ENVIRONMENTS_POWER_PUT: &str = "environments/power/put";
+pub const METHOD_ENVIRONMENTS_COMMANDS_START: &str = "environments/commands/start";
+pub const METHOD_ENVIRONMENTS_COMMANDS_READ: &str = "environments/commands/read";
+pub const METHOD_ENVIRONMENTS_COMMANDS_CANCEL: &str = "environments/commands/cancel";
 pub const METHOD_ENVIRONMENTS_PROVIDERS_LIST: &str = "environments/providers/list";
 pub const METHOD_ENVIRONMENTS_PROVIDERS_READ: &str = "environments/providers/read";
 pub const METHOD_ENVIRONMENTS_TEMPLATES_LIST: &str = "environments/templates/list";
 pub const METHOD_ENVIRONMENTS_TEMPLATES_READ: &str = "environments/templates/read";
-pub const METHOD_ENVIRONMENTS_JOBS_CREATE: &str = "environments/jobs/create";
-pub const METHOD_ENVIRONMENTS_JOBS_READ: &str = "environments/jobs/read";
-pub const METHOD_ENVIRONMENTS_JOBS_CANCEL: &str = "environments/jobs/cancel";
 pub const METHOD_ENVIRONMENTS_REGISTRATION_KEYS_CREATE: &str =
     "environments/registration-keys/create";
 pub const METHOD_ENVIRONMENTS_REGISTRATION_KEYS_PUT: &str = "environments/registration-keys/put";

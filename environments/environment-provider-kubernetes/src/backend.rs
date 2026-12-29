@@ -6,6 +6,8 @@ use crate::{
     Backend,
     cache::Cache,
     config::{Config, Template},
+    names::{Names, Resolver, SystemResolver},
+    network::Installation,
     persistent::Live,
     pod,
     resource::{LightspeedEnvironment as Environment, name},
@@ -13,11 +15,12 @@ use crate::{
 use environment_protocol::{
     control::{
         ingress::{EnsureIngressParams, RemoveIngressParams},
+        network::{NetworkSupport, SetTargetNetworkParams},
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, PowerState, TargetObservation,
             TargetOwner, TargetPhase, TargetRef,
         },
-        template::{ListTemplatesParams, ListTemplatesResponse},
+        template::{EnvironmentTemplate, ListTemplatesParams, ListTemplatesResponse},
     },
     error::{PreconditionReason, ProtocolError},
     ids::ProviderTargetId,
@@ -27,6 +30,7 @@ use environment_protocol::{
 use k8s_openapi::api::{
     apps::v1::StatefulSet,
     core::v1::{LocalObjectReference, PersistentVolumeClaim, Pod, Service},
+    networking::v1::NetworkPolicy,
 };
 use kube::{
     Api, Client, ResourceExt,
@@ -78,6 +82,11 @@ pub struct Kubernetes {
     pub(crate) claims: Api<PersistentVolumeClaim>,
     pub(crate) sets: Api<StatefulSet>,
     pub(crate) services: Api<Service>,
+    pub(crate) policies: Api<NetworkPolicy>,
+    pub(crate) installation: Arc<Installation>,
+    /// The administrator says that the cluster enforces network policies.
+    pub(crate) enforced: bool,
+    pub(crate) names: Arc<Names>,
     templates: Arc<Vec<Template>>,
     application: Option<Arc<Application>>,
     pub(crate) pull_secrets: Arc<[LocalObjectReference]>,
@@ -96,7 +105,7 @@ pub(crate) fn delete(uid: &str) -> DeleteParams {
     }
 }
 
-fn unavailable(error: kube::Error) -> ProtocolError {
+pub(crate) fn unavailable(error: kube::Error) -> ProtocolError {
     eprintln!("Kubernetes request failed: {error}");
     ProtocolError::unavailable("workload API unavailable")
 }
@@ -120,10 +129,14 @@ fn observation(
         power: (phase == TargetPhase::Active).then_some(PowerState::Running),
         message: None,
         ingress: None,
+        network: None,
+        mounts: Vec::new(),
     }
 }
 
-async fn bounded<T>(f: impl Future<Output = Result<T, ProtocolError>>) -> Result<T, ProtocolError> {
+pub(crate) async fn bounded<T>(
+    f: impl Future<Output = Result<T, ProtocolError>>,
+) -> Result<T, ProtocolError> {
     tokio::time::timeout(Duration::from_secs(4), f)
         .await
         .map_err(|_| ProtocolError::unavailable("workload API timeout"))?
@@ -145,6 +158,10 @@ impl Kubernetes {
             claims: Api::namespaced(client.clone(), &config.namespace),
             services: Api::namespaced(client.clone(), &config.namespace),
             sets: Api::namespaced(client.clone(), &config.namespace),
+            policies: Api::namespaced(client.clone(), &config.namespace),
+            installation: Arc::new(Installation::new(config.workload_egress)?),
+            enforced: config.network_policies.enforced,
+            names: Arc::new(Names::new(Arc::new(SystemResolver))),
             pods: Api::namespaced(client, &config.namespace),
             templates: Arc::new(config.templates),
             application,
@@ -158,13 +175,19 @@ impl Kubernetes {
         })
     }
 
+    /// Look up names in another way than with the name servers of this Pod.
+    pub fn with_resolver(mut self, resolver: Arc<dyn Resolver>) -> Self {
+        self.names = Arc::new(Names::new(resolver));
+        self
+    }
+
     pub(crate) fn lock(&self, name: &str) -> &Mutex<()> {
         &self.locks[name
             .bytes()
             .fold(0usize, |acc, b| (acc * 31 + b as usize) % self.locks.len())]
     }
 
-    async fn lookup(
+    pub(crate) async fn lookup(
         &self,
         owner: &TargetOwner,
         id: Option<&ProviderTargetId>,
@@ -199,12 +222,19 @@ impl Kubernetes {
         Ok(None)
     }
 
-    async fn inspect(
+    pub(crate) async fn inspect(
         &self,
         owner: TargetOwner,
         cr: Environment,
     ) -> Result<(TargetObservation, Option<SocketAddr>), ProtocolError> {
-        let (mut obs, addr) = self.inspect_workload(owner, &cr).await?;
+        let resource = pod::pod_name(&cr.uid().unwrap_or_default());
+        let ((mut obs, addr), policy) =
+            tokio::try_join!(self.inspect_workload(owner, &cr), async {
+                self.policies.get_opt(&resource).await.map_err(unavailable)
+            },)?;
+        if obs.phase != TargetPhase::Closing {
+            self.observe_policy(&cr, policy.as_ref(), &mut obs);
+        }
         if !matches!(
             obs.phase,
             TargetPhase::Closing | TargetPhase::Closed | TargetPhase::Failed
@@ -384,6 +414,17 @@ impl Backend for Kubernetes {
         }
     }
 
+    fn network_enforced(&self) -> bool {
+        self.enforced
+    }
+
+    async fn set_network(
+        &self,
+        params: SetTargetNetworkParams,
+    ) -> Result<TargetObservation, ProtocolError> {
+        self.change_network(params).await
+    }
+
     async fn ensure_ingress(
         &self,
         params: EnsureIngressParams,
@@ -411,7 +452,12 @@ impl Backend for Kubernetes {
             templates: self
                 .templates
                 .iter()
-                .map(Template::describe)
+                .map(|template| {
+                    Ok(EnvironmentTemplate {
+                        network: self.enforced.then_some(NetworkSupport::Names),
+                        ..template.describe()?
+                    })
+                })
                 .collect::<anyhow::Result<_>>()
                 .map_err(|_| ProtocolError::internal("invalid catalog"))?,
         })
@@ -434,7 +480,10 @@ impl Backend for Kubernetes {
                 .iter()
                 .find(|t| t.template_id == params.template_id.as_str())
                 .ok_or_else(|| ProtocolError::not_found("template not found"))?;
-            let desired = Environment::approved(&params.owner, template.clone());
+            let desired = Environment::approved(&params.owner, template.clone(), params.network);
+            if desired.spec.network.is_some() {
+                self.check_network_is_stored(&desired).await?;
+            }
             let cr = self
                 .environments
                 .create(&Default::default(), &desired)
@@ -445,7 +494,7 @@ impl Backend for Kubernetes {
             let id = ProviderTargetId::new(cr.uid().unwrap_or_default())
                 .map_err(|_| ProtocolError::internal("invalid environment UID"))?;
             let mut created = observation(params.owner, Some(id), TargetPhase::Provisioning);
-            created.message = DescriptiveText::lossy(pod::pending_reason(None));
+            self.observe_policy(&cr, None, &mut created);
             Ok(created)
         })
         .await

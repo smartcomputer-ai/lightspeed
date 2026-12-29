@@ -1,13 +1,9 @@
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
-use async_trait::async_trait;
 use harness::{
-    BlobRef, ContextConfig, ContextEntryInput, ContextEntryKind, ContextMessageRole,
-    CoreAgentCommand, CoreAgentEvent, ModelSelection, ProviderApiKind, RunConfig, RunStatus,
-    SessionConfig, SessionId, WorkspaceAccess, WorkspaceAttachment, WorkspaceAttachmentTarget,
+    BlobRef, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentCommand,
+    CoreAgentEvent, ModelSelection, ProviderApiKind, RunConfig, RunStatus, SessionConfig,
+    SessionId, WorkspaceAttachment,
     storage::{BlobStore, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionStore},
 };
 use llm_runtime::{LlmAdapterRegistry, LlmRuntime, OpenAiResponsesLlmAdapter};
@@ -19,9 +15,7 @@ use tools::{
     toolset::{ToolsetConfig, register_toolset},
 };
 use vfs::{
-    CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-    InlineFile, ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget, VfsCatalogError,
-    VfsPath, VfsWorkspaceId, VfsWorkspaceRecord, VfsWorkspaceStore, create_inline_snapshot,
+    CreateInlineSnapshotRequest, InMemoryWorkspaceStore, InlineFile, create_inline_snapshot,
 };
 
 mod support;
@@ -34,112 +28,12 @@ use support::unstored_openai_responses_client;
 
 const LIVE_MARKER: &str = "LIVE-SKILL-MATRIX-7392";
 
-#[derive(Default)]
-struct LiveVfsCatalog {
-    workspaces: Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-}
-
-#[async_trait]
-impl VfsWorkspaceStore for LiveVfsCatalog {
-    async fn create_workspace(
-        &self,
-        record: CreateVfsWorkspaceRecord,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        let workspace = VfsWorkspaceRecord {
-            workspace_id: record.workspace_id,
-            display_name: record.display_name,
-            base_snapshot_ref: record.base_snapshot_ref,
-            head_snapshot_ref: record.head_snapshot_ref,
-            head_totals: record.head_totals,
-            revision: 0,
-            created_at_ms: record.created_at_ms,
-            updated_at_ms: record.created_at_ms,
-        };
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .insert(workspace.workspace_id.clone(), workspace.clone());
-        Ok(workspace)
-    }
-
-    async fn read_workspace(
-        &self,
-        workspace_id: &VfsWorkspaceId,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .get(workspace_id)
-            .cloned()
-            .ok_or_else(|| VfsCatalogError::NotFound {
-                kind: "workspace",
-                id: workspace_id.to_string(),
-            })
-    }
-
-    async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-        Ok(self
-            .workspaces
-            .lock()
-            .expect("workspace lock")
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    async fn compare_and_set_head(
-        &self,
-        request: CompareAndSetVfsWorkspaceHead,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        let mut workspaces = self.workspaces.lock().expect("workspace lock");
-        let workspace =
-            workspaces
-                .get_mut(&request.workspace_id)
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                })?;
-        if request
-            .expected_revision
-            .is_some_and(|revision| revision != workspace.revision)
-        {
-            return Err(VfsCatalogError::RevisionConflict {
-                workspace_id: request.workspace_id,
-                expected_revision: request.expected_revision.unwrap_or_default(),
-                actual_revision: workspace.revision,
-            });
-        }
-        if let Some(display_name) = request.display_name {
-            workspace.display_name = Some(display_name);
-        }
-        workspace.head_snapshot_ref = request.new_head_snapshot_ref;
-        workspace.head_totals = request.new_head_totals;
-        workspace.revision += 1;
-        workspace.updated_at_ms = request.updated_at_ms;
-        Ok(workspace.clone())
-    }
-
-    async fn delete_workspace(
-        &self,
-        workspace_id: &VfsWorkspaceId,
-    ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-        self.workspaces
-            .lock()
-            .expect("workspace lock")
-            .remove(workspace_id)
-            .ok_or_else(|| VfsCatalogError::NotFound {
-                kind: "workspace",
-                id: workspace_id.to_string(),
-            })
-    }
-}
-
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires OPENAI_API_KEY (costs real money)"]
 async fn openai_responses_live_selects_and_reads_the_matching_skill() {
     let sessions = Arc::new(InMemorySessionStore::new());
     let blobs = Arc::new(InMemoryBlobStore::new());
-    let vfs = Arc::new(LiveVfsCatalog::default());
+    let vfs = Arc::new(InMemoryWorkspaceStore::default());
     let session_id = SessionId::new("session-live-skills");
     sessions
         .create_session(CreateSession {
@@ -156,7 +50,7 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
 
     let snapshot = create_inline_snapshot(blobs.as_ref(), None, CreateInlineSnapshotRequest::new(vec![
             InlineFile::new(
-                "matrix-migration/SKILL.md",
+                ".agents/skills/matrix-migration/SKILL.md",
                 format!(
                     "---\nname: matrix-migration-marker\ndescription: Use when a matrix migration asks for the hidden live activation marker.\nshort_description: Matrix migration marker retrieval\n---\n\n# Matrix migration marker\n\nWhen this skill is loaded for a matrix migration request, reply with exactly MARKER={LIVE_MARKER}.\n"
                 )
@@ -164,13 +58,13 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
             )
             .unwrap(),
             InlineFile::new(
-                "deploy-review/SKILL.md",
+                ".agents/skills/deploy-review/SKILL.md",
                 b"---\nname: deploy-review\ndescription: Use when reviewing deployment risks and rollout plans.\nshort_description: Deployment review\n---\n\nThis is a decoy for deployment risk review. It contains DECOY-DEPLOY-1111 and is not about matrix migration markers.\n"
                     .to_vec(),
             )
             .unwrap(),
             InlineFile::new(
-                "invoice-audit/SKILL.md",
+                ".agents/skills/invoice-audit/SKILL.md",
                 b"---\nname: invoice-audit\ndescription: Use when auditing invoice line items and payment status.\nshort_description: Invoice audit\n---\n\nThis is a decoy for invoice work. It contains DECOY-INVOICE-2222 and is not about matrix migration markers.\n"
                     .to_vec(),
             )
@@ -179,26 +73,12 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
     )
     .await
     .expect("create skill snapshot");
-    let workspace_attachments = vec![WorkspaceAttachment {
-        path: "/skills/system".to_owned(),
-        target: WorkspaceAttachmentTarget::Snapshot {
-            snapshot_ref: snapshot.snapshot_ref.clone(),
-        },
-        access: WorkspaceAccess::Read,
-    }];
+    let (attachment, resolved) =
+        test_support::attach_snapshot(vfs.as_ref(), "skills", &snapshot, "/skills/system").await;
+    let workspace_attachments = vec![attachment];
 
-    let attached_fs = AttachedVfsFileSystem::new(
-        blobs.clone(),
-        vfs.clone(),
-        vec![ResolvedWorkspaceAttachment {
-            path: VfsPath::parse("/skills/system").unwrap(),
-            target: ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                snapshot_ref: snapshot.snapshot_ref,
-            },
-            access: WorkspaceAccess::Read,
-        }],
-    )
-    .expect("attached fs");
+    let attached_fs = AttachedVfsFileSystem::new(blobs.clone(), vfs.clone(), vec![resolved])
+        .expect("attached fs");
     let fs_ctx = FsToolContext::new(Arc::new(attached_fs), blobs.clone()).with_cwd(FsPath::root());
     let model = ModelSelection {
         api_kind: ProviderApiKind::OpenAiResponses,
@@ -228,6 +108,7 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
             session_id: session_id.clone(),
             observed_at_ms: 10,
             command: CoreAgentCommand::OpenSession {
+                origin: Default::default(),
                 config: session_config(model, workspace_attachments),
             },
             max_steps: None,
@@ -280,6 +161,7 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
                 },
                 run_config: run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             max_steps: Some(128),
         })
@@ -312,7 +194,7 @@ async fn openai_responses_live_selects_and_reads_the_matching_skill() {
         selected_call.tool_id().map(|id| id.as_str()),
         Some("vfs.read_file")
     );
-    assert_eq!(selected_call.tool_name.as_str(), "vfs_read_file");
+    assert_eq!(selected_call.tool_name.as_str(), "read_file");
     assert!(
         !read_paths(blobs.as_ref(), &outcome.emitted_entries)
             .await
@@ -334,34 +216,16 @@ fn session_config(
     workspace_attachments: Vec<WorkspaceAttachment>,
 ) -> SessionConfig {
     SessionConfig {
-        model,
-        generation: harness::GenerationConfig {
+        options: harness::ModelOptions {
             max_output_tokens: Some(1024),
-            reasoning_effort: None,
-            tool_choice: None,
-            parallel_tool_use: None,
-            processing_tier: None,
+            ..Default::default()
         },
-        limits: Default::default(),
-        context: ContextConfig {
-            input_limit_tokens: None,
-            compaction: None,
-        },
-        features: harness::FeaturesConfig {
-            vfs: Some(harness::VfsFeature {
-                skills: Some(harness::VfsSkillsConfig {
-                    roots: Some(
-                        workspace_attachments
-                            .iter()
-                            .map(|attachment| attachment.path.clone())
-                            .collect(),
-                    ),
-                }),
-                workspaces: workspace_attachments,
-                ..harness::VfsFeature::default()
-            }),
-            ..harness::FeaturesConfig::default()
-        },
+        workspaces: Some(harness::WorkspacesConfig {
+            attached: workspace_attachments,
+            instructions: false,
+            skills: true,
+        }),
+        ..SessionConfig::new(model)
     }
 }
 

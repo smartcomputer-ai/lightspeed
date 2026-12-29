@@ -812,6 +812,7 @@ mod tests {
                         },
                         run_config: Default::default(),
                         model_facts: Default::default(),
+                        prepare_at_start: false,
                         config_revision: 0,
                         notify_on_terminal: Vec::new(),
                         requested_by: None,

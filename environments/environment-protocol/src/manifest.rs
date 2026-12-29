@@ -19,6 +19,7 @@ use crate::{
     control::{
         handshake::{ControllerInitializeParams, ControllerInitializeResponse},
         ingress::{EnsureIngressParams, RemoveIngressParams},
+        network::SetTargetNetworkParams,
         target::{
             CloseTargetParams, CreateTargetParams, GetTargetParams, SetTargetPowerParams,
             TargetResponse,
@@ -26,6 +27,14 @@ use crate::{
         template::{ListTemplatesParams, ListTemplatesResponse},
     },
     data::{
+        folder::{
+            ApplyFolderChangesParams, ApplyFolderChangesResponse, ConnectFolderParams,
+            DisconnectFolderParams, DisconnectFolderResponse, FolderStatus, ListFoldersParams,
+            ListFoldersResponse, ListMissingContentParams, ListMissingContentResponse,
+            ReadFolderContentParams, ReadFolderContentResponse, ScanFolderParams,
+            ScanFolderResponse, WaitFoldersParams, WaitFoldersResponse, WriteFolderContentParams,
+            WriteFolderContentResponse,
+        },
         fs::{
             CreateDirectoryParams, CreateDirectoryResponse, GetMetadataParams, GetMetadataResponse,
             GlobFilesParams, GlobFilesResponse, ReadDirectoryParams, ReadDirectoryResponse,
@@ -35,25 +44,15 @@ use crate::{
         },
         handshake::{InitializeParams, InitializeResponse},
         idle::{GetIdleParams, GetIdleResponse},
-        job::{
-            CancelJobsParams, CancelJobsResponse, ReadJobsParams, ReadJobsResponse,
-            StartJobsParams, StartJobsResponse,
-        },
         process::{
-            ReadProcessParams, ReadProcessResponse, StartProcessParams, StartProcessResponse,
-            TerminateProcessParams, TerminateProcessResponse, WriteProcessParams,
-            WriteProcessResponse,
+            ReadProcessParams, ReadProcessResponse, StartAndReadProcessParams,
+            StartProcessResponse, TerminateProcessParams, TerminateProcessResponse,
+            WaitProcessesParams, WaitProcessesResponse, WriteProcessParams, WriteProcessResponse,
         },
         scan::{ScanParams, ScanResponse},
         server::{
             ReadServerParams, ReadServerResponse, SendServerParams, SendServerResponse,
             StartServerParams, StartServerResponse, StopServerParams, StopServerResponse,
-        },
-        transfer::{
-            AppendTransferInventoryParams, BeginTransferParams, ListTransferMissingParams,
-            ListTransferMissingResponse, ReadTransferContentParams, ReadTransferContentResponse,
-            ReadTransferInventoryParams, ReadTransferInventoryResponse, TransferOperationParams,
-            TransferStatus, WriteTransferContentParams, WriteTransferContentResponse,
         },
     },
     error::Capability,
@@ -120,9 +119,8 @@ pub enum Family {
     Envelope,
     Env,
     Filesystem,
-    Transfer,
+    Folder,
     Process,
-    Job,
     Server,
     Template,
     Target,
@@ -137,9 +135,8 @@ impl Family {
             Self::Envelope => "envelope",
             Self::Env => "env",
             Self::Filesystem => "filesystem",
-            Self::Transfer => "transfer",
+            Self::Folder => "folder",
             Self::Process => "process",
-            Self::Job => "job",
             Self::Server => "server",
             Self::Template => "template",
             Self::Target => "target",
@@ -152,9 +149,10 @@ impl Family {
 /// Whether a data-plane method counts toward the idle clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Activity {
-    /// Real work: resets `idleForMs`.
+    /// Real work: holds `idleForMs` at zero until it is answered.
     Use,
-    /// Looking, not using: handshakes, idle reports, discovery scans.
+    /// Looking, not using: handshakes, idle reports, discovery scans, waits
+    /// for work that is running anyway.
     Observation,
 }
 
@@ -174,8 +172,8 @@ pub struct MethodSchemas {
     pub response: Option<schemars::Schema>,
 }
 
-/// Re-encode a value through a wire type: decoding enforces the contract
-/// strictly, encoding yields the canonical form.
+/// Re-encode a value through a wire type: decoding enforces the contract,
+/// encoding yields the canonical form without unknown members.
 pub type Normalize = fn(&Value) -> Result<Value, serde_json::Error>;
 
 /// One manifest entry.
@@ -336,8 +334,8 @@ const USE: Option<Activity> = Some(Activity::Use);
 const OBSERVATION: Option<Activity> = Some(Activity::Observation);
 const FILESYSTEM: Option<Capability> = Some(Capability::Filesystem);
 const WRITE: Option<Capability> = Some(Capability::FilesystemWrite);
+const FOLDER: Option<Capability> = Some(Capability::Folder);
 const PROCESS: Option<Capability> = Some(Capability::Process);
-const JOB: Option<Capability> = Some(Capability::Job);
 const SERVER: Option<Capability> = Some(Capability::Server);
 
 requests! {
@@ -361,9 +359,9 @@ requests! {
     }
     FsWriteFile = "fs/writeFile" {
         plane: Data, direction: ClientToServer, family: Filesystem, activity: USE,
-        capability: WRITE, abortable: false,
+        capability: WRITE, abortable: true,
         params: WriteFileParams, response: WriteFileResponse,
-        summary: "Write a file atomically, optionally conditioned on its version.",
+        summary: "Write a file atomically, whole or in parts, optionally conditioned on its version.",
     }
     FsCreateDirectory = "fs/createDirectory" {
         plane: Data, direction: ClientToServer, family: Filesystem, activity: USE,
@@ -373,9 +371,9 @@ requests! {
     }
     FsGetMetadata = "fs/getMetadata" {
         plane: Data, direction: ClientToServer, family: Filesystem, activity: USE,
-        capability: FILESYSTEM, abortable: false,
+        capability: FILESYSTEM, abortable: true,
         params: GetMetadataParams, response: GetMetadataResponse,
-        summary: "Describe one entry.",
+        summary: "Describe one entry, on request with the digest of its content.",
     }
     FsReadDirectory = "fs/readDirectory" {
         plane: Data, direction: ClientToServer, family: Filesystem, activity: USE,
@@ -413,77 +411,77 @@ requests! {
         params: ScanParams, response: ScanResponse,
         summary: "Observe small trees below several roots, each reported on its own.",
     }
-    TransferBegin = "transfer/begin" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: BeginTransferParams, response: TransferStatus,
-        summary: "Start or resume a transfer operation.",
+    FolderConnect = "folder/connect" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ConnectFolderParams, response: FolderStatus,
+        summary: "Connect a folder, or change the settings of one.",
     }
-    TransferAdvance = "transfer/advance" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: TransferOperationParams, response: TransferStatus,
-        summary: "Do a bounded step of scanning or staging work.",
+    FolderList = "folder/list" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ListFoldersParams, response: ListFoldersResponse,
+        summary: "List the connected folders.",
     }
-    TransferGetStatus = "transfer/getStatus" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: TransferOperationParams, response: TransferStatus,
-        summary: "Read an operation's status or receipt.",
+    FolderDisconnect = "folder/disconnect" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: DisconnectFolderParams, response: DisconnectFolderResponse,
+        summary: "Forget a folder and leave its directory as it is.",
     }
-    TransferReadInventory = "transfer/readInventory" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: ReadTransferInventoryParams, response: ReadTransferInventoryResponse,
-        summary: "Read one page of a sealed inventory.",
+    FolderWait = "folder/wait" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: true,
+        params: WaitFoldersParams, response: WaitFoldersResponse,
+        summary: "Wait until one of several folders has changed and settled.",
     }
-    TransferAppend = "transfer/append" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: AppendTransferInventoryParams, response: TransferStatus,
-        summary: "Append incoming inventory entries.",
+    FolderScan = "folder/scan" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ScanFolderParams, response: ScanFolderResponse,
+        summary: "Compare a folder with its common state and report the differences.",
     }
-    TransferListMissing = "transfer/listMissing" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: ListTransferMissingParams, response: ListTransferMissingResponse,
-        summary: "List digests whose content the daemon still needs.",
+    FolderReadContent = "folder/readContent" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ReadFolderContentParams, response: ReadFolderContentResponse,
+        summary: "Read contents that a scan reported.",
     }
-    TransferRead = "transfer/read" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: ReadTransferContentParams, response: ReadTransferContentResponse,
-        summary: "Read captured content by digest.",
+    FolderListMissing = "folder/listMissing" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ListMissingContentParams, response: ListMissingContentResponse,
+        summary: "List digests whose content the daemon needs.",
     }
-    TransferWrite = "transfer/write" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: WriteTransferContentParams, response: WriteTransferContentResponse,
-        summary: "Upload content for a missing digest.",
+    FolderWriteContent = "folder/writeContent" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: WriteFolderContentParams, response: WriteFolderContentResponse,
+        summary: "Send contents for changes to apply.",
     }
-    TransferCommit = "transfer/commit" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: TransferOperationParams, response: TransferStatus,
-        summary: "Finish a ready operation: publish a staged tree, or release a capture.",
-    }
-    TransferAbort = "transfer/abort" {
-        plane: Data, direction: ClientToServer, family: Transfer, activity: USE,
-        capability: FILESYSTEM, abortable: false,
-        params: TransferOperationParams, response: TransferStatus,
-        summary: "Abandon an operation and discard its staging.",
+    FolderApply = "folder/apply" {
+        plane: Data, direction: ClientToServer, family: Folder, activity: OBSERVATION,
+        capability: FOLDER, abortable: false,
+        params: ApplyFolderChangesParams, response: ApplyFolderChangesResponse,
+        summary: "Change entries that are still what the caller expects, and move the common state.",
     }
     ProcessStart = "process/start" {
         plane: Data, direction: ClientToServer, family: Process, activity: USE,
         capability: PROCESS, abortable: false,
-        params: StartProcessParams, response: StartProcessResponse,
-        summary: "Start a process under a caller-chosen handle.",
+        params: StartAndReadProcessParams, response: StartProcessResponse,
+        summary: "Start a process under a caller-chosen handle, optionally with its first read.",
     }
     ProcessRead = "process/read" {
         plane: Data, direction: ClientToServer, family: Process, activity: USE,
         capability: PROCESS, abortable: true,
         params: ReadProcessParams, response: ReadProcessResponse,
         summary: "Wait for and read a page of a process's output and its state.",
+    }
+    ProcessWait = "process/wait" {
+        plane: Data, direction: ClientToServer, family: Process, activity: OBSERVATION,
+        capability: PROCESS, abortable: true,
+        params: WaitProcessesParams, response: WaitProcessesResponse,
+        summary: "Wait until one of several processes is no longer running, without reading them.",
     }
     ProcessWrite = "process/write" {
         plane: Data, direction: ClientToServer, family: Process, activity: USE,
@@ -496,24 +494,6 @@ requests! {
         capability: PROCESS, abortable: false,
         params: TerminateProcessParams, response: TerminateProcessResponse,
         summary: "Interrupt, terminate or kill a process's group.",
-    }
-    JobStart = "job/start" {
-        plane: Data, direction: ClientToServer, family: Job, activity: USE,
-        capability: JOB, abortable: false,
-        params: StartJobsParams, response: StartJobsResponse,
-        summary: "Start jobs, or replay an identical earlier start.",
-    }
-    JobRead = "job/read" {
-        plane: Data, direction: ClientToServer, family: Job, activity: OBSERVATION,
-        capability: JOB, abortable: true,
-        params: ReadJobsParams, response: ReadJobsResponse,
-        summary: "Wait for and read jobs' summaries and output pages.",
-    }
-    JobCancel = "job/cancel" {
-        plane: Data, direction: ClientToServer, family: Job, activity: USE,
-        capability: JOB, abortable: false,
-        params: CancelJobsParams, response: CancelJobsResponse,
-        summary: "Cancel jobs and optionally their dependents.",
     }
     ServerStart = "server/start" {
         plane: Data, direction: ClientToServer, family: Server, activity: USE,
@@ -568,6 +548,12 @@ requests! {
         capability: Some(Capability::Power), abortable: false,
         params: SetTargetPowerParams, response: TargetResponse,
         summary: "Move a target to a power state.",
+    }
+    TargetSetNetwork = "target/setNetwork" {
+        plane: Controller, direction: ClientToServer, family: Target, activity: None,
+        capability: Some(Capability::Network), abortable: false,
+        params: SetTargetNetworkParams, response: TargetResponse,
+        summary: "Replace where a target may connect to.",
     }
     TargetClose = "target/close" {
         plane: Controller, direction: ClientToServer, family: Target, activity: None,
@@ -672,6 +658,14 @@ mod tests {
             find(Plane::Data, FsScan::NAME).unwrap().activity,
             Some(Activity::Observation)
         );
+    }
+
+    #[test]
+    fn watching_processes_can_be_aborted_and_does_not_keep_an_environment_awake() {
+        let spec = find(Plane::Data, ProcessWait::NAME).unwrap();
+        assert_eq!(spec.capability, Some(Capability::Process));
+        assert_eq!(spec.activity, Some(Activity::Observation));
+        assert!(spec.abortable);
     }
 
     #[test]

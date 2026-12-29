@@ -1,13 +1,14 @@
 //! `api` gateway for the Temporal-backed agent workflow.
 
 mod agent_messages;
-mod api_config;
+pub(crate) mod api_config;
 pub(crate) mod authorization;
 mod blobs;
 mod bots_api;
 pub(crate) mod credentials_api;
 pub(super) use bots_api::bot_list_item;
 mod catalogs;
+mod commands;
 mod common;
 mod controller;
 pub(crate) use crate::environments::lifecycle as environment_lifecycle;
@@ -32,15 +33,15 @@ mod transcriptions;
 mod vault_contents;
 pub(crate) use crate::environments::provider_controllers;
 mod run_events;
-mod session_jobs;
+pub(crate) mod session_configs;
 mod session_lifecycle;
 pub(crate) mod session_preparation;
 mod skills;
 mod steering;
 mod vfs_api;
+mod vfs_files;
 mod workflow;
 
-use api_config::harness_session_config_from_api;
 #[cfg(test)]
 use api_config::*;
 use blobs::{compose_blob, has_blobs, put_blobs};
@@ -53,9 +54,7 @@ use credentials_api::{
     require_retrievable_credential,
 };
 pub use environment_lifecycle::ReconcileFailureLog;
-use environment_lifecycle::parse_registry_environment_id;
 use environment_providers::map_environments_error;
-use environments::{activate_environment_command, deactivate_environment_command};
 pub(super) use errors::map_blob_read_error;
 use errors::*;
 use github_api::{
@@ -85,7 +84,10 @@ use skills::skill_list_response;
 use tools::skills::SkillMetadata;
 pub(crate) use vault_contents::universe_vault_views;
 pub(super) use vfs_api::vfs_workspace_view;
-use vfs_api::{commit_vfs_snapshot, read_vfs_snapshot};
+use vfs_api::{
+    commit_vfs_snapshot, list_vfs_workspace_revisions, read_vfs_snapshot, request_author,
+    restore_vfs_workspace_revision,
+};
 pub(crate) use workflow::ExecutionLiveness;
 use workflow::{check_command_status, session_execution_stopped_error};
 
@@ -112,8 +114,8 @@ use harness::{
     BlobRef, BoundWorkflowToolDispatch, CompactionPolicy, ContextEntry, ContextEntryInput,
     ContextEntryKey, ContextEntryKind, ContextMessageRole, CoreAgentCommand, CoreAgentStatus,
     DeclaredSessionWorkflowTools, FunctionToolSpec, ModelSelection, ProviderApiKind, RunConfig,
-    RunId, RunStatus, SessionConfig, SessionId, SubmissionId, ToolChoice, ToolId, ToolKind,
-    ToolParallelism, ToolSpec, WorkflowEndpointRef, WorkflowStartRef, WorkflowToolCompletion,
+    RunId, RunStatus, SessionConfig, SessionId, SubmissionId, ToolId, ToolKind, ToolParallelism,
+    ToolSpec, WorkflowEndpointRef, WorkflowStartRef, WorkflowToolCompletion,
     WorkflowToolCompletionKeySource, WorkflowToolDeclaration, WorkflowToolDefinition,
     WorkflowToolId, WorkflowToolTarget,
     storage::{BlobStore, BlobStoreError, ReadSessionEvents, SessionStore},
@@ -128,12 +130,7 @@ use temporalio_client::{
     errors::WorkflowQueryError, errors::WorkflowStartError,
 };
 use tools::{
-    builtin::{BuiltinTool, BuiltinToolOperation},
     catalog::SKILL_CATALOG_CONTEXT_KEY,
-    environment::jobs::{
-        JOB_RUN_DEADLINE_AFTER_MS, JOB_RUN_WORKFLOW_SEMANTIC_TYPE, JOB_RUN_WORKFLOW_TOOL_ID,
-        JOB_SUBMIT_WORKFLOW_SEMANTIC_TYPE, JOB_SUBMIT_WORKFLOW_TOOL_ID,
-    },
     skills::{SkillCatalogSnapshot, SkillLocation},
     toolset::{
         ToolsetConfig, enable_concurrency_for_workflow_tools, register_toolset,
@@ -145,7 +142,7 @@ use tools::{
     },
 };
 use vfs::{
-    CompareAndSetVfsWorkspaceHead, CreateVfsWorkspaceRecord, VfsCatalogError, VfsSnapshotRecord,
+    CommitWorkspace, CreateVfsWorkspaceRecord, VfsCatalogError, VfsSnapshotRecord,
     VfsSnapshotSource, VfsSnapshotStore, VfsWorkspaceId, VfsWorkspaceRecord, VfsWorkspaceStore,
 };
 
@@ -213,16 +210,29 @@ fn session_retention_view(
 }
 
 pub(super) fn session_summary_view(
-    record: harness::storage::SessionRecord,
+    listed: store_pg::ListedSession,
     root: &harness::storage::SessionRecord,
-    access: ResourceAccessSummary,
 ) -> SessionSummaryView {
+    let store_pg::ListedSession {
+        record,
+        access,
+        profile,
+    } = listed;
     let retention = session_retention_view(&record, root);
     let activity = api_projection::record_activity(&record);
+    let mut details = api_projection::session_summary_details(&record.summary);
+    // The summary knows what the session was configured with last, the row what it uses now.
+    let applied = record.summary.profile.as_ref();
+    details.profile = profile.map(|profile| api::SessionProfileSummary {
+        revision: applied
+            .filter(|applied| applied.profile_id == profile.profile_id.as_str())
+            .and_then(|applied| applied.revision),
+        profile_id: profile.profile_id.as_str().to_owned(),
+        follow: profile.follow,
+    });
     SessionSummaryView {
-        engine: external::engine_view(record.engine),
         revision: record.revision,
-        details: api_projection::session_summary_details(&record.summary),
+        details,
         access,
         id: record.session_id.as_str().to_owned(),
         display_name: record.display_name,
@@ -248,6 +258,23 @@ pub(super) fn session_summary_view(
             .flatten(),
         created_at_ms: record.created_at_ms,
         updated_at_ms: record.updated_at_ms,
+    }
+}
+
+/// `config_revision` is the one of the session's own row. The harness counts its
+/// configurations too, but nobody outside needs that number.
+fn session_mutation_view(loaded: &LoadedSession, config_revision: u64) -> SessionMutationView {
+    SessionMutationView {
+        id: loaded.record.session_id.as_str().to_owned(),
+        lifecycle_status: api_projection::session_lifecycle_status(&loaded.state),
+        activity: api_projection::session_activity(&loaded.state),
+        head_cursor: loaded
+            .record
+            .head
+            .as_ref()
+            .map(|head| event_cursor(head.seq)),
+        config_revision,
+        context_revision: loaded.state.context.revision,
     }
 }
 
@@ -333,7 +360,13 @@ impl GatewayAgentApi {
         let access = self
             .access_summary(&ResourceRef::Session(record.session_id.as_str().to_owned()))
             .await?;
-        Ok(session_summary_view(record, root, access))
+        let profile = self.session_profile(&record.session_id).await?;
+        let listed = store_pg::ListedSession {
+            record,
+            access,
+            profile,
+        };
+        Ok(session_summary_view(listed, root))
     }
 }
 
@@ -871,16 +904,8 @@ impl GatewayAgentApi {
     /// Materialize the session's granted features into the provider-aware
     /// toolset. Absent feature = no tools: capability semantics need no
     /// effective-default resolution here.
-    pub(crate) fn session_toolset_config(
-        session_config: &SessionConfig,
-        include_environment_tools: bool,
-        include_job_read_tool: bool,
-    ) -> ToolsetConfig {
-        session_preparation::SessionPreparationService::session_toolset_config(
-            session_config,
-            include_environment_tools,
-            include_job_read_tool,
-        )
+    pub(crate) fn session_toolset_config(session_config: &SessionConfig) -> ToolsetConfig {
+        session_preparation::SessionPreparationService::session_toolset_config(session_config)
     }
 
     /// Sub-agent run start: identical to the public `session/runs/start`
@@ -1014,6 +1039,7 @@ impl GatewayAgentApi {
             source,
             run_config,
             model_facts: Default::default(),
+            prepare_at_start: false,
         };
         if loaded
             .state
@@ -1038,14 +1064,19 @@ impl GatewayAgentApi {
                 "session is not open: {session_id}"
             )));
         }
-        self.admit_run_model(session_config, &request.run_config)
-            .await?;
-        self.refuse_input_that_cannot_fit(
-            session_config,
-            &request.run_config,
-            request.source.input(),
-        )
-        .await?;
+        let checked = async {
+            self.admit_run_model(session_config, &request.run_config)
+                .await?;
+            let input = request.source.input();
+            self.refuse_input_that_cannot_fit(session_config, &request.run_config, input)
+                .await?;
+            self.refuse_unreadable_input(session_config, &request.run_config, input)
+                .await
+        };
+        if let Err(refusal) = checked.await {
+            self.refuse_unless_config_is_newer(&loaded, &request.run_config, refusal)
+                .await?;
+        }
         let correlation_token = self
             .submit_core_command(&session_id, CoreAgentCommand::RequestRun(request.clone()))
             .await?;
@@ -1055,9 +1086,24 @@ impl GatewayAgentApi {
         Ok(RunStartResponse { run })
     }
 
-    /// The run's model and effort: a model the run names is admitted like a
-    /// session's, with the effort the run will use (its own, else the
-    /// session's); a run effort on the session's model must suit it.
+    /// `refusal` goes by the configuration that the session has now. A run that is still to
+    /// be prepared takes up a newer one first, so then its preparation decides, unless the
+    /// run names its model itself.
+    async fn refuse_unless_config_is_newer(
+        &self,
+        loaded: &LoadedSession,
+        run_config: &harness::RunConfig,
+        refusal: AgentApiError,
+    ) -> Result<(), AgentApiError> {
+        let may_change = run_config.model_override.is_none()
+            && refusal.kind != AgentApiErrorKind::Internal
+            && self.has_newer_config(loaded).await?;
+        if may_change { Ok(()) } else { Err(refusal) }
+    }
+
+    /// The run's model and effort, as far as they are known without asking a provider.
+    /// A model the run names comes with the effort the run will use (its own, else the
+    /// session's). On the session's model only the run's own effort is judged.
     async fn admit_run_model(
         &self,
         config: &harness::SessionConfig,
@@ -1068,13 +1114,34 @@ impl GatewayAgentApi {
                 let effort = run_config
                     .reasoning_effort
                     .as_deref()
-                    .or(config.generation.reasoning_effort.as_deref());
+                    .or(config.options.reasoning_effort.as_deref());
                 self.admit_model(model, effort).await
             }
             None => {
-                self.validate_model_effort(&config.model, run_config.reasoning_effort.as_deref())
+                self.admit_model(&config.model, run_config.reasoning_effort.as_deref())
                     .await
             }
+        }
+    }
+
+    /// Tell the caller at once if the model is already known not to read an attachment.
+    /// What its provider reports is asked for when the run starts, and a refusal then
+    /// fails the run.
+    async fn refuse_unreadable_input(
+        &self,
+        config: &harness::SessionConfig,
+        run_config: &harness::RunConfig,
+        input: &[ContextEntryInput],
+    ) -> Result<(), AgentApiError> {
+        let model = run_config.model_override.as_ref().unwrap_or(&config.model);
+        let known = self
+            .model_discovery
+            .known_facts(&model.provider_id, &model.model, FactsLookup::CachedOnly)
+            .await;
+        let facts = crate::worker::run_model_facts(&known, model, config);
+        match harness::unreadable_input_message(&facts, &model.model, input) {
+            Some(message) => Err(AgentApiError::input_type_unsupported(message)),
+            None => Ok(()),
         }
     }
 
@@ -1125,7 +1192,7 @@ impl GatewayAgentApi {
         if record.engine == harness::storage::SessionEngine::External {
             return Err(AgentApiError::new(
                 AgentApiErrorKind::SessionCapabilityUnavailable,
-                "this control requires the core session engine",
+                "a session with an external agent does not support this",
             ));
         }
         let loaded =
@@ -1169,15 +1236,6 @@ impl GatewayAgentApi {
             })
     }
 
-    async fn project_session_by_id(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<SessionView, AgentApiError> {
-        self.project_session_page_by_id(session_id, DEFAULT_RUN_SUMMARY_LIMIT)
-            .await
-            .map(|(view, _, _)| view)
-    }
-
     async fn project_session_page_by_id(
         &self,
         session_id: &SessionId,
@@ -1193,8 +1251,10 @@ impl GatewayAgentApi {
         let access = self
             .access_summary(&ResourceRef::Session(session_id.as_str().to_owned()))
             .await?;
+        let chosen = self.chosen_config(&loaded).await?;
         self.projector()
             .project_session(ProjectSession {
+                chosen,
                 session_id,
                 state: &loaded.state,
                 record: &loaded.record,
@@ -1206,21 +1266,6 @@ impl GatewayAgentApi {
             .await
     }
 
-    fn session_mutation_view(&self, loaded: &LoadedSession) -> SessionMutationView {
-        SessionMutationView {
-            id: loaded.record.session_id.as_str().to_owned(),
-            lifecycle_status: api_projection::session_lifecycle_status(&loaded.state),
-            activity: api_projection::session_activity(&loaded.state),
-            head_cursor: loaded
-                .record
-                .head
-                .as_ref()
-                .map(|head| event_cursor(head.seq)),
-            config_revision: loaded.state.lifecycle.config_revision,
-            context_revision: loaded.state.context.revision,
-        }
-    }
-
     async fn session_mutation_view_by_id(
         &self,
         session_id: &SessionId,
@@ -1230,7 +1275,8 @@ impl GatewayAgentApi {
             return Ok(external::mutation_view(&record));
         }
         let loaded = self.load_core_state(record).await?;
-        Ok(self.session_mutation_view(&loaded))
+        let config_revision = self.config_revision(session_id).await?;
+        Ok(session_mutation_view(&loaded, config_revision))
     }
 
     /// What a mutation answers with. It never projects the run's events, so a long run
@@ -1419,11 +1465,6 @@ fn declared_workflow_tools_from_api(
                 .map_err(|error| {
                     AgentApiError::invalid_request(format!("invalid workflow tool id: {error}"))
                 })?;
-            if is_core_environment_job_tool_id(tool_id.as_str()) {
-                return Err(AgentApiError::invalid_request(format!(
-                    "workflow tool id {tool_id} is reserved"
-                )));
-            }
             let registry_id =
                 ToolId::try_new(declaration.definition.tool.name).map_err(|error| {
                     AgentApiError::invalid_request(format!(
@@ -1615,56 +1656,27 @@ fn run_terminal_notify_intents(
     }])
 }
 
-fn is_core_environment_job_tool_id(tool_id: &str) -> bool {
-    matches!(
-        tool_id,
-        JOB_SUBMIT_WORKFLOW_TOOL_ID | JOB_RUN_WORKFLOW_TOOL_ID
-    )
-}
-
-fn is_core_environment_job_binding(binding: &harness::WorkflowToolBinding) -> bool {
-    is_core_environment_job_tool_id(binding.definition.workflow_tool_id.as_str())
-}
-
 fn is_core_subagent_binding(binding: &harness::WorkflowToolBinding) -> bool {
     tools::subagents::is_subagent_workflow_tool_id(binding.definition.workflow_tool_id.as_str())
 }
 
 fn validate_code_deadline_for_existing_bindings(
     state: &harness::CoreAgentState,
-    features: &harness::FeaturesConfig,
+    config: &SessionConfig,
 ) -> Result<(), AgentApiError> {
-    let Some(feature) = &features.code_mode else {
+    let Some(code_mode) = &config.tools.code_mode else {
         return Ok(());
     };
     if let Some(binding) = state.workflow_tools.bindings.get(&WorkflowToolId::new(
         tools::code::CODE_EXECUTE_WORKFLOW_TOOL_ID,
     )) && !matches!(binding.completion, WorkflowToolCompletion::Joined { deadline_after_ms: Some(deadline_after_ms), .. }
-            if feature.limits.timeout_ms.saturating_add(tools::code::CODE_EXECUTION_OVERHEAD_MS) <= deadline_after_ms)
+            if code_mode.timeout_ms.saturating_add(tools::code::CODE_EXECUTION_OVERHEAD_MS) <= deadline_after_ms)
     {
         return Err(AgentApiError::invalid_request(
             "code mode timeout exceeds this session's immutable workflow binding deadline",
         ));
     }
     Ok(())
-}
-
-/// The environments a batch of job handles addresses, each authorized once.
-/// A batch names at least one job.
-fn job_environments(
-    method: &str,
-    jobs: &[SessionJobHandleInput],
-) -> Result<Vec<ResourceRef>, AgentApiError> {
-    if jobs.is_empty() {
-        return Err(AgentApiError::invalid_request(format!(
-            "{method} requires at least one job"
-        )));
-    }
-    let environments: BTreeSet<&str> = jobs.iter().map(|job| job.environment_id.as_str()).collect();
-    Ok(environments
-        .into_iter()
-        .map(|id| ResourceRef::Environment(id.to_owned()))
-        .collect())
 }
 
 impl GatewayAgentApi {
@@ -1685,19 +1697,17 @@ impl GatewayAgentApi {
                 workspace_id: params.workspace_id,
             })
             .await?;
-        let manifest =
-            vfs::read_snapshot_manifest(self.store.as_ref(), &workspace.head_snapshot_ref)
-                .await
-                .map_err(map_vfs_read_error)?;
-        let file = match vfs::lookup_snapshot_path(&manifest, &path) {
-            Ok(vfs::VfsNode::File(file)) => file,
+        let entry =
+            vfs::lookup_tree_path(self.store.as_ref(), &workspace.head_snapshot_ref, &path).await;
+        let file = match entry {
+            Ok(vfs::TreeEntry::File(file)) => file,
             Ok(_) => return Err(AgentApiError::invalid_request("path is not a file")),
             Err(vfs::VfsError::NotFound { .. }) => {
                 return Err(AgentApiError::not_found("file not found"));
             }
             Err(error) => return Err(map_vfs_read_error(error)),
         };
-        Ok(file.blob_ref.clone())
+        Ok(file.blob_ref)
     }
 }
 
@@ -2038,7 +2048,7 @@ impl AgentApiService for GatewayAgentApi {
 
     /// Idempotent on a client-supplied session id: when the session already
     /// exists, the existing session view is returned (creation fields such as
-    /// config, metadata, profile, and retention are ignored).
+    /// profile, configuration, metadata and retention are ignored).
     /// This keeps a retried `session/start` + `session/runs/start` pair safe
     /// end to end.
     async fn start_session(
@@ -2143,116 +2153,75 @@ impl AgentApiService for GatewayAgentApi {
         self.delete_profile_record(params).await
     }
 
-    async fn apply_profile(
+    async fn list_profile_revisions(
         &self,
-        params: ProfileApplyParams,
-    ) -> Result<ProfileApplyResponse, AgentApiError> {
+        params: ProfileRevisionListParams,
+    ) -> Result<ProfileRevisionListResponse, AgentApiError> {
         self.authorize_method(
-            METHOD_SESSION_PROFILES_APPLY,
-            Some(ResourceRef::Session(params.session_id.clone())),
+            METHOD_PROFILES_REVISIONS_LIST,
+            Some(ResourceRef::Profile(params.profile_id.as_str().to_owned())),
         )
         .await?;
-        self.apply_profile_to_session(params).await
-    }
-
-    async fn session_config_options(
-        &self,
-        params: SessionConfigOptionsParams,
-    ) -> Result<SessionConfigOptionsResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_SESSION_CONFIG_OPTIONS,
-            Some(ResourceRef::Session(params.session_id.clone())),
-        )
-        .await?;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let record = self.load_session_record(&session_id).await?;
-        if record.engine != harness::storage::SessionEngine::External {
-            return Err(AgentApiError::new(
-                AgentApiErrorKind::SessionCapabilityUnavailable,
-                "live configuration options require an external session",
-            ));
-        }
-        self.discover_external_options(&record).await
+        self.list_profile_revision_records(params).await
     }
 
     async fn put_session_config(
         &self,
-        params: SessionConfigPutParams,
-    ) -> Result<SessionConfigPutResponse, AgentApiError> {
+        params: api::SessionConfigPutParams,
+    ) -> Result<api::SessionConfigPutResponse, AgentApiError> {
         self.authorize_method(
             METHOD_SESSION_CONFIG_PUT,
             Some(ResourceRef::Session(params.session_id.clone())),
         )
         .await?;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let record = self.load_session_record(&session_id).await?;
-        let config = match (record.engine, params.config) {
-            (harness::storage::SessionEngine::Core, SessionConfigDocument::Core(config)) => *config,
-            (
-                harness::storage::SessionEngine::External,
-                SessionConfigDocument::External(config),
-            ) => {
-                return self
-                    .put_external_config(&record, config, params.expected_config_revision)
-                    .await;
-            }
-            _ => return Err(external::config_engine_mismatch()),
-        };
-        let loaded = self.load_core_state(record).await?;
-        if loaded.state.lifecycle.status != CoreAgentStatus::Open {
-            return Err(AgentApiError::rejected(format!(
-                "session is not open: {session_id}"
-            )));
-        }
-        if loaded.state.runs.active.is_some() || !loaded.state.runs.queued.is_empty() {
-            return Err(AgentApiError::rejected(
-                "session config can only change while no run is active or queued",
-            ));
-        }
-        if let Some(expected) = params.expected_config_revision {
-            let actual = loaded.state.lifecycle.config_revision;
-            if expected != actual {
-                return Err(AgentApiError::conflict(format!(
-                    "expected config revision {expected}, got {actual}"
-                )));
-            }
-        }
-        let current_model = model_defaults::current_session_model(&loaded.state)?;
-        let config = harness_session_config_from_api(config, current_model.clone())?;
-        config
-            .validate()
-            .map_err(|error| AgentApiError::invalid_request(error.message()))?;
-        let effort = config.generation.reasoning_effort.as_deref();
-        if config.model == current_model {
-            self.validate_model_effort(&config.model, effort).await?;
-        } else {
-            self.admit_model(&config.model, effort).await?;
-        }
-        let named = api_config::NewlyNamed::in_document(
-            &config.features,
-            loaded
-                .state
-                .lifecycle
-                .config
-                .as_ref()
-                .map(|config| &config.features),
-        );
-        self.validate_session_document(&config.features, &named)
-            .await?;
-        self.prepare_session_operation(
-            &session_id,
-            temporal_workflow::SessionOperation::Configure {
-                config,
-                expected_revision: Some(loaded.state.lifecycle.config_revision),
-            },
+        self.put_session_config_record(params).await
+    }
+
+    async fn put_session_environment(
+        &self,
+        params: api::SessionEnvironmentPutParams,
+    ) -> Result<api::SessionEnvironmentPutResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_SESSION_ENVIRONMENT_PUT,
+            Some(ResourceRef::Session(params.session_id.clone())),
         )
         .await?;
-        let session = self.session_mutation_view_by_id(&session_id).await?;
-        Ok(SessionConfigPutResponse { session })
+        self.put_session_environment_record(params).await
+    }
+
+    /// Idempotent on a client-supplied session id, like `start_session`.
+    async fn start_external_session(
+        &self,
+        params: ExternalSessionStartParams,
+    ) -> Result<SessionStartResponse, AgentApiError> {
+        self.authorize_method(METHOD_SESSION_EXTERNAL_START, None)
+            .await?;
+        self.start_external_session_record(params, session_lifecycle::StoppedExecution::Restart)
+            .await
+    }
+
+    async fn read_external_session(
+        &self,
+        params: ExternalSessionReadParams,
+    ) -> Result<ExternalSessionReadResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_SESSION_EXTERNAL_READ,
+            Some(ResourceRef::Session(params.session_id.clone())),
+        )
+        .await?;
+        self.read_external_options(params).await
+    }
+
+    async fn put_external_session(
+        &self,
+        params: ExternalSessionPutParams,
+    ) -> Result<ExternalSessionPutResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_SESSION_EXTERNAL_PUT,
+            Some(ResourceRef::Session(params.session_id.clone())),
+        )
+        .await?;
+        self.put_external_options(params).await
     }
 
     async fn read_session(
@@ -2355,13 +2324,14 @@ impl AgentApiService for GatewayAgentApi {
                     metadata: params.metadata,
                 },
                 &filter,
+                params.profile_id.as_ref(),
             )
             .await
             .map_err(map_session_store_error)?;
         let mut sessions = Vec::with_capacity(page.sessions.len());
-        for (record, access) in page.sessions {
-            let root = self.load_retention_root(&record).await?;
-            sessions.push(session_summary_view(record, &root, access));
+        for listed in page.sessions {
+            let root = self.load_retention_root(&listed.record).await?;
+            sessions.push(session_summary_view(listed, &root));
         }
         Ok(SessionListResponse {
             sessions,
@@ -2679,6 +2649,7 @@ impl AgentApiService for GatewayAgentApi {
         let access = self
             .access_summary(&ResourceRef::Session(session_id.as_str().to_owned()))
             .await?;
+        let profile = self.session_profile(&session_id).await?;
         let deleted = crate::session_deletion::delete_session_subtree(
             self.store.as_ref(),
             harness::storage::DeleteClosedSessions {
@@ -2693,7 +2664,14 @@ impl AgentApiService for GatewayAgentApi {
         .await
         .map_err(map_session_store_error)?;
         Ok(SessionDeleteResponse {
-            session: session_summary_view(deleted.target, &root, access),
+            session: session_summary_view(
+                store_pg::ListedSession {
+                    record: deleted.target,
+                    access,
+                    profile,
+                },
+                &root,
+            ),
             deleted_session_count: deleted.deleted_session_ids.len() as u64,
         })
     }
@@ -3101,8 +3079,21 @@ impl AgentApiService for GatewayAgentApi {
         })
     }
 
-    async fn start_run(&self, params: RunStartParams) -> Result<RunStartResponse, AgentApiError> {
-        self.start_run_internal(params, None, None).await
+    async fn start_run(
+        &self,
+        mut params: RunStartParams,
+    ) -> Result<RunStartResponse, AgentApiError> {
+        // The same id for both tries, so that a message can't arrive twice.
+        params
+            .submission_id
+            .get_or_insert_with(|| self.allocate_submission_id().as_str().to_owned());
+        let session_id = params.session_id.clone();
+        match self.start_run_internal(params.clone(), None, None).await {
+            Err(error) if self.restarted_if_missing(&session_id, &error).await? => {
+                self.start_run_internal(params, None, None).await
+            }
+            response => response,
+        }
     }
 
     async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse, AgentApiError> {
@@ -3262,50 +3253,22 @@ impl AgentApiService for GatewayAgentApi {
         self.respond_interactions_in(params).await
     }
 
-    async fn steer_run(&self, params: RunSteerParams) -> Result<RunSteerResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_SESSION_RUNS_STEER,
-            Some(ResourceRef::Session(params.session_id.clone())),
-        )
-        .await?;
-        let session_id = SessionId::try_new(params.session_id.clone()).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let requested_run_id = parse_api_run_id(&params.run_id)?;
-        let queued_run_id = steering::queued_source(&params, requested_run_id)?;
-        let submission_id = if let Some(queued_run_id) = queued_run_id {
-            self.authorize_method(
-                METHOD_SESSION_RUNS_CANCEL,
-                Some(ResourceRef::Session(params.session_id.clone())),
-            )
-            .await?;
-            harness::queued_steering_submission_id(queued_run_id)
-        } else {
-            match params.submission_id.clone() {
-                Some(submission_id) => caller_submission_id(submission_id)?,
-                None => self.allocate_submission_id(),
-            }
-        };
-        let record = self.load_session_record(&session_id).await?;
-        if record.engine == harness::storage::SessionEngine::External {
-            return self
-                .steer_external_run(
-                    &record,
-                    requested_run_id,
-                    &params,
-                    submission_id,
-                    queued_run_id,
-                )
-                .await;
+    async fn steer_run(
+        &self,
+        mut params: RunSteerParams,
+    ) -> Result<RunSteerResponse, AgentApiError> {
+        if params.queued_run_id.is_none() {
+            params
+                .submission_id
+                .get_or_insert_with(|| self.allocate_submission_id().as_str().to_owned());
         }
-        self.steer_native_run(
-            record,
-            requested_run_id,
-            params,
-            submission_id,
-            queued_run_id,
-        )
-        .await
+        let session_id = params.session_id.clone();
+        match self.steer_run_once(params.clone()).await {
+            Err(error) if self.restarted_if_missing(&session_id, &error).await? => {
+                self.steer_run_once(params).await
+            }
+            response => response,
+        }
     }
 
     async fn list_skills(
@@ -3535,138 +3498,154 @@ impl AgentApiService for GatewayAgentApi {
         self.put_environment_power_record(params).await
     }
 
-    async fn activate_session_environment(
+    async fn put_environment_variables(
         &self,
-        params: SessionEnvironmentActivateParams,
-    ) -> Result<SessionEnvironmentActivateResponse, AgentApiError> {
+        params: EnvironmentVariablePutParams,
+    ) -> Result<EnvironmentVariablePutResponse, AgentApiError> {
         self.authorize_method(
-            METHOD_SESSION_ENVIRONMENTS_ACTIVATE,
-            Some(ResourceRef::Session(params.session_id.clone())),
-        )
-        .await?;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let environment_id = parse_registry_environment_id(params.environment_id)?;
-        let loaded = self.load_session_state(&session_id).await?;
-        self.require_open_idle_session(&session_id, &loaded, "environment activation")?;
-        self.selectable_environment_for_session(&loaded.state, &environment_id)
-            .await?;
-
-        if loaded.state.environment.active_environment_id.as_ref() != Some(&environment_id) {
-            let correlation_token = self
-                .submit_core_command(
-                    &session_id,
-                    activate_environment_command(environment_id.clone()),
-                )
-                .await?;
-            self.wait_for_active_environment(
-                &session_id,
-                Some(&environment_id),
-                &correlation_token,
-            )
-            .await?;
-        }
-        Ok(SessionEnvironmentActivateResponse {
-            session: self.project_session_by_id(&session_id).await?,
-        })
-    }
-
-    async fn deactivate_session_environment(
-        &self,
-        params: SessionEnvironmentDeactivateParams,
-    ) -> Result<SessionEnvironmentDeactivateResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_SESSION_ENVIRONMENTS_DEACTIVATE,
-            Some(ResourceRef::Session(params.session_id.clone())),
-        )
-        .await?;
-        let session_id = SessionId::try_new(params.session_id).map_err(|error| {
-            AgentApiError::invalid_request(format!("invalid session id: {error}"))
-        })?;
-        let loaded = self.load_session_state(&session_id).await?;
-        self.require_open_idle_session(&session_id, &loaded, "environment deactivation")?;
-
-        if loaded.state.environment.active_environment_id.is_some() {
-            let correlation_token = self
-                .submit_core_command(&session_id, deactivate_environment_command())
-                .await?;
-            self.wait_for_active_environment(&session_id, None, &correlation_token)
-                .await?;
-        }
-        Ok(SessionEnvironmentDeactivateResponse {
-            session: self.project_session_by_id(&session_id).await?,
-        })
-    }
-
-    async fn bind_environment_credential(
-        &self,
-        params: EnvironmentCredentialBindParams,
-    ) -> Result<EnvironmentCredentialBindResponse, AgentApiError> {
-        self.authorize_method(
-            METHOD_ENVIRONMENTS_CREDENTIALS_BIND,
+            METHOD_ENVIRONMENTS_VARIABLES_PUT,
             Some(ResourceRef::Environment(params.environment_id.clone())),
         )
         .await?;
-        self.bind_environment_credential_record(params).await
+        self.environment_service().variables().put(params).await
     }
 
-    async fn list_environment_credentials(
+    async fn list_environment_variables(
         &self,
-        params: EnvironmentCredentialListParams,
-    ) -> Result<EnvironmentCredentialListResponse, AgentApiError> {
+        params: EnvironmentVariableListParams,
+    ) -> Result<EnvironmentVariableListResponse, AgentApiError> {
         self.authorize_method(
-            METHOD_ENVIRONMENTS_CREDENTIALS_LIST,
+            METHOD_ENVIRONMENTS_VARIABLES_LIST,
             Some(ResourceRef::Environment(params.environment_id.clone())),
         )
         .await?;
-        self.list_environment_credential_records(params).await
+        self.environment_service().variables().list(params).await
     }
 
-    async fn unbind_environment_credential(
+    async fn delete_environment_variable(
         &self,
-        params: EnvironmentCredentialUnbindParams,
-    ) -> Result<EnvironmentCredentialUnbindResponse, AgentApiError> {
+        params: EnvironmentVariableDeleteParams,
+    ) -> Result<EnvironmentVariableDeleteResponse, AgentApiError> {
         self.authorize_method(
-            METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND,
+            METHOD_ENVIRONMENTS_VARIABLES_DELETE,
             Some(ResourceRef::Environment(params.environment_id.clone())),
         )
         .await?;
-        self.unbind_environment_credential_record(params).await
+        self.environment_service().variables().delete(params).await
     }
 
-    async fn create_environment_jobs(
+    async fn list_vfs_workspace_environments(
         &self,
-        params: EnvironmentJobCreateParams,
-    ) -> Result<EnvironmentJobCreateResponse, AgentApiError> {
+        params: VfsWorkspaceEnvironmentListParams,
+    ) -> Result<VfsWorkspaceEnvironmentListResponse, AgentApiError> {
         self.authorize_method(
-            METHOD_ENVIRONMENTS_JOBS_CREATE,
+            METHOD_VFS_WORKSPACES_ENVIRONMENTS_LIST,
+            Some(ResourceRef::Workspace(params.workspace_id.clone())),
+        )
+        .await?;
+        self.environment_service()
+            .workspaces()
+            .list_environments(params)
+            .await
+    }
+
+    async fn put_environment_workspaces(
+        &self,
+        params: EnvironmentWorkspacePutParams,
+    ) -> Result<EnvironmentWorkspacePutResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_WORKSPACES_PUT,
             Some(ResourceRef::Environment(params.environment_id.clone())),
         )
         .await?;
-        self.create_environment_job_records(params).await
+        self.environment_service().workspaces().put(params).await
     }
 
-    async fn read_environment_jobs(
+    async fn list_environment_workspaces(
         &self,
-        params: EnvironmentJobReadParams,
-    ) -> Result<EnvironmentJobReadResponse, AgentApiError> {
-        for environment in job_environments(METHOD_ENVIRONMENTS_JOBS_READ, &params.jobs)? {
-            self.authorize_method(METHOD_ENVIRONMENTS_JOBS_READ, Some(environment))
-                .await?;
-        }
-        self.read_environment_job_records(params).await
+        params: EnvironmentWorkspaceListParams,
+    ) -> Result<EnvironmentWorkspaceListResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_WORKSPACES_LIST,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        self.environment_service().workspaces().list(params).await
     }
 
-    async fn cancel_environment_jobs(
+    async fn delete_environment_workspace(
         &self,
-        params: EnvironmentJobCancelParams,
-    ) -> Result<EnvironmentJobCancelResponse, AgentApiError> {
-        for environment in job_environments(METHOD_ENVIRONMENTS_JOBS_CANCEL, &params.jobs)? {
-            self.authorize_method(METHOD_ENVIRONMENTS_JOBS_CANCEL, Some(environment))
-                .await?;
-        }
-        self.cancel_environment_job_records(params).await
+        params: EnvironmentWorkspaceDeleteParams,
+    ) -> Result<EnvironmentWorkspaceDeleteResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_WORKSPACES_DELETE,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        self.environment_service().workspaces().delete(params).await
+    }
+
+    async fn read_environment_network(
+        &self,
+        params: EnvironmentNetworkReadParams,
+    ) -> Result<EnvironmentNetworkReadResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_NETWORK_READ,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        self.environment_service().networks().read(params).await
+    }
+
+    async fn update_environment_network(
+        &self,
+        params: EnvironmentNetworkUpdateParams,
+    ) -> Result<EnvironmentNetworkUpdateResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_NETWORK_UPDATE,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        self.environment_service().networks().update(params).await
+    }
+
+    async fn start_environment_command(
+        &self,
+        params: EnvironmentCommandStartParams,
+    ) -> Result<EnvironmentCommandStartResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_COMMANDS_START,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        let command = self.environment_commands().start(params).await?;
+        Ok(EnvironmentCommandStartResponse { command })
+    }
+
+    async fn read_environment_command(
+        &self,
+        params: EnvironmentCommandReadParams,
+    ) -> Result<EnvironmentCommandReadResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_COMMANDS_READ,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        let command = self.environment_commands().read(params).await?;
+        Ok(EnvironmentCommandReadResponse { command })
+    }
+
+    async fn cancel_environment_command(
+        &self,
+        params: EnvironmentCommandCancelParams,
+    ) -> Result<EnvironmentCommandCancelResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_ENVIRONMENTS_COMMANDS_CANCEL,
+            Some(ResourceRef::Environment(params.environment_id.clone())),
+        )
+        .await?;
+        let command = self.environment_commands().cancel(params).await?;
+        Ok(EnvironmentCommandCancelResponse { command })
     }
 
     async fn list_available_environment_providers(
@@ -3807,6 +3786,24 @@ impl AgentApiService for GatewayAgentApi {
         })
     }
 
+    async fn update_vfs_workspace_files(
+        &self,
+        params: VfsWorkspaceFilesUpdateParams,
+    ) -> Result<VfsWorkspaceFilesUpdateResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_VFS_WORKSPACES_FILES_UPDATE,
+            Some(ResourceRef::Workspace(params.workspace_id.clone())),
+        )
+        .await?;
+        let store = self.store.as_ref();
+        let workspace =
+            vfs_files::update_workspace_files(store, Some(store), store, request_author(), params)
+                .await?;
+        Ok(VfsWorkspaceFilesUpdateResponse {
+            workspace: vfs_workspace_view(workspace),
+        })
+    }
+
     async fn delete_vfs_workspace(
         &self,
         params: VfsWorkspaceDeleteParams,
@@ -3818,6 +3815,35 @@ impl AgentApiService for GatewayAgentApi {
         .await?;
         let workspace = self.delete_vfs_workspace_record(params).await?;
         Ok(VfsWorkspaceDeleteResponse {
+            workspace: vfs_workspace_view(workspace),
+        })
+    }
+
+    async fn list_vfs_workspace_revisions(
+        &self,
+        params: VfsWorkspaceRevisionListParams,
+    ) -> Result<VfsWorkspaceRevisionListResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_VFS_WORKSPACES_REVISIONS_LIST,
+            Some(ResourceRef::Workspace(params.workspace_id.clone())),
+        )
+        .await?;
+        list_vfs_workspace_revisions(self.store.as_ref(), params).await
+    }
+
+    async fn restore_vfs_workspace_revision(
+        &self,
+        params: VfsWorkspaceRevisionRestoreParams,
+    ) -> Result<VfsWorkspaceRevisionRestoreResponse, AgentApiError> {
+        self.authorize_method(
+            METHOD_VFS_WORKSPACES_REVISIONS_RESTORE,
+            Some(ResourceRef::Workspace(params.workspace_id.clone())),
+        )
+        .await?;
+        let store = self.store.as_ref();
+        let workspace =
+            restore_vfs_workspace_revision(store, store, request_author(), params).await?;
+        Ok(VfsWorkspaceRevisionRestoreResponse {
             workspace: vfs_workspace_view(workspace),
         })
     }
@@ -4653,35 +4679,6 @@ impl GatewayAgentApi {
     ) -> Result<EnvironmentTemplateReadResponse, AgentApiError> {
         self.environment_service()
             .read_environment_template_record(params)
-            .await
-    }
-}
-
-impl GatewayAgentApi {
-    pub(super) async fn bind_environment_credential_record(
-        &self,
-        params: EnvironmentCredentialBindParams,
-    ) -> Result<EnvironmentCredentialBindResponse, AgentApiError> {
-        self.environment_service()
-            .bind_environment_credential_record(params)
-            .await
-    }
-
-    pub(super) async fn list_environment_credential_records(
-        &self,
-        params: EnvironmentCredentialListParams,
-    ) -> Result<EnvironmentCredentialListResponse, AgentApiError> {
-        self.environment_service()
-            .list_environment_credential_records(params)
-            .await
-    }
-
-    pub(super) async fn unbind_environment_credential_record(
-        &self,
-        params: EnvironmentCredentialUnbindParams,
-    ) -> Result<EnvironmentCredentialUnbindResponse, AgentApiError> {
-        self.environment_service()
-            .unbind_environment_credential_record(params)
             .await
     }
 }

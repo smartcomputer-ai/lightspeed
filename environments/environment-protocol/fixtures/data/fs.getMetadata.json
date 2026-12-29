@@ -1,7 +1,8 @@
 {
   "params": {
     "path": "/workspace/link",
-    "followSymlinks": true
+    "followSymlinks": true,
+    "includeDigest": true
   },
   "response": {
     "metadata": {
@@ -11,7 +12,8 @@
       "modifiedAtMs": 1761400000000,
       "createdAtMs": 1761300000000,
       "version": "v1:1761400000000000000:1024:42"
-    }
+    },
+    "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
   },
   "error": {
     "code": -32003,

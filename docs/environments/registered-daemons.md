@@ -102,11 +102,16 @@ the Deployment example below does. For upgrades outside containers, see
 A machine can also offer
 [installed agents](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment),
 such as Codex, and MCP servers that run on the machine. Install the programs in
-the image or on the VM and configure their credentials. Then describe how to
-start them in `servers.json` in the daemon's state directory: agents under
-`agentServers`, MCP servers under `mcpServers`. The
+the image or on the VM. Then describe how to start them in `servers.json` in the
+daemon's state directory: agents under `agentServers`, MCP servers under
+`mcpServers`. The
 [protocol reference](../reference/environment-protocol.md#configured-servers)
 shows the format.
+
+Give them their credentials on the machine, or as [variables](variables.md) of the
+environment, which they get at their start. If two agents of the same kind need
+different accounts, set two variables, and let `envFrom` say [which one each
+reads](variables.md#use-two-accounts-on-one-machine).
 
 Restart the daemon to apply changes. This ends running server processes. A
 session with an installed agent then continues only if the agent can load the
@@ -232,10 +237,10 @@ for i in 0 1 2; do
 done
 ```
 
-The environment exists at once and shows as `away`. Profiles and credential
-bindings can already refer to its ID. The first daemon that uses the key and the
-declared name takes the environment, and from then on reconnects with its own
-identity. The daemon's name is `LIGHTSPEED_ENVD_REGISTRATION_NAME`: the pod name
+The environment exists at once and shows as `away`. Profiles can already refer to
+its ID, and you can set its [variables](variables.md). The first daemon that uses the
+key and the declared name takes the environment, and from then on reconnects with its
+own identity. The daemon's name is `LIGHTSPEED_ENVD_REGISTRATION_NAME`: the pod name
 in the StatefulSet above, and the host name in the systemd unit below.
 
 You can repeat a declaration to change its display name or metadata. The key and
@@ -259,10 +264,10 @@ the old daemon, and release the environment:
 lightspeed environment release runner-1
 ```
 
-This disconnects the old daemon. The environment keeps its ID, credential
-bindings and profile references, and the waiting machine takes it with its next
-attempt. Do not start the old daemon with the key again, because it could take
-the environment back.
+This disconnects the old daemon. The environment keeps its ID, its variables and the
+profiles that refer to it, and the waiting machine takes it with its next attempt. Do
+not start the old daemon with the key again, because it could take the environment
+back.
 
 ### Limits of a declaration
 

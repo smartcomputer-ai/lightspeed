@@ -440,8 +440,10 @@ async fn deployment_content_copy() -> anyhow::Result<()> {
         assert_eq!(target.read_bytes(&leaf).await?, bytes);
         target.read_snapshot(&snapshot.snapshot_ref).await?;
         assert_eq!(
-            vfs::read_snapshot_manifest(target.as_ref(), &snapshot.snapshot_ref).await?,
-            snapshot.manifest
+            vfs::list_tree(target.as_ref(), &snapshot.snapshot_ref)
+                .await?
+                .len(),
+            3
         );
         assert_eq!(target.read_bytes(&file).await?, b"file");
         anyhow::Ok(())

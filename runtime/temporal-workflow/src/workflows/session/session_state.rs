@@ -19,18 +19,13 @@ impl AgentSessionWorkflow {
         self.pending_admissions
             .iter()
             .filter_map(SessionAdmission::core)
-            .chain(
-                self.run_preparation
-                    .iter()
-                    .map(|preparation| &preparation.admission),
-            )
             .filter_map(|admission| drive::command_submission_id(&admission.command))
             .collect()
     }
 
     pub fn queue_admission(&mut self, admission: AgentAdmission) {
         self.pending_admissions
-            .push(SessionAdmission::Core(admission));
+            .push(SessionAdmission::Core(Box::new(admission)));
     }
 
     /// Inbound push delivery converges on ordinary promise resolution
@@ -191,12 +186,18 @@ impl AgentSessionWorkflow {
             CoreAgentEvent::Promise(harness::PromiseEvent::Failed {
                 promise_id,
                 error_ref: Some(error_ref),
+                ..
             }) if *error_ref == harness::promise_deadline_exceeded_ref() => promise_id,
             _ => return,
         };
         let Some(promise) = self.core_state.promises.promises.get(promise_id) else {
             return;
         };
+        if promise.source.is_process() {
+            let source = promise.source.clone();
+            command_watch::queue_stop(self, &source);
+            return;
+        }
         self.pending_promise_cancellations
             .push(PendingPromiseCancellation {
                 promise_id: promise_id.as_str().to_owned(),
@@ -260,8 +261,7 @@ impl AgentSessionWorkflow {
             initialized: self.initialized,
             ready: self.ready,
             setup_error: self.setup_error.clone(),
-            pending_admissions: self.pending_admissions.len()
-                + usize::from(self.run_preparation.is_some()),
+            pending_admissions: self.pending_admissions.len(),
             pending_submission_ids: self.pending_submission_ids(),
             pending_tool_batch_unparks: self.pending_tool_batch_unparks.len(),
             active_waits: usize::from(awaits::parked_tool_batch(&self.core_state).is_some())

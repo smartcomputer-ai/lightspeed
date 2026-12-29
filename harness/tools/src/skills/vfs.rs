@@ -108,9 +108,6 @@ pub enum SkillVfsRootError {
     #[error("duplicate VFS skill root id {root_id}")]
     DuplicateRootId { root_id: String },
 
-    #[error("invalid configured VFS skill root {root}: {message}")]
-    InvalidConfiguredRoot { root: String, message: String },
-
     #[error("VFS skill root {root_id} at {root_path} is not under a workspace attachment")]
     UnattachedRoot { root_id: String, root_path: VfsPath },
 
@@ -171,65 +168,26 @@ pub async fn resolve_attached_vfs_skill_roots(
     })
 }
 
-pub fn configured_vfs_skill_root_specs(
+/// The folders with skills in each attached workspace.
+pub fn workspace_skill_root_specs(
     attachments: &[ResolvedWorkspaceAttachment],
-    roots: Option<&[String]>,
-) -> Result<Vec<VfsSkillRootSpec>, SkillVfsRootError> {
-    let defaults;
-    let roots = match roots {
-        Some(roots) => roots,
-        None => {
-            defaults = attachments
-                .iter()
-                .flat_map(|attachment| {
-                    [".agents/skills", ".lightspeed/skills"].map(|suffix| {
-                        format!(
-                            "{}/{suffix}",
-                            attachment.path.as_str().trim_end_matches('/')
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            &defaults
-        }
-    };
-    roots
+) -> Vec<VfsSkillRootSpec> {
+    attachments
         .iter()
-        .map(|root| {
-            let path =
-                VfsPath::parse(root).map_err(|error| SkillVfsRootError::InvalidConfiguredRoot {
-                    root: root.clone(),
-                    message: error.to_string(),
-                })?;
-            let trust = if path.as_str() == "/skills/system" {
-                SkillTrustLevel::System
-            } else if attachment_for_root(attachments, &path).is_some_and(|attachment| {
-                matches!(
-                    attachment.target,
-                    ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { .. }
+        .flat_map(|attachment| {
+            [".agents/skills", ".lightspeed/skills"].map(|suffix| {
+                let base = attachment.path.as_str().trim_end_matches('/');
+                let path = VfsPath::parse(format!("{base}/{suffix}"))
+                    .expect("conventional VFS skill root path");
+                VfsSkillRootSpec::new(
+                    format!("workspace-{}", path.components().join("-")),
+                    path,
+                    SkillTrustLevel::Project,
+                    SkillScope::Global,
                 )
-            }) {
-                SkillTrustLevel::Project
-            } else {
-                SkillTrustLevel::User
-            };
-            Ok(VfsSkillRootSpec::new(
-                root_id_for_vfs_path("config", &path),
-                path,
-                trust,
-                SkillScope::Global,
-            ))
+            })
         })
         .collect()
-}
-
-fn root_id_for_vfs_path(prefix: &str, path: &VfsPath) -> String {
-    let suffix = path.components().join("-");
-    if suffix.is_empty() {
-        prefix.to_owned()
-    } else {
-        format!("{prefix}-{suffix}")
-    }
 }
 
 fn validate_specs(specs: &[VfsSkillRootSpec]) -> Result<(), SkillVfsRootError> {
@@ -262,12 +220,6 @@ async fn resolve_root(
         }
     })?;
     let source = match &attachment.target {
-        ResolvedWorkspaceAttachmentTarget::AvailableSnapshot { snapshot_ref } => {
-            SkillCatalogRootSource::AttachedSnapshot {
-                snapshot_ref: snapshot_ref.clone(),
-                attachment_path: attachment.path.clone(),
-            }
-        }
         ResolvedWorkspaceAttachmentTarget::AvailableWorkspace { workspace } => {
             SkillCatalogRootSource::AttachedWorkspace {
                 workspace_id: workspace.workspace_id.clone(),
@@ -293,102 +245,26 @@ fn attachment_for_root<'a>(
 ) -> Option<&'a ResolvedWorkspaceAttachment> {
     attachments
         .iter()
-        .find(|attachment| vfs_path_starts_with(root_path, &attachment.path))
-}
-
-fn vfs_path_starts_with(path: &VfsPath, base: &VfsPath) -> bool {
-    let path_components = path.components();
-    let base_components = base.components();
-    base_components.len() <= path_components.len()
-        && base_components
-            .iter()
-            .zip(path_components.iter())
-            .all(|(base, path)| base == path)
+        .find(|attachment| root_path.starts_with(&attachment.path))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
 
-    use async_trait::async_trait;
-    use harness::{WorkspaceAccess, WorkspaceAttachmentTarget, storage::InMemoryBlobStore};
+    use harness::{WorkspaceAccess, storage::InMemoryBlobStore};
     use vfs::{
-        CompareAndSetVfsWorkspaceHead, CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord,
-        InlineFile, ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget,
-        VfsCatalogError, VfsWorkspaceRecord, create_inline_snapshot,
+        CreateInlineSnapshotRequest, CreateVfsWorkspaceRecord, InMemoryWorkspaceStore, InlineFile,
+        ResolvedWorkspaceAttachment, ResolvedWorkspaceAttachmentTarget, RevisionAuthor,
+        create_inline_snapshot,
     };
 
     use super::*;
     use crate::skills::{SkillLocation, build_skill_catalog};
 
     #[tokio::test]
-    async fn resolves_snapshot_attachment_as_skill_catalog_root() {
-        let blobs = Arc::new(InMemoryBlobStore::new());
-        let workspace_store = Arc::new(TestWorkspaceStore::default());
-        let snapshot = create_inline_snapshot(
-            blobs.as_ref(),
-            None,
-            CreateInlineSnapshotRequest::new(vec![skill_file(
-                "review/SKILL.md",
-                "review",
-                "Use when reviewing.",
-            )]),
-        )
-        .await
-        .expect("snapshot");
-        let attachments = vec![resolved_attachment(
-            "/skills/system",
-            ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                snapshot_ref: snapshot.snapshot_ref.clone(),
-            },
-            WorkspaceAccess::Read,
-        )];
-
-        let resolved = resolve_attached_vfs_skill_roots(
-            blobs.clone(),
-            workspace_store,
-            attachments,
-            vec![VfsSkillRootSpec::new(
-                "system",
-                VfsPath::parse("/skills/system").unwrap(),
-                SkillTrustLevel::System,
-                SkillScope::Global,
-            )],
-        )
-        .await
-        .expect("resolve roots");
-
-        assert_eq!(resolved.roots().len(), 1);
-        assert_eq!(resolved.roots()[0].root_path.as_str(), "/skills/system");
-        assert!(matches!(
-            resolved.roots()[0].source,
-            SkillCatalogRootSource::AttachedSnapshot { .. }
-        ));
-
-        let inputs = resolved.inputs();
-        let build = build_skill_catalog(blobs.as_ref(), None, &inputs)
-            .await
-            .expect("build catalog");
-
-        assert_eq!(build.catalog.skills.len(), 1);
-        assert_eq!(build.catalog.skills[0].name, "review");
-        assert!(matches!(
-            &build.catalog.skills[0].location,
-            SkillLocation::AttachedSnapshot {
-                source_snapshot_ref,
-                source_attachment_path,
-                skill_doc_path,
-                ..
-            } if source_snapshot_ref == &snapshot.snapshot_ref
-                && source_attachment_path.as_str() == "/skills/system"
-                && skill_doc_path.as_str() == "/skills/system/review/SKILL.md"
-        ));
-    }
-
-    #[tokio::test]
     async fn resolves_workspace_subpath_root_with_observed_head() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let workspace_store = Arc::new(TestWorkspaceStore::default());
+        let workspace_store = Arc::new(InMemoryWorkspaceStore::default());
         let snapshot = create_inline_snapshot(
             blobs.as_ref(),
             None,
@@ -407,7 +283,8 @@ mod tests {
                 display_name: None,
                 base_snapshot_ref: Some(snapshot.snapshot_ref.clone()),
                 head_snapshot_ref: snapshot.snapshot_ref.clone(),
-                head_totals: snapshot.manifest.totals.clone(),
+                head_totals: snapshot.totals,
+                author: RevisionAuthor::System,
                 created_at_ms: 1,
             })
             .await
@@ -465,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_unattached_skill_root() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let workspace_store = Arc::new(TestWorkspaceStore::default());
+        let workspace_store = Arc::new(InMemoryWorkspaceStore::default());
 
         let result = resolve_attached_vfs_skill_roots(
             blobs,
@@ -493,13 +370,11 @@ mod tests {
     async fn unavailable_attachment_becomes_a_source_warning_without_a_root() {
         let resolved = resolve_attached_vfs_skill_roots(
             Arc::new(InMemoryBlobStore::new()),
-            Arc::new(TestWorkspaceStore::default()),
+            Arc::new(InMemoryWorkspaceStore::default()),
             vec![resolved_attachment(
                 "/skills/system",
                 ResolvedWorkspaceAttachmentTarget::Unavailable {
-                    declared_target: WorkspaceAttachmentTarget::Workspace {
-                        workspace_id: "deleted".to_owned(),
-                    },
+                    workspace_id: "deleted".to_owned(),
                     reason: "workspace was deleted".to_owned(),
                 },
                 WorkspaceAccess::Edit,
@@ -525,72 +400,30 @@ mod tests {
     }
 
     #[test]
-    fn default_skill_roots_cover_attachments_and_explicit_roots_replace_defaults() {
-        let attachments = ["/", "/workspace"].map(|path| {
+    fn skill_roots_cover_every_attached_workspace() {
+        let attachments = ["/notes", "/docs"].map(|path| {
             resolved_attachment(
                 path,
-                ResolvedWorkspaceAttachmentTarget::AvailableSnapshot {
-                    snapshot_ref: harness::BlobRef::from_bytes(b"snapshot"),
+                ResolvedWorkspaceAttachmentTarget::Unavailable {
+                    workspace_id: "any".to_owned(),
+                    reason: "deleted".to_owned(),
                 },
                 WorkspaceAccess::Read,
             )
         });
-        let defaults = configured_vfs_skill_root_specs(&attachments, None).unwrap();
         assert_eq!(
-            defaults
+            workspace_skill_root_specs(&attachments)
                 .iter()
                 .map(|root| root.root_path.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "/.agents/skills",
-                "/.lightspeed/skills",
-                "/workspace/.agents/skills",
-                "/workspace/.lightspeed/skills",
+            [
+                "/notes/.agents/skills",
+                "/notes/.lightspeed/skills",
+                "/docs/.agents/skills",
+                "/docs/.lightspeed/skills",
             ]
         );
-        let overrides =
-            configured_vfs_skill_root_specs(&attachments, Some(&["/workspace/custom".into()]))
-                .unwrap();
-        assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides[0].root_path.as_str(), "/workspace/custom");
-        assert!(
-            configured_vfs_skill_root_specs(&[], None)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn empty_configured_roots_do_not_infer_roots_from_attachments() {
-        let attachments = vec![resolved_attachment(
-            "/skills/system",
-            ResolvedWorkspaceAttachmentTarget::Unavailable {
-                declared_target: harness::WorkspaceAttachmentTarget::Workspace {
-                    workspace_id: "skills".into(),
-                },
-                reason: "deleted".into(),
-            },
-            WorkspaceAccess::Read,
-        )];
-        assert!(
-            configured_vfs_skill_root_specs(&attachments, Some(&[]))
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn configured_skill_roots_preserve_source_locations() {
-        let roots = configured_vfs_skill_root_specs(
-            &[],
-            Some(&["/skills/system".to_owned(), "/custom/skills".to_owned()]),
-        )
-        .expect("configured roots");
-
-        assert_eq!(roots[0].root_path.as_str(), "/skills/system");
-        assert_eq!(roots[0].trust, SkillTrustLevel::System);
-        assert_eq!(roots[1].root_path.as_str(), "/custom/skills");
-        assert_eq!(roots[1].trust, SkillTrustLevel::User);
+        assert!(workspace_skill_root_specs(&[]).is_empty());
     }
 
     fn skill_file(path: &str, name: &str, description: &str) -> InlineFile {
@@ -610,105 +443,6 @@ mod tests {
             path: VfsPath::parse(path).unwrap(),
             target,
             access,
-        }
-    }
-
-    #[derive(Default)]
-    struct TestWorkspaceStore {
-        workspaces: std::sync::Mutex<BTreeMap<VfsWorkspaceId, VfsWorkspaceRecord>>,
-    }
-
-    #[async_trait]
-    impl VfsWorkspaceStore for TestWorkspaceStore {
-        async fn create_workspace(
-            &self,
-            record: CreateVfsWorkspaceRecord,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let workspace = VfsWorkspaceRecord {
-                workspace_id: record.workspace_id,
-                display_name: record.display_name,
-                base_snapshot_ref: record.base_snapshot_ref,
-                head_snapshot_ref: record.head_snapshot_ref,
-                head_totals: record.head_totals,
-                revision: 0,
-                created_at_ms: record.created_at_ms,
-                updated_at_ms: record.created_at_ms,
-            };
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .insert(workspace.workspace_id.clone(), workspace.clone());
-            Ok(workspace)
-        }
-
-        async fn read_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .get(workspace_id)
-                .cloned()
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
-        }
-
-        async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError> {
-            Ok(self
-                .workspaces
-                .lock()
-                .expect("workspace lock")
-                .values()
-                .cloned()
-                .collect())
-        }
-
-        async fn compare_and_set_head(
-            &self,
-            request: CompareAndSetVfsWorkspaceHead,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            let mut workspaces = self.workspaces.lock().expect("workspace lock");
-            let workspace = workspaces.get_mut(&request.workspace_id).ok_or_else(|| {
-                VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: request.workspace_id.to_string(),
-                }
-            })?;
-            if request
-                .expected_revision
-                .is_some_and(|revision| revision != workspace.revision)
-            {
-                return Err(VfsCatalogError::RevisionConflict {
-                    workspace_id: request.workspace_id,
-                    expected_revision: request.expected_revision.unwrap_or_default(),
-                    actual_revision: workspace.revision,
-                });
-            }
-            if let Some(display_name) = request.display_name {
-                workspace.display_name = Some(display_name);
-            }
-            workspace.head_snapshot_ref = request.new_head_snapshot_ref;
-            workspace.head_totals = request.new_head_totals;
-            workspace.revision += 1;
-            workspace.updated_at_ms = request.updated_at_ms;
-            Ok(workspace.clone())
-        }
-
-        async fn delete_workspace(
-            &self,
-            workspace_id: &VfsWorkspaceId,
-        ) -> Result<VfsWorkspaceRecord, VfsCatalogError> {
-            self.workspaces
-                .lock()
-                .expect("workspace lock")
-                .remove(workspace_id)
-                .ok_or_else(|| VfsCatalogError::NotFound {
-                    kind: "workspace",
-                    id: workspace_id.to_string(),
-                })
         }
     }
 }

@@ -16,6 +16,7 @@ them.
 | The runtime does not start | [Startup and configuration](#startup-and-configuration) |
 | The CLI or a client cannot connect, or a universe is unknown | [Connections and universes](#connections-and-universes) |
 | A run is queued, waiting, or does not end | [Session progress](#session-progress) |
+| Every tool call takes 0.4 seconds or more | [Every tool call is slow](#every-tool-call-is-slow) |
 | The model refuses a request, or a tool is missing | [Models and MCP](#models-and-mcp) |
 | A machine is disconnected, or a command does not see a file | [Environments](#environments) |
 | A larger upload fails | [Blob writes](#blob-writes) |
@@ -78,8 +79,8 @@ lightspeed session read SESSION_ID --json
 ```
 
 `activity` shows `idle`, `working`, or `waiting`. A new message can wait behind
-an active run. A run can also wait for an approval, a timer, an environment job,
-or a sub-agent. This is normal. Answer the approval, or look at what the run
+an active run. A run can also wait for an approval, a timer, a command, or a
+sub-agent. This is normal. Answer the approval, or look at what the run
 waits for.
 
 ### The run waits for nothing
@@ -95,15 +96,24 @@ responsible process and
 workflow](operations.md#find-the-responsible-process-and-workflow) explains the
 identifiers in the logs.
 
+### Every tool call is slow
+
+If every tool call takes 0.4 seconds or more, even a command that does
+nothing, look at the session's workflow in Temporal. When its steps start
+exactly 50 ms apart, the Temporal server limits how often it takes up new work.
+More runtime processes do not help. [Set up the Temporal
+server](configuration.md#set-up-the-temporal-server) has the two settings that
+remove the wait, and a command that lists when the steps started.
+
 ### The session's workflow stopped
 
 If the session is open but its workflow is gone, reading it shows
 `executionFailure`, and new runs answer `sessionExecutionStopped`. The logs
-contain `session_workflow_failed` or `stale_active_projection`. Nothing restarts
-the session by itself. Save the history and the error, then [restart
+contain `session_workflow_failed` or `stale_active_projection`. Unless the reason is
+`missing`, nothing restarts the session by itself. Save the history and the error, then [restart
 it](upgrades-and-recovery.md#restart-a-stopped-session).
 
-A session that answers `sessionBootstrapFailed` never finished its setup and has
+A session that answers `sessionBootstrapFailed` never finished its start and has
 nothing to restart. Close it with `lightspeed session close SESSION_ID --force`
 and create a new one. Closing is permanent, so do not close a session you want
 back.
@@ -184,12 +194,12 @@ history.
 ### An MCP tool is missing or fails
 
 Registering a server does not give its tools to every session. Check that the
-session's configuration selects the server and the tool, and that the server
-offers it:
+session's active configuration names the server, and that the server
+offers the tool:
 
 ```bash
 lightspeed mcp tools SERVER_ID
-lightspeed session config read SESSION_ID
+lightspeed session read SESSION_ID
 ```
 
 A tool that waits for approval is not missing.
@@ -232,10 +242,10 @@ VMs](../environments/incus-vms.md), and [Networking and
 ingress](../environments/networking-and-ingress.md) have the detailed steps.
 
 If a process does not see a workspace file, remember that a workspace and a
-machine have separate file systems. [Transfer the
-file](../environments/vfs-transfer.md) first, and check the working directory of
-the process. A restarted daemon ends active jobs and process handles, as
-[Processes and jobs](../environments/processes-and-jobs.md) explains.
+machine have separate file systems. [Connect the
+workspace](../environments/connected-workspaces.md) to the machine, and check the working
+directory of the command. A restarted daemon ends running commands, as
+[Commands](../environments/commands.md#know-what-survives-a-restart) explains.
 
 ## Blob writes
 

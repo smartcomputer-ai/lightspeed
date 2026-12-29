@@ -673,13 +673,23 @@ pub(crate) fn standalone_prefix_ids(state: &CoreAgentState) -> Vec<ContextEntryI
         .collect()
 }
 
+/// The active run once what it needs is known. Until then, the session counts as idle
+/// for what it shows about its model.
+fn prepared_run(state: &CoreAgentState) -> Option<&crate::ActiveRun> {
+    state
+        .runs
+        .active
+        .as_ref()
+        .filter(|run| !run.needs_preparation())
+}
+
 /// Capacity of the effective generation/compaction model, with no provider I/O. A
 /// run reads what was resolved for it, then the limit the document declares for its
 /// own model. An idle session has no run to ask, so manual compaction reads what the
 /// last generation recorded for its model.
 pub fn compaction_input_limit_tokens(state: &CoreAgentState) -> Option<u32> {
     let config = state.lifecycle.config.as_ref()?;
-    let run = state.runs.active.as_ref();
+    let run = prepared_run(state);
     let model = run
         .map(|run| {
             run.run_config
@@ -692,7 +702,7 @@ pub fn compaction_input_limit_tokens(state: &CoreAgentState) -> Option<u32> {
     run.and_then(|run| run.model_facts.input_limit_tokens)
         .or_else(|| {
             (model == &config.model)
-                .then_some(config.context.input_limit_tokens)
+                .then_some(config.options.input_limit_tokens)
                 .flatten()
         })
         .or_else(|| {
@@ -1098,7 +1108,13 @@ pub fn plan_next(state: &CoreAgentState) -> Result<Vec<CoreAgentEventProposal>, 
 pub(crate) fn manual_compaction_requested_proposal(
     state: &CoreAgentState,
 ) -> CoreAgentEventProposal {
-    if !compaction_safe_boundary(state) {
+    // A run that waits for its preparation is about to change the context.
+    let preparing = state
+        .runs
+        .active
+        .as_ref()
+        .is_some_and(crate::ActiveRun::needs_preparation);
+    if preparing || !compaction_safe_boundary(state) {
         return CoreAgentEventProposal::new(
             CoreAgentJoins::default(),
             CoreAgentEvent::Context(Event::CompactionQueued {
@@ -1112,7 +1128,7 @@ pub(crate) fn manual_compaction_requested_proposal(
 /// Where the compaction policy that applies came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompactionModeSource {
-    /// The session's own `context.compaction`.
+    /// The session's own `options.compaction`.
     Session,
     /// The default recorded for the run's model: the active run's, or while idle the
     /// last generation's.
@@ -1134,13 +1150,13 @@ pub struct EffectiveCompaction {
 /// the API projection both read it, so what a session shows is what it does.
 pub fn effective_compaction_policy(state: &CoreAgentState) -> Option<EffectiveCompaction> {
     let config = state.lifecycle.config.as_ref()?;
-    if let Some(policy) = &config.context.compaction {
+    if let Some(policy) = &config.options.compaction {
         return Some(EffectiveCompaction {
             policy: policy.clone(),
             source: CompactionModeSource::Session,
         });
     }
-    let model_default = match state.runs.active.as_ref() {
+    let model_default = match prepared_run(state) {
         Some(run) => run.model_facts.model_defaults.compaction.as_ref(),
         None => state
             .context
@@ -1231,7 +1247,7 @@ fn next_compaction_proposal(state: &CoreAgentState) -> Option<CoreAgentEventProp
         .runs
         .active
         .as_ref()
-        .is_some_and(|run| crate::core::components::run::turn_limit_reached(state, run))
+        .is_some_and(crate::core::components::run::turn_limit_reached)
     {
         return None;
     }
@@ -1417,7 +1433,32 @@ fn compaction_requested_proposal(
     )
 }
 
-fn missing_run_input_entries(state: &CoreAgentState) -> Result<Vec<ContextEntry>, DomainError> {
+/// The input of a run that ends as cancelled while it was still being prepared: nothing has
+/// written it down yet, and the next run should know what was asked. `base_revision` counts
+/// what the same append has changed in the context before it.
+pub(crate) fn cancelled_input_proposal(
+    state: &CoreAgentState,
+    active_run: &crate::ActiveRun,
+    base_revision: u64,
+) -> Result<Option<CoreAgentEventProposal>, DomainError> {
+    if !active_run.awaiting_preparation {
+        return Ok(None);
+    }
+    let input = missing_run_input_entries(state)?;
+    Ok((!input.is_empty()).then(|| {
+        CoreAgentEventProposal::new(
+            CoreAgentJoins {
+                run_id: Some(active_run.run_id),
+                ..CoreAgentJoins::default()
+            },
+            CoreAgentEvent::Context(Event::entries_applied(base_revision, input)),
+        )
+    }))
+}
+
+pub(crate) fn missing_run_input_entries(
+    state: &CoreAgentState,
+) -> Result<Vec<ContextEntry>, DomainError> {
     let Some(active_run) = state.runs.active.as_ref() else {
         return Ok(Vec::new());
     };
@@ -1748,10 +1789,13 @@ pub(crate) fn apply_event(state: &mut CoreAgentState, event: &Event) -> Result<(
         Event::EntriesRemoved {
             base_revision,
             entry_ids,
-            reason: _,
+            reason,
         } => {
             validate_base_revision(state, *base_revision)?;
-            validate_entries_removable(state, entry_ids)?;
+            // A run that was refused before its first turn never consumed its input.
+            if *reason != ContextRemovalReason::InputRejected {
+                validate_entries_removable(state, entry_ids)?;
+            }
             remove_context_entries(state, entry_ids)?;
             bump_context_revision(state)?;
             Ok(())

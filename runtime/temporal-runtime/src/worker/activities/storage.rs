@@ -45,19 +45,28 @@ pub(super) async fn create_or_load_session(
                 ))
             })?
     } else {
-        match deps
-            .sessions
-            .create_session(CreateSession {
-                session_id: request.session_id.clone(),
-                display_name_source: request.display_name_source,
-                display_name: request.display_name.clone(),
-                metadata: request.metadata.clone(),
-                origin: None,
-                delete_after_close_ms: request.delete_after_close_ms,
-                created_at_ms: request.observed_at_ms,
-            })
-            .await
-        {
+        let session = CreateSession {
+            session_id: request.session_id.clone(),
+            display_name_source: request.display_name_source,
+            display_name: request.display_name.clone(),
+            metadata: request.metadata.clone(),
+            origin: None,
+            delete_after_close_ms: request.delete_after_close_ms,
+            created_at_ms: request.observed_at_ms,
+        };
+        let created = match (&deps.configs, request.chosen_config.clone()) {
+            (Some(configs), Some(chosen_config)) => {
+                configs
+                    .create_session_with_config(
+                        session,
+                        harness::storage::SessionEngine::Core,
+                        Some(chosen_config),
+                    )
+                    .await
+            }
+            _ => deps.sessions.create_session(session).await,
+        };
+        match created {
             Ok(record) => record,
             Err(SessionStoreError::SessionAlreadyExists { .. }) => deps
                 .sessions
@@ -205,12 +214,21 @@ pub(super) async fn materialize_await_result(
         additional_context.push(omission_note(deps, omitted, "await result").await?);
     }
 
+    // Commands show their results as text, like the tools that run them.
+    let as_text = request
+        .results
+        .iter()
+        .any(|result| result.command.is_some());
+    let mut texts = Vec::new();
     let mut results = Vec::with_capacity(request.results.len());
     let mut opaque_children = Vec::new();
     for result in request.results {
         let root = match result.status.as_str() {
-            "resolved" => result.payload_ref.map(|blob_ref| ("output", blob_ref)),
-            "failed" => result.error_ref.map(|blob_ref| ("error", blob_ref)),
+            "resolved" => result
+                .payload_ref
+                .clone()
+                .map(|blob_ref| ("output", blob_ref)),
+            "failed" => result.error_ref.clone().map(|blob_ref| ("error", blob_ref)),
             _ => None,
         };
         let materialized = if let Some((field, blob_ref)) = root {
@@ -219,6 +237,9 @@ pub(super) async fn materialize_await_result(
                 .read_bytes(&blob_ref)
                 .await
                 .map_err(activity_error)?;
+            if as_text {
+                texts.push(awaited_text(&result, Some(&bytes)));
+            }
             let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(json) => json,
                 Err(_) => match String::from_utf8(bytes) {
@@ -236,6 +257,9 @@ pub(super) async fn materialize_await_result(
             };
             Some((field, value))
         } else {
+            if as_text {
+                texts.push(awaited_text(&result, None));
+            }
             None
         };
         let (output, error) = match materialized {
@@ -273,11 +297,46 @@ pub(super) async fn materialize_await_result(
             .await
             .map_err(activity_error)?;
     }
+    let visible_ref = if as_text {
+        let text = tools::concurrency::await_model_visible_text(request.outcome, &texts);
+        let projection = tools::limits::projected(
+            text.into_bytes(),
+            tools::limits::ToolLimits::default().max_model_visible_output_bytes,
+        );
+        Some(
+            deps.blobs
+                .put_bytes(projection.bytes)
+                .await
+                .map_err(activity_error)?,
+        )
+    } else {
+        None
+    };
     Ok(temporal_workflow::AwaitMaterializationResult {
         result_ref: aggregate_ref,
+        visible_ref,
         additional_context,
         attachments,
     })
+}
+
+fn awaited_text(
+    result: &temporal_workflow::AwaitPromiseResult,
+    body: Option<&[u8]>,
+) -> tools::concurrency::AwaitedResult {
+    let body = body.map(|bytes| {
+        result
+            .command
+            .as_ref()
+            .and_then(|_| tools::builtin::command_payload_text(bytes))
+            .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
+    });
+    tools::concurrency::AwaitedResult {
+        promise_id: result.promise_id.clone(),
+        command: result.command.clone(),
+        status: result.status.clone(),
+        body,
+    }
 }
 
 #[derive(Default)]
@@ -491,10 +550,10 @@ pub(super) async fn validate_workflow_tool_reply(
     };
 
     let (what, reply_ref, reply_schema_ref) = match request.resolution {
-        PromiseResolution::Resolved { payload_ref } => {
+        PromiseResolution::Resolved { payload_ref, .. } => {
             ("payload", payload_ref, request.reply_schema_ref)
         }
-        PromiseResolution::Failed { error_ref } => ("error", error_ref, None),
+        PromiseResolution::Failed { error_ref, .. } => ("error", error_ref, None),
         PromiseResolution::Cancelled => return Ok(ValidationResult::Valid),
     };
     let Some(reply_ref) = reply_ref else {
@@ -603,6 +662,12 @@ pub(super) async fn append_events(
     deps: &StorageActivityDeps,
     request: AppendEventsRequest,
 ) -> Result<AppendSessionEventsResult, ActivityError> {
+    for text in harness::harness_written_texts(&request.events) {
+        deps.blobs
+            .put_bytes(text.into_bytes())
+            .await
+            .map_err(activity_error)?;
+    }
     let append = AppendSessionEvents {
         session_id: request.session_id.clone(),
         expected_head: request.expected_head.clone(),
@@ -624,6 +689,9 @@ pub(super) async fn append_events(
     }
 }
 
+/// Events between two looks at whether a session needs a new checkpoint.
+const CHECKPOINT_LOOK_EVERY: u64 = 64;
+
 async fn maybe_refresh_checkpoint_after_append(
     deps: &StorageActivityDeps,
     session_id: &SessionId,
@@ -638,6 +706,19 @@ async fn maybe_refresh_checkpoint_after_append(
         .entries
         .iter()
         .any(harness::storage::is_terminal_run_entry);
+    // The tail limit is no exact number, so an append asks for the checkpoint only
+    // now and then. Most of them come from the middle of a run.
+    let last = result
+        .entries
+        .last()
+        .map_or(0, |entry| entry.position.seq.as_u64());
+    let first = last.saturating_sub(result.entries.len() as u64);
+    if !terminal
+        && appended_bytes < crate::checkpoint::CHECKPOINT_APPEND_BATCH_BYTE_THRESHOLD
+        && first / CHECKPOINT_LOOK_EVERY == last / CHECKPOINT_LOOK_EVERY
+    {
+        return;
+    }
     let Some(record) = deps.sessions.load_session(session_id).await.ok().flatten() else {
         return;
     };
@@ -977,7 +1058,7 @@ mod tests {
     }
 
     fn volume_session_config() -> harness::SessionConfig {
-        temporal_workflow::default_session_config(harness::ModelSelection {
+        harness::SessionConfig::new(harness::ModelSelection {
             api_kind: harness::ProviderApiKind::OpenAiResponses,
             provider_id: "openai".to_owned(),
             model: "gpt-test".to_owned(),
@@ -1017,6 +1098,7 @@ mod tests {
                 observed_at_ms: 10,
                 command: harness::CoreAgentCommand::OpenSession {
                     config: volume_session_config(),
+                    origin: Default::default(),
                 },
                 max_steps: None,
             })
@@ -1075,6 +1157,7 @@ mod tests {
                 display_name: None,
                 session_id: session_id.clone(),
                 delete_after_close_ms: None,
+                chosen_config: None,
                 observed_at_ms: 2,
             },
         )
@@ -1180,6 +1263,7 @@ mod tests {
         let sessions: Arc<dyn SessionStore> = store;
         let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
         StorageActivityDeps {
+            configs: None,
             drafts: None,
             sessions,
             blobs,
@@ -1211,6 +1295,7 @@ mod tests {
         push(
             CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
                 config: volume_session_config(),
+                origin: Default::default(),
             }),
             Default::default(),
         );
@@ -1229,6 +1314,7 @@ mod tests {
                     source: RunSource::Input { input: Vec::new() },
                     run_config: Default::default(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     config_revision: 0,
                     notify_on_terminal: Vec::new(),
                     requested_by: None,
@@ -1259,6 +1345,7 @@ mod tests {
             display_name: None,
             session_id: session_id.clone(),
             delete_after_close_ms: None,
+            chosen_config: None,
             observed_at_ms: 11,
         };
         for expected_count in [601, 0] {
@@ -1310,6 +1397,7 @@ mod tests {
                 display_name: None,
                 metadata: Default::default(),
                 delete_after_close_ms: None,
+                chosen_config: None,
                 observed_at_ms: 1,
             },
         )
@@ -1398,6 +1486,7 @@ mod tests {
             status: "resolved".into(),
             payload_ref: Some(payload),
             error_ref: None,
+            command: None,
         };
         let joined = prepare_joined_context(
             &deps,
@@ -1561,18 +1650,21 @@ mod tests {
                         status: "resolved".to_owned(),
                         payload_ref: Some(payload),
                         error_ref: None,
+                        command: None,
                     },
                     temporal_workflow::AwaitPromiseResult {
                         promise_id: "promise_2".to_owned(),
                         status: "resolved".to_owned(),
                         payload_ref: Some(text_payload),
                         error_ref: None,
+                        command: None,
                     },
                     temporal_workflow::AwaitPromiseResult {
                         promise_id: "promise_3".to_owned(),
                         status: "failed".to_owned(),
                         payload_ref: None,
                         error_ref: None,
+                        command: None,
                     },
                 ],
             },
@@ -1649,6 +1741,7 @@ mod tests {
                         status: "resolved".to_owned(),
                         payload_ref: Some(payload.clone()),
                         error_ref: None,
+                        command: None,
                     })
                     .collect(),
             },
@@ -1669,6 +1762,124 @@ mod tests {
         );
         let note = &materialized.additional_context[8];
         assert_eq!(note.content.media_type.as_deref(), Some("text/plain"));
+    }
+
+    /// Commands show their results as text, like the tools that run them, and whatever
+    /// was awaited beside them joins in. Nothing changes for results without commands.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_await_that_names_a_command_is_shown_as_text() {
+        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
+        let put = async |bytes: &[u8]| deps.blobs.put_bytes(bytes.to_vec()).await.unwrap();
+        let built = put(&serde_json::to_vec(&json!({
+            "status": "failed", "promise": null, "exit_code": 2,
+            "stdout": "compiling\n", "stderr": "",
+        }))
+        .unwrap())
+        .await;
+        let lost = put(b"The result of this command is lost: it restarted.").await;
+        let review = put(br#"{"output":"looks good"}"#).await;
+        let result = |number: u64, status: &str, command: Option<&str>| {
+            temporal_workflow::AwaitPromiseResult {
+                promise_id: format!("promise_{number}"),
+                status: status.to_owned(),
+                payload_ref: None,
+                error_ref: None,
+                command: command.map(str::to_owned),
+            }
+        };
+        let results = vec![
+            temporal_workflow::AwaitPromiseResult {
+                payload_ref: Some(built),
+                ..result(1, "resolved", Some("make"))
+            },
+            result(2, "pending", Some("make docs")),
+            temporal_workflow::AwaitPromiseResult {
+                error_ref: Some(lost),
+                ..result(3, "failed", Some("npm test"))
+            },
+            result(4, "cancelled", Some("npm run dev")),
+            temporal_workflow::AwaitPromiseResult {
+                payload_ref: Some(review),
+                ..result(5, "resolved", None)
+            },
+            result(6, "resolved", None),
+        ];
+        let materialize = async |results| {
+            materialize_await_result(
+                &deps,
+                temporal_workflow::AwaitMaterializationRequest {
+                    outcome: temporal_workflow::AwaitOutcome::Timeout,
+                    results,
+                },
+            )
+            .await
+            .expect("materialize")
+        };
+
+        let mixed = materialize(results.clone()).await;
+
+        let visible = mixed.visible_ref.expect("text for the model");
+        assert_eq!(
+            deps.blobs.read_text(&visible).await.unwrap(),
+            "[The waiting time is over.]\n\n\
+             promise_1 `make`:\ncompiling\n\n[exited with code 2]\n\n\
+             promise_2 `make docs`: still running\n\n\
+             promise_3 `npm test`: failed\nThe result of this command is lost: it restarted.\n\n\
+             promise_4 `npm run dev`: stopped\n\n\
+             promise_5: resolved\n{\"output\":\"looks good\"}\n\n\
+             promise_6: resolved"
+        );
+        // Scripts and people still get the structured results.
+        let structured: serde_json::Value =
+            serde_json::from_slice(&deps.blobs.read_bytes(&mixed.result_ref).await.unwrap())
+                .unwrap();
+        assert_eq!(structured["results"].as_array().unwrap().len(), 6);
+        assert_eq!(structured["results"][0]["output"]["exit_code"], 2);
+
+        let without_commands = materialize(results[4..].to_vec()).await;
+        assert_eq!(without_commands.visible_ref, None);
+    }
+
+    /// Several long results together stay within what one result may show.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_text_of_an_await_is_as_bounded_as_any_other_result() {
+        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
+        let limit = tools::limits::ToolLimits::default().max_model_visible_output_bytes as usize;
+        let payload = deps
+            .blobs
+            .put_bytes(
+                serde_json::to_vec(&json!({
+                    "status": "succeeded", "promise": null, "exit_code": 0,
+                    "stdout": "x".repeat(limit), "stderr": "",
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let materialized = materialize_await_result(
+            &deps,
+            temporal_workflow::AwaitMaterializationRequest {
+                outcome: temporal_workflow::AwaitOutcome::Terminal,
+                results: (1..=3)
+                    .map(|number| temporal_workflow::AwaitPromiseResult {
+                        promise_id: format!("promise_{number}"),
+                        status: "resolved".to_owned(),
+                        payload_ref: Some(payload.clone()),
+                        error_ref: None,
+                        command: Some("make".to_owned()),
+                    })
+                    .collect(),
+            },
+        )
+        .await
+        .expect("materialize");
+        let visible = deps
+            .blobs
+            .read_bytes(&materialized.visible_ref.expect("text"))
+            .await
+            .unwrap();
+        assert_eq!(visible.len(), limit + "\n[truncated]".len());
+        assert!(String::from_utf8_lossy(&visible).starts_with("promise_1 `make`:"));
     }
 
     /// A detached promise's run input is built from this result, so what it shows and
@@ -1709,6 +1920,7 @@ mod tests {
                         status: "resolved".to_owned(),
                         payload_ref: Some(payload_ref),
                         error_ref: None,
+                        command: None,
                     }],
                 },
             )
@@ -1740,6 +1952,7 @@ mod tests {
         text_reply: bool,
     ) -> Result<Option<String>, ActivityError> {
         let deps = StorageActivityDeps {
+            configs: None,
             drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: blobs.clone(),
@@ -1765,6 +1978,7 @@ mod tests {
     fn resolved(payload_ref: BlobRef) -> harness::PromiseResolution {
         harness::PromiseResolution::Resolved {
             payload_ref: Some(payload_ref),
+            summary: None,
         }
     }
 
@@ -1792,6 +2006,7 @@ mod tests {
             blobs,
             harness::PromiseResolution::Failed {
                 error_ref: Some(missing.clone()),
+                summary: None,
             },
             None,
             false,
@@ -1813,6 +2028,7 @@ mod tests {
         assert!(problem.contains("is not text"), "{problem}");
         let failed = harness::PromiseResolution::Failed {
             error_ref: Some(binary.clone()),
+            summary: None,
         };
         assert!(
             check_reply(blobs.clone(), failed, None, true)
@@ -1858,7 +2074,10 @@ mod tests {
         assert!(mismatch.contains("does not match"), "{mismatch}");
         let required = check_reply(
             blobs,
-            harness::PromiseResolution::Resolved { payload_ref: None },
+            harness::PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            },
             Some(schema),
             false,
         )
@@ -1916,6 +2135,7 @@ mod tests {
             }
         }
         let deps = StorageActivityDeps {
+            configs: None,
             drafts: None,
             sessions: Arc::new(InMemorySessionStore::new()),
             blobs: Arc::new(Down),
@@ -1954,6 +2174,7 @@ mod tests {
             .await
             .expect("opaque root");
         let deps = StorageActivityDeps {
+            configs: None,
             drafts: None,
             sessions,
             blobs: blobs.clone(),
@@ -1983,24 +2204,28 @@ mod tests {
                             status: "resolved".to_owned(),
                             payload_ref: Some(json_ref.clone()),
                             error_ref: None,
+                            command: None,
                         },
                         temporal_workflow::AwaitPromiseResult {
                             promise_id: "text".to_owned(),
                             status: "failed".to_owned(),
                             payload_ref: None,
                             error_ref: Some(text_ref.clone()),
+                            command: None,
                         },
                         temporal_workflow::AwaitPromiseResult {
                             promise_id: "opaque".to_owned(),
                             status: "resolved".to_owned(),
                             payload_ref: Some(opaque_ref.clone()),
                             error_ref: None,
+                            command: None,
                         },
                         temporal_workflow::AwaitPromiseResult {
                             promise_id: "pending".to_owned(),
                             status: "pending".to_owned(),
                             payload_ref: None,
                             error_ref: None,
+                            command: None,
                         },
                     ],
                 },
@@ -2059,6 +2284,70 @@ mod tests {
         assert_eq!(retried, first);
         let page = read_all(store.as_ref(), &session_id).await;
         assert_eq!(page.entries, first.entries);
+    }
+
+    /// The model reads a note through its blob, so the blob is there before the entry
+    /// that refers to it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_append_stores_the_texts_that_the_harness_wrote_itself() {
+        use harness::{
+            ContentRef, ContextEntry, ContextEntryId, ContextEntryKind, ContextEntrySource,
+            ContextEvent, ContextMessageRole, CoreAgentEvent,
+        };
+        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
+        // Nobody knows the session, so only what comes before its append happens.
+        let session_id = SessionId::new("never-created");
+        let entry = |number: u64, label: &str, text: &str| ContextEntry {
+            origin: None,
+            entry_id: ContextEntryId::new(number),
+            key: None,
+            kind: ContextEntryKind::Message {
+                role: ContextMessageRole::User,
+            },
+            source: ContextEntrySource::Runtime {
+                label: label.to_owned(),
+            },
+            content: ContentRef {
+                content_ref: harness::BlobRef::from_bytes(text.as_bytes()),
+                media_type: None,
+                provider_kind: None,
+            },
+            preview: Some(text.to_owned()),
+            provenance_ref: None,
+            token_estimate: None,
+            supersedes: None,
+        };
+        let note = "[Stopped because the run that started it ended: promise_1 `make`]";
+        let other = "a preview of something that was stored earlier";
+        let event = harness::CoreAgentCodec
+            .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
+                observed_at_ms: 1,
+                joins: Default::default(),
+                event: CoreAgentEvent::Context(ContextEvent::entries_applied(
+                    0,
+                    vec![
+                        entry(1, harness::RUNNING_COMMAND_NOTE_SOURCE, note),
+                        entry(2, "something else", other),
+                    ],
+                )),
+            })
+            .unwrap();
+
+        append_events(
+            &deps,
+            AppendEventsRequest {
+                session_id,
+                expected_head: None,
+                events: vec![event],
+            },
+        )
+        .await
+        .expect_err("there is no such session");
+
+        let stored = harness::BlobRef::from_bytes(note.as_bytes());
+        assert_eq!(deps.blobs.read_text(&stored).await.unwrap(), note);
+        let unknown = harness::BlobRef::from_bytes(other.as_bytes());
+        assert!(!deps.blobs.has_blob(&unknown).await.unwrap());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2136,28 +2425,21 @@ mod tests {
     async fn preparation_batch_retry_after_lost_commit_response_preserves_all_changes_once() {
         use harness::{
             ContextEntryInput, ContextEntryKey, ContextEntryKind, CoreAgentAction,
-            CoreAgentCommand, CoreAgentDrive, CoreAgentState, EnvironmentsFeature, EventSeq,
+            CoreAgentCommand, CoreAgentDrive, CoreAgentState, EventSeq,
         };
         let store = Arc::new(InMemorySessionStore::new());
         let deps = storage_deps(store.clone());
         let session_id = create_test_session(store.as_ref()).await;
-        let mut config = temporal_workflow::default_session_config(harness::ModelSelection {
+        let mut config = harness::SessionConfig::new(harness::ModelSelection {
             api_kind: harness::ProviderApiKind::OpenAiResponses,
             provider_id: "openai".into(),
             model: "test-model".into(),
         });
         let open = CoreAgentCommand::OpenSession {
             config: config.clone(),
+            origin: Default::default(),
         };
-        config.features.environments = Some(EnvironmentsFeature {
-            environments: vec![harness::EnvironmentAttachment {
-                environment_id: "existing".to_owned(),
-                default: false,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-            ..EnvironmentsFeature::default()
-        });
+        config.options.max_output_tokens = Some(5);
         let mut staged = CoreAgentDrive::from_replayed(session_id.clone(), CoreAgentState::new());
         let mut events = Vec::new();
         for command in [
@@ -2165,9 +2447,7 @@ mod tests {
             CoreAgentCommand::ReplaceSessionConfig {
                 expected_revision: Some(0),
                 config,
-            },
-            CoreAgentCommand::SetActiveEnvironment {
-                environment_id: harness::EnvironmentId::new("existing"),
+                origin: Default::default(),
             },
             CoreAgentCommand::ReplaceContextPrefix {
                 expected_revision: None,
@@ -2355,6 +2635,7 @@ mod tests {
                 observed_at_ms: 10,
                 command: CoreAgentCommand::OpenDeclaredSession {
                     config: volume_session_config(),
+                    origin: Default::default(),
                     session_universe_id: universe_id,
                     workflow_tools: declaration,
                 },
@@ -2409,6 +2690,7 @@ mod tests {
                     },
                     run_config: RunConfig::default(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                 }),
                 max_steps: None,
             })

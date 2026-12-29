@@ -78,7 +78,7 @@ them in processes of their own:
 | --- | --- | --- |
 | `gateway` | HTTP API and bot webhooks | 18080 and 18082 |
 | `environment-gateway` | Connections to environments, and the creation and closing of provisioned machines | 18083 |
-| `sessions` | Agent sessions, sub-agents, and environment jobs, plus the cleanup of old sessions and blobs | None |
+| `sessions` | Agent sessions, sub-agents, and the commands that agents wait for, plus the cleanup of old sessions and blobs | None |
 | `bots` | Bots and their triggers | None |
 | `code` | JavaScript of Code Mode | None |
 

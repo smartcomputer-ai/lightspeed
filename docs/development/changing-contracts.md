@@ -16,7 +16,7 @@ the meaning is right.
 | HTTP API | Types, operation catalogs, and HTTP bindings in `api/src/` | `api/contract/`: JSON Schema, HTTP routes, OpenAPI, and the [API reference](../../api/contract/api-reference.md). From these, the TypeScript and Python SDKs. |
 | Workflow integration | The emission types of the harness, and the recipes and recovery types in `runtime/temporal-workflow/src/workflow_contract.rs` | `runtime/temporal-workflow/contract/`: schema, manifest, test vectors, and the [workflow contract](../../runtime/temporal-workflow/contract/workflow-contract.md). From these, the workflow types of both SDKs. |
 | Session log and checkpoints | Events and state in `harness/harness` | The recorded log and the checkpoint in `harness/harness/tests/fixtures/`. |
-| Environment protocol | Types and method manifest in `environments/environment-protocol` | Schemas, OpenRPC documents, fixtures, the daemon, the client, the providers, two version numbers, and the [protocol reference](../reference/environment-protocol.md). |
+| Environment protocol | Types and method manifest in `environments/environment-protocol` | Schemas, OpenRPC documents, fixtures, the daemon, the client, the providers, the version numbers, and the [protocol reference](../reference/environment-protocol.md). |
 | Database | SQL files in `runtime/store-pg/migrations/`, registered in `runtime/store-pg/src/migrations.rs` | The required schema revision and the list of tables in the same file, and the revision in `release/metadata.env`. |
 
 Generated files are committed, so that a review shows the whole contract. Never
@@ -243,25 +243,43 @@ a typed error.
 
 Follow the conventions in the
 [documentation of the crate](../../environments/environment-protocol/src/lib.rs):
-strict decoding, typed errors, no `null`, and names as they are on the wire in
-documentation comments.
+strict requests and tolerant answers, typed errors, no `null`, and names as they
+are on the wire in documentation comments.
 
-Two numbers in
-[`version.rs`](../../environments/environment-protocol/src/version.rs) version
-the protocol:
+### Decide between an addition and a breaking change
 
-- `ENVD_PROTOCOL_VERSION` covers the data plane and the registration of daemons.
-- `CONTROLLER_PROTOCOL_VERSION` covers the controllers of providers.
+[`version.rs`](../../environments/environment-protocol/src/version.rs) has a
+version and a revision for the data plane and the registration of daemons
+(`ENVD_PROTOCOL_VERSION`, `ENVD_PROTOCOL_REVISION`), and another pair for the
+controllers of providers (`CONTROLLER_PROTOCOL_VERSION`,
+`CONTROLLER_PROTOCOL_REVISION`). The
+[protocol reference](../reference/environment-protocol.md#planes-and-versions)
+has a table that tells the two kinds of change apart:
 
-Every handshake requires the same number on both sides. If you change the shape
-or the meaning of something that exists in a plane, raise its number, and
-`LIGHTSPEED_ENVD_PROTOCOL_VERSION` or `LIGHTSPEED_CONTROLLER_PROTOCOL_VERSION`
-in `release/metadata.env`. Older daemons or providers then cannot connect, so
-say how to roll the change out.
+- **You only add something:** raise the revision. Peers with different revisions
+  work together, so nobody has to update.
+- **You change or remove something:** raise the version, and set the revision
+  to 0. Older daemons or providers then cannot connect, so say how to roll the
+  change out.
 
-Three things are read before the versions are compared, so only add fields to
-them: the notification `registration/challenge`, the discovery document of the
-daemon, and the output of `--print-build`.
+Prefer an addition, and make it one that an older peer can do without:
+
+1. Add a capability for a new method or a new member of a request. The other
+   side sends it only if the capability is there. Test both cases in the
+   [conformance suites](../reference/environment-protocol.md#conformance).
+2. Make a new member of an answer optional, and don't expect anyone to read it.
+3. Give an enum in an answer a variant with `#[serde(other)]` if it may grow, and
+   `x-lightspeed-unknown-value` in its schema. Otherwise, each new value is a
+   breaking change.
+
+Three things are read before the versions are compared, so only add members to
+them, also with a new version: the notification `registration/challenge`, the
+discovery document of the daemon, and the output of `--print-build`.
+
+Put the same numbers into `release/metadata.env`, under the same names with
+`LIGHTSPEED_` in front.
+
+### Regenerate the protocol's contract and check it
 
 Generate the contract documents, then run the fixtures and the checks:
 
@@ -270,6 +288,19 @@ cargo run -p environment-protocol --features schema --bin export-contract
 cargo test -p environment-protocol
 scripts/release/verify-metadata.sh
 ```
+
+Compare the result with the last release. The check lists what was added, and
+fails if something was changed or removed although the version is the same, or
+if there are additions and the revision was not raised:
+
+```bash
+git fetch --tags
+node scripts/release/check-protocol-compatibility.mjs
+```
+
+It uses the newest tag `environments-v*`. To compare with something else, name a
+commit. Two questions remain for you and the review: whether everything still
+means the same, and whether something new is only sent to a peer that offers it.
 
 Update the [protocol reference](../reference/environment-protocol.md) when a rule
 changes.
@@ -325,7 +356,7 @@ Read the source and the generated diff together before you open the pull request
 Defaults, scope, behavior, and examples must say the same. For stored data, also
 think of the callers, histories, and rows from before your change.
 
-The version of the product, the revision of the HTTP contract, the two protocol
-versions, and the schema revision are independent of each other.
+The version of the product, the revision of the HTTP contract, the versions
+and revisions of the protocol, and the schema revision are independent of each other.
 `scripts/release/verify-metadata.sh` checks that `release/metadata.env` agrees
 with the code. Then [prepare the pull request](contributing.md).

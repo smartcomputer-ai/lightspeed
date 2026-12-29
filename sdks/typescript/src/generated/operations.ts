@@ -11,8 +11,11 @@ export const OPERATIONS = [
   "session/start",
   "session/read",
   "session/list",
-  "session/config/options",
   "session/config/put",
+  "session/environment/put",
+  "session/external/start",
+  "session/external/read",
+  "session/external/put",
   "session/rename",
   "session/metadata/put",
   "session/retention/put",
@@ -34,12 +37,14 @@ export const OPERATIONS = [
   "session/interactions/respond",
   "session/runs/steer",
   "session/skills/list",
-  "session/profiles/apply",
-  "session/environments/activate",
-  "session/environments/deactivate",
-  "environments/credentials/bind",
-  "environments/credentials/list",
-  "environments/credentials/unbind",
+  "environments/variables/put",
+  "environments/variables/list",
+  "environments/variables/delete",
+  "environments/workspaces/put",
+  "environments/workspaces/list",
+  "environments/workspaces/delete",
+  "environments/network/read",
+  "environments/network/update",
   "environments/create",
   "environments/read",
   "environments/agents/list",
@@ -51,13 +56,13 @@ export const OPERATIONS = [
   "environments/registered/release",
   "environments/ingress/put",
   "environments/power/put",
+  "environments/commands/start",
+  "environments/commands/read",
+  "environments/commands/cancel",
   "environments/providers/list",
   "environments/providers/read",
   "environments/templates/list",
   "environments/templates/read",
-  "environments/jobs/create",
-  "environments/jobs/read",
-  "environments/jobs/cancel",
   "environments/registration-keys/create",
   "environments/registration-keys/put",
   "environments/registration-keys/read",
@@ -76,6 +81,7 @@ export const OPERATIONS = [
   "profiles/list",
   "profiles/put",
   "profiles/delete",
+  "profiles/revisions/list",
   "blobs/put",
   "blobs/compose",
   "blobs/read",
@@ -86,7 +92,11 @@ export const OPERATIONS = [
   "vfs/workspaces/read",
   "vfs/workspaces/list",
   "vfs/workspaces/update",
+  "vfs/workspaces/files/update",
   "vfs/workspaces/delete",
+  "vfs/workspaces/environments/list",
+  "vfs/workspaces/revisions/list",
+  "vfs/workspaces/revisions/restore",
   "mcp/servers/put",
   "mcp/servers/tools/discover",
   "mcp/servers/read",
@@ -185,7 +195,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"createSession","kind":"universe"},
     summary: "Start a session",
-    description: "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.",
+    description: "Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.",
   },
   "session/read": {
     scope: "universe",
@@ -203,21 +213,45 @@ export const OPERATION_INFO = {
     summary: "List sessions",
     description: "Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.",
   },
-  "session/config/options": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureSession","kind":"universe"},
-    summary: "Discover external session settings",
-    description: "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.",
-  },
   "session/config/put": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureSession","kind":"universe"},
-    summary: "Replace session configuration",
-    description: "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.",
+    summary: "Configure a session",
+    description: "Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.",
+  },
+  "session/environment/put": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureSession","kind":"universe"},
+    summary: "Choose where a session works",
+    description: "Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.",
+  },
+  "session/external/start": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"createSession","kind":"universe"},
+    summary: "Start an external session",
+    description: "Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.",
+  },
+  "session/external/read": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureSession","kind":"universe"},
+    summary: "Read an external agent's options",
+    description: "Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.",
+  },
+  "session/external/put": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureSession","kind":"universe"},
+    summary: "Set an external agent's options",
+    description: "Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.",
   },
   "session/rename": {
     scope: "universe",
@@ -387,53 +421,69 @@ export const OPERATION_INFO = {
     summary: "List available session skills",
     description: "Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.",
   },
-  "session/profiles/apply": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureSession","kind":"universe"},
-    summary: "Apply a profile to a session",
-    description: "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.",
-  },
-  "session/environments/activate": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureSession","kind":"universe"},
-    summary: "Activate a session environment",
-    description: "Selects an attached, live universe environment for environment-targeted tools while the session is idle.",
-  },
-  "session/environments/deactivate": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"configureSession","kind":"universe"},
-    summary: "Deactivate the session environment",
-    description: "Clears active environment selection without changing or closing the universe environment.",
-  },
-  "environments/credentials/bind": {
+  "environments/variables/put": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
-    summary: "Bind a credential into an environment",
-    description: "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.",
+    summary: "Set environment variables",
+    description: "Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.",
   },
-  "environments/credentials/list": {
+  "environments/variables/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "List environment variables",
+    description: "Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.",
+  },
+  "environments/variables/delete": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
-    summary: "List environment credential bindings",
-    description: "Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.",
+    summary: "Delete an environment variable",
+    description: "Removes one variable without touching the credential or provider it names. Running programs keep what they have.",
   },
-  "environments/credentials/unbind": {
+  "environments/workspaces/put": {
     scope: "universe",
     streaming: false,
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
-    summary: "Unbind an environment credential",
-    description: "Removes one variable-to-credential mapping without deleting the credential or provider it names.",
+    summary: "Connect workspaces to an environment",
+    description: "Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.",
+  },
+  "environments/workspaces/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "List an environment's connected workspaces",
+    description: "Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.",
+  },
+  "environments/workspaces/delete": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureResource","kind":"universe"},
+    summary: "Disconnect a workspace from an environment",
+    description: "Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.",
+  },
+  "environments/network/read": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "Read an environment's network",
+    description: "Returns where the environment's programs may connect to, and what its provider last reported as active.",
+  },
+  "environments/network/update": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"configureResource","kind":"universe"},
+    summary: "Change an environment's network",
+    description: "Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.",
   },
   "environments/create": {
     scope: "universe",
@@ -441,7 +491,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Create an environment",
-    description: "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.",
+    description: "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.",
   },
   "environments/read": {
     scope: "universe",
@@ -505,7 +555,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"configureResource","kind":"universe"},
     summary: "Release a declared environment's daemon",
-    description: "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.",
+    description: "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.",
   },
   "environments/ingress/put": {
     scope: "universe",
@@ -522,6 +572,30 @@ export const OPERATION_INFO = {
     access: {"action":"configureResource","kind":"universe"},
     summary: "Set environment power",
     description: "Synchronously moves an open provisioned environment's target to running, paused, suspended, or stopped via its provider and records the observation; the provider may also change power on idle. Rejected without provider power control or when the template lacks the state; an internal error, safe to retry, when the provider is unreachable or times out.",
+  },
+  "environments/commands/start": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Start a command",
+    description: "Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.",
+  },
+  "environments/commands/read": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Read a command",
+    description: "Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.",
+  },
+  "environments/commands/cancel": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Cancel a command",
+    description: "Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.",
   },
   "environments/providers/list": {
     scope: "universe",
@@ -545,7 +619,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "List environment templates",
-    description: "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.",
+    description: "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.",
   },
   "environments/templates/read": {
     scope: "universe",
@@ -554,30 +628,6 @@ export const OPERATION_INFO = {
     access: {"action":"read","kind":"universe"},
     summary: "Read an environment template",
     description: "Returns one template, read live from the controller of a provider available to the universe.",
-  },
-  "environments/jobs/create": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"useResource","kind":"universe"},
-    summary: "Create environment jobs",
-    description: "Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.",
-  },
-  "environments/jobs/read": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"read","kind":"universe"},
-    summary: "Read environment jobs",
-    description: "Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.",
-  },
-  "environments/jobs/cancel": {
-    scope: "universe",
-    streaming: false,
-    notifications: [],
-    access: {"action":"useResource","kind":"universe"},
-    summary: "Cancel environment jobs",
-    description: "Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.",
   },
   "environments/registration-keys/create": {
     scope: "universe",
@@ -697,7 +747,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "Read an agent profile",
-    description: "Returns the complete profile document and current revision.",
+    description: "Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.",
   },
   "profiles/list": {
     scope: "universe",
@@ -713,7 +763,7 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"manageProfile","kind":"universe"},
     summary: "Create or replace an agent profile",
-    description: "Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.",
+    description: "Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.",
   },
   "profiles/delete": {
     scope: "universe",
@@ -721,7 +771,15 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"manageProfile","kind":"universe"},
     summary: "Delete an agent profile",
-    description: "Deletes the catalog document; sessions previously created or configured from it retain their materialized state.",
+    description: "Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.",
+  },
+  "profiles/revisions/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "List the revisions of an agent profile",
+    description: "Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.",
   },
   "blobs/put": {
     scope: "universe",
@@ -801,7 +859,15 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"useResource","kind":"universe"},
     summary: "Update a VFS workspace",
-    description: "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.",
+    description: "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.",
+  },
+  "vfs/workspaces/files/update": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Change files of a VFS workspace",
+    description: "Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.",
   },
   "vfs/workspaces/delete": {
     scope: "universe",
@@ -810,6 +876,30 @@ export const OPERATION_INFO = {
     access: {"action":"configureResource","kind":"universe"},
     summary: "Delete a VFS workspace",
     description: "Deletes the mutable workspace record; immutable snapshots and blobs remain content-addressed resources.",
+  },
+  "vfs/workspaces/environments/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "List the environments a VFS workspace is connected to",
+    description: "Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.",
+  },
+  "vfs/workspaces/revisions/list": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "List earlier states of a VFS workspace",
+    description: "Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.",
+  },
+  "vfs/workspaces/revisions/restore": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Restore an earlier state of a VFS workspace",
+    description: "Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.",
   },
   "mcp/servers/put": {
     scope: "universe",
@@ -1381,7 +1471,7 @@ export interface OperationMap {
   /**
    * Start a session
    *
-   * Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
+   * Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.
    */
   "session/start": {
     params: Api.SessionStartParams;
@@ -1406,22 +1496,49 @@ export interface OperationMap {
     result: Api.SessionListResponse;
   };
   /**
-   * Discover external session settings
+   * Configure a session
    *
-   * Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.
-   */
-  "session/config/options": {
-    params: Api.SessionConfigOptionsParams;
-    result: Api.SessionConfigOptionsResponse;
-  };
-  /**
-   * Replace session configuration
-   *
-   * Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.
+   * Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.
    */
   "session/config/put": {
     params: Api.SessionConfigPutParams;
     result: Api.SessionConfigPutResponse;
+  };
+  /**
+   * Choose where a session works
+   *
+   * Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.
+   */
+  "session/environment/put": {
+    params: Api.SessionEnvironmentPutParams;
+    result: Api.SessionEnvironmentPutResponse;
+  };
+  /**
+   * Start an external session
+   *
+   * Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.
+   */
+  "session/external/start": {
+    params: Api.ExternalSessionStartParams;
+    result: Api.SessionStartResponse;
+  };
+  /**
+   * Read an external agent's options
+   *
+   * Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.
+   */
+  "session/external/read": {
+    params: Api.ExternalSessionReadParams;
+    result: Api.ExternalSessionReadResponse;
+  };
+  /**
+   * Set an external agent's options
+   *
+   * Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.
+   */
+  "session/external/put": {
+    params: Api.ExternalSessionPutParams;
+    result: Api.ExternalSessionPutResponse;
   };
   /**
    * Rename a session
@@ -1613,63 +1730,81 @@ export interface OperationMap {
     result: Api.SkillListResponse;
   };
   /**
-   * Apply a profile to a session
+   * Set environment variables
    *
-   * Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.
+   * Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.
    */
-  "session/profiles/apply": {
-    params: Api.ProfileApplyParams;
-    result: Api.ProfileApplyResponse;
+  "environments/variables/put": {
+    params: Api.EnvironmentVariablePutParams;
+    result: Api.EnvironmentVariablePutResponse;
   };
   /**
-   * Activate a session environment
+   * List environment variables
    *
-   * Selects an attached, live universe environment for environment-targeted tools while the session is idle.
+   * Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.
    */
-  "session/environments/activate": {
-    params: Api.SessionEnvironmentActivateParams;
-    result: Api.SessionEnvironmentActivateResponse;
+  "environments/variables/list": {
+    params: Api.EnvironmentVariableListParams;
+    result: Api.EnvironmentVariableListResponse;
   };
   /**
-   * Deactivate the session environment
+   * Delete an environment variable
    *
-   * Clears active environment selection without changing or closing the universe environment.
+   * Removes one variable without touching the credential or provider it names. Running programs keep what they have.
    */
-  "session/environments/deactivate": {
-    params: Api.SessionEnvironmentDeactivateParams;
-    result: Api.SessionEnvironmentDeactivateResponse;
+  "environments/variables/delete": {
+    params: Api.EnvironmentVariableDeleteParams;
+    result: Api.EnvironmentVariableDeleteResponse;
   };
   /**
-   * Bind a credential into an environment
+   * Connect workspaces to an environment
    *
-   * Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.
+   * Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.
    */
-  "environments/credentials/bind": {
-    params: Api.EnvironmentCredentialBindParams;
-    result: Api.EnvironmentCredentialBindResponse;
+  "environments/workspaces/put": {
+    params: Api.EnvironmentWorkspacePutParams;
+    result: Api.EnvironmentWorkspacePutResponse;
   };
   /**
-   * List environment credential bindings
+   * List an environment's connected workspaces
    *
-   * Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.
+   * Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.
    */
-  "environments/credentials/list": {
-    params: Api.EnvironmentCredentialListParams;
-    result: Api.EnvironmentCredentialListResponse;
+  "environments/workspaces/list": {
+    params: Api.EnvironmentWorkspaceListParams;
+    result: Api.EnvironmentWorkspaceListResponse;
   };
   /**
-   * Unbind an environment credential
+   * Disconnect a workspace from an environment
    *
-   * Removes one variable-to-credential mapping without deleting the credential or provider it names.
+   * Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.
    */
-  "environments/credentials/unbind": {
-    params: Api.EnvironmentCredentialUnbindParams;
-    result: Api.EnvironmentCredentialUnbindResponse;
+  "environments/workspaces/delete": {
+    params: Api.EnvironmentWorkspaceDeleteParams;
+    result: Api.EnvironmentWorkspaceDeleteResponse;
+  };
+  /**
+   * Read an environment's network
+   *
+   * Returns where the environment's programs may connect to, and what its provider last reported as active.
+   */
+  "environments/network/read": {
+    params: Api.EnvironmentNetworkReadParams;
+    result: Api.EnvironmentNetworkReadResponse;
+  };
+  /**
+   * Change an environment's network
+   *
+   * Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.
+   */
+  "environments/network/update": {
+    params: Api.EnvironmentNetworkUpdateParams;
+    result: Api.EnvironmentNetworkUpdateResponse;
   };
   /**
    * Create an environment
    *
-   * Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.
+   * Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.
    */
   "environments/create": {
     params: Api.EnvironmentCreateParams;
@@ -1741,7 +1876,7 @@ export interface OperationMap {
   /**
    * Release a declared environment's daemon
    *
-   * Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
+   * Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.
    */
   "environments/registered/release": {
     params: Api.EnvironmentRegisteredReleaseParams;
@@ -1766,6 +1901,33 @@ export interface OperationMap {
     result: Api.EnvironmentPowerPutResponse;
   };
   /**
+   * Start a command
+   *
+   * Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.
+   */
+  "environments/commands/start": {
+    params: Api.EnvironmentCommandStartParams;
+    result: Api.EnvironmentCommandStartResponse;
+  };
+  /**
+   * Read a command
+   *
+   * Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.
+   */
+  "environments/commands/read": {
+    params: Api.EnvironmentCommandReadParams;
+    result: Api.EnvironmentCommandReadResponse;
+  };
+  /**
+   * Cancel a command
+   *
+   * Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.
+   */
+  "environments/commands/cancel": {
+    params: Api.EnvironmentCommandCancelParams;
+    result: Api.EnvironmentCommandCancelResponse;
+  };
+  /**
    * List available environment providers
    *
    * Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.
@@ -1786,7 +1948,7 @@ export interface OperationMap {
   /**
    * List environment templates
    *
-   * Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.
+   * Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.
    */
   "environments/templates/list": {
     params: Api.EnvironmentTemplateListParams;
@@ -1800,33 +1962,6 @@ export interface OperationMap {
   "environments/templates/read": {
     params: Api.EnvironmentTemplateReadParams;
     result: Api.EnvironmentTemplateReadResponse;
-  };
-  /**
-   * Create environment jobs
-   *
-   * Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.
-   */
-  "environments/jobs/create": {
-    params: Api.EnvironmentJobCreateParams;
-    result: Api.EnvironmentJobCreateResponse;
-  };
-  /**
-   * Read environment jobs
-   *
-   * Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.
-   */
-  "environments/jobs/read": {
-    params: Api.EnvironmentJobReadParams;
-    result: Api.EnvironmentJobReadResponse;
-  };
-  /**
-   * Cancel environment jobs
-   *
-   * Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.
-   */
-  "environments/jobs/cancel": {
-    params: Api.EnvironmentJobCancelParams;
-    result: Api.EnvironmentJobCancelResponse;
   };
   /**
    * Mint an environment registration key
@@ -1957,7 +2092,7 @@ export interface OperationMap {
   /**
    * Read an agent profile
    *
-   * Returns the complete profile document and current revision.
+   * Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.
    */
   "profiles/read": {
     params: Api.ProfileReadParams;
@@ -1975,7 +2110,7 @@ export interface OperationMap {
   /**
    * Create or replace an agent profile
    *
-   * Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
+   * Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.
    */
   "profiles/put": {
     params: Api.ProfilePutParams;
@@ -1984,11 +2119,20 @@ export interface OperationMap {
   /**
    * Delete an agent profile
    *
-   * Deletes the catalog document; sessions previously created or configured from it retain their materialized state.
+   * Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.
    */
   "profiles/delete": {
     params: Api.ProfileDeleteParams;
     result: Api.ProfileDeleteResponse;
+  };
+  /**
+   * List the revisions of an agent profile
+   *
+   * Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.
+   */
+  "profiles/revisions/list": {
+    params: Api.ProfileRevisionListParams;
+    result: Api.ProfileRevisionListResponse;
   };
   /**
    * Store content-addressed blobs
@@ -2074,11 +2218,20 @@ export interface OperationMap {
   /**
    * Update a VFS workspace
    *
-   * Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.
+   * Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.
    */
   "vfs/workspaces/update": {
     params: Api.VfsWorkspaceUpdateParams;
     result: Api.VfsWorkspaceUpdateResponse;
+  };
+  /**
+   * Change files of a VFS workspace
+   *
+   * Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.
+   */
+  "vfs/workspaces/files/update": {
+    params: Api.VfsWorkspaceFilesUpdateParams;
+    result: Api.VfsWorkspaceFilesUpdateResponse;
   };
   /**
    * Delete a VFS workspace
@@ -2088,6 +2241,33 @@ export interface OperationMap {
   "vfs/workspaces/delete": {
     params: Api.VfsWorkspaceDeleteParams;
     result: Api.VfsWorkspaceDeleteResponse;
+  };
+  /**
+   * List the environments a VFS workspace is connected to
+   *
+   * Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.
+   */
+  "vfs/workspaces/environments/list": {
+    params: Api.VfsWorkspaceEnvironmentListParams;
+    result: Api.VfsWorkspaceEnvironmentListResponse;
+  };
+  /**
+   * List earlier states of a VFS workspace
+   *
+   * Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.
+   */
+  "vfs/workspaces/revisions/list": {
+    params: Api.VfsWorkspaceRevisionListParams;
+    result: Api.VfsWorkspaceRevisionListResponse;
+  };
+  /**
+   * Restore an earlier state of a VFS workspace
+   *
+   * Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.
+   */
+  "vfs/workspaces/revisions/restore": {
+    params: Api.VfsWorkspaceRevisionRestoreParams;
+    result: Api.VfsWorkspaceRevisionRestoreResponse;
   };
   /**
    * Create or replace an MCP server record

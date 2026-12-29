@@ -1023,11 +1023,11 @@ describe("session transcript run control", () => {
     }
   });
 
-  it("preserves a deferred environment job's waiting label across session refreshes and resumes it", () => {
+  it("preserves a deferred tool call's waiting label across session refreshes and resumes it", () => {
     let state = applyEvents(emptyTranscript(), [
       event(1, { type: "runStarted", runId: "run_1" }),
       event(2, { type: "toolBatchStarted", runId: "run_1", calls: [
-        { callId: "job", toolId: "env.job_run", toolName: "job_run", argumentsRef: "sha256:args" },
+        { callId: "job", toolId: "env.run_process", toolName: "exec_command", argumentsRef: "sha256:args" },
       ] }),
       event(3, { type: "toolBatchParked", runId: "run_1" }),
     ]);
@@ -1104,6 +1104,43 @@ describe("session transcript run control", () => {
     const accepted = event(1, { type: "externalAgentMessageAccepted", entry: note("idle") });
     const external = applyEvents(emptyTranscript(), [accepted, accepted]);
     expect(external.entries).toEqual([state.entries[0]]);
+  });
+
+  it("shows what the runtime told the model about commands as notes, never as messages", () => {
+    const note = (id: string, text: string, over: Partial<SessionItem> = {}) => item(id, { type: "message", role: "user" }, {
+      origin: "runtime.running_commands", source: { type: "runtime", label: "running_commands" }, text, preview: text, ...over,
+    });
+    const said = (id: string, text: string) => item(id, { type: "message", role: "assistant" }, {
+      text, source: { type: "assistantOutput", runId: "run_1", turnId: "turn_1" }, content: { blobRef: `sha256:${id}`, providerKind: null },
+    });
+    const question = "[You have given your answer. This command is still running: promise_7 `npm run dev`.\nOtherwise reply briefly.]";
+    const state = applyEvents(emptyTranscript(), [
+      event(1, { type: "runStarted", runId: "run_1" }),
+      event(2, { type: "promiseCreated", promiseId: "promise_7", source: "command", command: "npm run dev" }),
+      event(3, { type: "contextEntriesApplied", entries: [
+        item("input", { type: "message", role: "user" }, { text: "start it", source: { type: "runInput", runId: "run_1", inputIndex: 0 } }),
+        // Only the preview arrives when the content was not read.
+        note("finished", "", { text: null, preview: "[`npm test` finished with exit code 1. Await promise_6 for its result.]" }),
+      ] }),
+      event(4, { type: "promiseDelivered", promiseIds: ["promise_6"] }),
+      event(5, { type: "contextEntriesApplied", entries: [said("answer", "It is running.")] }),
+      event(6, { type: "runRunningCommandsRaised", runId: "run_1", promiseIds: ["promise_7"] }),
+      event(7, { type: "contextEntriesApplied", entries: [note("question", question)] }),
+      event(8, { type: "contextEntriesApplied", entries: [said("done", "Done.")] }),
+      event(9, { type: "runCompleted", runId: "run_1", output: { blobRef: "sha256:answer" } }),
+      event(10, { type: "promiseCancelled", promiseId: "promise_7" }),
+      event(11, { type: "contextEntriesApplied", entries: [
+        note("stopped", "[Stopped because the run that started it ended: promise_7 `npm run dev`]"),
+      ] }),
+    ]);
+    expect(sectionsByRun(state.entries, state.activeRun)).toMatchObject([
+      { kind: "run", runId: "run_1", input: { text: "start it" }, reply: { text: "It is running." }, work: [
+        { kind: "runtime-note", text: "`npm test` finished with exit code 1. Await promise_6 for its result." },
+        { kind: "runtime-note", text: question.slice(1, -1) },
+        { kind: "message", role: "assistant", text: "Done." },
+      ] },
+      { kind: "entry", entry: { kind: "runtime-note", text: "Stopped because the run that started it ended: promise_7 `npm run dev`" } },
+    ]);
   });
 
   it("folds steering messages as tagged user entries on their run", () => {

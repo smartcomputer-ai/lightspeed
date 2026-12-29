@@ -977,8 +977,7 @@ async fn materialize_tools(
                         ToolName::new(name.clone()),
                         Some(runtime_tool.target(&tool.id, spec)),
                     )?;
-                    let description =
-                        catalog.runtime_mcp_description(&tool.id, &name, &runtime_tool);
+                    let description = catalog.runtime_mcp_description(&name, &runtime_tool);
                     let mut function = oai::FunctionTool::new(name, runtime_tool.input_schema);
                     function.description = description;
                     // MCP accepts general JSON Schema. OpenAI strict functions
@@ -2065,43 +2064,31 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        for allowed in [true, false] {
-            request.code_mode = Some(harness::CodeModePresentation {
-                allowed_tools: if allowed {
-                    [ToolId::new("mcp_schema")].into_iter().collect()
-                } else {
-                    Default::default()
-                },
-                workflow_results: Default::default(),
-            });
-            let wire = serde_json::to_value(
-                materialize_create_request_with_inventory(&blobs, &StaticMcpInventory, &request)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            let function = &wire["tools"][0];
-            let description = function["description"].as_str().unwrap();
-            assert_eq!(function["name"], "mcp_schema__search_issues");
-            assert!(description.contains("only result.structuredContent"));
-            assert!(description.contains("error.value"));
-            assert_eq!(
-                description.contains("await tools[\"mcp_schema__search_issues\"](args)"),
-                allowed
-            );
-            let schema: serde_json::Value = serde_json::from_str(
-                description
-                    .split_once("MCP structuredContent JSON Schema: ")
-                    .unwrap()
-                    .1,
-            )
-            .unwrap();
-            assert_eq!(schema["properties"]["found"]["type"], "boolean");
-            let mut restored = wire.clone();
-            let before = &ordinary["tools"][0];
-            restored["tools"][0]["description"] = before["description"].clone();
-            assert_eq!(restored, ordinary);
-        }
+        request.code_mode = Some(Default::default());
+        let wire = serde_json::to_value(
+            materialize_create_request_with_inventory(&blobs, &StaticMcpInventory, &request)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let function = &wire["tools"][0];
+        let description = function["description"].as_str().unwrap();
+        assert_eq!(function["name"], "mcp_schema__search_issues");
+        assert!(description.contains("only result.structuredContent"));
+        assert!(description.contains("error.value"));
+        assert!(description.contains("await tools[\"mcp_schema__search_issues\"](args)"));
+        let schema: serde_json::Value = serde_json::from_str(
+            description
+                .split_once("MCP structuredContent JSON Schema: ")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(schema["properties"]["found"]["type"], "boolean");
+        let mut restored = wire.clone();
+        let before = &ordinary["tools"][0];
+        restored["tools"][0]["description"] = before["description"].clone();
+        assert_eq!(restored, ordinary);
     }
 
     #[tokio::test(flavor = "current_thread")]

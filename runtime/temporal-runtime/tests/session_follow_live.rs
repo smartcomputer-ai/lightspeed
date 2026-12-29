@@ -100,13 +100,8 @@ async fn native_draft_survives_follow_reconnect_and_commits_once() -> anyhow::Re
         gateway
             .start_session(api::SessionStartParams {
                 session_id: Some(id.to_string()),
-                config: Some(
-                    api::SessionConfig {
-                        model: Some(api_projection::model_to_api(&model)),
-                        ..Default::default()
-                    }
-                    .into(),
-                ),
+                config: Some(support::live::config_with_model(&model)),
+                environment: None,
                 ..Default::default()
             })
             .await?;

@@ -9,9 +9,12 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    environment::process::{
-        ContinueProcessRequest, LeftoverProcess, ProcessExecResult, ProcessExecutor, ProcessHandle,
-        ProcessOutput, ProcessRequest, ProcessStatus, StreamOutput,
+    environment::{
+        process::{
+            ContinueProcessRequest, LeftoverProcess, ProcessExecResult, ProcessExecutor,
+            ProcessHandle, ProcessOutput, ProcessRequest, ProcessStatus, StreamOutput,
+        },
+        variables::MissingVariable,
     },
     fs::memory::InMemoryFileSystem,
 };
@@ -141,6 +144,11 @@ fn process_output() -> ProcessOutput {
             pid: 124,
             command: "child".into(),
         }],
+        missing_variables: vec![MissingVariable::new(
+            "JIRA_TOKEN",
+            "credential jira has expired",
+        )],
+        workspace_notices: vec!["The folder /srv/skills is not up to date.".to_owned()],
     }
 }
 
@@ -165,21 +173,23 @@ async fn process_presentations_return_text_and_preserve_process_metadata() {
         Arc::new(InMemoryBlobStore::new()),
     );
     let expected = json!({
-        "status": "running", "handle": "process-1", "pid": 123, "exit_code": null,
+        "status": "running", "promise": "process-1", "pid": 123, "exit_code": null,
         "stdout": "hello", "stderr": "", "omitted_bytes": 32, "stdout_omitted_at": 2,
         "leftover_processes": [{"pid": 124, "command": "child"}],
+        "missing_variables": [{"name": "JIRA_TOKEN", "reason": "credential jira has expired"}],
+        "workspace_notices": ["The folder /srv/skills is not up to date."],
     });
     for (surface, run_args, continue_args, kill_args) in [
         (
             BuiltinToolSurface::Canonical,
-            json!({"argv":["true"]}),
-            json!({"handle":"process-1"}),
+            json!({"cmd":"true"}),
+            json!({"promise":"process-1"}),
             None,
         ),
         (
             BuiltinToolSurface::CodexLike,
             json!({"cmd":"true"}),
-            json!({"session_id":"process-1"}),
+            json!({"promise":"process-1"}),
             None,
         ),
         (
@@ -208,6 +218,16 @@ async fn process_presentations_return_text_and_preserve_process_metadata() {
                 assert_eq!(result.output_json, expected);
                 assert!(result.model_visible_text.contains("[omitted 32 bytes]"));
                 assert!(result.model_visible_text.contains("child"));
+                let missing = "Started without JIRA_TOKEN: credential jira has expired.";
+                let notice = result
+                    .model_visible_text
+                    .find(missing)
+                    .expect("the text says what the command went without");
+                assert!(
+                    notice < result.model_visible_text.find("omitted 32").unwrap(),
+                    "before the output: {}",
+                    result.model_visible_text
+                );
             }
         }
         if let Some(args) = kill_args {
@@ -238,7 +258,7 @@ async fn process_schema_requires_one_typed_encoding_per_stream() {
     let result = tool
         .invoke_json(
             BuiltinToolContext::Environment(&ctx),
-            json!({"argv": ["true"]}),
+            json!({"cmd": "true"}),
         )
         .await
         .expect("binary process output");
@@ -286,93 +306,8 @@ async fn process_schema_requires_one_typed_encoding_per_stream() {
 }
 
 #[test]
-fn durable_job_and_agent_results_preserve_their_exact_serialized_names() {
-    use crate::environment::jobs::{
-        JobHandle, JobSubmitResult, JobSubmitted, ModelJobOutputSegment, ModelJobResult,
-        ModelJobResultSet, ModelJobStatus, ModelJobSummary, ModelOutputOmission, ModelOutputStream,
-        ModelStoppedBy,
-    };
+fn agent_results_preserve_their_exact_serialized_names() {
     use crate::subagents::{SubagentResultEnvelope, SubagentResultStatus, SubagentToolKind};
-    use environment_protocol::ids::JobId;
-
-    let handle = JobHandle {
-        environment_id: "env-1".into(),
-        job_id: JobId::new("build").unwrap(),
-    };
-    let submitted = JobSubmitResult {
-        jobs: vec![JobSubmitted {
-            name: Some("Build".into()),
-            job_id: handle.job_id.clone(),
-            handle: Some(handle.clone()),
-            status: ModelJobStatus::Queued,
-            dependencies: vec![],
-            queue_key: None,
-            promise: Some("promise_1".into()),
-        }],
-    };
-    validator(BuiltinTool::environment_canonical(
-        BuiltinToolOperation::JobSubmit,
-    ))
-    .validate(&serialized(&submitted))
-    .expect("submitted jobs");
-    let result = ModelJobResult {
-        handle: Some(handle),
-        summary: Some(ModelJobSummary {
-            job_id: JobId::new("build").unwrap(),
-            name: None,
-            status: ModelJobStatus::TimedOut,
-            depends_on: vec![],
-            queue_key: None,
-            created_at_ms: 1,
-            started_at_ms: Some(2),
-            finished_at_ms: Some(3),
-            duration_ms: Some(1),
-            exit_code: None,
-            signal: Some("SIGTERM".into()),
-            core_dumped: false,
-            stopped_by: Some(ModelStoppedBy::Timeout),
-            swept_processes: vec![crate::environment::process::LeftoverProcess {
-                pid: 7,
-                command: "sleep 100".into(),
-            }],
-            error: None,
-        }),
-        output: vec![ModelJobOutputSegment {
-            stream: ModelOutputStream::Stdout,
-            text: Some("start".into()),
-            blob_ref: None,
-            media_type: None,
-            byte_len: None,
-        }],
-        omitted: Some(ModelOutputOmission {
-            offset: 5,
-            bytes: 90,
-            lost_bytes: 0,
-        }),
-        tail: vec![ModelJobOutputSegment {
-            stream: ModelOutputStream::Stderr,
-            text: Some("done".into()),
-            blob_ref: None,
-            media_type: None,
-            byte_len: Some(4),
-        }],
-        output_next: 99,
-        output_end: 99,
-        truncated: false,
-        error: None,
-    };
-    let schema = validator(BuiltinTool::environment_canonical(
-        BuiltinToolOperation::JobRun,
-    ));
-    schema.validate(&serialized(&result)).expect("joined job");
-    let mut invalid = serialized(&result);
-    invalid["summary"]["status"] = json!("timedOut");
-    assert!(!schema.is_valid(&invalid), "job statuses use snake_case");
-    validator(BuiltinTool::environment_canonical(
-        BuiltinToolOperation::JobRead,
-    ))
-    .validate(&serialized(&ModelJobResultSet { jobs: vec![result] }))
-    .expect("job read set");
 
     let definition = crate::subagents::subagent_tool_definition(SubagentToolKind::Run).unwrap();
     let schema = jsonschema::validator_for(&definition.output_schema.unwrap()).unwrap();

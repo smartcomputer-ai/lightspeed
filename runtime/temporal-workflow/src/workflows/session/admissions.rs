@@ -9,56 +9,24 @@ pub(super) async fn admit_admissions(
     drive: &mut CoreAgentDrive,
     admissions: Vec<SessionAdmission>,
 ) -> anyhow::Result<()> {
-    let mut admissions = admissions.into_iter();
-    while let Some(admission) = admissions.next() {
-        let mut observed_tools = None;
-        let admission = match admission {
+    for admission in admissions {
+        let AgentAdmission {
+            mut command,
+            correlation_token,
+        } = match admission {
             SessionAdmission::Operation(request) => {
                 preparation::process_operation(ctx, drive, request).await?;
                 continue;
             }
-            SessionAdmission::Core(admission) => admission,
-            SessionAdmission::PreparedRun { admission, result } => {
-                let mut admission = *admission;
-                match result {
-                    Ok(prepared) => {
-                        preparation::take_model_facts(&mut admission.command, &prepared);
-                        observed_tools = Some(*prepared);
-                    }
-                    Err(error) => {
-                        record_admission_failure(
-                            ctx,
-                            preparation::failure(
-                                &admission.command,
-                                admission.correlation_token,
-                                error,
-                            ),
-                        );
-                        continue;
-                    }
-                }
-                admission
-            }
+            SessionAdmission::Core(admission) => *admission,
         };
-        let correlation_token = admission.correlation_token.clone();
-        let command = admission.command;
-        // A historical match consumes the submission without publishing
-        // tools, refreshing context, or assigning a second run ID.
-        let new_run = matches!(command, CoreAgentCommand::RequestRun(_))
-            && !preparation::known_submission(drive.state(), &command);
-        if new_run
-            && observed_tools.is_none()
-            && let Some(result) =
-                receipts::check(ctx, drive, &command, correlation_token.as_deref(), true).await?
-        {
-            if let CommandAdmissionResult::Rejected(failure) = result {
-                record_admission_failure(ctx, failure);
-            }
-            continue;
-        }
-        let mut deferred_tools = None;
-        if new_run && drive.state().lifecycle.status == CoreAgentStatus::Open {
-            if !ctx.state(|state| state.ready) {
+        if let CoreAgentCommand::RequestRun(request) = &mut command {
+            // What the run needs is looked up when it starts, not here.
+            request.prepare_at_start = true;
+            request.model_facts = Default::default();
+            if drive.state().lifecycle.status == CoreAgentStatus::Open
+                && !ctx.state(|state| state.ready)
+            {
                 let error = ctx
                     .state(|state| state.setup_error.clone())
                     .unwrap_or_else(|| {
@@ -70,75 +38,9 @@ pub(super) async fn admit_admissions(
                 );
                 continue;
             }
-            let Some(prepared) = observed_tools else {
-                preparation::begin_run_preparation(
-                    ctx,
-                    drive,
-                    AgentAdmission {
-                        command,
-                        correlation_token,
-                    },
-                );
-                let remaining = admissions.collect::<Vec<_>>();
-                ctx.state_mut(|state| {
-                    state.pending_admissions.splice(0..0, remaining);
-                });
-                break;
-            };
-            let result = async {
-                if !preparation::preparation_matches(
-                    &prepared,
-                    drive.state(),
-                    ctx.state(|state| state.universe_id).unwrap(),
-                ) {
-                    return Err(api::AgentApiError::conflict(
-                        "configuration changed during tool preparation",
-                    ));
-                }
-                if harness::tools_frozen(drive.state()) {
-                    deferred_tools = Some(prepared);
-                } else {
-                    preparation::publish_tools(ctx, drive, prepared).await?;
-                }
-                if should_refresh_runtime_projection_before_admitting(drive.state(), &command) {
-                    refresh_runtime_projection_before_run(ctx, drive)
-                        .await
-                        .map_err(|e| api::AgentApiError::internal(e.to_string()))?;
-                }
-                Ok::<(), api::AgentApiError>(())
-            }
-            .await;
-            if let Err(error) = result {
-                record_admission_failure(
-                    ctx,
-                    preparation::failure(&command, correlation_token, error),
-                );
-                continue;
-            }
         }
-        let prepared_admission = AgentAdmission {
-            command: command.clone(),
-            correlation_token: correlation_token.clone(),
-        };
         match admit_and_append_command(ctx, drive, command, correlation_token).await? {
-            CommandAdmissionResult::Accepted => {
-                if let Some(prepared) = deferred_tools {
-                    let run_id = drive
-                        .state()
-                        .runs
-                        .queued
-                        .last()
-                        .expect("accepted queued run")
-                        .run_id;
-                    ctx.state_mut(|state| {
-                        state.pending_toolsets.push(preparation::PendingToolset {
-                            prepared,
-                            run_id,
-                            admission: prepared_admission,
-                        })
-                    });
-                }
-            }
+            CommandAdmissionResult::Accepted => {}
             CommandAdmissionResult::Rejected(failure) => record_admission_failure(ctx, failure),
         }
     }
@@ -155,13 +57,14 @@ pub(super) async fn admit_admissions(
 ///   That turn's request is frozen at its planned revisions and the runtime
 ///   re-derives it from state, so those revisions must not move until the
 ///   turn completes. Run control (cancel, steer, queue, promise and
-///   workflow-tool facts) carries no such revision and lands immediately.
+///   workflow-tool facts) carries no such revision and lands immediately. The same
+///   holds while a run is being prepared, which replaces what it has looked up.
 pub(super) async fn drain_pending_admissions(
     ctx: &mut WorkflowContext<AgentSessionWorkflow>,
     drive: &mut CoreAgentDrive,
 ) -> anyhow::Result<bool> {
     let compaction_pending = drive.state().context.compaction.is_pending();
-    let turn_in_flight = turn_in_flight(drive.state());
+    let revisions_held = holds_revisions(drive.state());
     let admissions = ctx.state_mut(|state| {
         if compaction_pending {
             let (now, later) = std::mem::take(&mut state.pending_admissions)
@@ -170,14 +73,7 @@ pub(super) async fn drain_pending_admissions(
             state.pending_admissions = later;
             return now;
         }
-        if state.run_preparation.is_some() {
-            let (now, later) = std::mem::take(&mut state.pending_admissions)
-                .into_iter()
-                .partition(preparation::admission_can_pass_preparation);
-            state.pending_admissions = later;
-            return now;
-        }
-        if !turn_in_flight {
+        if !revisions_held {
             return std::mem::take(&mut state.pending_admissions);
         }
         let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut state.pending_admissions)
@@ -205,13 +101,7 @@ pub(super) fn has_admissible_admissions(state: &AgentSessionWorkflow) -> bool {
             .iter()
             .any(admissible_during_compaction);
     }
-    if state.run_preparation.is_some() {
-        return state
-            .pending_admissions
-            .iter()
-            .any(preparation::admission_can_pass_preparation);
-    }
-    if !turn_in_flight(&state.core_state) {
+    if !holds_revisions(&state.core_state) {
         return !state.pending_admissions.is_empty();
     }
     state
@@ -220,12 +110,12 @@ pub(super) fn has_admissible_admissions(state: &AgentSessionWorkflow) -> bool {
         .any(|admission| admission.admissible_during_turn())
 }
 
-fn turn_in_flight(state: &CoreAgentState) -> bool {
+fn holds_revisions(state: &CoreAgentState) -> bool {
     state
         .runs
         .active
         .as_ref()
-        .is_some_and(|run| run.active_turn_id.is_some())
+        .is_some_and(|run| run.active_turn_id.is_some() || run.needs_preparation())
 }
 
 fn admissible_during_compaction(admission: &SessionAdmission) -> bool {
@@ -257,115 +147,4 @@ pub(super) fn admissible_during_turn(command: &CoreAgentCommand) -> bool {
             | CoreAgentCommand::UnparkToolBatch(_)
             | CoreAgentCommand::CloseSession { .. }
     )
-}
-
-pub(super) fn should_refresh_runtime_projection_before_admitting(
-    state: &CoreAgentState,
-    command: &CoreAgentCommand,
-) -> bool {
-    matches!(command, CoreAgentCommand::RequestRun(_))
-        && state.runs.active.is_none()
-        && state.runs.queued.is_empty()
-}
-
-pub(super) async fn refresh_runtime_projection_before_run(
-    ctx: &mut WorkflowContext<AgentSessionWorkflow>,
-    drive: &mut CoreAgentDrive,
-) -> anyhow::Result<()> {
-    let request = runtime_projection_request(drive.session_id(), drive.state());
-    let commands = prepare_runtime_projection(ctx, drive, request).await?;
-    for command in commands {
-        match admit_and_append_command(ctx, drive, command, None).await? {
-            CommandAdmissionResult::Accepted => {}
-            CommandAdmissionResult::Rejected(failure) => {
-                anyhow::bail!("run context refresh command rejected: {}", failure.message)
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn runtime_projection_request(
-    session_id: &SessionId,
-    state: &CoreAgentState,
-) -> RuntimeProjectionRefreshActivityRequest {
-    let vfs = state
-        .lifecycle
-        .config
-        .as_ref()
-        .and_then(|config| config.features.vfs.as_ref());
-    let vfs_catalog_enabled = vfs.is_some();
-    let vfs_prompts_enabled = vfs.is_some_and(|vfs| vfs.prompts.is_some());
-    let vfs_prompt_roots = vfs
-        .and_then(|vfs| vfs.prompts.as_ref())
-        .and_then(|prompts| prompts.roots.clone());
-    let vfs_skills = vfs.and_then(|vfs| vfs.skills.clone());
-    RuntimeProjectionRefreshActivityRequest {
-        environments: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.environments.clone()),
-        active_environment_id: state.environment.active_environment_id.clone(),
-        session_id: session_id.clone(),
-        workspace_attachments: vfs.map(|vfs| vfs.workspaces.clone()).unwrap_or_default(),
-        vfs_catalog_enabled,
-        vfs_prompts_enabled,
-        vfs_prompt_roots,
-        active_instruction_inputs: active_instruction_inputs(state),
-        vfs_skills,
-        active_catalogs: harness::current_catalog_inputs(state),
-        subagents: state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(|config| config.features.subagents.clone()),
-    }
-}
-
-pub(super) async fn prepare_runtime_projection(
-    ctx: &mut WorkflowContext<AgentSessionWorkflow>,
-    drive: &mut CoreAgentDrive,
-    request: RuntimeProjectionRefreshActivityRequest,
-) -> anyhow::Result<Vec<CoreAgentCommand>> {
-    let activity_ctx = ctx.clone();
-    let activity = activity_ctx.execute_activity(
-        WorkflowActivities::runtime_projection_refresh,
-        request,
-        preparation::activity_options(),
-    );
-    let result = preparation::await_activity(ctx, drive, activity)
-        .await?
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
-
-    Ok(result.commands)
-}
-
-pub(super) fn active_instruction_inputs(
-    state: &CoreAgentState,
-) -> BTreeMap<ContextEntryKey, ContextEntryInput> {
-    state
-        .context
-        .entries
-        .iter()
-        .filter(|entry| matches!(entry.kind, ContextEntryKind::Instructions))
-        .filter_map(|entry| {
-            let key = entry.key.clone()?;
-            (key.as_str() == "instructions" || key.as_str().starts_with("instructions.")).then(
-                || {
-                    (
-                        key,
-                        ContextEntryInput {
-                            kind: entry.kind.clone(),
-                            content: entry.content.clone(),
-                            preview: entry.preview.clone(),
-                            origin: entry.origin.clone(),
-                            provenance_ref: entry.provenance_ref.clone(),
-                            token_estimate: entry.token_estimate.clone(),
-                        },
-                    )
-                },
-            )
-        })
-        .collect()
 }

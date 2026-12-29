@@ -131,7 +131,6 @@ pub(crate) struct Resolved {
     pub stat: Option<EntryStat>,
     /// Canonical segments of the directories this lookup created
     /// (`creating_parents`), outermost first.
-    #[cfg_attr(windows, allow(dead_code))] // Used by transfer publication on Unix.
     pub created: Vec<Vec<OsString>>,
 }
 
@@ -151,10 +150,6 @@ impl Resolved {
 }
 
 impl Confinement {
-    #[cfg(windows)]
-    pub(crate) fn root_directory(&self) -> Directory {
-        self.root_directory.clone()
-    }
     /// `root` is canonicalized and opened. `state_dir` is created (private)
     /// when missing and canonicalized; it must not be the root itself.
     /// Nothing else is refused: a serving daemon uses [`Self::protecting`].

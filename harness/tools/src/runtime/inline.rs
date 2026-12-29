@@ -14,9 +14,9 @@ use crate::{
     blobs::BlobTool,
     builtin::{BuiltinTool, BuiltinToolContext, BuiltinToolDomain},
     content::ContentResolver,
-    environment::EnvironmentToolContext,
+    environment::{CommandCall, EnvironmentToolContext, process::ProcessError},
     error::{ToolError, ToolResult},
-    fs::FsToolContext,
+    fs::{FsError, FsToolContext},
     limits::{ToolLimits, projected},
     runtime::{ToolBinding, ToolCatalog, ToolInvocationOutput, ToolRuntime},
     web::fetch::{WEB_FETCH_LOGICAL_ID, invoke_web_fetch},
@@ -32,6 +32,10 @@ pub struct InlineToolRuntime {
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
     content_resolver: ContentResolver,
     call_scope: Option<String>,
+    /// The first promise that calls of this scope may create, one for each call.
+    promise_id_base: Option<u64>,
+    /// The command the call continues, already looked up from its promise.
+    command: Option<CommandCall>,
     limits: ToolLimits,
 }
 
@@ -64,16 +68,22 @@ impl InlineToolRuntime {
             blobs,
             blob_graph: None,
             call_scope: None,
+            promise_id_base: None,
+            command: None,
             limits,
         }
     }
 
-    /// Provider call IDs can repeat in later turns; transfer receipts must not.
+    /// Provider call IDs can repeat in later turns; the names of commands must not.
     pub fn with_call_scope(mut self, request: &ToolInvocationBatchRequest) -> Self {
-        self.call_scope = Some(format!(
-            "{}:{}:{}:{}",
-            request.session_id, request.run_id, request.turn_id, request.batch_id,
-        ));
+        self.call_scope = Some(request.call_scope());
+        self.promise_id_base = Some(request.promise_id_base);
+        self
+    }
+
+    /// Continue this command instead of starting one.
+    pub fn with_command(mut self, command: CommandCall) -> Self {
+        self.command = Some(command);
         self
     }
 
@@ -87,13 +97,7 @@ impl InlineToolRuntime {
             .as_deref()
             .or(environment.session_id.as_deref())
             .unwrap_or("local");
-        let identity = format!("{scope}:{}:{}", call.call_id, call.arguments_ref);
-        format!(
-            "tool-{}",
-            harness::BlobRef::from_bytes(identity.as_bytes())
-                .as_str()
-                .trim_start_matches("sha256:")
-        )
+        harness::tool_operation_id(scope, call)
     }
 
     pub fn with_blob_graph(mut self, graph: Arc<dyn BlobGraphStore>) -> Self {
@@ -145,7 +149,22 @@ impl InlineToolRuntime {
     ) -> Result<ToolInvocationResult, CoreAgentIoError> {
         let mut runtime = self.clone();
         if let Some(environment) = runtime.environment.as_mut() {
-            environment.operation_id = Some(self.operation_id(call, environment));
+            let operation_id = self.operation_id(call, environment);
+            // Without its command looked up, a continuing call names it as the machine
+            // does. It never gets a name of its own.
+            let continues = call
+                .tool_id
+                .as_ref()
+                .is_some_and(|id| id.as_str() == harness::CONTINUE_PROCESS_TOOL_ID);
+            environment.command = match (&self.command, self.promise_id_base) {
+                (Some(command), _) => Some(command.clone()),
+                (None, Some(promise)) if !continues => Some(CommandCall {
+                    process_id: harness::command_process_id(&operation_id),
+                    promise_id: harness::PromiseId::from_number(promise),
+                }),
+                (None, _) => None,
+            };
+            environment.operation_id = Some(operation_id);
         }
         runtime.invoke_prepared_call(call).await
     }
@@ -176,22 +195,6 @@ impl InlineToolRuntime {
             Ok(ctx) => ctx,
             Err(error) => return self.target_error_result(call, error).await,
         };
-        let operation_id = match ctx {
-            BuiltinToolContext::Transfer { environment, .. } => {
-                Some(self.operation_id(call, environment))
-            }
-            _ => None,
-        };
-        let ctx = match ctx {
-            BuiltinToolContext::Transfer {
-                vfs, environment, ..
-            } => BuiltinToolContext::Transfer {
-                vfs,
-                environment,
-                operation_id: operation_id.as_deref(),
-            },
-            other => other,
-        };
         ctx.drain_tool_effects();
         let arguments = match self.read_arguments(ctx, call).await {
             Ok(arguments) => arguments,
@@ -203,8 +206,38 @@ impl InlineToolRuntime {
             .await
         {
             Ok(output) => self.succeeded_result(ctx, call, output).await,
+            Err(ToolError::Process(ProcessError::ConnectionLost { message })) => {
+                Err(CoreAgentIoError::Retryable {
+                    message: format!("the connection to the environment was lost: {message}"),
+                    retry_after: None,
+                })
+            }
+            // Nothing was started. Whoever repeats the call looks at the folders first.
+            Err(ToolError::Process(error @ ProcessError::FoldersNotReady { .. })) => {
+                Err(CoreAgentIoError::Retryable {
+                    message: error.to_string(),
+                    retry_after: None,
+                })
+            }
+            Err(ToolError::Filesystem(error @ FsError::ConnectionLost { .. }))
+                if self.changes_nothing(&binding) =>
+            {
+                Err(CoreAgentIoError::Retryable {
+                    message: error.to_string(),
+                    retry_after: None,
+                })
+            }
             Err(error) => self.failed_result(ctx, call, error).await,
         }
+    }
+
+    fn changes_nothing(&self, binding: &ToolBinding) -> bool {
+        BuiltinTool::from_binding(
+            &binding.logical_id,
+            binding.adapter_id.as_deref(),
+            binding.tool_name.as_str(),
+        )
+        .is_some_and(|tool| tool.is_filesystem_operation() && tool.execution_spec().retry_safe)
     }
 
     fn resolve_binding(&self, call: &ToolInvocationRequest) -> ToolResult<ToolBinding> {
@@ -237,25 +270,6 @@ impl InlineToolRuntime {
         .ok_or_else(|| ToolError::UnsupportedCapability {
             message: format!("unsupported tool binding: {}", binding.logical_id),
         })?;
-        let requirements = tool.requirements();
-        let vfs = if requirements.vfs {
-            Some(self.vfs.as_ref().ok_or_else(|| ToolError::InvalidRequest {
-                message: "no_vfs_workspace_attachments".into(),
-            })?)
-        } else {
-            None
-        };
-        if requirements.vfs && requirements.active_environment {
-            return Ok(BuiltinToolContext::Transfer {
-                vfs: vfs.unwrap(),
-                environment: self.environment.as_ref().ok_or_else(|| {
-                    ToolError::InvalidRequest {
-                        message: "no_active_environment".into(),
-                    }
-                })?,
-                operation_id: None,
-            });
-        }
         match tool.domain() {
             BuiltinToolDomain::Vfs => self
                 .vfs
@@ -272,7 +286,7 @@ impl InlineToolRuntime {
                     .environment
                     .as_ref()
                     .ok_or_else(|| ToolError::InvalidRequest {
-                        message: "no_active_environment".to_owned(),
+                        message: "no_environment".to_owned(),
                     })?;
                 if tool.is_filesystem_operation()
                     && tool.requires_write()
@@ -561,8 +575,10 @@ impl CoreAgentTools for InlineToolRuntime {
     ) -> Result<ToolBatchOutcome, CoreAgentIoError> {
         let runtime = self.clone().with_call_scope(&request);
         let mut results = Vec::with_capacity(request.calls.len());
-        for call in request.calls {
-            results.push(runtime.invoke_call(&call).await?);
+        for (index, call) in request.calls.iter().enumerate() {
+            let mut runtime = runtime.clone();
+            runtime.promise_id_base = Some(request.promise_id_base + index as u64);
+            results.push(runtime.invoke_call(call).await?);
         }
         Ok(ToolBatchOutcome::completed(ToolInvocationBatchResult {
             run_id: request.run_id,
@@ -631,11 +647,16 @@ mod tests {
     struct RecordingProcessExecutor {
         requests: Mutex<Vec<ProcessRequest>>,
         continues: Mutex<Vec<ContinueProcessRequest>>,
+        /// What the next call fails with.
+        failure: Mutex<Option<ProcessError>>,
     }
 
     #[async_trait]
     impl ProcessExecutor for RecordingProcessExecutor {
         async fn run_process(&self, request: ProcessRequest) -> ProcessExecResult<ProcessOutput> {
+            if let Some(failure) = self.failure.lock().expect("lock").take() {
+                return Err(failure);
+            }
             let running = request.yield_ms == Some(0);
             self.requests.lock().expect("lock").push(request);
             Ok(ProcessOutput {
@@ -655,6 +676,8 @@ mod tests {
                 stderr: StreamOutput::default(),
                 omitted_bytes: 0,
                 leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
             })
         }
 
@@ -662,6 +685,9 @@ mod tests {
             &self,
             request: ContinueProcessRequest,
         ) -> ProcessExecResult<ProcessOutput> {
+            if let Some(failure) = self.failure.lock().expect("lock").take() {
+                return Err(failure);
+            }
             let killed = request.signal == Some(ProcessSignal::Kill);
             self.continues.lock().expect("lock").push(request);
             Ok(ProcessOutput {
@@ -681,12 +707,11 @@ mod tests {
                 stderr: StreamOutput::default(),
                 omitted_bytes: 0,
                 leftover_processes: Vec::new(),
+                missing_variables: Vec::new(),
+                workspace_notices: Vec::new(),
             })
         }
     }
-
-    #[allow(dead_code)]
-    fn unused(_: ProcessError) {}
 
     fn call(arguments_ref: BlobRef, tool_name: &str) -> ToolInvocationRequest {
         ToolInvocationRequest {
@@ -702,9 +727,10 @@ mod tests {
             }),
             call_id: ToolCallId::new("call-1"),
             tool_id: Some(ToolId::new(match tool_name {
-                "vfs_read_file" => "vfs.read_file",
+                "read_file" => "vfs.read_file",
                 "web_fetch" => "web.fetch",
-                "run_process" => "env.run_process",
+                "exec_command" => "env.run_process",
+                "write_stdin" => "env.continue_process",
                 _ => panic!("unknown test tool {tool_name}"),
             })),
             tool_name: ToolName::new(tool_name),
@@ -712,19 +738,19 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
     fn batch_request(call: ToolInvocationRequest) -> ToolInvocationBatchRequest {
         ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-a"),
             run_id: RunId::new(1),
             turn_id: TurnId::new(1),
             batch_id: ToolBatchId::new(1),
             promise_id_base: 1,
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
@@ -799,7 +825,7 @@ mod tests {
 
         let output = runtime
             .invoke_json(
-                &ToolName::new("vfs_read_file"),
+                &ToolName::new("read_file"),
                 json!({ "path": "/file.txt", "offset": null, "limit": null }),
             )
             .await
@@ -835,7 +861,7 @@ mod tests {
 
         let output = runtime
             .invoke_json(
-                &ToolName::new("VfsRead"),
+                &ToolName::new("Read"),
                 json!({ "file_path": "/file.txt", "offset": null, "limit": null }),
             )
             .await
@@ -846,55 +872,43 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn vfs_and_environment_file_tools_are_isolated() {
+    async fn a_file_tool_works_on_the_machine_or_in_the_workspaces() {
         let blobs: Arc<dyn BlobStore> = Arc::new(InMemoryBlobStore::new());
         let vfs = InMemoryFileSystem::full_access();
         let environment = InMemoryFileSystem::full_access();
         let path = FsPath::new("/same.txt").expect("path");
-        vfs.write_file(&path, b"vfs".to_vec())
-            .await
-            .expect("vfs write");
-        environment
-            .write_file(&path, b"environment".to_vec())
-            .await
-            .expect("environment write");
-
-        let target = ToolTarget::api_kind(harness::ProviderApiKind::OpenAiResponses);
-        let mut config = ToolsetConfig::workspace();
-        config.builtin.environment = crate::toolset::EnvironmentToolsetConfig::basic();
-        let catalog = ToolCatalog::from_registrations(
-            &register_toolset(&config).expect("toolset").tools,
-            &target,
-        )
-        .expect("catalog");
+        for (fs, content) in [(&vfs, "vfs"), (&environment, "environment")] {
+            fs.write_file(&path, content.as_bytes().to_vec())
+                .await
+                .expect("write");
+        }
         let environment = EnvironmentToolContext::new(None, blobs.clone())
             .with_environment_id("environment-a")
             .with_filesystem(fs_context(environment, blobs.clone()));
-        let runtime = InlineToolRuntime::with_contexts_and_blob_store(
-            Some(fs_context(vfs, blobs.clone())),
-            Some(environment),
-            blobs,
-            ToolLimits::default(),
-            catalog,
-        );
-
-        let vfs_output = runtime
-            .invoke_json(
-                &ToolName::new("vfs_read_file"),
-                json!({ "path": "/same.txt", "offset": null, "limit": null }),
-            )
-            .await
-            .expect("read VFS");
-        let environment_output = runtime
-            .invoke_json(
-                &ToolName::new("read_file"),
-                json!({ "path": "/same.txt", "offset": null, "limit": null }),
-            )
-            .await
-            .expect("read environment");
-
-        assert_eq!(vfs_output.output_json["text"], "vfs");
-        assert_eq!(environment_output.output_json["text"], "environment");
+        let mut machine = ToolsetConfig::empty();
+        machine.builtin.environment = crate::toolset::EnvironmentToolsetConfig::basic();
+        for (config, expected) in [
+            (ToolsetConfig::workspace(), "vfs"),
+            (machine, "environment"),
+        ] {
+            let target = ToolTarget::api_kind(harness::ProviderApiKind::OpenAiResponses);
+            let tools = register_toolset(&config).expect("toolset").tools;
+            let runtime = InlineToolRuntime::with_contexts_and_blob_store(
+                Some(fs_context(vfs.clone(), blobs.clone())),
+                Some(environment.clone()),
+                blobs.clone(),
+                ToolLimits::default(),
+                ToolCatalog::from_registrations(&tools, &target).expect("catalog"),
+            );
+            let output = runtime
+                .invoke_json(
+                    &ToolName::new("read_file"),
+                    json!({ "path": "/same.txt", "offset": null, "limit": null }),
+                )
+                .await
+                .expect("read");
+            assert_eq!(output.output_json["text"], expected);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -952,7 +966,7 @@ mod tests {
             .expect("write args");
 
         let result = runtime
-            .invoke_batch(batch_request(call(args_ref, "vfs_read_file")))
+            .invoke_batch(batch_request(call(args_ref, "read_file")))
             .await
             .expect("invoke batch")
             .completed_result()
@@ -983,7 +997,7 @@ mod tests {
             .expect("write args");
 
         let result = runtime
-            .invoke_batch(batch_request(call(args_ref, "vfs_read_file")))
+            .invoke_batch(batch_request(call(args_ref, "read_file")))
             .await
             .expect("invoke batch")
             .completed_result()
@@ -1036,18 +1050,17 @@ mod tests {
         let result = CoreAgentTools::invoke_batch(
             &runtime,
             ToolInvocationBatchRequest {
-                vfs_working_directory: None,
                 session_id: SessionId::new("session-a"),
                 run_id: RunId::new(1),
                 turn_id: TurnId::new(1),
                 batch_id: ToolBatchId::new(1),
                 promise_id_base: 1,
-                active_environment_id: None,
-                environment_policy: None,
+                environment: None,
+                environment_use: None,
                 subagents_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
-                calls: vec![call(args_ref, "vfs_read_file")],
+                calls: vec![call(args_ref, "read_file")],
             },
         )
         .await
@@ -1093,7 +1106,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn core_tools_routes_process_tools_to_active_environment() {
+    async fn core_tools_routes_process_tools_to_the_environment() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let process = Arc::new(RecordingProcessExecutor::default());
         let process_ctx: Arc<dyn ProcessExecutor> = process.clone();
@@ -1105,12 +1118,12 @@ mod tests {
         );
         let runtime = InlineToolRuntime::with_environment(env_ctx, catalog);
         let args_ref = blobs
-            .put_bytes(br#"{"argv":["echo","hello"]}"#.to_vec())
+            .put_bytes(br#"{"cmd":"echo hello"}"#.to_vec())
             .await
             .expect("write args");
 
         let result = runtime
-            .invoke_batch(batch_request(call(args_ref, "run_process")))
+            .invoke_batch(batch_request(call(args_ref, "exec_command")))
             .await
             .expect("invoke batch")
             .completed_result()
@@ -1121,11 +1134,10 @@ mod tests {
         assert_eq!(result.status, ToolCallStatus::Succeeded);
         let visible_ref = visible_tool_result_ref(&result);
         let visible = blobs.read_text(&visible_ref).await.expect("visible text");
-        assert!(visible.contains("ok"));
-        assert!(visible.contains("[exited with code 0]"));
+        assert!(visible.contains("Process exited with code 0\nOutput:\nok"));
         let requests = process.requests.lock().expect("lock");
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].argv, ["echo", "hello"]);
+        assert_eq!(requests[0].argv, ["bash", "-lc", "echo hello"]);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1223,7 +1235,7 @@ mod tests {
             let polled = runtime
                 .invoke_json(
                     &ToolName::new("write_stdin"),
-                    json!({ "session_id": "proc-1", "chars": "" }),
+                    json!({ "promise": "proc-1", "chars": "" }),
                 )
                 .await
                 .expect("write_stdin");
@@ -1238,69 +1250,274 @@ mod tests {
         }
     }
 
+    /// A runtime whose environment runs commands with `process`, for calls that
+    /// bring their own tool settings.
+    fn command_runtime(
+        process: &Arc<RecordingProcessExecutor>,
+        blobs: &Arc<InMemoryBlobStore>,
+    ) -> InlineToolRuntime {
+        InlineToolRuntime::with_environment(
+            EnvironmentToolContext::new(Some(process.clone()), blobs.clone())
+                .with_environment_id("env-1"),
+            ToolCatalog::new(),
+        )
+    }
+
+    async fn command_call(
+        blobs: &InMemoryBlobStore,
+        call_id: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> ToolInvocationRequest {
+        let arguments_ref = blobs
+            .put_bytes(serde_json::to_vec(&arguments).unwrap())
+            .await
+            .unwrap();
+        ToolInvocationRequest {
+            call_id: ToolCallId::new(call_id),
+            ..call(arguments_ref, tool_name)
+        }
+    }
+
+    async fn completed(
+        runtime: &InlineToolRuntime,
+        request: ToolInvocationBatchRequest,
+    ) -> Vec<ToolInvocationResult> {
+        runtime
+            .invoke_batch(request)
+            .await
+            .expect("invoke batch")
+            .completed_result()
+            .expect("completed batch")
+            .results
+    }
+
     #[tokio::test(flavor = "current_thread")]
-    async fn serialized_completions_calls_keep_the_original_process_contract() {
+    async fn a_repeated_start_names_the_same_command_and_every_other_call_a_new_one() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let process = Arc::new(RecordingProcessExecutor::default());
-        let runtime = InlineToolRuntime::with_environment(
-            EnvironmentToolContext::new(Some(process.clone()), blobs.clone()),
-            ToolCatalog::new(),
+        let runtime = command_runtime(&process, &blobs);
+        let mut request = batch_request(
+            command_call(&blobs, "call-1", "exec_command", json!({"cmd": "make"})).await,
         );
-        for (name, id, arguments, settings) in [
-            (
-                "run_process",
-                "env.run_process",
-                json!({"argv":["echo", "hello"], "yield_ms":0}),
-                json!({}),
-            ),
-            (
-                "run_process",
-                "env.run_process",
-                json!({"argv":["echo", "hello"], "yield_ms":0}),
-                json!({"one_shot":true}),
-            ),
-            (
-                "continue_process",
-                "env.continue_process",
-                json!({"handle":"proc-1", "wait_ms":123}),
-                Value::Null,
-            ),
+        request
+            .calls
+            .push(command_call(&blobs, "call-2", "exec_command", json!({"cmd": "make"})).await);
+        let mut next_turn = request.clone();
+        next_turn.turn_id = TurnId::new(2);
+
+        for request in [request.clone(), request, next_turn] {
+            completed(&runtime, request).await;
+        }
+
+        let requests = process.requests.lock().unwrap();
+        let ids = requests
+            .iter()
+            .map(|request| request.process_id.clone().expect("a chosen name"))
+            .collect::<Vec<_>>();
+        for id in &ids {
+            let digits = id.strip_prefix("cmd-").expect("prefix");
+            assert_eq!(digits.len(), 32, "{id}");
+            assert!(digits.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
+        }
+        assert_eq!(
+            ids[0..2],
+            ids[2..4],
+            "a repeated attempt finds its commands"
+        );
+        let distinct = ids.iter().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            4,
+            "the same text in another call or turn is another command: {ids:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn every_command_left_running_gets_the_promise_of_its_call() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let runtime = command_runtime(&process, &blobs);
+        let mut request = batch_request(
+            command_call(
+                &blobs,
+                "call-1",
+                "exec_command",
+                json!({"cmd": "npm run dev", "yield_time_ms": 0}),
+            )
+            .await,
+        );
+        for (call_id, arguments) in [
+            ("call-2", json!({"cmd": "true"})),
+            ("call-3", json!({"cmd": "npm test", "yield_time_ms": 0})),
         ] {
-            let arguments_ref = blobs
-                .put_bytes(serde_json::to_vec(&arguments).unwrap())
-                .await
-                .unwrap();
-            let mut request = call(arguments_ref, "run_process");
-            request.tool_name = ToolName::new(name);
-            request.tool_id = Some(ToolId::new(id));
-            let builtin = request.builtin.as_mut().unwrap();
-            builtin.model.api_kind = harness::ProviderApiKind::OpenAiCompletions;
-            builtin.spec.settings = settings;
-            let restored = serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
-            let result = runtime.invoke_call(&restored).await.unwrap();
-            assert_eq!(result.status, ToolCallStatus::Succeeded);
+            request
+                .calls
+                .push(command_call(&blobs, call_id, "exec_command", arguments).await);
+        }
+        request.promise_id_base = 7;
+
+        let results = completed(&runtime, request).await;
+        assert!(results[1].effects.is_empty(), "it finished in time");
+        let requests = process.requests.lock().unwrap().clone();
+        for (index, promise, command) in [(0, 7, "npm run dev"), (2, 9, "npm test")] {
+            let promise_id = harness::PromiseId::from_number(promise);
+            assert_eq!(
+                results[index].effects,
+                [harness::promise_create_effect(
+                    &promise_id,
+                    &harness::PromiseSource::Process {
+                        environment_id: harness::EnvironmentId::new("env-1"),
+                        process_id: requests[index].process_id.clone().unwrap(),
+                        command: command.to_owned(),
+                    },
+                    None,
+                )]
+            );
             let visible = blobs
-                .read_text(&visible_tool_result_ref(&result))
+                .read_text(&visible_tool_result_ref(&results[index]))
                 .await
                 .unwrap();
             assert!(
-                !visible.starts_with("Wall time:"),
-                "keep the original result format"
+                visible.contains(&format!("Process running as {promise_id}\n")),
+                "{visible}"
+            );
+            assert!(
+                !visible.contains("proc-1"),
+                "the machine's name stays hidden: {visible}"
             );
         }
-        let requests = process.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].argv, ["echo", "hello"]);
-        assert_eq!(requests[0].yield_ms, Some(0));
-        assert_eq!(requests[1].argv, ["echo", "hello"]);
-        assert_eq!(
-            requests[1].yield_ms,
-            Some(ToolLimits::default().max_process_timeout_ms),
-            "one-shot calls ignore the requested early yield"
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_that_sees_the_end_of_a_command_settles_its_promise_with_its_own_result() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let promise_id = harness::PromiseId::from_number(7);
+        let runtime = command_runtime(&process, &blobs).with_command(CommandCall {
+            process_id: "cmd-1".to_owned(),
+            promise_id: promise_id.clone(),
+        });
+        let request = batch_request(
+            command_call(
+                &blobs,
+                "call-1",
+                "write_stdin",
+                json!({"promise": "promise_7"}),
+            )
+            .await,
         );
-        let continues = process.continues.lock().unwrap();
-        assert_eq!(continues.len(), 1);
-        assert_eq!(continues[0].wait_ms, Some(123));
+
+        let result = completed(&runtime, request).await.remove(0);
+
+        assert_eq!(
+            process.continues.lock().unwrap()[0].handle,
+            ProcessHandle::new("cmd-1"),
+            "the machine only knows its own name of the command"
+        );
+        let output_ref = result.output_ref.clone().expect("stored output");
+        assert_eq!(
+            result.effects,
+            [harness::promise_settle_effect(
+                &promise_id,
+                output_ref.clone(),
+                "finished with exit code 0".to_owned(),
+            )]
+        );
+        let payload = blobs.read_bytes(&output_ref).await.expect("payload");
+        assert_eq!(
+            crate::builtin::command_payload_text(&payload).as_deref(),
+            Some("more\n[exited with code 0]"),
+            "a later await shows the same result"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn errors_about_a_command_name_its_promise() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let runtime = command_runtime(&process, &blobs).with_command(CommandCall {
+            process_id: "cmd-1".to_owned(),
+            promise_id: harness::PromiseId::from_number(7),
+        });
+        let handle = ProcessHandle::new("cmd-1");
+        for failure in [
+            ProcessError::UnknownHandle {
+                handle: handle.clone(),
+            },
+            ProcessError::StdinClosed { handle },
+        ] {
+            *process.failure.lock().unwrap() = Some(failure);
+            let arguments = json!({"promise": "promise_7", "chars": "y\n"});
+            let request =
+                batch_request(command_call(&blobs, "call-1", "write_stdin", arguments).await);
+            let failed = completed(&runtime, request).await.remove(0);
+            assert_eq!(failed.status, ToolCallStatus::Failed);
+            let error = blobs
+                .read_text(&failed.error_ref.expect("error"))
+                .await
+                .unwrap();
+            assert!(error.contains("promise_7"), "{error}");
+            assert!(!error.contains("cmd-1"), "{error}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_continuing_call_never_takes_the_name_of_a_new_command() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let request = batch_request(
+            command_call(
+                &blobs,
+                "call-1",
+                "write_stdin",
+                json!({"promise": "proc-1"}),
+            )
+            .await,
+        );
+
+        let result = completed(&command_runtime(&process, &blobs), request)
+            .await
+            .remove(0);
+
+        assert_eq!(
+            process.continues.lock().unwrap()[0].handle,
+            ProcessHandle::new("proc-1")
+        );
+        assert!(result.effects.is_empty(), "there is no promise to settle");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_lost_connection_is_no_answer_for_the_model_and_a_failure_is() {
+        let blobs = Arc::new(InMemoryBlobStore::new());
+        let process = Arc::new(RecordingProcessExecutor::default());
+        let runtime = command_runtime(&process, &blobs);
+        for (tool_name, arguments) in [
+            ("exec_command", json!({"cmd": "make"})),
+            ("write_stdin", json!({"promise": "proc-1"})),
+        ] {
+            let request = batch_request(command_call(&blobs, "call-1", tool_name, arguments).await);
+            for unanswered in [
+                ProcessError::ConnectionLost {
+                    message: "reset".to_owned(),
+                },
+                ProcessError::FoldersNotReady {
+                    message: "it has to be filled".to_owned(),
+                },
+            ] {
+                *process.failure.lock().unwrap() = Some(unanswered);
+                assert!(matches!(
+                    runtime.invoke_batch(request.clone()).await,
+                    Err(CoreAgentIoError::Retryable { .. })
+                ));
+            }
+
+            *process.failure.lock().unwrap() = Some(ProcessError::Failed {
+                message: "no such directory".to_owned(),
+            });
+            let failed = completed(&runtime, request).await.remove(0);
+            assert_eq!(failed.status, ToolCallStatus::Failed);
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1343,10 +1560,10 @@ mod tests {
             ToolCatalog::new(),
         );
         for (id, name, fs) in [
-            ("vfs.apply_patch", "vfs_apply_patch", &vfs),
+            ("vfs.apply_patch", "apply_patch", &vfs),
             ("env.apply_patch", "apply_patch", &environment),
         ] {
-            let mut request = call(arguments_ref.clone(), "run_process");
+            let mut request = call(arguments_ref.clone(), "exec_command");
             request.tool_id = Some(ToolId::new(id));
             request.tool_name = ToolName::new(name);
             let builtin = request.builtin.as_mut().unwrap();
@@ -1359,7 +1576,7 @@ mod tests {
                 fs.read_file_text(&path).await.unwrap(),
                 "def greeting():\n    return \"Hello, world!\"\n"
             );
-            if name == "vfs_apply_patch" {
+            if id == "vfs.apply_patch" {
                 assert_eq!(
                     environment.read_file_text(&path).await.unwrap(),
                     "def greeting():\n    return \"Hello\"\n"
@@ -1369,7 +1586,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn core_tools_fail_process_tools_without_active_environment() {
+    async fn core_tools_fail_process_tools_without_an_environment() {
         let blobs = Arc::new(InMemoryBlobStore::new());
         let catalog = catalog_for_operations_with_presentation(
             harness::ProviderApiKind::OpenAiResponses,
@@ -1384,12 +1601,12 @@ mod tests {
             catalog,
         );
         let args_ref = blobs
-            .put_bytes(br#"{"argv":["echo","hello"]}"#.to_vec())
+            .put_bytes(br#"{"cmd":"echo hello"}"#.to_vec())
             .await
             .expect("write args");
 
         let result = runtime
-            .invoke_batch(batch_request(call(args_ref, "run_process")))
+            .invoke_batch(batch_request(call(args_ref, "exec_command")))
             .await
             .expect("invoke batch")
             .completed_result()
@@ -1400,7 +1617,7 @@ mod tests {
         assert_eq!(result.status, ToolCallStatus::Failed);
         let error_ref = result.error_ref.expect("error ref");
         let error = blobs.read_text(&error_ref).await.expect("error text");
-        assert!(error.contains("no_active_environment"));
+        assert!(error.contains("no_environment"));
     }
     #[tokio::test(flavor = "current_thread")]
     async fn serialized_calls_preserve_one_shot_policy_without_a_runtime_catalog() {
@@ -1414,8 +1631,7 @@ mod tests {
             .put_bytes(br#"{"cmd":"echo hello"}"#.to_vec())
             .await
             .unwrap();
-        let mut good = call(arguments_ref, "run_process");
-        good.tool_name = ToolName::new("exec_command");
+        let mut good = call(arguments_ref, "exec_command");
         good.builtin.as_mut().unwrap().spec.settings = json!({"one_shot": true});
         let mut wrong_alias = good.clone();
         wrong_alias.call_id = ToolCallId::new("unadvertised-call");
@@ -1461,8 +1677,7 @@ mod tests {
                 .put_bytes(serde_json::to_vec(&arguments).unwrap())
                 .await
                 .unwrap();
-            let mut request = call(arguments_ref, "run_process");
-            request.tool_id = Some(ToolId::new("env.continue_process"));
+            let mut request = call(arguments_ref, "write_stdin");
             request.tool_name = ToolName::new(name);
             request.builtin.as_mut().unwrap().model.api_kind =
                 harness::ProviderApiKind::AnthropicMessages;

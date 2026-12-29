@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ContextState, EnvironmentState, IdCursors, PromiseComponentState, SessionPosition,
-    ToolingState, WorkflowToolState,
+    ContextState, EnvironmentUse, IdCursors, PromiseComponentState, SessionEnvironment,
+    SessionPosition, ToolingState, WorkflowToolState,
     core::components::{lifecycle::LifecycleState, run::RunsState},
 };
 
@@ -12,7 +12,7 @@ use crate::{
 /// replay would have set differently: a new field filled from events already in the log,
 /// a changed reduction, or a removed field something still needs. A field only new event
 /// kinds can fill does not need it, because replay would leave it empty too.
-pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 3;
+pub const SESSION_CHECKPOINT_FORMAT_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,8 +22,6 @@ pub struct CoreAgentState {
     pub lifecycle: LifecycleState,
     pub runs: RunsState,
     pub context: ContextState,
-    #[serde(default)]
-    pub environment: EnvironmentState,
     pub tooling: ToolingState,
     #[serde(default)]
     pub promises: PromiseComponentState,
@@ -45,13 +43,17 @@ impl CoreAgentState {
             lifecycle: LifecycleState::default(),
             runs: RunsState::default(),
             context: ContextState::default(),
-            environment: EnvironmentState::default(),
             tooling: ToolingState::default(),
             promises: PromiseComponentState::default(),
             workflow_tools: WorkflowToolState::default(),
             code_tools: crate::CodeToolState::default(),
             interactions: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// The machine that the session works on and how its agent may use it.
+    pub fn environment(&self) -> Option<(&SessionEnvironment, &EnvironmentUse)> {
+        self.lifecycle.config.as_ref()?.machine()
     }
 }
 

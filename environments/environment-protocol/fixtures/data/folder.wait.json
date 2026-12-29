@@ -1,0 +1,44 @@
+{
+  "params": {
+    "folders": [
+      {
+        "folderId": "ws-skills",
+        "connection": 7,
+        "changeCount": 1766840000003
+      },
+      {
+        "folderId": "ws-old",
+        "connection": 2,
+        "changeCount": 1
+      }
+    ],
+    "settleMs": 1000,
+    "waitMs": 60000
+  },
+  "response": {
+    "folders": [
+      {
+        "folderId": "ws-skills",
+        "connection": 7,
+        "epoch": 41,
+        "path": "/workspace/skills",
+        "access": "edit",
+        "condition": "known",
+        "state": 18,
+        "changeCount": 1766840000004,
+        "watched": true
+      }
+    ],
+    "gone": [
+      "ws-old"
+    ]
+  },
+  "error": {
+    "code": -32017,
+    "message": "request cancelled",
+    "data": {
+      "kind": "aborted",
+      "reason": "cancelled"
+    }
+  }
+}

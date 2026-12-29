@@ -144,6 +144,18 @@ impl ClientError {
         }
     }
 
+    /// True when the connection ended before the call was answered. Whether the
+    /// server handled the call is unknown, and every later call on the
+    /// connection fails the same way: dial again. An answer of the server
+    /// ([`Protocol`](Self::Protocol)), a call that ran past its deadline and a
+    /// failed dial are something else.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed { .. } | Self::Transport(_) | Self::InvalidMessage(_)
+        )
+    }
+
     /// True when the same call may succeed later without any change: a
     /// retryable protocol kind (`busy`, `unavailable`, `aborted`), a
     /// connection failure, a closed connection, a deadline, or an upgrade
@@ -199,6 +211,24 @@ mod tests {
         assert_eq!(missing.protocol_kind(), Some(ProtocolErrorKind::NotFound));
         assert!(!missing.is_retryable());
         assert_eq!(missing.to_string(), "notFound: no such process");
+    }
+
+    #[test]
+    fn a_lost_connection_is_told_apart_from_an_answer() {
+        let closed = ClientError::Closed {
+            code: None,
+            reason: None,
+        };
+        assert!(closed.is_connection_lost());
+        assert!(ClientError::Transport("reset".to_owned()).is_connection_lost());
+        assert!(ClientError::InvalidMessage("binary".to_owned()).is_connection_lost());
+        for other in [
+            ClientError::Protocol(ProtocolError::unavailable("later")),
+            ClientError::DeadlineExceeded { elapsed_ms: 10 },
+            rejected(503, None),
+        ] {
+            assert!(!other.is_connection_lost(), "{other}");
+        }
     }
 
     #[test]

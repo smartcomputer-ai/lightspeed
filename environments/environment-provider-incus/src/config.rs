@@ -5,7 +5,7 @@ use clap::Parser;
 use environment_protocol::{
     bytes::SecretString,
     control::template::TemplateResources,
-    idle::IdlePolicy,
+    idle::{IdlePolicy, strict_idle_policy},
     ids::TemplateId,
     limits::MIN_INTERMEDIARY_IDLE_MS,
     metadata::{DescriptiveText, DisplayName},
@@ -120,7 +120,7 @@ pub struct TemplatePolicy {
     pub deprecated: bool,
     /// Idle policy of targets whose `target/create` names none. Only stages
     /// this provider can carry out (pause, stop, close) are accepted.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "strict_idle_policy")]
     pub idle: Option<IdlePolicy>,
     /// `cpu`, `memory` and `disk` in provider-neutral units, derived at load.
     #[serde(skip)]

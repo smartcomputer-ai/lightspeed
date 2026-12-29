@@ -16,13 +16,14 @@ pub(super) fn map_store_error(error: store_pg::ModelDefaultsStoreError) -> Agent
 pub(super) async fn creation_model(
     explicit: Option<ModelConfig>,
     universe: impl std::future::Future<Output = Result<api::ModelDefaults, AgentApiError>>,
-) -> Result<ModelSelection, AgentApiError> {
+) -> Result<ModelConfig, AgentApiError> {
     let model = match explicit {
         Some(model) => model,
         None => default_model(api::ModelDefaultSlot::AgentRun, universe).await?,
     };
     api::ModelDefaultSlot::AgentRun.validate_model(&model)?;
-    api_config::model_selection_from_api(model)
+    api_config::model_selection_from_api(model.clone())?;
+    Ok(model)
 }
 
 /// The universe's default for `slot`, else `modelDefaultUnset`.
@@ -37,22 +38,19 @@ pub(super) async fn default_model(
         .ok_or_else(|| AgentApiError::model_default_unset(slot))
 }
 
-impl GatewayAgentApi {
+impl ModelDiscoveryService {
     /// Admit a model a session or run is about to use: refused with
     /// `modelNotAllowed` when the catalog does not allow it, and `effort`
     /// checked against the API kind's vocabulary and the model's own efforts
     /// when they are known. Reads the static catalog layers and provider
     /// facts already cached, never the provider; run preparation checks
     /// again with fresh facts.
-    pub(super) async fn admit_model(
+    pub(super) async fn admit(
         &self,
         model: &ModelSelection,
         effort: Option<&str>,
     ) -> Result<(), AgentApiError> {
-        let resolved = self
-            .model_discovery
-            .model_facts(model, FactsLookup::CachedOnly)
-            .await?;
+        let resolved = self.model_facts(model, FactsLookup::CachedOnly).await?;
         match effort {
             Some(effort) => {
                 api_config::validate_reasoning_effort(&model.api_kind, effort)?;
@@ -69,7 +67,7 @@ impl GatewayAgentApi {
     /// `effort` against the API kind's vocabulary and the model's own efforts
     /// when they are known, for a model already in use: the catalog's refusal
     /// is left to run preparation.
-    pub(super) async fn validate_model_effort(
+    pub(super) async fn validate_effort(
         &self,
         model: &ModelSelection,
         effort: Option<&str>,
@@ -79,7 +77,6 @@ impl GatewayAgentApi {
         };
         api_config::validate_reasoning_effort(&model.api_kind, effort)?;
         let resolved = self
-            .model_discovery
             .known_facts(&model.provider_id, &model.model, FactsLookup::CachedOnly)
             .await;
         api_config::validate_model_reasoning_effort(
@@ -87,6 +84,16 @@ impl GatewayAgentApi {
             effort,
             resolved.facts.reasoning_efforts.as_deref(),
         )
+    }
+}
+
+impl GatewayAgentApi {
+    pub(super) async fn admit_model(
+        &self,
+        model: &ModelSelection,
+        effort: Option<&str>,
+    ) -> Result<(), AgentApiError> {
+        self.model_discovery.admit(model, effort).await
     }
 
     /// Admit a model selection named by its API kind string, the
@@ -107,41 +114,30 @@ impl GatewayAgentApi {
             .map(drop)
     }
 
-    /// A profile that names a model and an effort: the effort must suit the
-    /// model.
-    pub(super) async fn validate_profile_model_effort(
+    /// A profile that names a model must be one that a session could use: the harness knows
+    /// the limits of each API kind, and the effort must suit the model.
+    pub(super) async fn validate_profile_model(
         &self,
         document: &api::ProfileDocument,
     ) -> Result<(), AgentApiError> {
-        let Some(config) = &document.config else {
+        let Some(model) = &document.config.model else {
             return Ok(());
         };
-        let (Some(model), Some(effort)) = (
-            &config.model,
-            config
-                .generation
-                .as_ref()
-                .and_then(|generation| generation.reasoning_effort.as_deref()),
-        ) else {
-            return Ok(());
-        };
-        // A model the profile store refuses is reported by its own checks.
-        let Ok(model) = api_config::model_selection_from_api(model.clone()) else {
-            return Ok(());
-        };
-        self.validate_model_effort(&model, Some(effort)).await
+        let resolved = ::profiles::resolve_config(
+            &document.config,
+            document.environment.as_ref(),
+            None,
+            &model.route(),
+        )
+        .map_err(profiles::map_profile_error)?;
+        let config = api_config::session_config_from_api(resolved.config)?;
+        config
+            .validate()
+            .map_err(|error| AgentApiError::invalid_request(error.message()))?;
+        self.model_discovery
+            .validate_effort(&config.model, config.options.reasoning_effort.as_deref())
+            .await
     }
-}
-
-pub(super) fn current_session_model(
-    state: &harness::CoreAgentState,
-) -> Result<ModelSelection, AgentApiError> {
-    state
-        .lifecycle
-        .config
-        .as_ref()
-        .map(|config| config.model.clone())
-        .ok_or_else(|| AgentApiError::rejected("session has no configuration"))
 }
 
 #[cfg(test)]
@@ -165,64 +161,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(model.provider_id, "private");
-        assert_eq!(model.api_kind, ProviderApiKind::OpenAiCompletions);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn profile_merge_precedes_universe_resolution() {
-        let profile = api::SessionConfig {
-            model: Some(route("anthropic", "anthropic:messages", "profile")),
-            ..Default::default()
-        };
-        for explicit in [None, Some(route("local", "openai:completions", "explicit"))] {
-            let expected = explicit.clone().or(profile.model.clone()).unwrap();
-            let merged = GatewayAgentApi::merge_profile_start_config(
-                Some(profile.clone()),
-                Some(api::SessionConfig {
-                    model: explicit,
-                    ..Default::default()
-                }),
-            )
-            .unwrap();
-            let model = creation_model(merged.model, async { panic!("merged selection must win") })
-                .await
-                .unwrap();
-            assert_eq!(model.provider_id, expected.provider_id);
-            assert_eq!(model.model, expected.model);
-        }
-    }
-
-    #[test]
-    fn applying_sparse_profiles_preserves_model_but_replaces_features() {
-        let model =
-            api_config::model_selection_from_api(route("local", "openai:completions", "pinned"))
-                .unwrap();
-        let mut previous =
-            harness_session_config_from_api(api::SessionConfig::default(), model.clone()).unwrap();
-        previous.features.web = Some(harness::WebFeature {
-            version: 1,
-            fetch: Some(harness::WebFetchFeature {}),
-            search: None,
-        });
-        let profile = api::ProfileDocument {
-            config: Some(api::SessionConfig::default()),
-            ..Default::default()
-        };
-        let applied =
-            GatewayAgentApi::profile_intent(&profile, Some(previous.model.clone())).unwrap();
-        let config = applied.config.unwrap();
-        assert_eq!(config.model, model);
-        assert_eq!(config.features.web, None);
-        let replaced =
-            harness_session_config_from_api(api::SessionConfig::default(), previous.model).unwrap();
-        assert_eq!(replaced, config);
-        assert!(
-            GatewayAgentApi::profile_intent(&profile, None)
-                .unwrap()
-                .config
-                .is_none(),
-            "creation already merged its profile configuration"
-        );
+        assert_eq!(model.api_kind, "openai:completions");
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -241,8 +180,6 @@ mod tests {
             .await
             .unwrap();
         let second_model = creation_model(None, async { Ok(second) }).await.unwrap();
-        let existing =
-            harness_session_config_from_api(api::SessionConfig::default(), first_model).unwrap();
         first.agent_run = None;
         let error = creation_model(None, async { Ok(first) }).await.unwrap_err();
         assert_eq!(error.kind, AgentApiErrorKind::ModelDefaultUnset);
@@ -250,12 +187,8 @@ mod tests {
             error.model_default_slot,
             Some(api::ModelDefaultSlot::AgentRun)
         );
-        assert_eq!(existing.model.provider_id, "anthropic");
+        assert_eq!(first_model.provider_id, "anthropic");
         assert_eq!(second_model.provider_id, "private");
-        let replaced =
-            harness_session_config_from_api(api::SessionConfig::default(), existing.model.clone())
-                .unwrap();
-        assert_eq!(replaced.model, existing.model);
     }
 
     #[tokio::test(flavor = "current_thread")]

@@ -4,7 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{fmt, str::FromStr};
 use thiserror::Error;
 
-use crate::manifest::VfsTotals;
+use crate::{manifest::VfsTotals, tree::EditedTree};
 
 macro_rules! vfs_string_id {
     ($name:ident) => {
@@ -103,6 +103,17 @@ pub enum VfsCatalogError {
         actual_revision: u64,
     },
 
+    /// It has to be disconnected first.
+    #[error(
+        "workspace {workspace_id} is connected to {}; disconnect it before you delete it",
+        environments.join(", ")
+    )]
+    Connected {
+        workspace_id: VfsWorkspaceId,
+        /// Their ids.
+        environments: Vec<String>,
+    },
+
     #[error("invalid vfs catalog request: {message}")]
     InvalidInput { message: String },
 
@@ -158,14 +169,14 @@ pub struct VfsWorkspaceRecord {
     pub display_name: Option<String>,
     pub base_snapshot_ref: Option<BlobRef>,
     pub head_snapshot_ref: BlobRef,
-    /// Totals of the head snapshot's manifest, denormalized so reads and
-    /// listings never dereference the manifest blob.
+    /// Totals of the head snapshot, so that listings need no blobs.
     pub head_totals: VfsTotals,
     pub revision: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
 
+/// Create a workspace with its first revision, which has the number zero.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateVfsWorkspaceRecord {
     pub workspace_id: VfsWorkspaceId,
@@ -174,20 +185,119 @@ pub struct CreateVfsWorkspaceRecord {
     pub base_snapshot_ref: Option<BlobRef>,
     pub head_snapshot_ref: BlobRef,
     pub head_totals: VfsTotals,
+    pub author: RevisionAuthor,
     pub created_at_ms: i64,
 }
 
+/// Why a revision exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RevisionKind {
+    /// Somebody changed the workspace.
+    Change,
+    /// A version that lost against the workspace's. It is only kept so that it
+    /// can be looked at or restored; the next revision has the result.
+    KeptVersion,
+    /// An earlier revision became the newest one again.
+    Restore,
+}
+
+/// Who made a revision, as far as the writer knows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompareAndSetVfsWorkspaceHead {
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum RevisionAuthor {
+    Principal { id: String },
+    Session { id: String },
+    Environment { id: String },
+    System,
+}
+
+/// One state that a workspace had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VfsWorkspaceRevision {
+    pub revision: u64,
+    pub snapshot_ref: BlobRef,
+    pub totals: VfsTotals,
+    pub created_at_ms: i64,
+    pub kind: RevisionKind,
+    pub author: RevisionAuthor,
+    /// The revision that a [`RevisionKind::Restore`] brought back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRevision {
+    pub snapshot_ref: BlobRef,
+    pub totals: VfsTotals,
+    pub kind: RevisionKind,
+    pub author: RevisionAuthor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<u64>,
+}
+
+impl NewRevision {
+    /// An ordinary change with `tree` as its result.
+    pub fn change(tree: EditedTree, author: RevisionAuthor) -> Self {
+        Self {
+            snapshot_ref: tree.snapshot_ref,
+            totals: tree.totals,
+            kind: RevisionKind::Change,
+            author,
+            source_revision: None,
+        }
+    }
+}
+
+/// Add revisions to a workspace, all or none. The last one becomes the head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitWorkspace {
     pub workspace_id: VfsWorkspaceId,
+    /// The revision that the change was made from. The commit fails with
+    /// [`VfsCatalogError::RevisionConflict`] if the workspace has another one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_revision: Option<u64>,
     /// When present, replaces the workspace display name alongside the head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    pub new_head_snapshot_ref: BlobRef,
-    pub new_head_totals: VfsTotals,
+    /// In the order of their numbers, at least one. A change to the state that the
+    /// workspace has already adds none, so that a new display name alone keeps the
+    /// revision.
+    pub revisions: Vec<NewRevision>,
     pub updated_at_ms: i64,
+}
+
+impl CommitWorkspace {
+    /// For stores: the revisions that say something, if the workspace is at `head`.
+    pub fn new_revisions<'a>(&'a self, head: &'a BlobRef) -> Vec<&'a NewRevision> {
+        let mut current = head;
+        self.revisions
+            .iter()
+            .filter(|revision| {
+                let same =
+                    revision.kind == RevisionKind::Change && revision.snapshot_ref == *current;
+                current = &revision.snapshot_ref;
+                !same
+            })
+            .collect()
+    }
+
+    /// For stores: refuse a commit that makes no sense.
+    pub fn validate(&self) -> Result<(), VfsCatalogError> {
+        if self.revisions.is_empty() {
+            return Err(VfsCatalogError::InvalidInput {
+                message: "a workspace commit needs at least one revision".to_owned(),
+            });
+        }
+        for revision in &self.revisions {
+            if revision.source_revision.is_some() != (revision.kind == RevisionKind::Restore) {
+                return Err(VfsCatalogError::InvalidInput {
+                    message: "exactly a restore names its source revision".to_owned(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -215,10 +325,27 @@ pub trait VfsWorkspaceStore: Send + Sync {
     /// Enumerate every workspace in the store, most recently updated first.
     async fn list_workspaces(&self) -> Result<Vec<VfsWorkspaceRecord>, VfsCatalogError>;
 
-    async fn compare_and_set_head(
+    /// Returns the workspace as it is afterwards. Its revision is the old one if the
+    /// commit adds none.
+    async fn commit_workspace(
         &self,
-        request: CompareAndSetVfsWorkspaceHead,
+        request: CommitWorkspace,
     ) -> Result<VfsWorkspaceRecord, VfsCatalogError>;
+
+    /// Revisions older than `before`, or the newest ones, newest first. Old
+    /// revisions are deleted after a while, so the list can end before zero.
+    async fn list_revisions(
+        &self,
+        workspace_id: &VfsWorkspaceId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<VfsWorkspaceRevision>, VfsCatalogError>;
+
+    async fn read_revision(
+        &self,
+        workspace_id: &VfsWorkspaceId,
+        revision: u64,
+    ) -> Result<VfsWorkspaceRevision, VfsCatalogError>;
 
     async fn delete_workspace(
         &self,
@@ -242,6 +369,30 @@ mod tests {
         assert!(VfsWorkspaceId::try_new("-workspace").is_err());
         assert!(VfsWorkspaceId::try_new("workspace/path").is_err());
         assert!(VfsWorkspaceId::try_new("").is_err());
+    }
+
+    #[test]
+    fn revision_authors_are_small_tagged_documents() {
+        for (author, json) in [
+            (
+                RevisionAuthor::Principal { id: "p".into() },
+                serde_json::json!({"kind": "principal", "id": "p"}),
+            ),
+            (
+                RevisionAuthor::System,
+                serde_json::json!({"kind": "system"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&author).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<RevisionAuthor>(json).unwrap(),
+                author
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(RevisionKind::KeptVersion).unwrap(),
+            "keptVersion"
+        );
     }
 
     #[test]

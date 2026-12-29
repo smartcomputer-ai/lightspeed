@@ -14,7 +14,7 @@ WORKFLOW_CONTRACT_MANIFEST: dict[str, Any] = (
                'report': 'Fresh snapshot query; cancellation of a client waiter does not cancel '
                          'admitted work',
                'scopeResult': 'Result<CodeToolScopeReport, CodeToolRejection>'},
- 'contractVersion': 2,
+ 'contractVersion': 3,
  'emissionIds': {'framing': 'sha256 over the hash domain, then the kind, then each part in order; '
                             'every piece is prefixed by its byte length as an unsigned 64-bit '
                             'big-endian integer. Universe ids are hashed as hyphenated lowercase '
@@ -172,10 +172,8 @@ WORKFLOW_CONTRACT_MANIFEST: dict[str, Any] = (
                                          'session_id': 'bot:v1:triage',
                                          'universe_id': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f'}}],
              'inputs': {'completionKey': 'reply',
-                        'environmentId': 'env_1',
                         'holderWorkflowId': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/bot:v1:triage',
                         'invocationId': 'wti:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                        'jobGroupId': 'job_1',
                         'producerWorkflowId': 'lightspeed.bots.v1/6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/triage',
                         'promiseId': 'promise_1',
                         'recipeJson': '{"workflowType":"BotControllerWorkflow","taskQueue":"lightspeed-bots"}',
@@ -204,14 +202,12 @@ WORKFLOW_CONTRACT_MANIFEST: dict[str, Any] = (
                                           'turn_id': 8,
                                           'workflow_tool_id': 'lightspeed.bots.event.resolve.v1'},
                            'universe_id': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f'},
-             'workflowIds': {'environmentJob': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/envjob-env_1-job_1',
-                             'session': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/bot:v1:triage',
+             'workflowIds': {'session': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/bot:v1:triage',
                              'split': {'sessionId': 'bot:v1:triage',
                                        'universeId': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f'},
                              'workflowToolExecution': '6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/wte:vector'}},
  'workflowIds': {'botController': '{universeId}/bot-{botId}',
                  'botTriggerFire': '{universeId}/botfire-{botId}-{triggerId}',
-                 'environmentJob': '{universeId}/envjob-{environmentId}-{jobGroupId}',
                  'separator': '/',
                  'session': '{universeId}/{sessionId}',
                  'workflowToolExecution': '{universeId}/{executionId}'},

@@ -3,7 +3,10 @@
     "driver": "acp",
     "name": "opencode",
     "instance": {"by": "id", "instanceId": "inst-1"},
-    "cwd": "/workspace"
+    "cwd": "/workspace",
+    "env": {"TEAM_REGION": "eu-central-1"},
+    "secretEnv": {"TEAM_TOKEN": {"value": "s3cr3t"}},
+    "secretFiles": []
   },
   "response": {
     "state": {"kind": "running"}

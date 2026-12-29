@@ -714,13 +714,18 @@ pub(super) async fn handle_invocation(ctx: Ctx, pending: PendingInvocation) {
     let resolution = match activity(&ctx, BotActivities::execute_tool, request).await {
         Ok(BotExecuteToolResult::Resolved { payload_ref }) => PromiseResolution::Resolved {
             payload_ref: parse_blob_ref(&ctx, payload_ref),
+            summary: None,
         },
         Ok(BotExecuteToolResult::Failed { error_ref, .. }) => PromiseResolution::Failed {
             error_ref: parse_blob_ref(&ctx, error_ref),
+            summary: None,
         },
         Err(message) => {
             ctx.state_mut(|state| state.record_error(message));
-            PromiseResolution::Failed { error_ref: None }
+            PromiseResolution::Failed {
+                error_ref: None,
+                summary: None,
+            }
         }
     };
     let envelope = EmissionEnvelope::source_resolution(

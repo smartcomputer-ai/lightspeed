@@ -676,6 +676,7 @@ pub fn resume_code_tool_call_proposals(
     origin: CodeToolOrigin,
     result: ToolInvocationResult,
     claim_observed_at_ms: u64,
+    delivered: Vec<crate::PromiseId>,
     observed_at_ms: u64,
 ) -> Result<Vec<CoreAgentEventProposal>, DomainError> {
     let call =
@@ -741,13 +742,18 @@ pub fn resume_code_tool_call_proposals(
             }
         }
     }
+    let joins = joins(state, &origin)?;
     proposals.push(CoreAgentEventProposal::new(
-        joins(state, &origin)?,
+        joins.clone(),
         CoreAgentEvent::CodeTool(CodeToolEvent::CallCompleted {
             origin,
             result: result.into(),
         }),
     ));
+    let delivered = super::running_command::newly_delivered(state, &delivered);
+    if !delivered.is_empty() {
+        proposals.push(super::running_command::delivered_proposal(joins, delivered));
+    }
     Ok(proposals)
 }
 

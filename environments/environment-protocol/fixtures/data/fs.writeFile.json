@@ -2,12 +2,17 @@
   "params": {
     "path": "/workspace/src/lib.rs",
     "data": "aGVsbG8=",
+    "part": {
+      "digest": "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      "sizeBytes": 20971520,
+      "offset": 8388608
+    },
     "create": "ifPresent",
     "ifMatch": "v1:1761400000000000000:4096:42",
     "executable": true
   },
   "response": {
-    "version": "v1:1761400001000000000:5:42"
+    "receivedBytes": 8388613
   },
   "error": {
     "code": -32007,

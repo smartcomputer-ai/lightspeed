@@ -4,7 +4,7 @@
 //! model providers and the sealed values behind them. Every universe has its own vault, with the
 //! universe's id, and may have shared vaults attached after it in an ordered
 //! list. A reference stored in a universe (an MCP server's credential, a
-//! header, an environment binding) names the vault it points into, so it is
+//! header, a variable of an environment) names the vault it points into, so it is
 //! resolved through that vault alone. A model provider is looked up by id
 //! through the list, own vault first, at every use.
 //!

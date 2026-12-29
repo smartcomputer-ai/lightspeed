@@ -8,6 +8,7 @@
 //! - `fs/*`: staged writes with `create` and `ifMatch` preconditions and a
 //!   returned version, ranged reads with `fileSize` and `truncated`,
 //!   ceilings refused as `invalidParams`, `fs/rename` without overwrite,
+//!   files in parts with repetitions, digests on request,
 //!   paged `fs/readDirectory`, `fs/remove` preconditions, typed `notFound`
 //!   and confinement errors, the shared pattern grammar of
 //!   `fs/globFiles` and `fs/searchText`, and per-root `fs/scan` results;
@@ -18,13 +19,23 @@
 //!   named signals, start-time input larger than a pipe buffer, tail reads,
 //!   duplicate ids refused before anything runs, unknown handles as
 //!   `notFound`, and graceful `terminate`;
-//! - `job/*` (when the family is present): `requestId` replay versus
-//!   `jobIdInUse`, per-entry `notFound`, and byte-exact paging.
-//! - `transfer/*` when advertised: capture, chunked file publication,
-//!   stale-version rejection at commit, and receipt replay.
+//! - a start that fails, with the reason;
+//! - a start with its first read, which can be repeated and runs the command
+//!   once, and a wait for several processes that reads none of them;
+//! - a series of cursor reads that begins again and gets the same output;
+//! - secrets (when the `process` family is present): one delivered as a
+//!   value is masked in the output; with `capabilities.secrets.file` one
+//!   delivered as a file has a stable path, the exact content and a final
+//!   line break, and is removed once `secretFiles` no longer names it;
+//!   deliveries that are not advertised are `capabilityUnavailable`, and an
+//!   encoded value that is not a file is `invalidParams`;
+//! - `folder/*` when advertised: a sync in both directions with its contents,
+//!   its fences, a change that is refused, a command that waits for a state,
+//!   and a folder that is gone.
 //!
 //! The suite works in a fresh directory below `work_directory` and removes
-//! it at the end. Command fixtures use `/bin/sh` on POSIX or native Windows
+//! it at the end. It also removes the secret files of the environment, because
+//! the last check names none. Command fixtures use `/bin/sh` on POSIX or native Windows
 //! PowerShell on Windows, selected from the remote path convention. Windows
 //! symlink checks require the test account's symlink creation privilege.
 //!
@@ -51,28 +62,32 @@ use environment_protocol::{
     data::{
         exec::{CommandSpec, ExecInput, ExecState, ExitStatus, ReturnOn, StoppedBy},
         fs::{
-            CreateDirectoryParams, FileKind, GetMetadataParams, GlobFilesLimits, GlobFilesParams,
-            ReadDirectoryParams, ReadFileParams, RemoveParams, RenameParams, SearchTextLimits,
-            SearchTextParams, TreeFilter, WriteCondition, WriteFileParams, WriteFileResponse,
+            CreateDirectoryParams, FileKind, FilePart, GetMetadataParams, GlobFilesLimits,
+            GlobFilesParams, ReadDirectoryParams, ReadFileParams, RemoveParams, RenameParams,
+            SearchTextLimits, SearchTextParams, TreeFilter, WriteCondition, WriteFileParams,
+            WriteFileResponse,
         },
         handshake::InitializeResponse,
         idle::GetIdleParams,
-        job::{JobReadEntry, JobReadRequest, JobSpec, ReadJobsParams, StartJobsParams},
         process::{
-            ProcessSignal, ReadProcessParams, ReadProcessResponse, StartProcessParams,
-            TerminateProcessParams, WriteProcessParams,
+            FirstRead, ProcessSignal, ProcessWaitEntry, ReadProcessParams, ReadProcessResponse,
+            StartProcessParams, TerminateProcessParams, WaitProcessesParams, WriteProcessParams,
         },
         scan::{ScanLimits, ScanParams, ScanRoot, ScanRootResult},
+        secret::{SecretDelivery, SecretEncoding, SecretVariable},
     },
-    error::{ErrorData, PermissionReason, PreconditionReason, ProtocolErrorKind},
+    error::{
+        Capability, ErrorData, PermissionReason, PreconditionReason, ProtocolErrorKind,
+        StartFailure,
+    },
     handshake::Plane,
-    ids::{JobId, JobRequestId, ProcessId},
+    ids::ProcessId,
     limits::MIN_CONCURRENT_REQUESTS,
-    paths::{EnvironmentPath, PathConvention, TreePath},
+    paths::{ContentDigest, EnvironmentPath, PathConvention, TreePath},
 };
 use thiserror::Error;
 
-mod transfers;
+mod folders;
 
 /// What to run the suite against.
 #[derive(Clone)]
@@ -164,6 +179,9 @@ impl fmt::Display for DataConformanceFailure {
 
 type Check = Result<(), String>;
 
+/// The variable that holds a secret of the suite.
+const SECRET: &str = "CONFORMANCE_SECRET";
+
 /// Run every check that the server's capability families allow.
 pub async fn run(suite: &DataConformance) -> DataConformanceReport {
     let mut report = DataConformanceReport::default();
@@ -216,6 +234,11 @@ pub async fn run(suite: &DataConformance) -> DataConformanceReport {
         "fs.readDirectory.paging",
         context.directory_paging().await,
     );
+    record(
+        &mut report,
+        "fs.writeFile.partsAndDigest",
+        context.parts_and_digest().await,
+    );
     record(&mut report, "fs.remove", context.remove().await);
     record(
         &mut report,
@@ -229,16 +252,13 @@ pub async fn run(suite: &DataConformance) -> DataConformanceReport {
     );
     record(&mut report, "fs.searchText", context.search().await);
     record(&mut report, "fs.scan.perRoot", context.scan().await);
-    if initialized
-        .capabilities
-        .filesystem
-        .as_ref()
-        .is_some_and(|fs| fs.transfer)
-    {
+    if initialized.capabilities.folder.is_some() {
+        record(&mut report, "folder.sync", context.folders().await);
+    } else {
         record(
             &mut report,
-            "transfer.captureAndPublish",
-            context.transfers().await,
+            "folder.unavailable",
+            context.no_folders().await,
         );
     }
     if initialized.capabilities.process.is_some() {
@@ -267,6 +287,22 @@ pub async fn run(suite: &DataConformance) -> DataConformanceReport {
         );
         record(
             &mut report,
+            "process.startRead",
+            context.process_start_read().await,
+        );
+        record(
+            &mut report,
+            "process.readSeries",
+            context.process_read_series().await,
+        );
+        record(&mut report, "process.wait", context.process_wait().await);
+        record(
+            &mut report,
+            "process.startFailure",
+            context.process_start_failure().await,
+        );
+        record(
+            &mut report,
             "process.unknown",
             context.process_unknown().await,
         );
@@ -275,11 +311,20 @@ pub async fn run(suite: &DataConformance) -> DataConformanceReport {
             "process.terminate",
             context.process_terminate().await,
         );
-    }
-    if initialized.capabilities.job.is_some() {
-        record(&mut report, "job.requestId", context.job_request_id().await);
-        record(&mut report, "job.read.unknown", context.job_unknown().await);
-        record(&mut report, "job.read.paging", context.job_paging().await);
+        record(&mut report, "secrets.value", context.secret_value().await);
+        record(
+            &mut report,
+            "secrets.refused",
+            context.secrets_refused().await,
+        );
+        if initialized
+            .capabilities
+            .secrets
+            .as_ref()
+            .is_some_and(|secrets| secrets.file)
+        {
+            record(&mut report, "secrets.file", context.secret_file().await);
+        }
     }
     record(
         &mut report,
@@ -371,6 +416,7 @@ impl Context<'_> {
         call(self.client.write_file(&WriteFileParams {
             path: self.path(relative)?,
             data: ByteChunk::from(data),
+            part: None,
             create: WriteCondition::Always,
             if_match: None,
             executable: false,
@@ -397,7 +443,7 @@ impl Context<'_> {
         }))
         .await?;
         ensure(
-            read.version == written.version,
+            Some(read.version) == written.version,
             "a read after a write reports a different version",
         )?;
         let absent = self
@@ -405,6 +451,7 @@ impl Context<'_> {
             .write_file(&WriteFileParams {
                 path: path.clone(),
                 data: ByteChunk::from(&b"two"[..]),
+                part: None,
                 create: WriteCondition::IfAbsent,
                 if_match: None,
                 executable: false,
@@ -414,8 +461,9 @@ impl Context<'_> {
         let rewritten = call(self.client.write_file(&WriteFileParams {
             path: path.clone(),
             data: ByteChunk::from(&b"two"[..]),
+            part: None,
             create: WriteCondition::IfPresent,
-            if_match: Some(written.version.clone()),
+            if_match: written.version.clone(),
             executable: false,
         }))
         .await?;
@@ -428,12 +476,67 @@ impl Context<'_> {
             .write_file(&WriteFileParams {
                 path,
                 data: ByteChunk::from(&b"three"[..]),
+                part: None,
                 create: WriteCondition::Always,
-                if_match: Some(written.version),
+                if_match: written.version,
                 executable: false,
             })
             .await;
         expect_precondition(stale, PreconditionReason::IfMatchFailed)
+    }
+
+    /// A file that is sent in parts and with repetitions, and its digest.
+    async fn parts_and_digest(&self) -> Check {
+        let content = b"\0binary content\xff".as_slice();
+        let path = self.path("parts ü.bin")?;
+        let digest = "sha256:4932eb810e37e68ac95ecd0927503205c129c4f171c3b870affd20d23ae427fd";
+        let digest = ContentDigest::parse(digest).expect("a digest");
+        let send = async |offset: usize, end: usize| {
+            call(self.client.write_file(&WriteFileParams {
+                path: path.clone(),
+                data: ByteChunk::from(&content[offset..end]),
+                part: Some(FilePart {
+                    digest,
+                    size_bytes: content.len() as u64,
+                    offset: offset as u64,
+                }),
+                create: WriteCondition::Always,
+                if_match: None,
+                executable: false,
+            }))
+            .await
+        };
+        for (offset, end, received) in [(0, 5, 5), (0, 5, 5), (9, 12, 5)] {
+            let answer = send(offset, end).await?;
+            ensure(
+                answer.version.is_none() && answer.received_bytes == Some(received),
+                format!("a part from {offset} to {end} was answered with {answer:?}"),
+            )?;
+        }
+        let early = self
+            .client
+            .read_file(&ReadFileParams {
+                path: path.clone(),
+                offset: 0,
+                max_bytes: 1,
+            })
+            .await;
+        ensure(early.is_err(), "an incomplete file is there already")?;
+        let last = send(5, content.len()).await?;
+        ensure(
+            last.version.is_some() && last.received_bytes.is_none(),
+            format!("the last part was answered with {last:?}"),
+        )?;
+        let described = call(self.client.get_metadata(&GetMetadataParams {
+            path: path.clone(),
+            follow_symlinks: false,
+            include_digest: true,
+        }))
+        .await?;
+        ensure(
+            described.digest == Some(digest) && Some(described.metadata.version) == last.version,
+            "fs/getMetadata does not describe what was written",
+        )
     }
 
     async fn ranged_reads(&self) -> Check {
@@ -791,6 +894,7 @@ impl Context<'_> {
         let followed = call(self.client.get_metadata(&GetMetadataParams {
             path: self.path("link-inside")?,
             follow_symlinks: true,
+            include_digest: false,
         }))
         .await?;
         ensure(
@@ -807,6 +911,7 @@ impl Context<'_> {
         let link = call(self.client.get_metadata(&GetMetadataParams {
             path: outside.clone(),
             follow_symlinks: false,
+            include_digest: false,
         }))
         .await?;
         ensure(
@@ -843,6 +948,7 @@ impl Context<'_> {
                 .get_metadata(&GetMetadataParams {
                     path: outside,
                     follow_symlinks: true,
+                    include_digest: false,
                 })
                 .await
                 .map(drop),
@@ -853,6 +959,11 @@ impl Context<'_> {
     fn process_id(&self) -> ProcessId {
         ProcessId::new(format!("conformance-{}", uuid::Uuid::new_v4().simple()))
             .expect("generated ids fit the grammar")
+    }
+
+    /// `waitMs` for a command that ends on its own.
+    fn wait_ms(&self) -> u64 {
+        (self.timeout.as_millis() as u64).min(self.initialized.limits.max_wait_ms)
     }
 
     async fn start(&self, script: &str, input: ExecInput) -> Result<ProcessId, String> {
@@ -883,6 +994,7 @@ impl Context<'_> {
                 after: None,
                 tail_bytes: None,
                 ack: None,
+                series_id: None,
                 max_bytes: self.initialized.limits.process.max_read_bytes,
                 wait_ms: (remaining.as_millis() as u64).min(self.initialized.limits.max_wait_ms),
                 return_on: ReturnOn::Exit,
@@ -971,6 +1083,7 @@ impl Context<'_> {
                 after: None,
                 tail_bytes: Some(10),
                 ack: None,
+                series_id: None,
                 max_bytes: 10,
                 wait_ms: 0,
                 return_on: ReturnOn::AnyOutput,
@@ -1030,6 +1143,204 @@ impl Context<'_> {
         .map_err(|_| "a refused duplicate start ran its command".to_owned())
     }
 
+    async fn process_start_read(&self) -> Check {
+        let marker = self.path("start-read-marker")?;
+        let script = format!(
+            "{} {}; {}",
+            self.script("echo ran >>", "Add-Content -Value ran -LiteralPath"),
+            self.quote(&marker),
+            self.script("printf out; exit 5", "[Console]::Write('out'); exit 5"),
+        );
+        let params = StartProcessParams {
+            process_id: self.process_id(),
+            command: shell(&script, ExecInput::None {}, self.work),
+            pty: None,
+        };
+        let read = FirstRead {
+            max_bytes: 4_096,
+            wait_ms: self.wait_ms(),
+            return_on: ReturnOn::Exit,
+        };
+        // The second attempt is that of a caller that lost the first answer.
+        for attempt in ["first", "repeated"] {
+            let page = call(self.client.start_and_read_process(&params, read)).await?;
+            ensure(
+                page.exit == Some(ExitStatus::Code { code: 5 }),
+                format!("the {attempt} start answered exit {:?}", page.exit),
+            )?;
+            let output: Vec<u8> = page
+                .output
+                .chunks
+                .iter()
+                .flat_map(|chunk| chunk.data.as_slice().to_vec())
+                .collect();
+            ensure(
+                output == b"out",
+                format!("the {attempt} start answered output {output:?}"),
+            )?;
+        }
+        let (rest, _) = self.read_to_exit(&params.process_id).await?;
+        ensure(
+            rest.is_empty(),
+            "a read after the start answered the same output again",
+        )?;
+        let ran = call(self.client.read_file(&ReadFileParams {
+            path: marker,
+            offset: 0,
+            max_bytes: 64,
+        }))
+        .await?;
+        ensure(
+            String::from_utf8_lossy(ran.data.as_slice()).trim() == "ran",
+            "a repeated start ran its command again",
+        )?;
+        let other = StartProcessParams {
+            command: shell("exit 0", ExecInput::None {}, self.work),
+            ..params
+        };
+        expect_kind(
+            self.client.start_and_read_process(&other, read).await,
+            ProtocolErrorKind::AlreadyExists,
+        )
+    }
+
+    async fn process_read_series(&self) -> Check {
+        let process_id = self
+            .start(
+                self.script("printf abcdef", "[Console]::Write('abcdef')"),
+                ExecInput::None {},
+            )
+            .await?;
+        let read = |series_id: Option<&str>| {
+            let params = ReadProcessParams {
+                process_id: process_id.clone(),
+                after: None,
+                tail_bytes: None,
+                ack: None,
+                series_id: series_id.map(str::to_owned),
+                max_bytes: 2,
+                wait_ms: self.wait_ms(),
+                return_on: ReturnOn::Exit,
+            };
+            async move {
+                let page = call(self.client.read_process(&params)).await?;
+                let chunks = page.output.chunks.iter();
+                Ok::<Vec<u8>, String>(
+                    chunks
+                        .flat_map(|chunk| chunk.data.as_slice().to_vec())
+                        .collect(),
+                )
+            }
+        };
+        // Two reads of a caller that then lost both answers and begins again.
+        let first = [read(Some("series")).await?, read(None).await?];
+        ensure(
+            first == [b"ab".to_vec(), b"cd".to_vec()],
+            format!("the first reads answered {first:?}"),
+        )?;
+        let again = read(Some("series")).await?;
+        ensure(
+            again == b"ab",
+            format!("the repeated read answered {again:?}"),
+        )
+    }
+
+    async fn process_wait(&self) -> Check {
+        let sleeping = self
+            .start(
+                self.script("sleep 60", "Start-Sleep -Seconds 60"),
+                ExecInput::None {},
+            )
+            .await?;
+        let ending = self
+            .start(
+                self.script("printf out; exit 6", "[Console]::Write('out'); exit 6"),
+                ExecInput::None {},
+            )
+            .await?;
+        let waited = call(self.client.wait_processes(&WaitProcessesParams {
+            process_ids: vec![sleeping.clone(), ending.clone()],
+            wait_ms: self.wait_ms(),
+        }))
+        .await;
+        let unknown = self.process_id();
+        let looked = call(self.client.wait_processes(&WaitProcessesParams {
+            process_ids: vec![sleeping.clone(), unknown.clone()],
+            wait_ms: self.wait_ms(),
+        }))
+        .await;
+        let _ = self
+            .client
+            .terminate_process(&TerminateProcessParams {
+                process_id: sleeping.clone(),
+                signal: ProcessSignal::Kill,
+            })
+            .await;
+        let running = ProcessWaitEntry::Running {
+            process_id: sleeping,
+        };
+        let expected = ProcessWaitEntry::Exited {
+            process_id: ending.clone(),
+            exit: Some(ExitStatus::Code { code: 6 }),
+            stopped_by: None,
+            error: None,
+        };
+        let waited = waited?.processes;
+        ensure(
+            waited == [running.clone(), expected],
+            format!("the wait answered {waited:?}"),
+        )?;
+        let looked = looked?.processes;
+        ensure(
+            looked[0] == running
+                && matches!(
+                    &looked[1],
+                    ProcessWaitEntry::Error { process_id, error }
+                        if *process_id == unknown && error.kind() == ProtocolErrorKind::NotFound
+                ),
+            format!("a wait for an unknown process answered {looked:?}"),
+        )?;
+        let (output, _) = self.read_to_exit(&ending).await?;
+        ensure(output == b"out", "the wait consumed output")
+    }
+
+    async fn process_start_failure(&self) -> Check {
+        let command = shell("exit 0", ExecInput::None {}, self.work);
+        let missing_program = CommandSpec {
+            argv: vec!["lightspeed-conformance-no-such-program".to_owned()],
+            ..command.clone()
+        };
+        let missing_directory = CommandSpec {
+            cwd: Some(self.path("no-such-directory")?),
+            ..command
+        };
+        for (command, expected) in [
+            (missing_program, StartFailure::CommandNotFound),
+            (missing_directory, StartFailure::WorkingDirectory),
+        ] {
+            let started = self
+                .client
+                .start_process(&StartProcessParams {
+                    process_id: self.process_id(),
+                    command,
+                    pty: None,
+                })
+                .await;
+            let reason = match started.as_ref().err().and_then(ClientError::protocol_error) {
+                Some(error) => match error.data {
+                    ErrorData::ProcessFailed { reason } => reason,
+                    _ => None,
+                },
+                None => None,
+            };
+            ensure(
+                reason == Some(expected),
+                format!("expected processFailed ({expected:?}), got {started:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
     async fn process_unknown(&self) -> Check {
         let unknown = self.process_id();
         expect_kind(
@@ -1039,6 +1350,7 @@ impl Context<'_> {
                     after: None,
                     tail_bytes: None,
                     ack: None,
+                    series_id: None,
                     max_bytes: 1,
                     wait_ms: 0,
                     return_on: ReturnOn::AnyOutput,
@@ -1090,128 +1402,182 @@ impl Context<'_> {
         )
     }
 
-    fn job(&self, job_id: &JobId, script: &str) -> JobSpec {
-        JobSpec {
-            job_id: job_id.clone(),
-            name: None,
-            command: shell(script, ExecInput::None {}, self.work),
-            depends_on: Vec::new(),
-            dependency_policy: Default::default(),
-            queue_key: None,
-        }
-    }
-
-    fn job_ids(&self) -> (JobId, JobRequestId, JobRequestId) {
-        let suffix = uuid::Uuid::new_v4().simple();
-        (
-            JobId::new(format!("conformance-{suffix}")).expect("job id"),
-            JobRequestId::new(format!("request-a-{suffix}")).expect("request id"),
-            JobRequestId::new(format!("request-b-{suffix}")).expect("request id"),
-        )
-    }
-
-    async fn job_request_id(&self) -> Check {
-        let (job_id, first, second) = self.job_ids();
-        let start = |request_id: &JobRequestId| StartJobsParams {
-            request_id: request_id.clone(),
-            jobs: vec![self.job(&job_id, self.script("true", "exit 0"))],
-        };
-        let started = call(self.client.start_jobs(&start(&first))).await?;
-        let replayed = call(self.client.start_jobs(&start(&first))).await?;
-        ensure(
-            started.jobs[0].created_at_ms == replayed.jobs[0].created_at_ms,
-            "a retried start with the same requestId created another run",
-        )?;
-        expect_precondition(
-            self.client.start_jobs(&start(&second)).await,
-            PreconditionReason::JobIdInUse,
-        )
-    }
-
-    async fn job_unknown(&self) -> Check {
-        let (job_id, _, _) = self.job_ids();
-        let response = call(self.client.read_jobs(&ReadJobsParams {
-            jobs: vec![JobReadRequest {
-                job_id,
-                after: None,
-                tail_bytes: None,
-                max_bytes: None,
-            }],
-            max_bytes: 0,
-            wait_ms: 0,
-            return_on: ReturnOn::AnyOutput,
+    /// Run `script` with this secret as `CONFORMANCE_SECRET`, and `EXPECTED`
+    /// as a plain variable. Returns its output.
+    async fn run_with_secret(
+        &self,
+        script: &str,
+        expected: &str,
+        secret: Option<SecretVariable>,
+        secret_files: Option<Vec<String>>,
+    ) -> Result<String, String> {
+        let process_id = self.process_id();
+        let mut command = shell(script, ExecInput::None {}, self.work);
+        command.env.insert("EXPECTED".into(), expected.into());
+        command.secret_env = secret
+            .into_iter()
+            .map(|secret| (SECRET.to_owned(), secret))
+            .collect();
+        command.secret_files = secret_files;
+        call(self.client.start_process(&StartProcessParams {
+            process_id: process_id.clone(),
+            command,
+            pty: None,
         }))
         .await?;
-        match response.jobs.as_slice() {
-            [JobReadEntry::Error { error, .. }] if error.kind() == ProtocolErrorKind::NotFound => {
-                Ok(())
-            }
-            other => Err(format!("an unknown job read answered {other:?}")),
-        }
+        let (output, _) = self.read_to_exit(&process_id).await?;
+        Ok(String::from_utf8_lossy(&output).into_owned())
     }
 
-    async fn job_paging(&self) -> Check {
-        let (job_id, request_id, _) = self.job_ids();
-        // 20 000 bytes: 2 000 numbered lines of 10 bytes each.
-        let script = self.script(
-            "i=0; while [ $i -lt 2000 ]; do printf '%09d\\n' $i; i=$((i+1)); done",
-            "for ($i = 0; $i -lt 2000; $i++) { [Console]::Write(('{0:D9}' -f $i) + [char]10) }",
-        );
-        call(self.client.start_jobs(&StartJobsParams {
-            request_id,
-            jobs: vec![self.job(&job_id, script)],
-        }))
-        .await?;
-        let deadline = Instant::now() + self.timeout;
-        let mut output = Vec::new();
-        let mut after = 0;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err("the job did not finish in time".into());
-            }
-            let response = call(self.client.read_jobs(&ReadJobsParams {
-                jobs: vec![JobReadRequest {
-                    job_id: job_id.clone(),
-                    after: Some(after),
-                    tail_bytes: None,
-                    max_bytes: None,
-                }],
-                max_bytes: 4096,
-                wait_ms: (remaining.as_millis() as u64).min(1000),
-                return_on: ReturnOn::Window,
-            }))
+    async fn secret_value(&self) -> Check {
+        let secret = format!("conformance-{}", uuid::Uuid::new_v4().simple());
+        let output = self
+            .run_with_secret(
+                self.script(
+                    r#"[ "$CONFORMANCE_SECRET" = "$EXPECTED" ] && printf 'same %s' "$CONFORMANCE_SECRET""#,
+                    "if ($env:CONFORMANCE_SECRET -ceq $env:EXPECTED) { [Console]::Write('same ' + $env:CONFORMANCE_SECRET) }",
+                ),
+                &secret,
+                Some(SecretVariable::value(secret.as_str())),
+                None,
+            )
             .await?;
-            let [
-                JobReadEntry::Job {
-                    summary,
-                    output: page,
-                },
-            ] = response.jobs.as_slice()
-            else {
-                return Err(format!("job read answered {:?}", response.jobs));
-            };
-            ensure(page.gaps.is_empty(), "a 20 000-byte job reported gaps")?;
-            for chunk in &page.chunks {
-                ensure(
-                    chunk.offset == output.len() as u64,
-                    "pages skipped or repeated bytes",
-                )?;
-                output.extend_from_slice(chunk.data.as_slice());
-            }
-            after = page.next;
-            if summary.status.is_terminal() && page.next == page.end {
-                break;
-            }
-        }
-        let expected = (0..2000).map(|i| format!("{i:09}\n")).collect::<String>();
         ensure(
-            output == expected.as_bytes(),
-            format!(
-                "paged output was {} bytes, not 20 000 exact bytes",
-                output.len()
-            ),
+            output.starts_with("same "),
+            format!("the variable does not hold the secret; the output was {output:?}"),
+        )?;
+        ensure(!output.contains(&secret), "the output shows the secret")
+    }
+
+    async fn secret_file(&self) -> Check {
+        // The content with its line break, the path, and the content once
+        // more, which must be masked.
+        let script = self.script(
+            r#"[ "$(cat "$CONFORMANCE_SECRET"; printf x)" = "$(printf '%s\nx' "$EXPECTED")" ] && printf 'same|%s|' "$CONFORMANCE_SECRET"; cat "$CONFORMANCE_SECRET""#,
+            "$text = [IO.File]::ReadAllText($env:CONFORMANCE_SECRET); if ($text -ceq ($env:EXPECTED + [char]10)) { [Console]::Write('same|' + $env:CONFORMANCE_SECRET + '|') }; [Console]::Write($text)",
+        );
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let secret = format!("conformance-{}", uuid::Uuid::new_v4().simple());
+            let mut variable = SecretVariable::value(secret.as_str());
+            variable.delivery = SecretDelivery::File;
+            let output = self
+                .run_with_secret(
+                    script,
+                    &secret,
+                    Some(variable),
+                    Some(vec![SECRET.to_owned()]),
+                )
+                .await?;
+            let Some((path, rest)) = output
+                .strip_prefix("same|")
+                .and_then(|rest| rest.split_once('|'))
+            else {
+                return Err(format!(
+                    "the file does not hold the secret and a line break; the output was {output:?}"
+                ));
+            };
+            ensure(!rest.contains(&secret), "the output shows the secret")?;
+            paths.push(path.to_owned());
+        }
+        ensure(
+            paths[0] == paths[1],
+            format!("the path of a secret changed: {paths:?}"),
+        )?;
+
+        let mut plain = SecretVariable::value("plain-setting");
+        plain.delivery = SecretDelivery::PlainFile;
+        let output = self
+            .run_with_secret(script, "plain-setting", Some(plain), None)
+            .await?;
+        ensure(
+            output.starts_with("same|") && output.trim_end().ends_with("|plain-setting"),
+            "a plain file's contents must stay visible in output",
+        )?;
+
+        let mut binary = SecretVariable::value("AP8KDQ==");
+        binary.delivery = SecretDelivery::File;
+        binary.encoding = Some(SecretEncoding::Base64);
+        let output = self
+            .run_with_secret(
+                self.script(
+                    r#"[ "$(wc -c < "$CONFORMANCE_SECRET")" -eq 4 ] && printf same"#,
+                    "if ((Get-Item -LiteralPath $env:CONFORMANCE_SECRET -Force).Length -eq 4) { [Console]::Write('same') }",
+                ),
+                "",
+                Some(binary),
+                None,
+            )
+            .await?;
+        ensure(output == "same", "a base64 secret is not written decoded")?;
+
+        let output = self
+            .run_with_secret(
+                self.script(
+                    r#"[ -e "$EXPECTED" ] || printf gone"#,
+                    "if (-not (Test-Path -LiteralPath $env:EXPECTED)) { [Console]::Write('gone') }",
+                ),
+                &paths[0],
+                None,
+                Some(Vec::new()),
+            )
+            .await?;
+        ensure(
+            output == "gone",
+            "a file that secretFiles no longer names was kept",
         )
+    }
+
+    async fn secrets_refused(&self) -> Check {
+        let start = |secret: SecretVariable| {
+            let mut command = shell(self.script("true", "exit 0"), ExecInput::None {}, self.work);
+            command.secret_env.insert(SECRET.to_owned(), secret);
+            let params = StartProcessParams {
+                process_id: self.process_id(),
+                command,
+                pty: None,
+            };
+            async move { self.client.start_process(&params).await }
+        };
+        let advertised = self.initialized.capabilities.secrets.clone();
+        let advertised = advertised.unwrap_or_default();
+        for (delivery, offered, capability) in [
+            (
+                SecretDelivery::File,
+                advertised.file,
+                Capability::SecretFile,
+            ),
+            (
+                SecretDelivery::PlainFile,
+                advertised.file,
+                Capability::SecretFile,
+            ),
+            (
+                SecretDelivery::Hidden,
+                advertised.hidden,
+                Capability::SecretHidden,
+            ),
+        ] {
+            if offered {
+                continue;
+            }
+            let mut secret = SecretVariable::value("conformance");
+            secret.delivery = delivery;
+            let refused = start(secret).await;
+            ensure(
+                matches!(
+                    &refused,
+                    Err(error) if error.protocol_error().is_some_and(|error| {
+                        error.data == (ErrorData::CapabilityUnavailable { capability })
+                    })
+                ),
+                format!("expected capabilityUnavailable ({capability:?}), got {refused:?}"),
+            )?;
+        }
+        let mut encoded = SecretVariable::value("AP8KDQ==");
+        encoded.encoding = Some(SecretEncoding::Base64);
+        expect_kind(start(encoded).await, ProtocolErrorKind::InvalidParams)
+            .map_err(|error| format!("an encoded secret as a value: {error}"))
     }
 }
 
@@ -1232,8 +1598,10 @@ fn shell(script: &str, input: ExecInput, cwd: &EnvironmentPath) -> CommandSpec {
         cwd: Some(cwd.clone()),
         env: BTreeMap::new(),
         secret_env: BTreeMap::new(),
+        secret_files: None,
         input,
         timeout_ms: Some(120_000),
+        folders: Vec::new(),
     }
 }
 

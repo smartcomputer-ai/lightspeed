@@ -290,6 +290,8 @@ mod tests {
             version: None,
             git_sha: None,
             protocol_version: environment_protocol::ENVD_PROTOCOL_VERSION,
+            protocol_revision: 0,
+            os: None,
         }
     }
 
@@ -328,6 +330,9 @@ mod tests {
                 idle: None,
                 display_name: None,
                 metadata: BTreeMap::new(),
+                variables: BTreeMap::new(),
+                network: None,
+                workspaces: BTreeMap::new(),
                 created_at_ms: 10,
             })
             .await
@@ -360,6 +365,8 @@ mod tests {
                     phase: TargetPhase::Active,
                     power: Some(power),
                     message: None,
+                    mounts: Vec::new(),
+                    network: None,
                     observed_at_ms: at_ms,
                 },
                 public_endpoint: None,
@@ -593,27 +600,29 @@ mod tests {
             crate::environments::gateway::EnvironmentGatewayClientConfig::new(base_url, "test");
         let blobs = InMemoryBlobStore::new();
         let session_id = harness::SessionId::new(uuid::Uuid::new_v4().to_string());
-        let feature = harness::EnvironmentsFeature {
-            skills: Some(Default::default()),
-            environments: vec![harness::EnvironmentAttachment {
-                environment_id: environment_id.as_str().to_owned(),
-                default: false,
-                access: harness::EnvironmentAccess::Read,
-                working_directory: None,
-            }],
-            ..Default::default()
+        let granted = |instructions, skills| harness::EnvironmentUse {
+            access: harness::EnvironmentAccess::Read,
+            instructions,
+            skills,
+            mcp_servers: false,
+            agents: false,
         };
-        let refresh_sources = async |config, selection, current| {
-            Discovery::new(Some(&resolver), Some(&gateway), Some(config), selection)
-                .refresh(&blobs, &session_id, current, false)
-                .await
-                .unwrap()
+        let machine = harness::SessionEnvironment {
+            environment_id: environment_id.as_str().to_owned(),
+            directory: None,
         };
-        let refresh = async |current| {
-            refresh_sources(&feature, Some(&environment_id), current)
-                .await
-                .skill_command
+        let selected = async |granted, current| {
+            Discovery::new(
+                Some(&resolver),
+                Some(&gateway),
+                None,
+                Some((&machine, &granted)),
+            )
+            .refresh(&blobs, &session_id, current)
+            .await
+            .unwrap()
         };
+        let refresh = async |current| selected(granted(false, true), current).await.skill_command;
         let entry = |command| match command {
             Some(CoreAgentCommand::UpsertContext { entry, .. }) => entry,
             other => panic!("expected publication: {other:?}"),
@@ -683,19 +692,15 @@ mod tests {
         let edited = entry(refresh(Some(&available)).await);
         assert_ne!(edited.content, available.content);
         // Both sources share setup, but retain their own scans and observe every edit.
-        let mut both = feature.clone();
-        both.prompts = Some(Default::default());
         std::fs::create_dir_all(root.join(".agents/prompts")).unwrap();
         let prompt_path = root.join(".agents/prompts/instructions.md");
         let prompt_key = harness::ContextEntryKey::new(
             tools::prompts::environment::ENVIRONMENT_PROMPT_CONTEXT_KEY,
         );
-        let selected =
-            async |config, current| refresh_sources(config, Some(&environment_id), current).await;
         for text in ["First instructions", "Updated instructions"] {
             std::fs::write(&prompt_path, text).unwrap();
             let before = route.counts();
-            let result = selected(&both, Some(&edited)).await;
+            let result = selected(granted(true, true), Some(&edited)).await;
             assert!(result.skill_command.is_none());
             assert_eq!(route.counts(), (before.0 + 1, before.1 + 1, before.2 + 2));
             assert_eq!(
@@ -707,22 +712,13 @@ mod tests {
             );
         }
         let before = route.counts();
-        let prompts_only = harness::EnvironmentsFeature {
-            prompts: Some(Default::default()),
-            environments: feature.environments.clone(),
-            ..Default::default()
-        };
-        let result = selected(&prompts_only, None).await;
+        let result = selected(granted(true, false), None).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 1, before.1 + 1, before.2 + 1));
 
         let before = route.counts();
-        let disabled_feature = harness::EnvironmentsFeature {
-            environments: feature.environments.clone(),
-            ..Default::default()
-        };
-        let disabled = selected(&disabled_feature, None).await;
+        let disabled = selected(granted(false, false), None).await;
         assert!(disabled.skill_command.is_none());
         assert!(disabled.prompt_entries.is_empty());
         assert_eq!(
@@ -732,7 +728,7 @@ mod tests {
         );
         let mut controller_owned = edited.clone();
         controller_owned.origin = Some("controller".into());
-        let result = selected(&feature, Some(&controller_owned)).await;
+        let result = selected(granted(false, true), Some(&controller_owned)).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.is_empty());
         assert_eq!(
@@ -740,7 +736,7 @@ mod tests {
             (before.0 + 1, before.1 + 1, before.2),
             "discovery leaves controller-owned sources alone"
         );
-        let result = selected(&both, Some(&controller_owned)).await;
+        let result = selected(granted(true, true), Some(&controller_owned)).await;
         assert!(result.skill_command.is_none());
         assert!(result.prompt_entries.contains_key(&prompt_key));
         assert_eq!(route.counts(), (before.0 + 2, before.1 + 2, before.2 + 1));
@@ -749,7 +745,7 @@ mod tests {
         // on a fresh connection.
         route.stall_skills.store(true, SeqCst);
         let before = route.counts();
-        let result = selected(&both, Some(&edited)).await;
+        let result = selected(granted(true, true), Some(&edited)).await;
         let failed_skills = entry(result.skill_command);
         let failed_catalog = catalog_of(&failed_skills).await;
         assert_eq!(
@@ -807,7 +803,7 @@ mod tests {
         // unavailable, with no scan.
         route.unsupported.store(true, SeqCst);
         let before = route.counts().2;
-        let result = selected(&feature, Some(&degraded)).await;
+        let result = selected(granted(false, true), Some(&degraded)).await;
         let unsupported = entry(result.skill_command);
         assert_eq!(route.counts().2, before);
         assert_eq!(
@@ -823,27 +819,18 @@ mod tests {
             catalog.availability,
             EnvironmentSkillAvailability::Available
         );
-        // Deselection removes only this catalog key.
-        let cleared = refresh_sources(&feature, None, Some(&empty)).await;
+        // Without a machine, only this catalog key is removed.
+        let cleared = Discovery::new(Some(&resolver), Some(&gateway), None, None)
+            .refresh(&blobs, &session_id, Some(&empty))
+            .await
+            .unwrap();
         assert!(
             matches!(cleared.skill_command, Some(CoreAgentCommand::RemoveContext { key, .. }) if key.as_str() == "runtime.catalog.skills.environment")
-        );
-        let mut denied = feature.clone();
-        denied.environments.clear();
-        let denied_entry = entry(selected(&denied, Some(&available)).await.skill_command);
-        let denied_catalog = catalog_of(&denied_entry).await;
-        assert_eq!(
-            denied_catalog.availability,
-            EnvironmentSkillAvailability::Unavailable
-        );
-        assert!(
-            denied_catalog.skills.is_empty(),
-            "a revoked domain grant cannot retain advertised paths"
         );
         route.stall.store(true, SeqCst);
         let before = route.counts();
         let start = std::time::Instant::now();
-        let result = selected(&both, Some(&available)).await;
+        let result = selected(granted(true, true), Some(&available)).await;
         let timed_out = entry(result.skill_command);
         assert!(
             start.elapsed() < std::time::Duration::from_secs(6),

@@ -145,6 +145,9 @@ fn create_params(request_id: &str, provider_id: &str) -> EnvironmentCreateParams
         display_name: Some("Provisioned live VM".to_owned()),
         metadata: BTreeMap::new(),
         idle: None,
+        variables: Default::default(),
+        workspaces: Default::default(),
+        network: None,
     }
 }
 
@@ -731,6 +734,197 @@ async fn environment_provider_outage_backs_off_per_row() -> anyhow::Result<()> {
         .await?;
         assert_eq!(controller.target_count().await, 0);
         anyhow::Ok(())
+    }
+    .await;
+
+    cleanup(&runtime, &operator, &pool, universe_id, &provider_id).await;
+    result
+}
+
+/// The network of an environment once nothing about it is pending.
+async fn settled_network(
+    api: &GatewayAgentApi,
+    environment_id: &str,
+) -> anyhow::Result<api::EnvironmentNetworkView> {
+    let started = std::time::Instant::now();
+    loop {
+        let network = api
+            .read_environment_network(api::EnvironmentNetworkReadParams {
+                environment_id: environment_id.to_owned(),
+            })
+            .await?
+            .network;
+        if !matches!(
+            network.enforcement,
+            Some(api::EnvironmentNetworkEnforcementView::Pending { .. })
+        ) {
+            return Ok(network);
+        }
+        if started.elapsed() > Duration::from_secs(15) {
+            anyhow::bail!("the network of {environment_id} did not settle: {network:?}");
+        }
+        api.reconcile_environments_once().await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
+async fn a_machine_starts_with_its_variables_and_network_and_keeps_their_changes()
+-> anyhow::Result<()> {
+    let _ = dotenvy::dotenv();
+    require_live_env()?;
+    let (runtime, pool) = live_runtime("environment-settings-live").await?;
+    let operator = GatewayDeploymentApi::new(runtime.clone());
+    let suffix = Uuid::new_v4().simple().to_string();
+    let provider_id = format!("fake-settings-{suffix}");
+    let universe_id = Uuid::new_v4();
+    let controller = FakeController::start().await?;
+
+    let plain = |value: &str| api::EnvironmentVariableInput {
+        source: api::EnvironmentVariableSourceView::Value {
+            value: value.to_owned(),
+        },
+        delivery: Default::default(),
+        description: None,
+        metadata: BTreeMap::new(),
+    };
+    let destination = |host: &str| api::EnvironmentDestinationInput {
+        host: host.to_owned(),
+        ports: vec![1521],
+        description: Some("the ledger".to_owned()),
+        metadata: BTreeMap::new(),
+    };
+    let result = async {
+        provider_universe(&operator, universe_id, &provider_id, &controller).await?;
+        let state = runtime.state_for(universe_id).await?;
+        let api = state.api.as_ref();
+        calling(universe_caller(universe_id), async {
+            let request = EnvironmentCreateParams {
+                variables: [("AWS_REGION".to_owned(), plain("eu-west-1"))].into(),
+                network: Some(api::EnvironmentNetworkInput {
+                    access: api::EnvironmentNetworkAccessView::Restricted,
+                    destinations: [("ledger".to_owned(), destination("10.1.2.3"))].into(),
+                }),
+                ..create_params(&format!("settings-{suffix}"), &provider_id)
+            };
+            let environment_id = api
+                .create_environment(request.clone())
+                .await?
+                .environment
+                .environment_id;
+            // The background reconciler does not run here.
+            wait_for_environment_state(api, &environment_id, EnvironmentStateView::Open).await?;
+            let sent = controller
+                .sent_network(&environment_id)
+                .await
+                .expect("sent");
+            assert_eq!(sent.revision, 1);
+            assert_eq!(sent.destinations.len(), 1);
+            let network = settled_network(api, &environment_id).await?;
+            assert_eq!(
+                network.enforcement,
+                Some(api::EnvironmentNetworkEnforcementView::Enforced {})
+            );
+            assert_eq!(
+                network.destinations[0].state,
+                Some(api::EnvironmentDestinationStateView::Active)
+            );
+
+            // Changes, all or none, and none lost to a retry of the create.
+            let put = |variables: Vec<(&str, &str)>, create_only| {
+                api.put_environment_variables(api::EnvironmentVariablePutParams {
+                    environment_id: environment_id.clone(),
+                    variables: variables
+                        .into_iter()
+                        .map(|(name, value)| (name.to_owned(), plain(value)))
+                        .collect(),
+                    create_only,
+                })
+            };
+            put(
+                vec![("AWS_REGION", "us-east-1"), ("TNS_ADMIN", "/etc/tns")],
+                false,
+            )
+            .await?;
+            let conflict = put(vec![("NEW", "1"), ("TNS_ADMIN", "/x")], true)
+                .await
+                .expect_err("the name exists");
+            assert_eq!(conflict.kind, api::AgentApiErrorKind::Conflict);
+            let conflict = put(vec![("aws_region", "x")], false)
+                .await
+                .expect_err("the names differ only in case");
+            assert_eq!(conflict.kind, api::AgentApiErrorKind::InvalidRequest);
+            api.create_environment(request).await?;
+            api.delete_environment_variable(api::EnvironmentVariableDeleteParams {
+                environment_id: environment_id.clone(),
+                name: "TNS_ADMIN".to_owned(),
+            })
+            .await?;
+            let listed = api
+                .list_environment_variables(api::EnvironmentVariableListParams {
+                    environment_id: environment_id.clone(),
+                })
+                .await?
+                .variables;
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].source, plain("us-east-1").source);
+
+            let update = |access, destinations: &[(&str, &str)], remove: &[&str]| {
+                api.update_environment_network(api::EnvironmentNetworkUpdateParams {
+                    environment_id: environment_id.clone(),
+                    access,
+                    destinations: destinations
+                        .iter()
+                        .map(|(name, host)| ((*name).to_owned(), destination(host)))
+                        .collect(),
+                    remove_destinations: remove.iter().map(|name| (*name).to_owned()).collect(),
+                    create_only: false,
+                })
+            };
+            let missing = update(None, &[("late", "10.1.2.9")], &["elsewhere"])
+                .await
+                .expect_err("one name does not exist");
+            assert_eq!(missing.kind, api::AgentApiErrorKind::NotFound);
+            // One request is one change.
+            let changed = update(None, &[("wiki", "wiki.example.com")], &["ledger"])
+                .await?
+                .network;
+            assert_eq!(changed.revision, 2);
+            let network = settled_network(api, &environment_id).await?;
+            assert_eq!(network.revision, 2);
+            assert_eq!(network.destinations.len(), 1);
+            // This provider only knows addresses.
+            assert_eq!(
+                network.destinations[0].state,
+                Some(api::EnvironmentDestinationStateView::Blocked)
+            );
+            assert!(network.destinations[0].message.is_some());
+            assert_eq!(
+                controller
+                    .sent_network(&environment_id)
+                    .await
+                    .expect("sent")
+                    .revision,
+                2
+            );
+            let opened = update(Some(api::EnvironmentNetworkAccessView::Open), &[], &[])
+                .await?
+                .network;
+            assert_eq!(opened.enforcement, None);
+
+            api.close_environment(EnvironmentCloseParams {
+                environment_id: environment_id.clone(),
+            })
+            .await?;
+            wait_for_environment_state(api, &environment_id, EnvironmentStateView::Closed).await?;
+            let closed = put(vec![("LATE", "1")], false)
+                .await
+                .expect_err("a closed environment is not changed");
+            assert_eq!(closed.kind, api::AgentApiErrorKind::InvalidRequest);
+            anyhow::Ok(())
+        })
+        .await
     }
     .await;
 

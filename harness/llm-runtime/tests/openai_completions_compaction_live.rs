@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use harness::{
     ContextCompactionRequest, ContextCompactionStatus, ContextCompactionTask, ContextEntry,
@@ -7,25 +7,11 @@ use harness::{
     OPENAI_COMPLETIONS_COMPACTION_PROVIDER_KIND, ProviderApiKind, RunId, SessionId, TurnId,
     storage::InMemoryBlobStore,
 };
-use llm_runtime::{
-    LlmCompactionAdapter, LlmGenerationAdapter, OpenAiCompletionsLlmAdapter, ResolvedEndpoint,
-    ResolvedModelProvider, ResolvedProviderAuth, StaticModelProviders,
-};
+use llm_runtime::{LlmCompactionAdapter, LlmGenerationAdapter, OpenAiCompletionsLlmAdapter};
 
 mod support;
 
-use support::{
-    deepseek_completions_live_model, env_or_dotenv_var, openai_completions_live_client,
-    openai_completions_live_model, retrying_openai_completions_client,
-};
-
-fn model() -> ModelSelection {
-    ModelSelection {
-        api_kind: ProviderApiKind::OpenAiCompletions,
-        provider_id: "openai".to_owned(),
-        model: openai_completions_live_model(),
-    }
-}
+use support::{deepseek_live_adapter, deepseek_live_model};
 
 fn entry(
     id: u64,
@@ -45,13 +31,6 @@ fn entry(
         token_estimate: None,
         supersedes: None,
     }
-}
-
-fn adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
-    OpenAiCompletionsLlmAdapter::new(
-        retrying_openai_completions_client(openai_completions_live_client()),
-        blobs,
-    )
 }
 
 async fn conversation(blobs: &InMemoryBlobStore) -> ContextSnapshot {
@@ -113,18 +92,15 @@ async fn conversation(blobs: &InMemoryBlobStore) -> ContextSnapshot {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_standalone_compaction_preserves_facts() {
-    let blobs = Arc::new(InMemoryBlobStore::new());
-    standalone_compaction_preserves_facts(blobs.clone(), model(), adapter(blobs)).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
 async fn deepseek_completions_runtime_live_standalone_compaction_preserves_facts() {
     let blobs = Arc::new(InMemoryBlobStore::new());
-    standalone_compaction_preserves_facts(blobs.clone(), deepseek_model(), deepseek_adapter(blobs))
-        .await;
+    standalone_compaction_preserves_facts(
+        blobs.clone(),
+        deepseek_live_model(),
+        deepseek_live_adapter(blobs),
+    )
+    .await;
 }
 
 async fn standalone_compaction_preserves_facts(
@@ -171,20 +147,13 @@ async fn standalone_compaction_preserves_facts(
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires OPENAI_API_KEY (costs real money)"]
-async fn openai_completions_runtime_live_compacted_summary_continues_conversation() {
-    let blobs = Arc::new(InMemoryBlobStore::new());
-    compacted_summary_continues_conversation(blobs.clone(), model(), adapter(blobs)).await;
-}
-
-#[tokio::test(flavor = "current_thread")]
 #[ignore = "requires DEEPSEEK_API_KEY (costs real money)"]
 async fn deepseek_completions_runtime_live_compacted_summary_continues_conversation() {
     let blobs = Arc::new(InMemoryBlobStore::new());
     compacted_summary_continues_conversation(
         blobs.clone(),
-        deepseek_model(),
-        deepseek_adapter(blobs),
+        deepseek_live_model(),
+        deepseek_live_adapter(blobs),
     )
     .await;
 }
@@ -275,38 +244,4 @@ async fn compacted_summary_continues_conversation(
             .to_lowercase();
 
     assert!(answer.contains("silver kestrel"), "answer: {answer}");
-}
-
-fn deepseek_model() -> ModelSelection {
-    ModelSelection {
-        api_kind: ProviderApiKind::OpenAiCompletions,
-        provider_id: "deepseek".to_owned(),
-        model: deepseek_completions_live_model(),
-    }
-}
-
-fn deepseek_adapter(blobs: Arc<InMemoryBlobStore>) -> OpenAiCompletionsLlmAdapter {
-    let api_key = env_or_dotenv_var("DEEPSEEK_API_KEY")
-        .expect("DEEPSEEK_API_KEY must be set in env or root .env");
-    let base_url = env_or_dotenv_var("DEEPSEEK_BASE_URL")
-        .unwrap_or_else(|_| "https://api.deepseek.com".to_owned());
-    let endpoint = ResolvedEndpoint::new(
-        &base_url,
-        &BTreeMap::new(),
-        ["openai:completions".to_owned()],
-    )
-    .expect("DeepSeek endpoint");
-    let providers = StaticModelProviders::new().with_provider(
-        "deepseek",
-        ResolvedModelProvider {
-            auth: Some(ResolvedProviderAuth::api_key(api_key)),
-            endpoint: Some(endpoint),
-        },
-    );
-    let client = llm_clients::openai::completions::Client::new(
-        llm_clients::openai::completions::Config::without_api_key(),
-    )
-    .expect("base completion client");
-    OpenAiCompletionsLlmAdapter::new(retrying_openai_completions_client(client), blobs)
-        .with_provider_key_resolver(Arc::new(providers))
 }

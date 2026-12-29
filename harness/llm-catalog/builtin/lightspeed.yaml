@@ -14,12 +14,14 @@ models:
   # prefix (openai/gpt-5.5). Agent runs default to medium effort, not the
   # API's own default (no reasoning on GPT-5.1 and later).
   gpt-6.1-terra:
-    match: [gpt-6-sol, gpt-6-luna, gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6-cyber]
+    match: [gpt-6.1-terra-healthcare, gpt-6-sol, gpt-6-luna, gpt-6-luna-healthcare, gpt-5.6, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6-cyber]
     reasoningEfforts: [none, low, medium, high, xhigh, max]
     defaults: { reasoningEffort: medium }
   gpt-6.2-sol:
     match:
       - gpt-6.2-sol-healthcare
+      - gpt-6.3-astra
+      - gpt-6.3-astra-healthcare
       - gpt-6.2-astra
       - gpt-6.2-astra-healthcare
       - gpt-6.1-sol
@@ -94,15 +96,26 @@ models:
   gpt-chat-latest: *before-gpt-6
   # Earlier versions within a GPT-6 family, with their variants (-pro,
   # -healthcare). Pickers offer the newest of each: gpt-6.2-sol,
-  # gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna and gpt-6-cyber.
+  # gpt-6.3-astra, gpt-6.1-terra, gpt-6-luna and gpt-6-cyber.
   "gpt-6-sol*": &superseded-gpt-6 { visibility: hidden, reason: "Superseded by a newer GPT-6 version." }
   "gpt-6.1-sol*": *superseded-gpt-6
   "gpt-6-astra*": *superseded-gpt-6
+  "gpt-6.2-astra*": *superseded-gpt-6
   # Claude before Claude 5, by family so a later Claude 5.x is never caught.
   "claude-3*": &before-claude-5 { visibility: hidden, reason: "Superseded by Claude 5." }
   "claude-opus-4*": *before-claude-5
   "claude-sonnet-4*": *before-claude-5
   "claude-haiku-4*": *before-claude-5
+  # Earlier versions within a Claude 5 family. Pickers offer the newest of each:
+  # claude-opus-5-6, claude-sonnet-5-6, claude-haiku-5-5 and claude-fable-5-2.
+  claude-opus-5: &superseded-claude-5 { visibility: hidden, reason: "Superseded by a newer Claude 5 version." }
+  claude-opus-5-5: *superseded-claude-5
+  claude-sonnet-5: *superseded-claude-5
+  claude-sonnet-5-5: *superseded-claude-5
+  claude-fable-5: *superseded-claude-5
+  claude-fable-5-1: *superseded-claude-5
+  claude-mythos-5: *superseded-claude-5
+  claude-mythos-5-1: *superseded-claude-5
   "gemini-1*": &before-gemini-3 { visibility: hidden, reason: "Superseded by a newer Gemini generation." }
   "gemini-2*": *before-gemini-3
   # DeepSeek before V4.

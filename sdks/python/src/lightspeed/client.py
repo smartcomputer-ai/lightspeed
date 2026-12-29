@@ -82,6 +82,10 @@ def _query_text(value: str | int | float | bool) -> str:
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 
+def _json_text(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+
+
 def _request_url(
     endpoint: str | httpx.URL, path: str, query: Mapping[str, str | int | float | bool | None] | None,
 ) -> str:
@@ -130,9 +134,9 @@ def _prepare_request(operation: str, params: dict[str, Any], endpoint: str | htt
         if encoding == "repeated":
             if not isinstance(value, list):
                 raise ValueError(f"{parameter['name']} must be an array")
-            query.extend((parameter["name"], _query_text(item)) for item in value)
+            query.extend((parameter["name"], _json_text(item) if isinstance(item, dict) else _query_text(item)) for item in value)
         elif encoding == "json":
-            query.append((parameter["name"], json.dumps(value, separators=(",", ":"), ensure_ascii=False)))
+            query.append((parameter["name"], _json_text(value)))
         else:
             query.append((parameter["name"], _query_text(value)))
     # Only these verbs carry a JSON body; the runtime refuses a body on any other.

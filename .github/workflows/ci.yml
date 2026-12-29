@@ -73,6 +73,11 @@ jobs:
           embedded_migrations_are_locked_idempotent_and_checksum_guarded
           -- --ignored --test-threads=1
       - run: scripts/release/verify-metadata.sh
+      # Published daemons and providers keep working, unless the version says otherwise.
+      - name: Compare the environment protocol with the last published version
+        run: |
+          git fetch --depth=1 origin 'refs/tags/environments-v*:refs/tags/environments-v*'
+          node scripts/release/check-protocol-compatibility.mjs
       - run: scripts/ci/install-helm.sh --with-kind
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:

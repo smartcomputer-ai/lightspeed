@@ -4,7 +4,7 @@ Start work in a session, follow it, and change its course while the agent
 works. This page also covers failed runs, long conversations, agents that are
 installed on a machine, and closing a session.
 
-A **session** holds an agent's conversation and its setup. A **run** is one
+A **session** holds an agent's conversation and its configuration. A **run** is one
 attempt to carry out a task in that session. It can contain many model turns and
 tool calls, and it ends when the agent finishes, fails, or is cancelled. The next
 message starts another run, which knows the conversation so far.
@@ -20,18 +20,25 @@ lightspeed chat
 This opens a new session in the terminal. Its agent can fetch and search the web,
 set timers, and work with files once you attach a [workspace](workspaces-and-skills.md).
 `--no-web-search` and `--no-web-fetch` take web access away. `--bare` starts an
-agent without any features.
+agent without any tools. With `--environment ID`, the agent works on that
+[machine](../environments/using-environments.md), where it can run commands, and not with
+workspaces.
 
-To start with the setup of a [profile](profiles-and-instructions.md), name it:
+To start with a saved [profile](profiles-and-instructions.md), name it:
 
 ```bash
 lightspeed chat --profile release-editor
 ```
 
-The profile alone then decides what the agent may do. The three options above do not
-work together with it. `--profile-json` takes a file or JSON text instead of a saved
-profile. In both cases you can choose another model with `--provider`, `--api-kind`,
-and `--model`. `--effort` and `--max-tokens` apply to each run that you send.
+The profile alone then decides what the agent may do. The three options that take tools
+away do not work together with it. `--config` takes a file or JSON text with a
+[configuration for this session alone](profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own)
+instead of a saved profile. `--environment` and `--directory` choose [where the agent
+works](../environments/using-environments.md#choose-where-a-session-works).
+
+`--provider`, `--api-kind`, and `--model` choose another model, and `--effort` and
+`--max-tokens` how it answers. With a profile, these options apply to each run that you
+send, and the session stays with its profile.
 
 `lightspeed session start` creates a session without opening it, and prints its ID:
 
@@ -48,9 +55,10 @@ A program starts a session with `session/start` and a run with
 | --- | --- |
 | `lightspeed chat --resume` | Opens the open session that was active last. |
 | `lightspeed chat --list` | Lists the ten most recent sessions. |
-| `lightspeed chat --session ID` | Opens this session. If the ID is unused, creates a session with it. |
+| `lightspeed chat --session ID` | Opens this session. If the ID is unused, creates a session with it. Options such as `--profile`, `--config`, and `--environment` are only for a new session. |
 | `lightspeed session list` | Lists all sessions, including those of bots and sub-agents. |
-| `lightspeed session read ID` | Shows a session's state, active run, and configuration. |
+| `lightspeed session list --profile ID` | Lists the sessions that use this profile. |
+| `lightspeed session read ID` | Shows a session's state, active run, profile, and active configuration. |
 
 `--resume` and `--list` leave out the sessions of bots and sub-agents.
 
@@ -87,7 +95,7 @@ is a command that starts with `/`. `/help` lists them.
 | `/sessions`, `/new` | Open another session, or start one with the same profile as this chat. |
 | `/details` | Shows what each tool was given and returned. |
 | `/stats` | Shows the time and token use of each run. |
-| `/status` | Shows the server, universe, session, and model. |
+| `/status` | Shows the server, universe, session, model, profile, and machine. |
 | `/refresh` | Loads the session again. |
 | `/quit` | Leaves the chat. Ctrl+D does the same. |
 
@@ -95,12 +103,12 @@ The chat shows each tool call as it runs. Start it with `--tool-details` or
 `--stats` to see the details from the beginning.
 
 The model, effort, and token limit that you choose here apply to the runs you send
-from this chat. They do not change the session's saved configuration.
+from this chat. They do not change the session, which can stay with its profile.
 
 ### Send one message from a script
 
-With a message, `chat` waits for the run and prints only the agent's last message
-to standard output. Progress and errors go to standard error.
+With a message, `chat` waits for the run and prints only the agent's answer to
+standard output. Progress and errors go to standard error.
 
 ```bash
 lightspeed chat --session SESSION_ID "Check the release notes again."
@@ -140,9 +148,8 @@ instruction afterwards.
 **Stopping.** `/interrupt` first cancels the newest queued message. When nothing is
 queued, it stops the active run. Cancelling does not undo what has already
 happened, such as a saved file or a message that a tool sent. The next queued run
-starts after a cancelled one. A command on a machine that already runs in the
-background also continues. See
-[Processes and jobs](../environments/processes-and-jobs.md).
+starts after a cancelled one. Commands that the run started on a machine are stopped,
+unless the agent [detached them](../environments/commands.md#keep-a-command-running).
 
 In the API:
 
@@ -229,7 +236,8 @@ await client.startRun(sessionId, [
 | `document` | Plain text, Markdown, CSV, JSON | 1 MiB |
 
 A message can carry up to eight of them. The model must be able to read images or
-PDF files. Turn a recording into text with `transcriptions/start` before you send
+PDF files. If it cannot read one that you sent as steering, the run goes on, and the agent
+sees a note instead. Turn a recording into text with `transcriptions/start` before you send
 it. See [API and SDKs](../integrating-and-extending/api-and-sdks.md).
 
 The agent can return files as well. See
@@ -266,8 +274,8 @@ When a session switches to a model that is known to read only text, it sees
 earlier images and documents as short notes. A model that can read them gets them
 again.
 
-`maxTurns` in the session's `limits` ends a run that takes too many turns. It is
-unset by default, so a run can take as long as it needs.
+A run can take as many turns as it needs. A program can [give a single run a
+limit](#choose-options-for-a-single-run).
 
 ## Manage long conversations
 
@@ -281,14 +289,19 @@ run or at the start of one. An idle session is not compacted, so the first messa
 after a long pause can take longer. If the limit is not known, Lightspeed compacts
 when the provider reports a full context, and then continues the same run.
 
-Change this in the `context` section of the session's configuration or of a
-profile:
+Change this with the `options` of the model, in a profile or in a session's own
+configuration:
 
 ```json
 {
-  "context": {
-    "inputLimitTokens": 200000,
-    "compaction": { "mode": "providerStandalone", "compactThresholdTokens": 150000 }
+  "model": {
+    "providerId": "openai",
+    "apiKind": "openai:responses",
+    "model": "MODEL",
+    "options": {
+      "inputLimitTokens": 200000,
+      "compaction": { "mode": "providerStandalone", "compactThresholdTokens": 150000 }
+    }
   }
 }
 ```
@@ -318,12 +331,49 @@ refused when you send it.
 [Context and storage](../how-it-works/context-and-storage.md) explains the
 details.
 
-## Change a session's setup
+## Configure a session
 
-A session keeps the setup that it got at its start. Later changes to the profile do
-not reach it. You can change the setup while the session has no active or queued
-run: apply a profile, or edit the configuration of this one session. See
-[Apply changes deliberately](profiles-and-instructions.md#apply-changes-deliberately).
+A session uses a [profile](profiles-and-instructions.md), or has a configuration of its
+own. You can change this at any time, also while the agent works. The change takes effect in
+the next run that starts:
+
+```bash
+lightspeed session config put SESSION_ID --profile release-editor
+lightspeed session config put SESSION_ID --profile release-editor --follow
+lightspeed session config put SESSION_ID --file config.json
+lightspeed session environment set SESSION_ID build-machine --directory acorn
+```
+
+With `--follow`, the session takes every new revision of the profile. Without it, it stays
+on the one that it has. [Choose a profile or a configuration of its
+own](profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own) explains the
+difference, and [Choose where a session
+works](../environments/using-environments.md#choose-where-a-session-works) the last command.
+
+### Choose options for a single run
+
+A program can give one run another model of the session's provider, other options, or
+a limit. They change nothing about the session:
+
+```json
+{
+  "sessionId": "SESSION_ID",
+  "source": { "type": "input", "items": [{ "type": "text", "text": "Check the notes again." }] },
+  "config": {
+    "model": { "providerId": "openai", "apiKind": "openai:responses", "model": "MODEL" },
+    "options": { "reasoningEffort": "high", "maxOutputTokens": 8000 },
+    "limits": { "maxTurns": 20 }
+  }
+}
+```
+
+`maxTurns` is the number of model turns that the run may start. A final answer in the last one still
+counts. If the agent needs another turn, the run fails with `limitExceeded`.
+
+`options` also takes `processingTier` and `parallelToolUse`. What you leave out comes from
+the session.
+
+### Keep the provider
 
 The provider and API kind of a session never change, because the conversation can
 contain data that only this provider can read. You can switch between the models of
@@ -334,21 +384,25 @@ fails and you can switch back. For another provider, start a new session.
 
 A session can also run an agent that is installed on a machine, such as Codex or
 Claude Code. It must support the Agent Client Protocol (ACP). Whoever runs the
-machine installs the agent, gives it its own credentials, and
+machine installs the agent and
 [adds it to the environment daemon](../reference/environment-protocol.md#configured-servers).
+The agent signs in with what it finds on the machine, or with a
+[variable](../environments/variables.md) of the environment, such as an API key.
 
 ```bash
 lightspeed environment agents devbox
-lightspeed chat --env devbox --agent codex --cwd /home/dev/project
+lightspeed chat --agent codex --environment devbox --directory shop
 ```
 
 The first command lists the agents that the environment `devbox` offers. If the
-machine sleeps, this can wake it. `--cwd` sets the agent's working directory.
-`lightspeed session start` takes the same three options.
+machine sleeps, this can wake it. `--directory` is where the agent works. A relative path
+starts at the root directory of the machine. `lightspeed session external start` takes the
+same three options and starts the session without opening a chat. Such a session is called an
+**external session**.
 
 Queueing, approvals, and closing work as in any session. These things differ:
 
-- The agent brings its own model, tools, and instructions. Profiles, workspaces,
+- The agent brings its own model, tools, and instructions. Profiles, configurations, workspaces,
   `/model`, and `/effort` do not apply.
 - It takes text only, no images or documents.
 - Steering works only if the agent supports it. Otherwise, queue a message.
@@ -373,34 +427,30 @@ the agent what it needs to know.
 The agent decides which settings it has. Read them while the session is idle:
 
 ```bash
-echo '{"sessionId": "SESSION_ID"}' > options.json
-lightspeed api session/config/options --params options.json
+lightspeed session external read SESSION_ID
 ```
 
-The answer lists each setting's `id`, its current value, and its choices. This can
-start the agent. Save the values that you want to fix with
-`lightspeed session config put SESSION_ID --file agent-config.json`:
+This lists each setting's ID, its current value, and its choices under `Available`, and what
+somebody set under `Options`. It can start the agent. Save the values that you want to fix by
+their IDs:
 
-```json
-{
-  "type": "external",
-  "options": { "model": "MODEL_ID" }
-}
+```bash
+lightspeed session external put SESSION_ID --file '{"model": "MODEL_ID"}'
 ```
 
-The document replaces all saved values. A setting that you leave out is managed by
-the agent again. If the options answer with `requiresConfirmation: true`, an
+This replaces all saved values. A setting that you leave out is managed by
+the agent again. If `read` shows `Requires confirmation: true`, an
 earlier change was applied only in part. Save your values again before the next
 run.
 
-The environment, the agent, and the working directory cannot change after the
-start.
+`session external start` takes the same values with `--options`. The environment, the agent,
+and the directory cannot change after the start.
 
 ## If a session's workflow stops
 
 A session runs as a workflow in Temporal. If that workflow ends unexpectedly, the
 history is intact, but new runs are refused with `sessionExecutionStopped`, and
-`session read` shows an execution failure. Restart the session:
+`session read` shows an execution failure. Look at the reason, and restart the session:
 
 ```bash
 lightspeed session restart SESSION_ID
@@ -408,7 +458,10 @@ lightspeed session restart SESSION_ID
 
 A run that was in progress fails, so that no tool call happens twice. A run that
 waited for an approval or a result keeps waiting, and queued runs start afterwards.
-An installed agent must be able to load its conversation again. See
+An installed agent must be able to load its conversation again.
+
+If the failure is `missing`, Temporal doesn't know the workflow, for example after a move to
+another namespace. Then just go on: the next message restarts the session in the same way. See
 [Upgrades and recovery](../deployment/upgrades-and-recovery.md) for what a restart
 cannot bring back.
 
@@ -454,8 +507,9 @@ instead of closing them.
 | Your message waits while the agent works | It is queued. Use `/steer` for an instruction about the current task. |
 | Steering has no visible effect | The agent reads it before its next model turn. An installed agent decides itself when it reads it. |
 | Work starts again after you stopped it | Another run was queued. Stop it too. |
-| A change to the setup is refused | Wait until the session has no active or queued run. |
-| The agent does not have the tools or files of a profile | The session was started without the profile, or before the profile changed. |
+| A change to the configuration has no effect yet | It takes effect in the next run that starts. |
+| A change to the configuration is refused | The message names the reason, such as another provider or a workspace that does not exist. |
+| The agent does not have the tools or files of a profile | The session was started without the profile, or stays on an earlier revision. [Move it, or let it follow](profiles-and-instructions.md#change-it-later). |
 | The agent forgot an early detail | The conversation was compacted. Repeat the fact, or name the file that contains it. |
 | Every run fails with the same provider error | Something in the conversation is refused. [Repair the context](cli.md#repair-rejected-context). |
 | A run fails because of too many context entries | Compact the session, or turn compaction on. |

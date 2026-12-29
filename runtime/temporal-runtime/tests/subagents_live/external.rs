@@ -39,13 +39,13 @@ pub(super) async fn generate_peer_exchange(
         if let Some(result) = outputs.first() {
             return model.final_result(request, result.clone()).await;
         }
-        let pair = environment_reviewer(model, request).await?;
+        let name = environment_reviewer(model, request).await?;
         return model
             .tool_calls_result(
                 request,
                 vec![(
                     AGENT_RUN_TOOL_NAME,
-                    serde_json::json!({"environment_agent": pair, "input": input}),
+                    serde_json::json!({"environment_agent": name, "input": input}),
                 )],
             )
             .await;
@@ -53,13 +53,13 @@ pub(super) async fn generate_peer_exchange(
     if matches!(brief, "DELEGATE_ENV_HOLD" | "DETACH_ENV_HOLD") {
         return match outputs.as_slice() {
             [] => {
-                let pair = environment_reviewer(model, request).await?;
+                let name = environment_reviewer(model, request).await?;
                 model
                     .tool_calls_result(
                         request,
                         vec![(
                             AGENT_DELEGATE_TOOL_NAME,
-                            serde_json::json!({"environment_agent": pair, "input": "HOLD_PROMPT"}),
+                            serde_json::json!({"environment_agent": name, "input": "HOLD_PROMPT"}),
                         )],
                     )
                     .await
@@ -146,7 +146,7 @@ pub(super) async fn generate_peer_exchange(
 async fn environment_reviewer(
     model: &SubagentScriptedLlm,
     request: &LlmGenerationRequest,
-) -> Result<harness::SubagentExternalConfig, CoreAgentIoError> {
+) -> Result<String, CoreAgentIoError> {
     let catalog = request
         .request
         .context
@@ -295,36 +295,34 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                 .environment_id;
             let profile = create_child_profile(&api).await?;
             let scenario = async {
-                let mut features = subagents_features(&profile, 2);
-                let grant = features.subagents.as_mut().unwrap();
-                grant.allow_environment_agents = true;
+                let mut config = subagents_config(&profile, 2);
                 if credentialed {
-                    grant.agents.clear();
+                    config.subagents.as_mut().unwrap().agents.clear();
                 }
-                features.environments = Some(api::EnvironmentsFeature {
-                    version: api::CURRENT_FEATURE_VERSION,
-                    selection: false,
-                    prompts: None,
-                    skills: None,
-                    environments: vec![api::EnvironmentAttachment {
-                        environment_id: Some(environment.clone()),
-                        inherit: false,
-                        default: false,
-                        access: api::EnvironmentAccess::Exec,
-                        working_directory: None,
-                    }],
+                config.environment_use = Some(api::EnvironmentUse {
+                    access: api::EnvironmentAccess::Exec,
+                    instructions: false,
+                    skills: false,
+                    mcp_servers: false,
+                    agents: true,
                 });
+                let place = api::SessionEnvironment {
+                    environment_id: Some(environment.clone()),
+                    // Relative, as a session may have it. The child works there, too.
+                    directory: Some(".".to_owned()),
+                };
                 if let Scenario::LostNotification = scenario {
                     let fault = TerminalFault {
                         release,
                         committed,
                         recovered,
                     };
-                    let run = start_subagent_parent_with_features(
+                    let run = start_subagent_parent_with_config(
                         &api,
                         &parent,
                         &model,
-                        features,
+                        config,
+                        Some(place),
                         "DETACH_ENV_HOLD",
                     )
                     .await?;
@@ -345,13 +343,21 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                         &sessions,
                         &parent,
                         &model,
-                        features,
+                        (config, place),
                         &fixture_dir,
                     )
                     .await;
                 }
-                let child =
-                    review_twice(&api, &sessions, &parent, &model, features, credentialed).await?;
+                let child = review_twice(
+                    &api,
+                    &sessions,
+                    &parent,
+                    &model,
+                    config,
+                    place,
+                    credentialed,
+                )
+                .await?;
                 if !credentialed {
                     check_sibling_notes(&api, &sessions, &parent, &child, &profile, &fixture_dir)
                         .await?;
@@ -394,7 +400,8 @@ async fn review_twice(
     sessions: &Arc<dyn SessionStore>,
     parent: &SessionId,
     model: &ModelSelection,
-    features: api::FeaturesConfig,
+    config: AgentConfig,
+    place: api::SessionEnvironment,
     credentialed: bool,
 ) -> anyhow::Result<SessionId> {
     let marker = uuid::Uuid::new_v4().simple().to_string();
@@ -415,11 +422,12 @@ async fn review_twice(
             "previous brief: CHILD_TASK 0",
         )
     };
-    let first = start_subagent_parent_with_features(
+    let first = start_subagent_parent_with_config(
         api,
         parent,
         model,
-        features,
+        config,
+        Some(place),
         &format!("START_ENV_REVIEW {first_brief}"),
     )
     .await?;
@@ -693,7 +701,7 @@ impl TerminalFault {
         let mut followups = Vec::new();
         for event in &history.events {
             match &event.kind {
-                api::SessionEventKindView::PromiseDetached { promise_id } => {
+                api::SessionEventKindView::PromiseDetached { promise_id, .. } => {
                     detached.push(promise_id)
                 }
                 api::SessionEventKindView::RunAccepted {
@@ -725,12 +733,18 @@ async fn force_close_stopped_child(
     sessions: &Arc<dyn SessionStore>,
     parent: &SessionId,
     model: &ModelSelection,
-    features: api::FeaturesConfig,
+    (config, place): (AgentConfig, api::SessionEnvironment),
     fixture_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let run =
-        start_subagent_parent_with_features(api, parent, model, features, "DELEGATE_ENV_HOLD")
-            .await?;
+    let run = start_subagent_parent_with_config(
+        api,
+        parent,
+        model,
+        config,
+        Some(place),
+        "DELEGATE_ENV_HOLD",
+    )
+    .await?;
     support::live::wait_until(
         "the external child's prompt to be in flight",
         Duration::from_secs(45),
@@ -817,16 +831,10 @@ async fn verify_detached_child(
         })
     };
     let runs_before = read(child).await?.session.runs.len();
-    let prior = read(parent).await?.session;
-    let mut config = prior
-        .config
-        .and_then(api::SessionConfigDocument::into_core)
-        .unwrap();
-    config.features.as_mut().unwrap().environments = None;
-    api.put_session_config(api::SessionConfigPutParams {
+    api.put_session_environment(api::SessionEnvironmentPutParams {
         session_id: parent.to_string(),
-        config: config.into(),
-        expected_config_revision: Some(prior.config_revision),
+        environment: None,
+        expected_config_revision: None,
     })
     .await?;
     let denied = support::live::start_text_run(api, parent, &format!("USE_CHILD {child}")).await?;

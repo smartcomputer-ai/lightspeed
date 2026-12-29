@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::broker::http_failure_is_temporary;
 use crate::{
     CredentialBrokerError, CredentialId, CredentialProviderConfig, CredentialProviderId,
     CredentialProviderStatus, CredentialProviderStore, CredentialRecord, CredentialRegistryError,
@@ -254,6 +255,7 @@ impl GitHubAppRuntime {
         let mint_error = |message: String| CredentialBrokerError::MintFailed {
             credential_id: credential_id.clone(),
             message,
+            temporary: false,
         };
 
         let metadata = GitHubInstallationCredentialMetadata::from_credential(credential)
@@ -334,7 +336,14 @@ impl GitHubAppRuntime {
                     status: CredentialStatus::NeedsReauth,
                 })
             }
-            Err(other) => Err(mint_error(other.to_string())),
+            Err(other) => Err(CredentialBrokerError::MintFailed {
+                credential_id,
+                message: other.to_string(),
+                temporary: matches!(
+                    other,
+                    GitHubAppError::Http { status, .. } if http_failure_is_temporary(status)
+                ),
+            }),
         }
     }
 }
@@ -896,11 +905,29 @@ mod tests {
             .expect_err("transient failure surfaces");
 
         assert!(matches!(error, CredentialBrokerError::MintFailed { .. }));
+        assert!(error.is_temporary());
         let credential = harness
             .credentials
             .read_credential(&install_credential_id())
             .await
             .expect("credential");
         assert_eq!(credential.status, CredentialStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn a_refused_mint_is_not_temporary() {
+        let harness = github_harness(vec![Err(GitHubAppError::Http {
+            status: Some(422),
+            message: "suspended".to_owned(),
+        })])
+        .await;
+
+        let error = harness
+            .broker
+            .bearer_token(&install_credential_id(), &github_audience())
+            .await
+            .expect_err("a refused mint surfaces");
+
+        assert!(!error.is_temporary());
     }
 }

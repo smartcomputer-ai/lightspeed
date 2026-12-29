@@ -107,7 +107,7 @@ async fn invoke_tool_batch_as_unit(
             )?
         }
     };
-    drive::commit_resume(ctx, drive, resume).await
+    drive::commit_with_follow_ups(ctx, drive, resume).await
 }
 
 /// Execution order over the indices of the per-call calls: consecutive
@@ -163,8 +163,13 @@ async fn first_ready_call(inflight: &mut Vec<InflightCall<'_>>) -> (usize, CallA
 
 /// Cancel every in-flight call (`TryCancel`) and let the futures resolve; their
 /// results are discarded, because the batch they belong to is over.
-async fn abandon_inflight_calls(inflight: Vec<InflightCall<'_>>) {
+async fn abandon_inflight_calls(
+    ctx: &WorkflowContext<AgentSessionWorkflow>,
+    request: &ToolInvocationBatchRequest,
+    inflight: Vec<InflightCall<'_>>,
+) {
     for call in inflight {
+        command_watch::give_up_start(ctx, request.started_command(call.index));
         call.activity.as_ref().get_ref().cancel();
         let _ = call.activity.await;
     }
@@ -188,7 +193,7 @@ async fn execute_call_group(
         // An admission can land in any wait below, including the readiness wait
         // inside `resume_call`, so this runs before anything new starts.
         if control::tool_batch_abandoned(drive.state(), request.run_id, request.batch_id) {
-            abandon_inflight_calls(inflight).await;
+            abandon_inflight_calls(ctx, request, inflight).await;
             return Ok(());
         }
         // Topped-up window: at most MAX_CONCURRENT_TOOL_CALLS_PER_BATCH
@@ -234,7 +239,7 @@ async fn execute_call_group(
         // A refusal here ends the run while the workflow lives on, so the siblings
         // must not keep working for a run that is gone.
         if let Err(error) = resumed {
-            abandon_inflight_calls(inflight).await;
+            abandon_inflight_calls(ctx, request, inflight).await;
             return Err(error);
         }
     }
@@ -243,7 +248,7 @@ async fn execute_call_group(
     }
     let park =
         drive.request_runtime_mcp_approvals(request.batch_id, gated, workflow_time_ms(ctx))?;
-    drive::commit_resume(ctx, drive, park).await
+    drive::commit_with_follow_ups(ctx, drive, park).await
 }
 
 fn start_call_activity<'a>(
@@ -310,6 +315,11 @@ async fn resume_call(
         Err(error) => CallOutcome::ActivityFailed(Box::new(error)),
     };
     let scheduled_call_id = &request.calls[index].call_id;
+    let started = request.started_command(index);
+    let starts_command = started.is_some();
+    if outcome.leaves_command_unseen(scheduled_call_id) {
+        command_watch::give_up_start(ctx, started);
+    }
     let result = match outcome {
         CallOutcome::Completed(result) if result.call_id == *scheduled_call_id => result,
         CallOutcome::Completed(result) => {
@@ -327,7 +337,7 @@ async fn resume_call(
             let status = boundary_call_status(&error);
             let execution =
                 call_execution_spec(drive.state(), request.calls[index].tool_id.as_ref());
-            let message = call_boundary_failure_text(execution, &error);
+            let message = call_boundary_failure_text(execution, starts_command, &error);
             let error_ref = put_boundary_error_blob(ctx, &message).await;
             boundary_call_result(scheduled_call_id.clone(), status, error_ref)
         }
@@ -338,27 +348,27 @@ async fn resume_call(
     };
     let action = drive.resume_tool_call(request.batch_id, result, workflow_time_ms(ctx))?;
     match action {
-        CoreAgentAction::AppendEvents {
-            expected_head,
-            events,
-        } => {
-            drive::append_events(ctx, drive, expected_head, events).await?;
-            Ok(())
+        action @ CoreAgentAction::AppendEvents { .. } => {
+            drive::commit_with_follow_ups(ctx, drive, action).await
         }
         other => anyhow::bail!("tool call resume emitted unexpected action: {other:?}"),
     }
 }
 
-/// A process call that fails at the boundary may have lost its worker, and a dead
-/// worker cannot stop the command it started, so the model has to look before it
-/// starts that command again.
+/// Nobody knows how far a process call got that fails at the boundary, so the model has
+/// to look before it does the same again.
 fn call_boundary_failure_text(
     execution: ToolExecutionSpec,
+    starts_command: bool,
     error: &impl std::fmt::Display,
 ) -> String {
     match execution.class {
+        harness::ToolExecutionClass::Process if starts_command => format!(
+            "{error}; the command may have started and is being stopped; check what it did \
+             before running it again"
+        ),
         harness::ToolExecutionClass::Process => {
-            format!("{error}; the command may still be running; check before re-running it")
+            format!("{error}; the command goes on, and it may have received this call")
         }
         _ => error.to_string(),
     }
@@ -371,6 +381,20 @@ enum CallOutcome {
     /// The active environment failed, closed, or stayed unready past the
     /// bounded wait; recorded as a terminal failed call with this message.
     EnvironmentUnusable(String),
+}
+
+impl CallOutcome {
+    /// A start that did not succeed has no promise, so whatever it left running would
+    /// belong to nobody.
+    fn leaves_command_unseen(&self, scheduled_call_id: &harness::ToolCallId) -> bool {
+        match self {
+            Self::Completed(result) => {
+                result.status != ToolCallStatus::Succeeded || result.call_id != *scheduled_call_id
+            }
+            Self::ActivityFailed(_) => true,
+            Self::EnvironmentUnusable(_) => false,
+        }
+    }
 }
 
 /// Wait for the session's active environment, then run the call once more
@@ -395,7 +419,6 @@ async fn await_environment_then_redispatch(
         AwaitEnvironmentReadyActivityRequest {
             session_id: request.session_id.clone(),
             environment_id: environment_id.clone(),
-            environment_policy: request.environment_policy.clone(),
         },
         environment_ready_activity_options(),
     );
@@ -411,7 +434,10 @@ async fn await_environment_then_redispatch(
                 match control::race_activity_with_admissions(ctx, drive, call, still_wanted).await?
                 {
                     control::Raced::Completed(outcome) => outcome,
-                    control::Raced::Preempted => return Ok(None),
+                    control::Raced::Preempted => {
+                        command_watch::give_up_start(ctx, request.started_command(index));
+                        return Ok(None);
+                    }
                 };
             match outcome {
                 Ok(ToolInvokeCallActivityResult::Completed { result }) => {
@@ -546,20 +572,20 @@ mod tests {
             workflow_tool: None,
             promise_control: None,
             remote_mcp: None,
+            commands: Vec::new(),
         }
     }
 
     fn request_with(calls: Vec<ToolInvocationRequest>) -> ToolInvocationBatchRequest {
         ToolInvocationBatchRequest {
-            vfs_working_directory: None,
             session_id: SessionId::new("session-a"),
             run_id: harness::RunId::new(1),
             turn_id: harness::TurnId::new(1),
             batch_id: harness::ToolBatchId::new(1),
             promise_id_base: 1,
             workspace_attachments: Vec::new(),
-            active_environment_id: None,
-            environment_policy: None,
+            environment: None,
+            environment_use: None,
             subagents_policy: None,
             code_mode_policy: None,
             calls,
@@ -567,20 +593,25 @@ mod tests {
     }
 
     #[test]
-    fn only_a_process_call_warns_that_its_command_may_still_be_running() {
-        let warning = "the command may still be running; check before re-running it";
-        let text =
-            |class| call_boundary_failure_text(ToolExecutionSpec::new(class, true), &"worker lost");
+    fn only_a_process_call_says_what_may_have_happened_to_its_command() {
+        let text = |class, starts| {
+            call_boundary_failure_text(ToolExecutionSpec::new(class, true), starts, &"worker lost")
+        };
         assert_eq!(
-            text(harness::ToolExecutionClass::Process),
-            format!("worker lost; {warning}")
+            text(harness::ToolExecutionClass::Process, true),
+            "worker lost; the command may have started and is being stopped; check what it did \
+             before running it again"
+        );
+        assert_eq!(
+            text(harness::ToolExecutionClass::Process, false),
+            "worker lost; the command goes on, and it may have received this call"
         );
         for class in [
             harness::ToolExecutionClass::Interactive,
             harness::ToolExecutionClass::RemoteInteractive,
             harness::ToolExecutionClass::Bulk,
         ] {
-            assert_eq!(text(class), "worker lost");
+            assert_eq!(text(class, false), "worker lost");
         }
     }
 

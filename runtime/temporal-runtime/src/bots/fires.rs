@@ -3,24 +3,18 @@
 //! stale Schedule can never admit stale configuration. Refusals — the
 //! trigger is gone, something is disabled or closed, the breaker tripped,
 //! the poll failed — are results the workflow records, not activity
-//! failures; only runtime problems, and an environment still waking for an
-//! exec poll, raise a retryable activity error.
+//! failures; only runtime problems raise a retryable activity error.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use api::AgentApiService as _;
 use api::{
-    AgentApiError, AgentApiErrorKind, BotEventDocument, BotTriggerDisabledReason, BotTriggerId,
-    BotTriggerKind, BotTriggerSpec, CredentialLeaseParams, EnvironmentJobCancelParams,
-    EnvironmentJobCreateParams, EnvironmentJobReadParams, PollCursorSpec, PollCursorState,
-    PollHttpAuth, PollHttpMethod, PollSource, ProfileId, ProfileReadParams,
-    SessionJobCancelScopeView, SessionJobHandleInput, SessionJobOutputStreamView,
-    SessionJobStartSpecInput, SessionJobStatusView,
+    BotEventDocument, BotId, BotTriggerDisabledReason, BotTriggerId, BotTriggerKind,
+    BotTriggerSpec, CredentialLeaseParams, PollCursorSpec, PollCursorState, PollHttpAuth,
+    PollHttpMethod, PollSource,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bots::{
     BotError, BotRecord, BotRefusalCode, BotStore, BotTriggerRecord, BotTriggerStore,
-    ids::{poll_event_id, schedule_event_id, sha256_hex},
+    ids::{poll_event_id, schedule_event_id},
     poll::{
         MAX_POLL_CONSECUTIVE_FAILURES, PollItem, diff_poll_items, extract_poll_items,
         parse_poll_payload, poll_item_summary,
@@ -38,20 +32,8 @@ use crate::gateway::GatewayAgentApi;
 
 /// Wall-clock budget of one HTTP poll request, body included.
 pub const HTTP_POLL_TIMEOUT: Duration = Duration::from_secs(30);
-/// Largest payload a poll source may hand back, HTTP body or job stdout.
+/// Largest payload a poll source may hand back.
 pub const MAX_POLL_PAYLOAD_BYTES: usize = 1024 * 1024;
-/// Job budget of an exec poll without a `timeoutMs`.
-pub const EXEC_DEFAULT_TIMEOUT_MS: u64 = 60_000;
-/// How often the fire reads an exec poll's job while it runs.
-pub const EXEC_READ_INTERVAL: Duration = Duration::from_secs(2);
-/// Slack past the job budget before the fire cancels the job itself.
-pub const EXEC_DEADLINE_SLACK_MS: u64 = 30_000;
-/// Stderr kept while an exec poll runs, and how much of it a failure
-/// message shows.
-const STDERR_TAIL_BYTES: usize = 2_000;
-const STDERR_REPORT_CHARS: usize = 500;
-/// Length of the digest in an exec poll's retry-stable job request id.
-const EXEC_REQUEST_ID_DIGEST_LEN: usize = 24;
 
 fn retryable(error: impl Into<anyhow::Error>) -> ActivityError {
     ActivityError::from(error.into())
@@ -130,7 +112,11 @@ async fn load_fire_target(
         .await
     {
         Ok(trigger) => trigger,
-        Err(BotError::TriggerNotFound { .. }) => return Ok(Err(FireRefusal::TriggerMissing)),
+        Err(BotError::TriggerNotFound { .. }) => {
+            // The reconciliation sweep looks at existing triggers only.
+            drop_schedule(api, &request.bot_id, &request.trigger_id).await;
+            return Ok(Err(FireRefusal::TriggerMissing));
+        }
         Err(error) => return Err(retryable(error)),
     };
     if let Some(refusal) = fire_refusal(&bot, &trigger, kind) {
@@ -146,17 +132,15 @@ async fn load_fire_target(
     }
 }
 
-/// Best-effort removal of a trigger's Schedule once the row says it must
-/// not fire again; the reconciliation sweep converges anything missed.
-async fn drop_schedule(api: &GatewayAgentApi, bot: &BotRecord, trigger: &BotTriggerRecord) {
-    if let Err(error) = api
-        .delete_bot_trigger_schedule(&bot.bot_id, &trigger.trigger_id)
-        .await
-    {
+/// Best-effort removal of a trigger's Schedule once the row is gone or says
+/// that it must not fire again; the reconciliation sweep converges a row that
+/// was missed.
+async fn drop_schedule(api: &GatewayAgentApi, bot_id: &BotId, trigger_id: &BotTriggerId) {
+    if let Err(error) = api.delete_bot_trigger_schedule(bot_id, trigger_id).await {
         tracing::warn!(
             target: "temporal_runtime",
-            bot_id = %bot.bot_id,
-            trigger_id = %trigger.trigger_id,
+            %bot_id,
+            %trigger_id,
             %error,
             "delete trigger schedule after disable failed; reconciliation will retry"
         );
@@ -262,7 +246,7 @@ pub async fn admit_schedule_event(
             )
             .await
             .map_err(retryable)?;
-        drop_schedule(api, &bot, &trigger).await;
+        drop_schedule(api, &bot.bot_id, &trigger.trigger_id).await;
     }
     Ok(BotScheduleFireResult::Admitted {
         event_id,
@@ -271,16 +255,6 @@ pub async fn admit_schedule_event(
 }
 
 // ── Poll fires ──────────────────────────────────────────────────────────────
-
-/// Why a poll source produced no payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PollFetchError {
-    /// The exec environment is waking; the activity retry absorbs it and
-    /// the streak does not count it.
-    EnvironmentNotReady(String),
-    /// A failed fire: counted on the cursor.
-    Failed(String),
-}
 
 /// The cursor after a failed fire — the streak incremented, everything
 /// else kept — and whether the trigger crossed the disable threshold.
@@ -352,53 +326,6 @@ pub(crate) fn poll_item_document(
     }
 }
 
-/// Retry-stable job request id of an exec poll: retried fires of one
-/// nominal time converge on one job.
-pub(crate) fn exec_request_id(trigger_id: &BotTriggerId, scheduled_at_ms: i64) -> String {
-    let digest = sha256_hex(format!("{trigger_id}:{scheduled_at_ms}"));
-    format!("poll-{}", &digest[..EXEC_REQUEST_ID_DIGEST_LEN])
-}
-
-/// Whether a job status is final.
-pub(crate) fn is_terminal_job_status(status: SessionJobStatusView) -> bool {
-    !matches!(
-        status,
-        SessionJobStatusView::Queued | SessionJobStatusView::Running
-    )
-}
-
-/// The wire name of a job status (`timedOut`, `failed`, …).
-pub(crate) fn job_status_label(status: SessionJobStatusView) -> String {
-    serde_json::to_value(status)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{status:?}"))
-}
-
-/// Append to a bounded tail buffer, keeping its last `cap` bytes.
-pub(crate) fn append_tail(tail: &mut Vec<u8>, data: &[u8], cap: usize) {
-    tail.extend_from_slice(data);
-    let excess = tail.len().saturating_sub(cap);
-    if excess > 0 {
-        tail.drain(..excess);
-    }
-}
-
-/// The last few hundred characters of stderr as a failure suffix.
-fn stderr_suffix(tail: &[u8]) -> String {
-    let text = String::from_utf8_lossy(tail);
-    let text = text.trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    let chars = text.chars().count();
-    let shown: String = text
-        .chars()
-        .skip(chars.saturating_sub(STDERR_REPORT_CHARS))
-        .collect();
-    format!(": {shown}")
-}
-
 pub async fn poll_trigger(
     api: &GatewayAgentApi,
     request: BotTriggerFireRequest,
@@ -420,21 +347,12 @@ pub async fn poll_trigger(
         return Ok(refused(FireRefusal::TriggerMissing));
     };
 
-    let payload =
-        match fetch_poll_payload(api, &bot, &trigger, source, request.scheduled_at_ms).await {
-            Ok(payload) => payload,
-            Err(PollFetchError::EnvironmentNotReady(message)) => {
-                // A sleeping environment is not a failure: the resolver has
-                // begun the wake; the activity retry absorbs the latency.
-                return Err(retryable(anyhow::anyhow!(
-                    "poll trigger {} waits for its environment: {message}",
-                    trigger.trigger_id
-                )));
-            }
-            Err(PollFetchError::Failed(message)) => {
-                return note_poll_failure(api, &bot, &trigger, &message).await;
-            }
-        };
+    let payload = match fetch_poll_payload(api, source).await {
+        Ok(payload) => payload,
+        Err(message) => {
+            return note_poll_failure(api, &bot, &trigger, &message).await;
+        }
+    };
     let items = match extract_poll_items(&payload, items_path.as_deref()) {
         Ok(items) => items,
         Err(message) => return note_poll_failure(api, &bot, &trigger, &message).await,
@@ -532,46 +450,23 @@ async fn note_poll_failure(
         )
         .await
         .map_err(retryable)?;
-    drop_schedule(api, bot, trigger).await;
+    drop_schedule(api, &bot.bot_id, &trigger.trigger_id).await;
     Ok(BotPollFireResult::Refused {
         reason: FireRefusal::PollDisabled.reason().to_owned(),
     })
 }
 
-async fn fetch_poll_payload(
-    api: &GatewayAgentApi,
-    bot: &BotRecord,
-    trigger: &BotTriggerRecord,
-    source: &PollSource,
-    scheduled_at_ms: i64,
-) -> Result<Value, PollFetchError> {
-    match source {
-        PollSource::Http {
-            url,
-            method,
-            headers,
-            auth,
-            body,
-        } => fetch_http_payload(api, url, method, headers, auth.as_ref(), body.as_deref()).await,
-        PollSource::Exec {
-            environment_id,
-            argv,
-            cwd,
-            timeout_ms,
-        } => {
-            fetch_exec_payload(
-                api,
-                &bot.document.profile_id,
-                &trigger.trigger_id,
-                scheduled_at_ms,
-                environment_id.as_deref(),
-                argv,
-                cwd.as_deref(),
-                *timeout_ms,
-            )
-            .await
-        }
-    }
+/// The payload of a poll source, or why there is none. That is a failed fire,
+/// which counts on the cursor.
+async fn fetch_poll_payload(api: &GatewayAgentApi, source: &PollSource) -> Result<Value, String> {
+    let PollSource::Http {
+        url,
+        method,
+        headers,
+        auth,
+        body,
+    } = source;
+    fetch_http_payload(api, url, method, headers, auth.as_ref(), body.as_deref()).await
 }
 
 // ── HTTP sources ────────────────────────────────────────────────────────────
@@ -581,29 +476,22 @@ async fn fetch_poll_payload(
 async fn lease_poll_credential(
     api: &GatewayAgentApi,
     auth: &PollHttpAuth,
-) -> Result<String, PollFetchError> {
+) -> Result<String, String> {
     api.lease_bot_poll_credential(CredentialLeaseParams {
         credential_id: auth.credential_id.clone(),
         audience: auth.audience.clone(),
     })
     .await
     .map(|outcome| outcome.token)
-    .map_err(|error| {
-        PollFetchError::Failed(format!(
-            "lease credential {}: {}",
-            auth.credential_id, error.message
-        ))
-    })
+    .map_err(|error| format!("lease credential {}: {}", auth.credential_id, error.message))
 }
 
-fn payload_too_large(label: &str) -> PollFetchError {
-    PollFetchError::Failed(format!(
-        "poll {label} exceeds {MAX_POLL_PAYLOAD_BYTES} bytes"
-    ))
+fn payload_too_large(label: &str) -> String {
+    format!("poll {label} exceeds {MAX_POLL_PAYLOAD_BYTES} bytes")
 }
 
 /// Read a response body up to the payload cap.
-async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, PollFetchError> {
+async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
     if response
         .content_length()
         .is_some_and(|length| length > MAX_POLL_PAYLOAD_BYTES as u64)
@@ -614,7 +502,7 @@ async fn read_capped_body(mut response: reqwest::Response) -> Result<Vec<u8>, Po
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| PollFetchError::Failed(format!("read poll response: {error}")))?
+        .map_err(|error| format!("read poll response: {error}"))?
     {
         if bytes.len() + chunk.len() > MAX_POLL_PAYLOAD_BYTES {
             return Err(payload_too_large("response body"));
@@ -636,19 +524,18 @@ async fn fetch_http_payload(
     headers: &std::collections::BTreeMap<String, String>,
     auth: Option<&PollHttpAuth>,
     body: Option<&str>,
-) -> Result<Value, PollFetchError> {
+) -> Result<Value, String> {
     // A poll carries a leased credential to whatever the URL resolves to, so
     // it gets the same pinned client as outbound MCP: public addresses over
     // HTTPS unless the deployment lists the host or the network it resolves
     // into, and no redirects (a 3xx is a failed fire, not a forwarded token).
-    let parsed = url::Url::parse(url)
-        .map_err(|error| PollFetchError::Failed(format!("invalid poll URL: {error}")))?;
+    let parsed = url::Url::parse(url).map_err(|error| format!("invalid poll URL: {error}"))?;
     let client = credentials::PinnedHttpPolicy::public_only()
         .with_private_access(api.private_networks().access(url, true))
         .with_timeout(HTTP_POLL_TIMEOUT)
         .client_for_url(&parsed)
         .await
-        .map_err(|error| PollFetchError::Failed(format!("poll URL refused: {error}")))?;
+        .map_err(|error| format!("poll URL refused: {error}"))?;
     let mut retried = false;
     loop {
         let mut request = match method {
@@ -669,7 +556,7 @@ async fn fetch_http_payload(
         let response = request
             .send()
             .await
-            .map_err(|error| PollFetchError::Failed(format!("poll request failed: {error}")))?;
+            .map_err(|error| format!("poll request failed: {error}"))?;
         let status = response.status();
         if auth.is_some()
             && !retried
@@ -682,186 +569,10 @@ async fn fetch_http_payload(
             continue;
         }
         if !status.is_success() {
-            return Err(PollFetchError::Failed(format!(
-                "poll source responded {status}"
-            )));
+            return Err(format!("poll source responded {status}"));
         }
         let bytes = read_capped_body(response).await?;
-        return parse_poll_payload(&bytes, "response body").map_err(PollFetchError::Failed);
-    }
-}
-
-// ── Exec sources ────────────────────────────────────────────────────────────
-
-/// The environment an exec poll without an explicit `environmentId` runs
-/// in: the default attachment of the bot's profile. This is resolved from
-/// the profile, not the bot session's live selection, so the two can differ
-/// once the session has switched; a poll that must share the session's
-/// machine names it. A profile without a concrete default cannot run such a
-/// poll — a configuration error, not a transient failure.
-async fn resolve_bot_profile_environment(
-    api: &GatewayAgentApi,
-    profile_id: &ProfileId,
-) -> Result<String, PollFetchError> {
-    let profile = api
-        .read_profile(ProfileReadParams {
-            profile_id: profile_id.clone(),
-        })
-        .await
-        .map_err(|error| {
-            PollFetchError::Failed(format!("read profile {profile_id}: {}", error.message))
-        })?
-        .profile;
-    let default = profile
-        .document
-        .config
-        .as_ref()
-        .and_then(|config| config.features.as_ref())
-        .and_then(|features| features.environments.as_ref())
-        .and_then(|environments| {
-            environments
-                .environments
-                .iter()
-                .find(|attachment| attachment.default)
-        })
-        .and_then(|attachment| attachment.environment_id.clone());
-    match default {
-        Some(environment_id) => Ok(environment_id),
-        None => Err(PollFetchError::Failed(format!(
-            "the poll names no environment and profile {profile_id} has no default environment attachment: set environmentId on the trigger, or mark one attached environment as the default"
-        ))),
-    }
-}
-
-/// A job API error: a waking environment propagates for the activity
-/// retry; anything else is a failed fire.
-fn map_job_api_error(context: &str, error: AgentApiError) -> PollFetchError {
-    if error.kind == AgentApiErrorKind::EnvironmentNotReady {
-        PollFetchError::EnvironmentNotReady(error.message)
-    } else {
-        PollFetchError::Failed(format!("{context}: {}", error.message))
-    }
-}
-
-async fn cancel_job(api: &GatewayAgentApi, handle: &SessionJobHandleInput) {
-    let _ = api
-        .cancel_environment_jobs(EnvironmentJobCancelParams {
-            jobs: vec![handle.clone()],
-            scope: SessionJobCancelScopeView::Job,
-            force: false,
-        })
-        .await;
-}
-
-/// Run the command as a one-shot environment job and parse its stdout as
-/// JSON, reading output every [`EXEC_READ_INTERVAL`] and cancelling the
-/// job once the budget plus slack has passed.
-#[allow(clippy::too_many_arguments)]
-async fn fetch_exec_payload(
-    api: &GatewayAgentApi,
-    profile_id: &ProfileId,
-    trigger_id: &BotTriggerId,
-    scheduled_at_ms: i64,
-    environment_id: Option<&str>,
-    argv: &[String],
-    cwd: Option<&str>,
-    timeout_ms: Option<u64>,
-) -> Result<Value, PollFetchError> {
-    let environment_id = match environment_id {
-        Some(environment_id) => environment_id.to_owned(),
-        None => resolve_bot_profile_environment(api, profile_id).await?,
-    };
-    let budget_ms = timeout_ms.unwrap_or(EXEC_DEFAULT_TIMEOUT_MS);
-    let created = api
-        .create_environment_jobs(EnvironmentJobCreateParams {
-            environment_id,
-            request_id: exec_request_id(trigger_id, scheduled_at_ms),
-            jobs: vec![SessionJobStartSpecInput {
-                name: Some("poll".to_owned()),
-                job_id: None,
-                argv: argv.to_vec(),
-                cwd: cwd.map(str::to_owned),
-                env: Default::default(),
-                stdin: None,
-                timeout_ms: Some(budget_ms),
-                depends_on: Vec::new(),
-                dependency_policy: Default::default(),
-                queue_key: None,
-            }],
-        })
-        .await
-        .map_err(|error| map_job_api_error("start poll command", error))?;
-    let started = created.jobs.into_iter().next().ok_or_else(|| {
-        PollFetchError::Failed("environment job start returned no job".to_owned())
-    })?;
-    let handle = SessionJobHandleInput {
-        environment_id: started.handle.environment_id,
-        job_id: started.job_id,
-    };
-    let deadline =
-        Instant::now() + Duration::from_millis(budget_ms.saturating_add(EXEC_DEADLINE_SLACK_MS));
-    let mut after = None;
-    let mut stdout: Vec<u8> = Vec::new();
-    let mut stderr_tail: Vec<u8> = Vec::new();
-    loop {
-        let read = api
-            .read_environment_jobs(EnvironmentJobReadParams {
-                jobs: vec![handle.clone()],
-                max_bytes: None,
-                after,
-                tail_bytes: None,
-            })
-            .await
-            .map_err(|error| map_job_api_error("read poll command", error))?;
-        let entry = read.jobs.into_iter().next().ok_or_else(|| {
-            PollFetchError::Failed("environment job read returned no entry".to_owned())
-        })?;
-        if let Some(error) = entry.error {
-            return Err(PollFetchError::Failed(format!(
-                "environment job read failed: {error}"
-            )));
-        }
-        for chunk in entry.output_chunks {
-            let data = BASE64
-                .decode(chunk.data_base64.as_bytes())
-                .map_err(|error| {
-                    PollFetchError::Failed(format!("decode poll command output: {error}"))
-                })?;
-            match chunk.stream {
-                SessionJobOutputStreamView::Stdout => stdout.extend_from_slice(&data),
-                SessionJobOutputStreamView::Stderr => {
-                    append_tail(&mut stderr_tail, &data, STDERR_TAIL_BYTES)
-                }
-            }
-        }
-        // A gap means the environment dropped output it could not retain,
-        // so stdout can no longer be a complete payload.
-        if stdout.len() > MAX_POLL_PAYLOAD_BYTES || !entry.output_gaps.is_empty() {
-            cancel_job(api, &handle).await;
-            return Err(payload_too_large("stdout"));
-        }
-        after = Some(entry.output_next);
-        if let Some(summary) = entry.summary
-            && is_terminal_job_status(summary.status)
-        {
-            return match summary.status {
-                SessionJobStatusView::Succeeded => {
-                    parse_poll_payload(&stdout, "stdout").map_err(PollFetchError::Failed)
-                }
-                other => Err(PollFetchError::Failed(format!(
-                    "poll command ended {}{}",
-                    job_status_label(other),
-                    stderr_suffix(&stderr_tail)
-                ))),
-            };
-        }
-        if Instant::now() > deadline {
-            cancel_job(api, &handle).await;
-            return Err(PollFetchError::Failed(format!(
-                "poll command did not finish within {budget_ms} ms"
-            )));
-        }
-        tokio::time::sleep(EXEC_READ_INTERVAL).await;
+        return parse_poll_payload(&bytes, "response body");
     }
 }
 
@@ -932,11 +643,12 @@ mod tests {
 
     fn poll_spec() -> BotTriggerSpec {
         BotTriggerSpec::Poll {
-            source: PollSource::Exec {
-                environment_id: None,
-                argv: vec!["ls".to_owned()],
-                cwd: None,
-                timeout_ms: None,
+            source: PollSource::Http {
+                url: "https://api.example.com/issues".to_owned(),
+                method: Default::default(),
+                headers: Default::default(),
+                auth: None,
+                body: None,
             },
             interval_ms: 60_000,
             items: None,
@@ -1145,82 +857,6 @@ mod tests {
         assert_eq!(
             poll_item_document(&trigger_id, &keyed, &id_set, T0).summary,
             "new item 77"
-        );
-    }
-
-    #[test]
-    fn exec_request_ids_are_stable_per_nominal_fire() {
-        let trigger_id = BotTriggerId::new("issues");
-        let id = exec_request_id(&trigger_id, T0);
-        assert_eq!(id, exec_request_id(&trigger_id, T0));
-        assert_ne!(id, exec_request_id(&trigger_id, T0 + 1));
-        assert_ne!(id, exec_request_id(&BotTriggerId::new("other"), T0));
-        assert!(id.starts_with("poll-"));
-        assert_eq!(id.len(), "poll-".len() + EXEC_REQUEST_ID_DIGEST_LEN);
-        assert!(
-            id["poll-".len()..]
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        );
-    }
-
-    #[test]
-    fn job_statuses_split_into_running_and_terminal() {
-        for status in [SessionJobStatusView::Queued, SessionJobStatusView::Running] {
-            assert!(!is_terminal_job_status(status), "{status:?}");
-        }
-        for status in [
-            SessionJobStatusView::Succeeded,
-            SessionJobStatusView::Failed,
-            SessionJobStatusView::Cancelled,
-            SessionJobStatusView::TimedOut,
-            SessionJobStatusView::DependencyFailed,
-            SessionJobStatusView::Interrupted,
-        ] {
-            assert!(is_terminal_job_status(status), "{status:?}");
-        }
-        assert_eq!(job_status_label(SessionJobStatusView::TimedOut), "timedOut");
-        assert_eq!(job_status_label(SessionJobStatusView::Failed), "failed");
-    }
-
-    #[test]
-    fn stderr_tails_keep_the_end_and_report_briefly() {
-        let mut tail = Vec::new();
-        append_tail(&mut tail, b"abcdef", 4);
-        assert_eq!(tail, b"cdef");
-        append_tail(&mut tail, b"gh", 4);
-        assert_eq!(tail, b"efgh");
-        append_tail(&mut tail, b"", 4);
-        assert_eq!(tail, b"efgh");
-
-        assert_eq!(stderr_suffix(b"   "), "");
-        assert_eq!(stderr_suffix(b"  boom \n"), ": boom");
-        let long = "x".repeat(STDERR_REPORT_CHARS + 10);
-        let suffix = stderr_suffix(long.as_bytes());
-        assert_eq!(suffix.len(), ": ".len() + STDERR_REPORT_CHARS);
-    }
-
-    #[test]
-    fn job_api_errors_split_waking_environments_and_failures() {
-        let waking = map_job_api_error(
-            "start poll command",
-            AgentApiError::environment_not_ready("booting"),
-        );
-        assert_eq!(
-            waking,
-            PollFetchError::EnvironmentNotReady("booting".to_owned())
-        );
-        let failed =
-            map_job_api_error("start poll command", AgentApiError::rejected("no such env"));
-        assert_eq!(
-            failed,
-            PollFetchError::Failed("start poll command: no such env".to_owned())
-        );
-        assert_eq!(
-            payload_too_large("stdout"),
-            PollFetchError::Failed(format!(
-                "poll stdout exceeds {MAX_POLL_PAYLOAD_BYTES} bytes"
-            ))
         );
     }
 }

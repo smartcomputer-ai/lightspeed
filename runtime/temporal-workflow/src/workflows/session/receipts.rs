@@ -8,7 +8,6 @@ pub(super) async fn check(
     drive: &CoreAgentDrive,
     command: &CoreAgentCommand,
     correlation_token: Option<&str>,
-    before_preparation: bool,
 ) -> anyhow::Result<Option<CommandAdmissionResult>> {
     let state = drive.state();
     let Some(ref id) = drive::command_submission_id(command) else {
@@ -20,18 +19,17 @@ pub(super) async fn check(
         .active
         .as_ref()
         .and_then(|run| run.steering_for_submission(id));
-    // Same-kind in-memory matches are checked by the harness. A steering
-    // command can pass a pending preparation, so check that collision again
-    // when the prepared run comes back.
+    // Same-kind in-memory matches are checked by the harness.
+    let known_run = preparation::known_run_id(state, id);
     let cross_kind = if is_run {
         steering.is_some()
     } else {
-        preparation::known_run_id(state, id)
+        known_run
     };
     if cross_kind {
         return Ok(Some(conflict(id, correlation_token)));
     }
-    if !before_preparation && is_run
+    if known_run
         || steering.is_some()
         || !crate::native_history_needed(state)
         || !ctx.patched("native-submission-receipts-v1")

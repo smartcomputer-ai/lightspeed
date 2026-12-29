@@ -37,9 +37,18 @@ pub struct AgentSessionArgs {
     /// row is first created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_after_close_ms: Option<u64>,
+    /// The configuration that the session starts with. Later ones are looked up before
+    /// each run.
     pub session_config: SessionConfig,
+    #[serde(default)]
+    pub config_origin: harness::ConfigOrigin,
+    /// The instructions that belong to it. Only the first execution has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub setup: Option<crate::SessionProfileIntent>,
+    pub instructions: Option<String>,
+    /// What was chosen for the session, stored together with its row. Only the first
+    /// execution has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_config: Option<profiles::NewSessionConfig>,
     /// Present only for the trusted declared-session creation path. The
     /// declaration is validated against `universe_id` and recorded as an
     /// immutable creation fact on the first append.
@@ -52,7 +61,7 @@ pub struct AgentSessionArgs {
     #[serde(default)]
     pub auto_reject_approvals: bool,
     /// This execution takes over an open session whose last execution stopped. The
-    /// log already holds the session's declaration and its setup, so neither is
+    /// log already holds the session's declaration and its configuration, so neither is
     /// repeated or checked against these args. Rollovers keep the flag, because they
     /// carry the same args; only the first execution, which has no continuation state,
     /// recovers the interrupted work.
@@ -77,6 +86,9 @@ pub struct AgentSessionContinuationState {
     /// gone out. The log says when a promise ended, not whether this was sent.
     #[serde(default)]
     pub pending_execution_cancels: BTreeSet<String>,
+    /// Commands to stop whose machine has not been told yet, by process id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_command_stops: BTreeMap<String, PendingCommandStop>,
 }
 
 impl AgentSessionContinuationState {
@@ -91,6 +103,7 @@ impl Default for AgentSessionContinuationState {
             operation_outcomes: Default::default(),
             admission_failures: Vec::new(),
             pending_execution_cancels: BTreeSet::new(),
+            pending_command_stops: BTreeMap::new(),
         }
     }
 }
@@ -114,14 +127,6 @@ pub fn compose_workflow_tool_execution_id(universe_id: Uuid, execution_id: &str)
 
 pub const UNIVERSE_UNKNOWN_ERROR_TYPE: &str = "UniverseUnknown";
 pub const ENVIRONMENT_GONE_ERROR_TYPE: &str = "EnvironmentGone";
-
-pub fn compose_environment_job_workflow_id(
-    universe_id: Uuid,
-    environment_id: &str,
-    job_group_id: &str,
-) -> String {
-    format!("{universe_id}/envjob-{environment_id}-{job_group_id}")
-}
 
 /// Split a composed workflow id back into `(universe_id, session_id)`.
 /// Returns `None` for ids that do not match the composed format, including a
@@ -181,7 +186,7 @@ pub struct AgentSessionStatus {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAdmissionFailure {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preparation_error: Option<api::AgentApiError>,
+    pub preparation_error: Option<Box<api::AgentApiError>>,
     pub submission_id: Option<SubmissionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_token: Option<String>,
@@ -201,7 +206,7 @@ impl AgentAdmissionFailure {
     /// What the caller of the refused command is told.
     pub fn api_error(&self) -> api::AgentApiError {
         if let Some(error) = &self.preparation_error {
-            return error.clone();
+            return error.as_ref().clone();
         }
         match &self.rejection {
             Some(rejection) => command_rejection_to_api_error(rejection),
@@ -436,6 +441,10 @@ pub struct JoinedContextPreparationRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwaitMaterializationResult {
     pub result_ref: BlobRef,
+    /// The results as text, when commands are among them. The model reads this
+    /// instead of the structured results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_context: Vec<harness::ContextEntryInput>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -463,6 +472,64 @@ pub struct AwaitPromiseResult {
     pub payload_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_ref: Option<BlobRef>,
+    /// The text of the command this promise stands for, if it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// A running command and the name its machine knows it by.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WatchedCommand {
+    pub promise_id: harness::PromiseId,
+    pub process_id: String,
+}
+
+/// Wait until one of these commands on one machine has ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchCommandsActivityRequest {
+    pub environment_id: String,
+    pub commands: Vec<WatchedCommand>,
+}
+
+/// The commands that ended, with their results stored; empty when the waiting time is
+/// over and all of them still run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchCommandsActivityResult {
+    pub ended: Vec<EndedCommand>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndedCommand {
+    pub promise_id: harness::PromiseId,
+    pub resolution: harness::PromiseResolution,
+}
+
+/// Stop a command that nobody owns any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopCommandActivityRequest {
+    pub environment_id: String,
+    pub process_id: String,
+    pub reason: CommandStop,
+}
+
+/// Why a command has to stop, which decides how much is done about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandStop {
+    /// Its promise was cancelled. The command stops wherever its machine is.
+    Cancelled,
+    /// The call that starts it was given up, and nobody saw a result. It may not run
+    /// yet, or never.
+    CallGivenUp,
+    /// It was stopped before a restart, most likely with success.
+    Repeated,
+}
+
+/// A command to stop, kept until its machine was told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCommandStop {
+    pub environment_id: String,
+    pub reason: CommandStop,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,6 +705,9 @@ pub struct CreateOrLoadSessionRequest {
     /// Applied only when the session is created; ignored on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_after_close_ms: Option<u64>,
+    /// Stored together with the session when it is created; ignored on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen_config: Option<profiles::NewSessionConfig>,
     pub observed_at_ms: u64,
 }
 
@@ -788,6 +858,13 @@ pub enum CodeToolInvokeActivityResult {
     },
 }
 
+/// Bring what was changed on machines into their connected workspaces.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncWorkspacesActivityRequest {
+    pub session_id: SessionId,
+    pub environment_ids: BTreeSet<String>,
+}
+
 /// Outcome of one per-call tool activity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -807,13 +884,11 @@ pub enum ToolInvokeCallActivityResult {
     },
 }
 
-/// Wait for the session's active environment to become reachable.
+/// Wait for the machine of the session to become reachable.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwaitEnvironmentReadyActivityRequest {
     pub session_id: SessionId,
     pub environment_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_policy: Option<harness::EnvironmentsFeature>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -837,36 +912,17 @@ pub struct ToolPreparePromiseControlsActivityRequest {
     pub request: harness::PromiseControlArgumentRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RefreshSessionIdentityRequest {
-    pub session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current: Option<ContextEntryInput>,
-}
-
+/// What the context of a session is made from: its configuration, and what is published
+/// now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeProjectionRefreshActivityRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environments: Option<harness::EnvironmentsFeature>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_environment_id: Option<harness::EnvironmentId>,
     pub session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workspace_attachments: Vec<harness::WorkspaceAttachment>,
-    pub vfs_catalog_enabled: bool,
-    pub vfs_prompts_enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vfs_prompt_roots: Option<Vec<String>>,
+    pub config: SessionConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_instruction_inputs: BTreeMap<harness::ContextEntryKey, harness::ContextEntryInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vfs_skills: Option<harness::VfsSkillsConfig>,
     /// Current keyed catalogs, including source provenance, for publication comparison.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active_catalogs: BTreeMap<harness::ContextEntryKey, harness::ContextEntryInput>,
-    /// The admitted sub-agent grant; the catalog entry follows it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<harness::SubagentsFeature>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

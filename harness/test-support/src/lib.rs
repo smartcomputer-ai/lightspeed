@@ -5,6 +5,8 @@
 
 pub mod runner;
 mod tool_calls;
+mod workspaces;
 pub use tool_calls::scripted_tool_id;
+pub use workspaces::attach_snapshot;
 
 pub use runner::*;

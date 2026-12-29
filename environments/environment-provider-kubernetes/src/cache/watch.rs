@@ -45,6 +45,7 @@ resource!(Pod, 1, pods);
 resource!(Claim, 2, claims);
 resource!(Service, 3, services);
 resource!(StatefulSet, 4, sets);
+resource!(NetworkPolicy, 5, policies);
 
 impl State {
     pub(super) fn replace<K: Cached>(&mut self, name: String, new: Option<K>) {
@@ -200,7 +201,7 @@ async fn open<K: Cached>(api: &Api<K>, version: &str) -> Result<Events<K>> {
 
 impl Cache {
     pub(crate) async fn run(&self, backend: &Kubernetes) {
-        // Cancellation drops all five streams. No detached tasks may keep
+        // Cancellation drops all six streams. No detached tasks may keep
         // claiming readiness after the owner has stopped.
         struct Running<'a>(&'a Inner);
         impl Drop for Running<'_> {
@@ -217,6 +218,7 @@ impl Cache {
             self.watch(&backend.claims),
             self.watch(&backend.services),
             self.watch(&backend.sets),
+            self.watch(&backend.policies),
         );
     }
 

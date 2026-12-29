@@ -74,8 +74,7 @@ fn model() -> ModelSelection {
 
 fn session_config() -> SessionConfig {
     SessionConfig {
-        model: model(),
-        generation: GenerationConfig {
+        options: ModelOptions {
             max_output_tokens: Some(4_096),
             reasoning_effort: Some("high".to_owned()),
             tool_choice: Some(ToolChoice::Specific {
@@ -83,106 +82,62 @@ fn session_config() -> SessionConfig {
             }),
             parallel_tool_use: Some(true),
             processing_tier: Some(ModelProcessingTier::Fast),
-        },
-        limits: LimitsConfig {
-            max_turns: Some(500),
-        },
-        context: ContextConfig {
             compaction: Some(CompactionPolicy::ProviderStandalone {
                 compact_threshold_tokens: Some(150_000),
                 target_tokens: Some(60_000),
             }),
             input_limit_tokens: Some(200_000),
         },
-        features: FeaturesConfig {
-            vfs: Some(VfsFeature {
-                version: 1,
-                working_directory: Some("/work".to_owned()),
-                workspaces: vec![
-                    WorkspaceAttachment {
-                        path: "/work".to_owned(),
-                        target: WorkspaceAttachmentTarget::Workspace {
-                            workspace_id: "workspace".to_owned(),
-                        },
-                        access: WorkspaceAccess::Edit,
-                    },
-                    WorkspaceAttachment {
-                        path: "/snapshot".to_owned(),
-                        target: WorkspaceAttachmentTarget::Snapshot {
-                            snapshot_ref: blob("snapshot"),
-                        },
-                        access: WorkspaceAccess::Read,
-                    },
-                ],
-                prompts: Some(VfsPromptsConfig {
-                    roots: Some(vec!["/prompts".to_owned()]),
-                }),
-                skills: Some(VfsSkillsConfig {
-                    roots: Some(vec!["/skills".to_owned()]),
-                }),
+        environment: Some(SessionEnvironment {
+            environment_id: "env".to_owned(),
+            directory: Some("/home".to_owned()),
+        }),
+        environment_use: Some(EnvironmentUse {
+            access: EnvironmentAccess::Exec,
+            instructions: true,
+            skills: true,
+            mcp_servers: true,
+            agents: true,
+        }),
+        workspaces: Some(WorkspacesConfig {
+            attached: vec![WorkspaceAttachment {
+                path: "/work".to_owned(),
+                workspace_id: "workspace".to_owned(),
+                access: WorkspaceAccess::Edit,
+            }],
+            instructions: true,
+            skills: true,
+        }),
+        mcp_servers: vec!["server".to_owned()],
+        subagents: Some(SubagentsConfig {
+            agents: vec!["researcher".to_owned()],
+            limits: SubagentLimits {
+                max_depth: 2,
+                max_concurrent: 3,
+                run_timeout_ms: Some(60_000),
+            },
+        }),
+        tools: ToolsConfig {
+            web_fetch: true,
+            web_search: Some(WebSearchConfig {
+                allowed_domains: vec!["example.com".to_owned()],
+                blocked_domains: vec!["example.org".to_owned()],
             }),
-            web: Some(WebFeature {
-                version: 1,
-                fetch: Some(WebFetchFeature {}),
-                search: Some(WebSearchFeature {
-                    allowed_domains: Some(vec!["example.com".to_owned()]),
-                    blocked_domains: vec!["example.org".to_owned()],
-                }),
-            }),
-            subagents: Some(SubagentsFeature {
-                allow_environment_agents: true,
-                version: 1,
-                agents: vec![SubagentAgentConfig {
-                    profile_id: "researcher".to_owned(),
-                }],
-                limits: SubagentLimits {
-                    max_depth: 2,
-                    max_concurrent: 3,
-                    run_timeout_ms: Some(60_000),
-                },
-            }),
-            code_mode: Some(CodeModeFeature {
-                version: 1,
-                allowed_tools: Some(vec!["read_file".to_owned()]),
-                limits: CodeModeLimits {
-                    timeout_ms: 1,
-                    max_memory_bytes: 2,
-                    max_stack_bytes: 3,
-                    max_source_bytes: 4,
-                    max_catalog_bytes: 5,
-                    max_request_bytes: 6,
-                    max_result_bytes: 7,
-                    max_output_bytes: 8,
-                    max_tool_calls: 9,
-                    max_outstanding_tool_calls: 10,
-                },
-            }),
-            timers: Some(TimersFeature { version: 1 }),
-            environments: Some(EnvironmentsFeature {
-                version: 1,
-                selection: true,
-                prompts: Some(EnvironmentPromptsConfig {
-                    roots: Some(vec!["/prompts".to_owned()]),
-                }),
-                skills: Some(EnvironmentSkillsConfig {
-                    roots: Some(vec!["/skills".to_owned()]),
-                }),
-                environments: vec![EnvironmentAttachment {
-                    environment_id: "env".to_owned(),
-                    default: true,
-                    access: EnvironmentAccess::Exec,
-                    working_directory: Some("/home".to_owned()),
-                }],
-            }),
-            mcp: Some(McpFeature {
-                environment: None,
-                version: 1,
-                servers: vec![McpServerAttachment {
-                    server_id: "server".to_owned(),
-                    tools: Some(vec!["search".to_owned()]),
-                }],
+            timers: true,
+            code_mode: Some(CodeModeConfig {
+                timeout_ms: 1,
+                max_tool_calls: 9,
             }),
         },
+        model: model(),
+    }
+}
+
+fn origin(profile_revision: u64) -> ConfigOrigin {
+    ConfigOrigin {
+        config_revision: 2,
+        profile_id: Some("coder".to_owned()),
+        profile_revision: Some(profile_revision),
     }
 }
 
@@ -405,6 +360,7 @@ fn active_run() -> ActiveRun {
                 }),
             },
         },
+        awaiting_preparation: true,
         config_revision: 3,
         first_seq: EventSeq::new(40),
         accepted_at_ms: 1_000,
@@ -485,6 +441,7 @@ fn active_run() -> ActiveRun {
             },
         )]),
         notify_on_terminal: vec![notify()],
+        running_commands_question: None,
     }
 }
 
@@ -499,6 +456,7 @@ fn accepted_run() -> AcceptedRun {
             input_types: Some(BTreeSet::from([ModelInputType::Text])),
             model_defaults: ModelSettingDefaults::default(),
         },
+        prepare_at_start: true,
         config_revision: 3,
         first_seq: EventSeq::new(80),
         accepted_at_ms: 2_000,
@@ -737,6 +695,9 @@ fn promise(number: u64, source: PromiseSource, scope: PromiseScope) -> (PromiseI
         payload_ref: Some(blob("payload")),
         error_ref: Some(blob("promise error")),
         deadline_at_ms: Some(9_000),
+        delivered: false,
+        notify: true,
+        summary: None,
     };
     (promise_id, promise)
 }
@@ -997,6 +958,11 @@ fn populated_state() -> CoreAgentState {
             status: Status::Open,
             config: Some(session_config()),
             config_revision: 3,
+            origin: Some(origin(7)),
+            refused: Some(ConfigRefusal {
+                origin: origin(8),
+                message: "refused".to_owned(),
+            }),
         },
         runs: RunsState {
             active: Some(active_run()),
@@ -1006,9 +972,6 @@ fn populated_state() -> CoreAgentState {
             prepared_submission_digest: None,
         },
         context: context_state(),
-        environment: EnvironmentState {
-            active_environment_id: Some(EnvironmentId::new("env")),
-        },
         tooling: tooling_state(),
         promises: promises_state(),
         workflow_tools: workflow_tool_state(),
@@ -1200,13 +1163,8 @@ fn a_terminal_notification_survives_a_checkpoint_while_the_run_is_active() {
     let action = drive
         .admit_command(
             CoreAgentCommand::OpenSession {
-                config: SessionConfig {
-                    model: model(),
-                    generation: Default::default(),
-                    limits: Default::default(),
-                    context: Default::default(),
-                    features: Default::default(),
-                },
+                origin: Default::default(),
+                config: SessionConfig::new(model()),
             },
             1,
         )
@@ -1223,6 +1181,7 @@ fn a_terminal_notification_survives_a_checkpoint_while_the_run_is_active() {
                 },
                 run_config: RunConfig::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
             2,
         )

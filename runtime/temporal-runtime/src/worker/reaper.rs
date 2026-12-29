@@ -47,6 +47,8 @@ const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const SESSION_PAGE_LIMIT: usize = 256;
 /// Blocked retention roots a warning names; the count carries the rest.
 const OPEN_TREE_SAMPLE_LIMIT: usize = 8;
+/// How long the state of a workspace can be restored after another one replaced it.
+const REVISION_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CAS_SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// Bound each database scan/delete independently of the hourly allowance.
 const CAS_SWEEP_PAGE_LIMIT: usize = 1024;
@@ -79,6 +81,8 @@ pub struct CasSweepStats {
     pub rows_scanned: usize,
     pub leader_busy: bool,
     pub universes_scanned: usize,
+    /// Old workspace revisions, whose blobs are collected afterwards.
+    pub revisions_deleted: u64,
     /// Universes whose walk reached the end of the catalog in this pass.
     pub walks_completed: usize,
     pub candidates: usize,
@@ -92,7 +96,10 @@ pub struct CasSweepStats {
 
 impl CasSweepStats {
     fn reportable(&self) -> bool {
-        self.rows_scanned > 0 || self.holder_conflicts > 0 || self.errors > 0
+        self.rows_scanned > 0
+            || self.revisions_deleted > 0
+            || self.holder_conflicts > 0
+            || self.errors > 0
     }
 }
 
@@ -119,6 +126,7 @@ impl CasBlobSweeper {
                             target: "temporal_runtime",
                             universes_scanned = stats.universes_scanned,
                             rows_scanned = stats.rows_scanned,
+                            revisions_deleted = stats.revisions_deleted,
                             walks_completed = stats.walks_completed,
                             candidates = stats.candidates,
                             rows_deleted = stats.rows_deleted,
@@ -186,6 +194,9 @@ impl CasBlobSweeper {
                 leader.check().await?;
             }
             let store = self.stores.store_for(universe_id);
+            if !dry_run {
+                delete_old_revisions(universe_id, store.as_ref(), &mut stats).await;
+            }
             sweep_universe_from_stored_cursor(
                 universe_id,
                 store.as_ref(),
@@ -202,6 +213,27 @@ impl CasBlobSweeper {
             }
         }
         Ok(stats)
+    }
+}
+
+/// Old workspace revisions go first, so that the sweep can collect what only they
+/// kept.
+async fn delete_old_revisions(universe_id: Uuid, store: &PgStore, stats: &mut CasSweepStats) {
+    let cutoff_ms = now_ms().saturating_sub(duration_ms(REVISION_RETENTION));
+    match store
+        .delete_revisions_replaced_before(i64::try_from(cutoff_ms).unwrap_or(i64::MAX))
+        .await
+    {
+        Ok(deleted) => stats.revisions_deleted += deleted,
+        Err(error) => {
+            stats.errors += 1;
+            tracing::warn!(
+                target: "temporal_runtime",
+                %universe_id,
+                %error,
+                "could not delete old workspace revisions"
+            );
+        }
     }
 }
 
@@ -1099,13 +1131,18 @@ fn plan_session_repairs(
 fn promise_source_resolution(source: &PromiseSource, now_ms: u64) -> Option<PromiseResolution> {
     match source {
         PromiseSource::Timer { fire_at_ms } => {
-            (*fire_at_ms <= now_ms).then_some(PromiseResolution::Resolved { payload_ref: None })
+            (*fire_at_ms <= now_ms).then_some(PromiseResolution::Resolved {
+                payload_ref: None,
+                summary: None,
+            })
         }
         // Only the exact stored producer may resolve a workflow-tool
         // promise; the reaper cannot poll or repair it. Terminal delivery
         // failure and session close remain the unresolvable-promise
         // backstops.
         PromiseSource::Workflow { .. } => None,
+        // The session watches its own commands, also after a restart.
+        PromiseSource::Process { .. } => None,
     }
 }
 
@@ -1380,7 +1417,7 @@ mod tests {
         PromiseStatus, ProviderApiKind, RunRequestCommand, RunRequestSource,
         storage::{BlobGraphStore as _, InMemoryBlobStore},
     };
-    use temporal_workflow::{default_run_config, default_session_config};
+    use temporal_workflow::default_run_config;
 
     use super::*;
 
@@ -1551,7 +1588,8 @@ mod tests {
         CoreAgentCodec
             .encode_event(&CoreAgentEvent::Lifecycle(
                 CoreAgentLifecycleEvent::Opened {
-                    config: default_session_config(test_model()),
+                    config: harness::SessionConfig::new(test_model()),
+                    origin: Default::default(),
                 },
             ))
             .unwrap()
@@ -1569,6 +1607,9 @@ mod tests {
                     payload_ref: None,
                     error_ref: None,
                     deadline_at_ms: None,
+                    delivered: false,
+                    notify: true,
+                    summary: None,
                 },
             }))
             .unwrap()
@@ -1636,6 +1677,7 @@ mod tests {
                 },
                 run_config: default_run_config(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
             }),
         )
         .await;
@@ -1900,7 +1942,10 @@ mod tests {
             &session_id,
             CoreAgentCommand::ResolvePromise {
                 promise_id: PromiseId::from_number(1),
-                resolution: PromiseResolution::Resolved { payload_ref: None },
+                resolution: PromiseResolution::Resolved {
+                    payload_ref: None,
+                    summary: None,
+                },
             },
         )
         .await;
@@ -2051,7 +2096,10 @@ mod tests {
             stale,
             vec![(
                 PromiseId::from_number(1),
-                PromiseResolution::Resolved { payload_ref: None },
+                PromiseResolution::Resolved {
+                    payload_ref: None,
+                    summary: None,
+                },
             )],
             10,
             &mut stats,

@@ -19,7 +19,10 @@ databases and secrets are not made for a server.
   tables in it.
 - A Temporal service with a namespace for Lightspeed, called `lightspeed` here. With
   the Temporal CLI, you create one with
-  `temporal operator namespace create --namespace lightspeed`.
+  `temporal operator namespace create --namespace lightspeed`. If you run the Temporal
+  server yourself, also [change two of its
+  settings](configuration.md#set-up-the-temporal-server). With the defaults, tool calls
+  are slow.
 - An API key for a model provider, such as OpenAI or Anthropic.
 - A DNS name and an HTTPS reverse proxy, if you want bots with webhooks or machines
   that connect from outside. This guide uses `lightspeed.example.com`.

@@ -1,5 +1,5 @@
-//! One traversal for `fs/searchText`, `fs/globFiles`, `fs/scan` and transfer
-//! captures: the [`TreeFilter`] pattern grammar and a resumable walk beneath
+//! One traversal for `fs/searchText`, `fs/globFiles` and `fs/scan`: the
+//! [`TreeFilter`] pattern grammar and a resumable walk beneath
 //! the root descriptor.
 //!
 //! Patterns match paths relative to the walk's root, gitignore-style: `*`
@@ -166,17 +166,6 @@ impl CompiledFilter {
         })
     }
 
-    /// Visit everything: no patterns, hidden and ignored entries included.
-    pub fn everything() -> Self {
-        Self {
-            include: PatternSet::default(),
-            exclude: PatternSet::default(),
-            include_hidden: true,
-            include_ignored: true,
-            max_depth: None,
-        }
-    }
-
     pub fn selects(&self, path: &TreePath, is_dir: bool) -> bool {
         self.include.is_empty() || self.include.matches(path, is_dir)
     }
@@ -217,10 +206,10 @@ pub(crate) enum Skip {
     NonUtf8Name,
     /// The entry vanished, could not be read, or (a directory) could not be
     /// listed.
-    Unreadable(#[cfg_attr(windows, allow(dead_code))] ProtocolError),
+    Unreadable,
     /// A followed link left the root, addressed the state directory, looped
     /// or closed a directory cycle.
-    LinkOutsideRoot(#[cfg_attr(windows, allow(dead_code))] ProtocolError),
+    LinkOutsideRoot,
     /// A followed link whose target does not exist.
     DanglingLink,
 }
@@ -230,8 +219,6 @@ pub(crate) enum Skip {
 pub(crate) struct Entry {
     /// Relative to the walk's root, as walked.
     pub path: TreePath,
-    #[cfg_attr(windows, allow(dead_code))] // Transfer inventories consume depth.
-    pub depth: u32,
     /// The directory holding the entry: for a followed link, its target.
     pub parent: Arc<Directory>,
     pub name: OsString,
@@ -362,13 +349,12 @@ impl Walker {
                 }
                 None
             }
-            Err(error) => {
+            Err(_) => {
                 let path = frame.path.clone();
-                let error = io_error(error, &path);
                 self.pop_frame();
                 Some(Event::Skip {
                     path: (!path.is_root()).then_some(path),
-                    reason: Skip::Unreadable(error),
+                    reason: Skip::Unreadable,
                     selected: true,
                 })
             }
@@ -409,17 +395,13 @@ impl Walker {
         let parent_canonical = frame.canonical.clone();
         let stat = match parent.stat(&name) {
             Ok(stat) => stat,
-            Err(error) => {
-                let error = io_error(error, &path);
-                return self.skip_entry(path, Skip::Unreadable(error));
-            }
+            Err(_) => return self.skip_entry(path, Skip::Unreadable),
         };
         if self.confinement.refuses(&self.protected, &stat) {
             return None;
         }
         let mut entry = Entry {
             path,
-            depth,
             parent,
             name,
             canonical,
@@ -441,10 +423,8 @@ impl Walker {
         if is_dir {
             if entry.via_link && self.identities.contains(&(entry.stat.dev, entry.stat.ino)) {
                 return Some(Event::Skip {
-                    reason: Skip::LinkOutsideRoot(ProtocolError::failed_precondition(
-                        PreconditionReason::SymlinkLoop,
-                        format!("{}: the link closes a directory cycle", entry.path),
-                    )),
+                    // It closes a cycle.
+                    reason: Skip::LinkOutsideRoot,
                     path: Some(entry.path),
                     selected: true,
                 });
@@ -463,9 +443,9 @@ impl Walker {
                         ignore_levels: 0,
                     });
                 }
-                Err(error) => {
+                Err(_) => {
                     return Some(Event::Skip {
-                        reason: Skip::Unreadable(io_error(error, &entry.path)),
+                        reason: Skip::Unreadable,
                         path: Some(entry.path),
                         selected: true,
                     });
@@ -500,9 +480,9 @@ impl Walker {
                 }
                 | environment_protocol::error::ErrorData::FailedPrecondition {
                     reason: PreconditionReason::SymlinkLoop,
-                } => Skip::LinkOutsideRoot(error),
+                } => Skip::LinkOutsideRoot,
                 environment_protocol::error::ErrorData::NotFound { .. } => Skip::DanglingLink,
-                _ => Skip::Unreadable(error),
+                _ => Skip::Unreadable,
             })?;
         let stat = resolved.stat.expect("a followed lookup reports its target");
         entry.parent = Arc::new(resolved.parent);
@@ -753,7 +733,13 @@ mod tests {
             let mut walker = Walker::new(
                 confinement.clone(),
                 &resolved,
-                CompiledFilter::everything(),
+                CompiledFilter {
+                    include: PatternSet::default(),
+                    exclude: PatternSet::default(),
+                    include_hidden: true,
+                    include_ignored: true,
+                    max_depth: None,
+                },
                 links,
                 None,
                 &"root",
@@ -765,7 +751,7 @@ mod tests {
                     Event::Entry(entry) => seen.push(entry.path.to_string()),
                     Event::Yield => {}
                     Event::Skip { path, reason, .. } => {
-                        assert!(matches!(reason, Skip::LinkOutsideRoot(_)), "{reason:?}");
+                        assert!(matches!(reason, Skip::LinkOutsideRoot), "{reason:?}");
                         seen.push(format!("skip:{}", path.unwrap()));
                     }
                 }

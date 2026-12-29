@@ -744,6 +744,7 @@ async fn materialize_compact_request_with_binding(
             thinking_prefix_mismatch,
         )
         .await?;
+        native.thinking = compaction_thinking(&task.model.model, thinking_prefix_mismatch);
         native.context_management = None;
         native.stop_sequences = None;
         native.tool_choice = None;
@@ -759,23 +760,30 @@ async fn materialize_compact_request_with_binding(
     materialize_summary_request(blobs, task, thinking_prefix_mismatch).await
 }
 
-async fn materialize_summary_request(
-    blobs: &dyn BlobStore,
-    task: &ContextCompactionTask,
+/// Compacted history replays earlier thinking. On models that think by default, an
+/// explicit adaptive config is otherwise a no-op but lets the request carry the binding
+/// policy, so compaction still succeeds after a repair changed content that thinking was
+/// bound to.
+fn compaction_thinking(
+    model: &str,
     thinking_prefix_mismatch: ThinkingPrefixMismatch,
-) -> LlmAdapterResult<am::CreateMessageRequest> {
-    // The summarized history replays earlier thinking. On models that think
-    // by default, an explicit adaptive config is otherwise a no-op but lets
-    // the request carry the binding policy, so compaction still succeeds
-    // after a repair changed content that thinking was bound to.
-    let thinking = anthropic_thinks_by_default(&task.model.model).then(|| {
+) -> Option<am::Thinking> {
+    anthropic_thinks_by_default(model).then(|| {
         let mut thinking = am::Thinking::adaptive();
         thinking.extra.insert(
             "block_binding".to_owned(),
             thinking_prefix_mismatch.block_binding(),
         );
         thinking
-    });
+    })
+}
+
+async fn materialize_summary_request(
+    blobs: &dyn BlobStore,
+    task: &ContextCompactionTask,
+    thinking_prefix_mismatch: ThinkingPrefixMismatch,
+) -> LlmAdapterResult<am::CreateMessageRequest> {
+    let thinking = compaction_thinking(&task.model.model, thinking_prefix_mismatch);
     // Compaction belongs to no run, so a limited route omits every media
     // entry it does not take and refuses none.
     let route = crate::media::route_for(
@@ -1305,8 +1313,7 @@ async fn materialize_tools(
                                 ToolName::new(name.clone()),
                                 Some(runtime_tool.target(&tool.id, remote_mcp)),
                             )?;
-                            let description =
-                                catalog.runtime_mcp_description(&tool.id, &name, &runtime_tool);
+                            let description = catalog.runtime_mcp_description(&name, &runtime_tool);
                             materialized.push(am::Tool::Custom(am::ToolDefinition {
                                 name,
                                 description,
@@ -2181,31 +2188,25 @@ fn u64_to_u32(value: u64) -> u32 {
     value.min(u64::from(u32::MAX)) as u32
 }
 
+/// Anthropic compacts the context itself for these lines, and later versions are
+/// assumed to keep that. Only ids that Anthropic uses count, because a gateway may
+/// serve something else under a similar name.
 fn supports_native_compaction(model: &str) -> bool {
-    [
-        "claude-opus-4-6",
-        "claude-opus-4-7",
-        "claude-opus-4-8",
-        "claude-opus-5",
-        "claude-opus-5-5",
-        "claude-sonnet-4-6",
-        "claude-sonnet-5",
-        "claude-sonnet-5-5",
-        "claude-fable-5",
-        "claude-fable-5-1",
-        "claude-mythos-5",
-        "claude-mythos-5-1",
-        "claude-mythos-preview",
-    ]
-    .iter()
-    .any(|prefix| {
-        model == *prefix
-            || model.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 9
-                    && suffix.starts_with("-20")
-                    && suffix[1..].bytes().all(|b| b.is_ascii_digit())
-            })
-    })
+    if model == "claude-mythos-preview" {
+        return true;
+    }
+    let mut parts = model.split('-');
+    let named_by_anthropic = parts.next() == Some("claude")
+        && parts.next().is_some()
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()));
+    named_by_anthropic
+        && crate::params::claude_model_version(model).is_some_and(|(family, major, minor)| {
+            match family.as_str() {
+                "opus" | "sonnet" => (major, minor) >= (4, 6),
+                "fable" | "mythos" => true,
+                _ => false,
+            }
+        })
 }
 
 async fn has_signed_compaction(
@@ -2319,48 +2320,36 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        for allowed in [true, false] {
-            request.code_mode = Some(harness::CodeModePresentation {
-                allowed_tools: if allowed {
-                    [ToolId::new("mcp_schema")].into_iter().collect()
-                } else {
-                    Default::default()
-                },
-                workflow_results: Default::default(),
-            });
-            let wire = serde_json::to_value(
-                materialize_create_request_with_inventory(
-                    &blobs,
-                    &StaticMcpInventory,
-                    &request,
-                    ThinkingPrefixMismatch::default(),
-                )
-                .await
-                .unwrap(),
+        request.code_mode = Some(Default::default());
+        let wire = serde_json::to_value(
+            materialize_create_request_with_inventory(
+                &blobs,
+                &StaticMcpInventory,
+                &request,
+                ThinkingPrefixMismatch::default(),
             )
-            .unwrap();
-            let function = &wire["tools"][0];
-            let description = function["description"].as_str().unwrap();
-            assert_eq!(function["name"], "mcp_schema__read");
-            assert!(description.contains("only result.structuredContent"));
-            assert!(description.contains("error.value"));
-            assert_eq!(
-                description.contains("await tools[\"mcp_schema__read\"](args)"),
-                allowed
-            );
-            let schema: serde_json::Value = serde_json::from_str(
-                description
-                    .split_once("MCP structuredContent JSON Schema: ")
-                    .unwrap()
-                    .1,
-            )
-            .unwrap();
-            assert_eq!(schema["properties"]["found"]["type"], "boolean");
-            let mut restored = wire.clone();
-            let before = &ordinary["tools"][0];
-            restored["tools"][0]["description"] = before["description"].clone();
-            assert_eq!(restored, ordinary);
-        }
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let function = &wire["tools"][0];
+        let description = function["description"].as_str().unwrap();
+        assert_eq!(function["name"], "mcp_schema__read");
+        assert!(description.contains("only result.structuredContent"));
+        assert!(description.contains("error.value"));
+        assert!(description.contains("await tools[\"mcp_schema__read\"](args)"));
+        let schema: serde_json::Value = serde_json::from_str(
+            description
+                .split_once("MCP structuredContent JSON Schema: ")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(schema["properties"]["found"]["type"], "boolean");
+        let mut restored = wire.clone();
+        let before = &ordinary["tools"][0];
+        restored["tools"][0]["description"] = before["description"].clone();
+        assert_eq!(restored, ordinary);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2479,14 +2468,29 @@ mod tests {
     }
 
     #[test]
-    fn native_capability_requires_a_known_model_or_its_dated_alias() {
-        assert!(supports_native_compaction("claude-opus-5-5"));
-        assert!(supports_native_compaction("claude-sonnet-5-5"));
-        assert!(supports_native_compaction("claude-fable-5-1"));
-        assert!(supports_native_compaction("claude-mythos-5-1"));
-        assert!(supports_native_compaction("claude-opus-5-5-20260929"));
-        assert!(!supports_native_compaction("claude-opus-5-unknown"));
-        assert!(!supports_native_compaction("claude-sonnet-4-5"));
+    fn native_compaction_follows_the_version_of_a_claude_model() {
+        for model in [
+            "claude-opus-4-6",
+            "claude-opus-5",
+            "claude-opus-5-5-20260929",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-mythos-5-1",
+            "claude-mythos-preview",
+        ] {
+            assert!(supports_native_compaction(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-5",
+            "claude-haiku-5-5",
+            "claude-opus-5-unknown",
+            "anthropic.claude-opus-5-6",
+            "custom-model",
+        ] {
+            assert!(!supports_native_compaction(model), "{model}");
+        }
     }
 
     struct SummaryOnlyMessagesApi(Arc<FakeAnthropicMessagesApi>);
@@ -5657,9 +5661,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(native.extra["compaction"], json!({"type": "summarize"}));
-        assert!(
-            native.thinking.is_none(),
-            "native compaction uses the generation thinking defaults"
+        assert_eq!(
+            native.thinking.as_ref().expect("a binding policy").extra["block_binding"],
+            json!({ "prefix_mismatch_behavior": "drop_block" }),
+            "a changed history must not fail the compaction"
         );
         assert!(
             native

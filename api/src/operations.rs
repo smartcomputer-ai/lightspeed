@@ -28,7 +28,7 @@ pub enum AgentApiErrorKind {
     /// such as an image or a PDF. A model whose input types are unknown is not
     /// refused here.
     InputTypeUnsupported,
-    /// The session engine does not support the requested control or input.
+    /// The session's agent does not support the requested control or input.
     SessionCapabilityUnavailable,
     AudioBlobTooLarge,
     /// The session's agent workflow exists but failed during bootstrap
@@ -79,6 +79,10 @@ pub struct AgentApiError {
     /// Present for modelNotAllowed: which model was refused, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_refusal: Option<Box<ModelRefusalView>>,
+    /// Present for a conflict of vfs/workspaces/files/update with files that somebody
+    /// else changed. Absent if the workspace's revision is another one than expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_conflicts: Option<Vec<crate::VfsWorkspaceFileConflict>>,
 }
 
 /// A model the deployment's catalog does not allow for the requested use.
@@ -118,6 +122,7 @@ impl AgentApiError {
             submission_id: None,
             deleted_universe: None,
             model_refusal: None,
+            file_conflicts: None,
         }
     }
 
@@ -132,6 +137,7 @@ impl AgentApiError {
             submission_id: None,
             deleted_universe: None,
             model_refusal: None,
+            file_conflicts: None,
         }
     }
 
@@ -344,20 +350,29 @@ macro_rules! for_each_universe_operation {
         ["Inspect the runtime connection", "Returns server identity, HTTP contract revision, token attribution and the default universe when configured. Requires authentication in authenticated mode. Universe selection belongs in resource URLs."], access: $crate::MethodAccess::Connection,
         http: (GET, "/api/v1/connection", [], [], Json, Ok),
     $crate::METHOD_SESSION_START => start_session($crate::SessionStartParams) -> $crate::SessionStartResponse =>
-        ["Start a session", "Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateSession),
+        ["Start a session", "Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateSession),
         http: (POST, "/api/v1/universes/{universe}/sessions", [], [], Json, Ok),
     $crate::METHOD_SESSION_READ => read_session($crate::SessionReadParams) -> $crate::SessionReadResponse =>
         ["Read a session", "Returns stored state plus a bounded newest-first run-summary page, and needs no worker. An open session whose execution has stopped reports executionFailure. Follow nextRunCursor with session/runs/list when hasOlderRuns is true; use session/events/read for the transcript."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}", [("sessionId", "sessionId")], ["runLimit"], Json, Ok),
     $crate::METHOD_SESSION_LIST => list_sessions($crate::SessionListParams) -> $crate::SessionListResponse =>
         ["List sessions", "Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/sessions", [], ["closed", "cursor", "lifecycleControlled", "limit", "metadata", "parent", "subagent", "trees", "visibleTo"], Json, Ok),
-    $crate::METHOD_SESSION_CONFIG_OPTIONS => session_config_options($crate::SessionConfigOptionsParams) -> $crate::SessionConfigOptionsResponse =>
-        ["Discover external session settings", "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
-        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/config/options", [("sessionId", "sessionId")], [], Json, Ok),
+        http: (GET, "/api/v1/universes/{universe}/sessions", [], ["closed", "cursor", "lifecycleControlled", "limit", "metadata", "parent", "subagent", "profileId", "trees", "visibleTo"], Json, Ok),
     $crate::METHOD_SESSION_CONFIG_PUT => put_session_config($crate::SessionConfigPutParams) -> $crate::SessionConfigPutResponse =>
-        ["Replace session configuration", "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        ["Configure a session", "Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
         http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/config", [("sessionId", "sessionId")], [], Json, Ok),
+    $crate::METHOD_SESSION_ENVIRONMENT_PUT => put_session_environment($crate::SessionEnvironmentPutParams) -> $crate::SessionEnvironmentPutResponse =>
+        ["Choose where a session works", "Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/environment", [("sessionId", "sessionId")], [], Json, Ok),
+    $crate::METHOD_SESSION_EXTERNAL_START => start_external_session($crate::ExternalSessionStartParams) -> $crate::SessionStartResponse =>
+        ["Start an external session", "Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateSession),
+        http: (POST, "/api/v1/universes/{universe}/external-sessions", [], [], Json, Ok),
+    $crate::METHOD_SESSION_EXTERNAL_READ => read_external_session($crate::ExternalSessionReadParams) -> $crate::ExternalSessionReadResponse =>
+        ["Read an external agent's options", "Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/external", [("sessionId", "sessionId")], [], Json, Ok),
+    $crate::METHOD_SESSION_EXTERNAL_PUT => put_external_session($crate::ExternalSessionPutParams) -> $crate::ExternalSessionPutResponse =>
+        ["Set an external agent's options", "Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
+        http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/external", [("sessionId", "sessionId")], [], Json, Ok),
     $crate::METHOD_SESSION_RENAME => rename_session($crate::SessionRenameParams) -> $crate::SessionRenameResponse =>
         ["Rename a session", "Sets the display name, or clears it when displayName is omitted."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ControlSession),
         http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/name", [("sessionId", "sessionId")], [], Json, Ok),
@@ -421,26 +436,32 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_SESSION_SKILLS_LIST => list_skills($crate::SkillListParams) -> $crate::SkillListResponse =>
         ["List available session skills", "Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/sessions/{sessionId}/skills", [("sessionId", "sessionId")], [], Json, Ok),
-    $crate::METHOD_SESSION_PROFILES_APPLY => apply_profile($crate::ProfileApplyParams) -> $crate::ProfileApplyResponse =>
-        ["Apply a profile to a session", "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
-        http: (POST, "/api/v1/universes/{universe}/sessions/{sessionId}/profiles/apply", [("sessionId", "sessionId")], [], Json, Ok),
-    $crate::METHOD_SESSION_ENVIRONMENTS_ACTIVATE => activate_session_environment($crate::SessionEnvironmentActivateParams) -> $crate::SessionEnvironmentActivateResponse =>
-        ["Activate a session environment", "Selects an attached, live universe environment for environment-targeted tools while the session is idle."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
-        http: (PUT, "/api/v1/universes/{universe}/sessions/{sessionId}/active-environment", [("sessionId", "sessionId")], [], Json, Ok),
-    $crate::METHOD_SESSION_ENVIRONMENTS_DEACTIVATE => deactivate_session_environment($crate::SessionEnvironmentDeactivateParams) -> $crate::SessionEnvironmentDeactivateResponse =>
-        ["Deactivate the session environment", "Clears active environment selection without changing or closing the universe environment."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureSession),
-        http: (DELETE, "/api/v1/universes/{universe}/sessions/{sessionId}/active-environment", [("sessionId", "sessionId")], [], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_CREDENTIALS_BIND => bind_environment_credential($crate::EnvironmentCredentialBindParams) -> $crate::EnvironmentCredentialBindResponse =>
-        ["Bind a credential into an environment", "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}", [("environmentId", "environmentId"), ("envName", "envName")], [], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_CREDENTIALS_LIST => list_environment_credentials($crate::EnvironmentCredentialListParams) -> $crate::EnvironmentCredentialListResponse =>
-        ["List environment credential bindings", "Returns variable names and credential source handles for a universe environment; resolved secret values are never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/credentials", [("environmentId", "environmentId")], [], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_CREDENTIALS_UNBIND => unbind_environment_credential($crate::EnvironmentCredentialUnbindParams) -> $crate::EnvironmentCredentialUnbindResponse =>
-        ["Unbind an environment credential", "Removes one variable-to-credential mapping without deleting the credential or provider it names."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
-        http: (DELETE, "/api/v1/universes/{universe}/environments/{environmentId}/credentials/{envName}", [("environmentId", "environmentId"), ("envName", "envName")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_VARIABLES_PUT => put_environment_variables($crate::EnvironmentVariablePutParams) -> $crate::EnvironmentVariablePutResponse =>
+        ["Set environment variables", "Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/variables", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_VARIABLES_LIST => list_environment_variables($crate::EnvironmentVariableListParams) -> $crate::EnvironmentVariableListResponse =>
+        ["List environment variables", "Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/variables", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_VARIABLES_DELETE => delete_environment_variable($crate::EnvironmentVariableDeleteParams) -> $crate::EnvironmentVariableDeleteResponse =>
+        ["Delete an environment variable", "Removes one variable without touching the credential or provider it names. Running programs keep what they have."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        http: (DELETE, "/api/v1/universes/{universe}/environments/{environmentId}/variables/{name}", [("environmentId", "environmentId"), ("name", "name")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_WORKSPACES_PUT => put_environment_workspaces($crate::EnvironmentWorkspacePutParams) -> $crate::EnvironmentWorkspacePutResponse =>
+        ["Connect workspaces to an environment", "Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/workspaces", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_WORKSPACES_LIST => list_environment_workspaces($crate::EnvironmentWorkspaceListParams) -> $crate::EnvironmentWorkspaceListResponse =>
+        ["List an environment's connected workspaces", "Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/workspaces", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_WORKSPACES_DELETE => delete_environment_workspace($crate::EnvironmentWorkspaceDeleteParams) -> $crate::EnvironmentWorkspaceDeleteResponse =>
+        ["Disconnect a workspace from an environment", "Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        http: (DELETE, "/api/v1/universes/{universe}/environments/{environmentId}/workspaces/{workspaceId}", [("environmentId", "environmentId"), ("workspaceId", "workspaceId")], ["force"], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_NETWORK_READ => read_environment_network($crate::EnvironmentNetworkReadParams) -> $crate::EnvironmentNetworkReadResponse =>
+        ["Read an environment's network", "Returns where the environment's programs may connect to, and what its provider last reported as active."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/network", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_NETWORK_UPDATE => update_environment_network($crate::EnvironmentNetworkUpdateParams) -> $crate::EnvironmentNetworkUpdateResponse =>
+        ["Change an environment's network", "Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        http: (PATCH, "/api/v1/universes/{universe}/environments/{environmentId}/network", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_CREATE => create_environment($crate::EnvironmentCreateParams) -> $crate::EnvironmentCreateResponse =>
-        ["Create an environment", "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Create an environment", "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (POST, "/api/v1/universes/{universe}/environments", [], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_READ => read_environment($crate::EnvironmentReadParams) -> $crate::EnvironmentReadResponse =>
         ["Read an environment", "Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
@@ -464,7 +485,7 @@ macro_rules! for_each_universe_operation {
         ["Declare a registered environment", "Declares a fixed machine as an open environment with a chosen id before its daemon registers. The first daemon its persistent key admits under the given name is bound to it; until then it is away and tools wait. Repeating it changes nothing; display name and metadata converge. The key and name are fixed. Conflict: an id or name in use."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/registration", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_REGISTERED_RELEASE => release_registered_environment($crate::EnvironmentRegisteredReleaseParams) -> $crate::EnvironmentRegisteredReleaseResponse =>
-        ["Release a declared environment's daemon", "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
+        ["Release a declared environment's daemon", "Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (POST, "/api/v1/universes/{universe}/environments/{environmentId}/release", [("environmentId", "environmentId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_INGRESS_PUT => put_environment_ingress($crate::EnvironmentIngressPutParams) -> $crate::EnvironmentIngressPutResponse =>
         ["Configure environment ingress", "Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
@@ -472,6 +493,15 @@ macro_rules! for_each_universe_operation {
     $crate::METHOD_ENVIRONMENTS_POWER_PUT => put_environment_power($crate::EnvironmentPowerPutParams) -> $crate::EnvironmentPowerPutResponse =>
         ["Set environment power", "Synchronously moves an open provisioned environment's target to running, paused, suspended, or stopped via its provider and records the observation; the provider may also change power on idle. Rejected without provider power control or when the template lacks the state; an internal error, safe to retry, when the provider is unreachable or times out."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/environments/{environmentId}/power", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_COMMANDS_START => start_environment_command($crate::EnvironmentCommandStartParams) -> $crate::EnvironmentCommandStartResponse =>
+        ["Start a command", "Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (POST, "/api/v1/universes/{universe}/environments/{environmentId}/commands", [("environmentId", "environmentId")], [], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_COMMANDS_READ => read_environment_command($crate::EnvironmentCommandReadParams) -> $crate::EnvironmentCommandReadResponse =>
+        ["Read a command", "Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (GET, "/api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}", [("environmentId", "environmentId"), ("commandId", "commandId")], ["after", "maxBytes", "tailBytes", "waitMs", "wake"], Json, Ok),
+    $crate::METHOD_ENVIRONMENTS_COMMANDS_CANCEL => cancel_environment_command($crate::EnvironmentCommandCancelParams) -> $crate::EnvironmentCommandCancelResponse =>
+        ["Cancel a command", "Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (POST, "/api/v1/universes/{universe}/environments/{environmentId}/commands/{commandId}/cancel", [("environmentId", "environmentId"), ("commandId", "commandId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_PROVIDERS_LIST => list_available_environment_providers($crate::AvailableEnvironmentProviderListParams) -> $crate::AvailableEnvironmentProviderListResponse =>
         ["List available environment providers", "Lists the deployment providers this universe may create environments from: those explicitly bound to this universe."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environment-providers", [], [], Json, Ok),
@@ -479,20 +509,11 @@ macro_rules! for_each_universe_operation {
         ["Read an available environment provider", "Returns one provider this universe may create environments from; not found when it may not. Templates and physical resource, network, and ingress policy remain provider-owned."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environment-providers/{providerId}", [("providerId", "providerId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_TEMPLATES_LIST => list_environment_templates($crate::EnvironmentTemplateListParams) -> $crate::EnvironmentTemplateListResponse =>
-        ["List environment templates", "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["List environment templates", "Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environment-providers/{providerId}/templates", [("providerId", "providerId")], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_TEMPLATES_READ => read_environment_template($crate::EnvironmentTemplateReadParams) -> $crate::EnvironmentTemplateReadResponse =>
         ["Read an environment template", "Returns one template, read live from the controller of a provider available to the universe."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/environment-providers/{providerId}/templates/{templateId}", [("providerId", "providerId"), ("templateId", "templateId")], [], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_JOBS_CREATE => create_environment_jobs($crate::EnvironmentJobCreateParams) -> $crate::EnvironmentJobCreateResponse =>
-        ["Create environment jobs", "Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
-        http: (POST, "/api/v1/universes/{universe}/environments/{environmentId}/jobs", [("environmentId", "environmentId")], [], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_JOBS_READ => read_environment_jobs($crate::EnvironmentJobReadParams) -> $crate::EnvironmentJobReadResponse =>
-        ["Read environment jobs", "Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/environment-jobs", [], ["after", "jobs", "maxBytes", "tailBytes"], Json, Ok),
-    $crate::METHOD_ENVIRONMENTS_JOBS_CANCEL => cancel_environment_jobs($crate::EnvironmentJobCancelParams) -> $crate::EnvironmentJobCancelResponse =>
-        ["Cancel environment jobs", "Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
-        http: (POST, "/api/v1/universes/{universe}/environment-jobs/cancel", [], [], Json, Ok),
     $crate::METHOD_ENVIRONMENTS_REGISTRATION_KEYS_CREATE => create_environment_registration_key($crate::EnvironmentRegistrationKeyCreateParams) -> $crate::EnvironmentRegistrationKeyCreateResponse =>
         ["Mint an environment registration key", "Creates a reusable universe-scoped key that lets outbound envd daemons register as environments. The plaintext secret is returned exactly once; only its hash is stored. Identity mode (immutable), active limit, disconnect grace, offline close-after, and expiry are the key's policy. Treat the secret like a cluster-join credential."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (POST, "/api/v1/universes/{universe}/environment-registration-keys", [], [], Json, Ok),
@@ -536,17 +557,20 @@ macro_rules! for_each_universe_operation {
         ["Create an agent profile", "Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateProfile),
         http: (POST, "/api/v1/universes/{universe}/profiles", [], [], Json, Ok),
     $crate::METHOD_PROFILES_READ => read_profile($crate::ProfileReadParams) -> $crate::ProfileReadResponse =>
-        ["Read an agent profile", "Returns the complete profile document and current revision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/profiles/{profileId}", [("profileId", "profileId")], [], Json, Ok),
+        ["Read an agent profile", "Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/profiles/{profileId}", [("profileId", "profileId")], ["revision"], Json, Ok),
     $crate::METHOD_PROFILES_LIST => list_profiles($crate::ProfileListParams) -> $crate::ProfileListResponse =>
         ["List agent profiles", "Returns lightweight summaries of universe-scoped reusable profiles."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/profiles", [], [], Json, Ok),
     $crate::METHOD_PROFILES_PUT => put_profile($crate::ProfilePutParams) -> $crate::ProfilePutResponse =>
-        ["Create or replace an agent profile", "Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageProfile),
+        ["Create or replace an agent profile", "Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageProfile),
         http: (PUT, "/api/v1/universes/{universe}/profiles/{profileId}", [("profileId", "profile.profileId")], [], Json, Ok),
     $crate::METHOD_PROFILES_DELETE => delete_profile($crate::ProfileDeleteParams) -> $crate::ProfileDeleteResponse =>
-        ["Delete an agent profile", "Deletes the catalog document; sessions previously created or configured from it retain their materialized state."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageProfile),
+        ["Delete an agent profile", "Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ManageProfile),
         http: (DELETE, "/api/v1/universes/{universe}/profiles/{profileId}", [("profileId", "profileId")], [], Json, Ok),
+    $crate::METHOD_PROFILES_REVISIONS_LIST => list_profile_revisions($crate::ProfileRevisionListParams) -> $crate::ProfileRevisionListResponse =>
+        ["List the revisions of an agent profile", "Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/profiles/{profileId}/revisions", [("profileId", "profileId")], ["before", "limit"], Json, Ok),
     $crate::METHOD_BLOBS_PUT => put_blobs($crate::BlobPutParams) -> $crate::BlobPutResponse =>
         ["Store content-addressed blobs", "Decodes and stores a batch of base64 payloads, returning immutable content references in request order. Re-uploading identical bytes is naturally deduplicated."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
         http: (POST, "/api/v1/universes/{universe}/blobs/batch", [], [], Json, Ok),
@@ -575,11 +599,23 @@ macro_rules! for_each_universe_operation {
         ["List VFS workspaces", "Lists the mutable universe workspaces with head snapshots, sizes, and revisions."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/vfs/workspaces", [], [], Json, Ok),
     $crate::METHOD_VFS_WORKSPACES_UPDATE => update_vfs_workspace($crate::VfsWorkspaceUpdateParams) -> $crate::VfsWorkspaceUpdateResponse =>
-        ["Update a VFS workspace", "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        ["Update a VFS workspace", "Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
         http: (PATCH, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}", [("workspaceId", "workspaceId")], [], Json, Ok),
+    $crate::METHOD_VFS_WORKSPACES_FILES_UPDATE => update_vfs_workspace_files($crate::VfsWorkspaceFilesUpdateParams) -> $crate::VfsWorkspaceFilesUpdateResponse =>
+        ["Change files of a VFS workspace", "Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (PATCH, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/files", [("workspaceId", "workspaceId")], [], Json, Ok),
     $crate::METHOD_VFS_WORKSPACES_DELETE => delete_vfs_workspace($crate::VfsWorkspaceDeleteParams) -> $crate::VfsWorkspaceDeleteResponse =>
         ["Delete a VFS workspace", "Deletes the mutable workspace record; immutable snapshots and blobs remain content-addressed resources."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (DELETE, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}", [("workspaceId", "workspaceId")], [], Json, Ok),
+    $crate::METHOD_VFS_WORKSPACES_ENVIRONMENTS_LIST => list_vfs_workspace_environments($crate::VfsWorkspaceEnvironmentListParams) -> $crate::VfsWorkspaceEnvironmentListResponse =>
+        ["List the environments a VFS workspace is connected to", "Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/environments", [("workspaceId", "workspaceId")], [], Json, Ok),
+    $crate::METHOD_VFS_WORKSPACES_REVISIONS_LIST => list_vfs_workspace_revisions($crate::VfsWorkspaceRevisionListParams) -> $crate::VfsWorkspaceRevisionListResponse =>
+        ["List earlier states of a VFS workspace", "Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions", [("workspaceId", "workspaceId")], ["before", "limit"], Json, Ok),
+    $crate::METHOD_VFS_WORKSPACES_REVISIONS_RESTORE => restore_vfs_workspace_revision($crate::VfsWorkspaceRevisionRestoreParams) -> $crate::VfsWorkspaceRevisionRestoreResponse =>
+        ["Restore an earlier state of a VFS workspace", "Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (POST, "/api/v1/universes/{universe}/vfs/workspaces/{workspaceId}/revisions/{revision}/restore", [("workspaceId", "workspaceId"), ("revision", "revision")], [], Json, Ok),
     $crate::METHOD_MCP_SERVERS_PUT => put_mcp_server($crate::McpServerPutParams) -> $crate::McpServerPutResponse =>
         ["Create or replace an MCP server record", "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/mcp/servers/{serverId}", [("serverId", "server.serverId")], [], Json, Ok),

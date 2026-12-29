@@ -14,8 +14,11 @@ OPERATIONS = (
     'session/start',
     'session/read',
     'session/list',
-    'session/config/options',
     'session/config/put',
+    'session/environment/put',
+    'session/external/start',
+    'session/external/read',
+    'session/external/put',
     'session/rename',
     'session/metadata/put',
     'session/retention/put',
@@ -37,12 +40,14 @@ OPERATIONS = (
     'session/interactions/respond',
     'session/runs/steer',
     'session/skills/list',
-    'session/profiles/apply',
-    'session/environments/activate',
-    'session/environments/deactivate',
-    'environments/credentials/bind',
-    'environments/credentials/list',
-    'environments/credentials/unbind',
+    'environments/variables/put',
+    'environments/variables/list',
+    'environments/variables/delete',
+    'environments/workspaces/put',
+    'environments/workspaces/list',
+    'environments/workspaces/delete',
+    'environments/network/read',
+    'environments/network/update',
     'environments/create',
     'environments/read',
     'environments/agents/list',
@@ -54,13 +59,13 @@ OPERATIONS = (
     'environments/registered/release',
     'environments/ingress/put',
     'environments/power/put',
+    'environments/commands/start',
+    'environments/commands/read',
+    'environments/commands/cancel',
     'environments/providers/list',
     'environments/providers/read',
     'environments/templates/list',
     'environments/templates/read',
-    'environments/jobs/create',
-    'environments/jobs/read',
-    'environments/jobs/cancel',
     'environments/registration-keys/create',
     'environments/registration-keys/put',
     'environments/registration-keys/read',
@@ -79,6 +84,7 @@ OPERATIONS = (
     'profiles/list',
     'profiles/put',
     'profiles/delete',
+    'profiles/revisions/list',
     'blobs/put',
     'blobs/compose',
     'blobs/read',
@@ -89,7 +95,11 @@ OPERATIONS = (
     'vfs/workspaces/read',
     'vfs/workspaces/list',
     'vfs/workspaces/update',
+    'vfs/workspaces/files/update',
     'vfs/workspaces/delete',
+    'vfs/workspaces/environments/list',
+    'vfs/workspaces/revisions/list',
+    'vfs/workspaces/revisions/restore',
     'mcp/servers/put',
     'mcp/servers/tools/discover',
     'mcp/servers/read',
@@ -175,11 +185,14 @@ OPERATION_INFO = {
     'universe/watch': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Watch universe list changes', 'description': 'Requires Accept: text/event-stream. Emits list rows after a short batching window, starting with watch/reset. Refetch on reset and periodically: signals can be lost. Ends after 15 minutes; reconnect to reauthenticate. Includes sub-agents; visibleTo restricts session access as on session/list.', 'streaming': True, 'notifications': ['bots/changed', 'bots/removed', 'environments/changed', 'environments/removed', 'session/changed', 'session/removed', 'watch/reset', 'workspaces/changed', 'workspaces/removed']},
     'vfs/workspaces/files/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a workspace file', 'description': 'Reads bytes at a path in the current workspace head.', 'streaming': False, 'notifications': []},
     'initialize': {'scope': 'connection', 'access': {'kind': 'connection'}, 'summary': 'Inspect the runtime connection', 'description': 'Returns runtime identity, HTTP contract revision and configured-token attribution before selecting a universe. Requires authentication in authenticated mode; universe target headers are refused.', 'streaming': False, 'notifications': []},
-    'session/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start a session', 'description': 'Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by default. For Lightspeed, explicit metadata and retention override profile values, and the default environment becomes active. Retrying an ID returns the session and restarts it if stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.', 'streaming': False, 'notifications': []},
+    'session/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start a session', 'description': "Starts a session of Lightspeed's agent with a profile or a configuration, unshared by default. Explicit metadata and retention override those of the profile. Retrying an ID returns the session and restarts it if stopped and without an integration. If the start fails, a server-allocated ID is closed. For an agent on a machine use session/external/start.", 'streaming': False, 'notifications': []},
     'session/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a session', 'description': 'Returns stored state plus a bounded newest-first run-summary page, and needs no worker. An open session whose execution has stopped reports executionFailure. Follow nextRunCursor with session/runs/list when hasOlderRuns is true; use session/events/read for the transcript.', 'streaming': False, 'notifications': []},
     'session/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List sessions', 'description': 'Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed by filters such as visibleTo, which keeps sessions whose root is shared with the universe or was created by that actor. An unknown parameter is refused. Pages may shift while sessions are changing.', 'streaming': False, 'notifications': []},
-    'session/config/options': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Discover external session settings', 'description': "Returns the harness's current settings and this session's saved overrides. May wake the selected external agent. Requires an open external session.", 'streaming': False, 'notifications': []},
-    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session configuration', 'description': "Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical writes preserve the revision. For a Lightspeed session, omitting the model keeps the current model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an external option releases its override. The agent may keep its current value.", 'streaming': False, 'notifications': []},
+    'session/config/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Configure a session', 'description': "Gives the session a profile, at one revision or following the latest, or a configuration of its own, and optionally another environment. Allowed at any time; the next run that starts uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not saved.", 'streaming': False, 'notifications': []},
+    'session/environment/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Choose where a session works', 'description': "Sets the session's machine, its directory, or both, from the next run that starts. With only a directory, it stays on the machine of its profile. Null removes the choice, so that the profile's counts again. Needs environmentUse in the profile or configuration. The machine may still be starting, asleep or away. Commands on the former machine continue there.", 'streaming': False, 'notifications': []},
+    'session/external/start': {'scope': 'universe', 'access': {'action': 'createSession', 'kind': 'universe'}, 'summary': 'Start an external session', 'description': 'Starts a conversation with an agent that is installed on a machine, such as Claude Code or Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the session. Runs, events and everything else work as in other sessions.', 'streaming': False, 'notifications': []},
+    'session/external/read': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': "Read an external agent's options", 'description': 'Returns the options that the agent of the session offers with their current values, and those that were set. May wake the machine. Requires an open external session.', 'streaming': False, 'notifications': []},
+    'session/external/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': "Set an external agent's options", 'description': 'Replaces the options that are set for the agent of an idle external session. Leaving one out releases it, and the agent may keep its current value. The same options leave the revision untouched.', 'streaming': False, 'notifications': []},
     'session/rename': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Rename a session', 'description': 'Sets the display name, or clears it when displayName is omitted.', 'streaming': False, 'notifications': []},
     'session/metadata/put': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Replace session metadata', 'description': 'Replaces the complete descriptive key/value map (bounded like session/start); an omitted or empty map clears it. Record-only: the event log and updatedAtMs are untouched.', 'streaming': False, 'notifications': []},
     'session/retention/put': {'scope': 'universe', 'access': {'action': 'setSessionRetention', 'kind': 'universe'}, 'summary': 'Replace session retention', 'description': 'Sets the positive close-relative automatic soft-deletion duration on a retention root, or clears it with null. Delegated children inherit the root policy and cannot override it. Retention does not permanently delete stored history.', 'streaming': False, 'notifications': []},
@@ -201,13 +214,15 @@ OPERATION_INFO = {
     'session/interactions/respond': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Respond to session interactions', 'description': "Accepts or declines open approvals and questions, with values for a question's fields. Responses apply independently; the first valid one settles an interaction. An accepted non-blocking answer steers the active run or starts one, named by deliveredTo. A response whose wait runs out reports pending and can still apply.", 'streaming': False, 'notifications': []},
     'session/runs/steer': {'scope': 'universe', 'access': {'action': 'controlSession', 'kind': 'universe'}, 'summary': 'Steer the active run', 'description': 'Steer only the named run. Native await returns early; joined calls and blocking interactions do not. For new input, retry with the same submissionId; enqueueIfFinished starts a follow-up if the target finished. Send queuedRunId instead of items to convert a queued message. External agents must acknowledge steering.', 'streaming': False, 'notifications': []},
     'session/skills/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available session skills', 'description': 'Returns separate VFS and environment catalogs with source, reference, availability, readable skill paths, and warnings. Refreshes only when open with no active or queued run, without waking environments. Absent catalogs are omitted.', 'streaming': False, 'notifications': []},
-    'session/profiles/apply': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Apply a profile to a session', 'description': "Applies a named or inline profile's config, instructions, and environment setup to an existing session; mutating profile sections require it to be open and idle. Pass current revisions to guard concurrent changes.", 'streaming': False, 'notifications': []},
-    'session/environments/activate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Activate a session environment', 'description': 'Selects an attached, live universe environment for environment-targeted tools while the session is idle.', 'streaming': False, 'notifications': []},
-    'session/environments/deactivate': {'scope': 'universe', 'access': {'action': 'configureSession', 'kind': 'universe'}, 'summary': 'Deactivate the session environment', 'description': 'Clears active environment selection without changing or closing the universe environment.', 'streaming': False, 'notifications': []},
-    'environments/credentials/bind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Bind a credential into an environment', 'description': "Maps an environment variable name to a retrievable credential or to a bindable model API key provider's stored key, from one of the universe's vaults. Commands in the environment receive the plain value, so a brokered credential and any other provider credential are refused. The response names the source and its vault, never secret material.", 'streaming': False, 'notifications': []},
-    'environments/credentials/list': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'List environment credential bindings', 'description': 'Returns variable names and credential source handles for a universe environment; resolved secret values are never returned.', 'streaming': False, 'notifications': []},
-    'environments/credentials/unbind': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Unbind an environment credential', 'description': 'Removes one variable-to-credential mapping without deleting the credential or provider it names.', 'streaming': False, 'notifications': []},
-    'environments/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create an environment', 'description': "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default.", 'streaming': False, 'notifications': []},
+    'environments/variables/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set environment variables', 'description': "Sets one or several variables that commands in the environment receive: plain values, or secrets from a retrievable credential or a bindable model API key provider in one of the universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and names starting with LIGHTSPEED_ are refused. Secret material is never returned.", 'streaming': False, 'notifications': []},
+    'environments/variables/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environment variables', 'description': "Returns the environment's variables with their plain values or the source of their secret, and why a variable cannot be delivered at the moment. Resolved secrets are never returned.", 'streaming': False, 'notifications': []},
+    'environments/variables/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete an environment variable', 'description': 'Removes one variable without touching the credential or provider it names. Running programs keep what they have.', 'streaming': False, 'notifications': []},
+    'environments/workspaces/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Connect workspaces to an environment', 'description': "Makes VFS workspaces folders on the machine that are kept the same, or changes such connections. With access edit, changes on the machine go to the workspace too. All or none are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching to read saves the machine's changes first, or is refused unless force is set.", 'streaming': False, 'notifications': []},
+    'environments/workspaces/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': "List an environment's connected workspaces", 'description': 'Returns the workspaces that are folders on the machine, whether each is up to date, and what stays on the machine only.', 'streaming': False, 'notifications': []},
+    'environments/workspaces/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Disconnect a workspace from an environment', 'description': 'Syncs a last time and ends the connection. The folder stays on the machine as an ordinary one, and the workspace is kept. If the last sync is not possible, for example because the machine is asleep, the call fails and the workspace stays connected; force disconnects it without that sync.', 'streaming': False, 'notifications': []},
+    'environments/network/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': "Read an environment's network", 'description': "Returns where the environment's programs may connect to, and what its provider last reported as active.", 'streaming': False, 'notifications': []},
+    'environments/network/update': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': "Change an environment's network", 'description': 'Opens or restricts where programs may connect to, and sets or removes named destinations, all at once. Applied while the machine runs; Lightspeed retries until its provider has it. On a machine nothing can enforce it for, a restriction is stored and reported as not enforced. Connections that are already open may continue.', 'streaming': False, 'notifications': []},
+    'environments/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create an environment', 'description': "Creates a provisioned environment, attributed to the caller, from a template of a provider enabled for the universe. Idempotent per requestId: same inputs, same environment; others conflict. Provisioning until the target's first envd handshake, then open; idle overrides the template default. Variables, network and workspaces are in place before a command.", 'streaming': False, 'notifications': []},
     'environments/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment', 'description': 'Returns one environment: its source, lifecycle state, derived display status, state message, close reason, daemon build, and the latest provider observation.', 'streaming': False, 'notifications': []},
     'environments/agents/list': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'List environment agents', 'description': 'Reads the configured agents advertised by the live environment daemon. An environment without configured agents returns an empty list. A powered-down environment can wake on this handshake.', 'streaming': False, 'notifications': []},
     'environments/update': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Update an environment', 'description': 'Replaces the display name and caller metadata of an environment of any kind. Refused for a closed environment.', 'streaming': False, 'notifications': []},
@@ -215,16 +230,16 @@ OPERATION_INFO = {
     'environments/close': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Close an environment', 'description': 'Closes an environment; idempotent. A provisioned environment moves to closing while Lightspeed asks its provider to remove the target, retrying until it is gone, then closed. External and registered environments close at once, and a connected registered daemon is told its environment closed.', 'streaming': False, 'notifications': []},
     'environments/external/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Register an external environment', 'description': 'Creates an open environment backed by a Lightspeed-reachable envd endpoint, attributed to the caller. Idempotent per requestId. Reachability is checked on use.', 'streaming': False, 'notifications': []},
     'environments/registered/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare a registered environment', 'description': 'Declares a fixed machine as an open environment with a chosen id before its daemon registers. The first daemon its persistent key admits under the given name is bound to it; until then it is away and tools wait. Repeating it changes nothing; display name and metadata converge. The key and name are fixed. Conflict: an id or name in use.', 'streaming': False, 'notifications': []},
-    'environments/registered/release': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': "Release a declared environment's daemon", 'description': 'Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its credential bindings and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.', 'streaming': False, 'notifications': []},
+    'environments/registered/release': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': "Release a declared environment's daemon", 'description': 'Forgets the daemon bound to a declared environment and ends its connection, so another daemon identity may bind under the same key and name. The environment keeps its id, its name, its variables and every reference to it. No effect when no daemon is bound. Refused for an environment that was not declared.', 'streaming': False, 'notifications': []},
     'environments/ingress/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Configure environment ingress', 'description': 'Enables or disables ingress for an open provisioned environment. Access defaults to universe members. Specify public to allow anyone to connect. Returns source.publicEndpoint and source.ingressAccess. Providers without ingress reject the request. Retry if the provider is unreachable or times out.', 'streaming': False, 'notifications': []},
     'environments/power/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set environment power', 'description': "Synchronously moves an open provisioned environment's target to running, paused, suspended, or stopped via its provider and records the observation; the provider may also change power on idle. Rejected without provider power control or when the template lacks the state; an internal error, safe to retry, when the provider is unreachable or times out.", 'streaming': False, 'notifications': []},
+    'environments/commands/start': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Start a command', 'description': 'Runs one command on an environment, without a session, and waits up to waitMs for its end. A repeated start with the same commandId and command answers the command that is there. Only the machine keeps the result: fetch it within two hours. Retry environmentNotReady with backoff, and operationPending with the same commandId.', 'streaming': False, 'notifications': []},
+    'environments/commands/read': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Read a command', 'description': 'Returns the state of a command that environments/commands/start began and a page of its output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its end. Once its end was read with all output, the machine keeps the result for one more minute.', 'streaming': False, 'notifications': []},
+    'environments/commands/cancel': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Cancel a command', 'description': 'Asks a command and what it started to stop, and ends them by force after a grace period, or at once with force. Returns the state right after that; read the command to see how it ended. Wakes a sleeping machine.', 'streaming': False, 'notifications': []},
     'environments/providers/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List available environment providers', 'description': 'Lists the deployment providers this universe may create environments from: those explicitly bound to this universe.', 'streaming': False, 'notifications': []},
     'environments/providers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an available environment provider', 'description': 'Returns one provider this universe may create environments from; not found when it may not. Templates and physical resource, network, and ingress policy remain provider-owned.', 'streaming': False, 'notifications': []},
-    'environments/templates/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environment templates', 'description': 'Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, and default idle policy.', 'streaming': False, 'notifications': []},
+    'environments/templates/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List environment templates', 'description': 'Reads templates live from the controllers of every provider available to the universe, or of one provider: compute, power states, public ingress, network rules, and default idle policy.', 'streaming': False, 'notifications': []},
     'environments/templates/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an environment template', 'description': 'Returns one template, read live from the controller of a provider available to the universe.', 'streaming': False, 'notifications': []},
-    'environments/jobs/create': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Create environment jobs', 'description': 'Starts a dependency-aware job group on one environment instance, injecting its configured credentials at provider start. requestId is the retry identity; jobs are owned by the instance, not a session. A powered-down environment wakes on its data route; the call fails with environmentNotReady while it wakes or reconnects; retry with backoff.', 'streaming': False, 'notifications': []},
-    'environments/jobs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read environment jobs', 'description': "Reads selected job handles with bounded output from a byte offset or the output tail; continue from each entry's outputNext and poll on the returned status.", 'streaming': False, 'notifications': []},
-    'environments/jobs/cancel': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Cancel environment jobs', 'description': 'Requests cancellation for selected jobs, optionally including dependents. Force is provider-specific escalation; inspect each per-job result.', 'streaming': False, 'notifications': []},
     'environments/registration-keys/create': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Mint an environment registration key', 'description': "Creates a reusable universe-scoped key that lets outbound envd daemons register as environments. The plaintext secret is returned exactly once; only its hash is stored. Identity mode (immutable), active limit, disconnect grace, offline close-after, and expiry are the key's policy. Treat the secret like a cluster-join credential.", 'streaming': False, 'notifications': []},
     'environments/registration-keys/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Declare an environment registration key', 'description': "Makes the key of this id exist with this policy and answer to exactly the supplied secret. Repeating it changes nothing. A missing key is created; a different secret retires the previous one at once, as rotation does. Conflict: a changed identity mode, a revoked key, or a secret that is or was a key's.", 'streaming': False, 'notifications': []},
     'environments/registration-keys/read': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Read an environment registration key', 'description': "Returns the key's display prefix, policy, status, and derived environment counts; never the secret or its hash.", 'streaming': False, 'notifications': []},
@@ -239,10 +254,11 @@ OPERATION_INFO = {
     'models/defaults/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set a universe model default', 'description': 'Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.', 'streaming': False, 'notifications': []},
     'models/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Discover available models', 'description': "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.", 'streaming': False, 'notifications': []},
     'profiles/create': {'scope': 'universe', 'access': {'action': 'createProfile', 'kind': 'universe'}, 'summary': 'Create an agent profile', 'description': 'Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics.', 'streaming': False, 'notifications': []},
-    'profiles/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an agent profile', 'description': 'Returns the complete profile document and current revision.', 'streaming': False, 'notifications': []},
+    'profiles/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an agent profile', 'description': 'Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.', 'streaming': False, 'notifications': []},
     'profiles/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List agent profiles', 'description': 'Returns lightweight summaries of universe-scoped reusable profiles.', 'streaming': False, 'notifications': []},
-    'profiles/put': {'scope': 'universe', 'access': {'action': 'manageProfile', 'kind': 'universe'}, 'summary': 'Create or replace an agent profile', 'description': 'Stores the complete profile document. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.', 'streaming': False, 'notifications': []},
-    'profiles/delete': {'scope': 'universe', 'access': {'action': 'manageProfile', 'kind': 'universe'}, 'summary': 'Delete an agent profile', 'description': 'Deletes the catalog document; sessions previously created or configured from it retain their materialized state.', 'streaming': False, 'notifications': []},
+    'profiles/put': {'scope': 'universe', 'access': {'action': 'manageProfile', 'kind': 'universe'}, 'summary': 'Create or replace an agent profile', 'description': 'Saves the complete profile document as a new revision. If nothing changed, the current revision stays. Earlier revisions stay readable; to go back, save one of them again. Use expectedRevision from profiles/read when replacing to prevent lost updates; absence writes unconditionally.', 'streaming': False, 'notifications': []},
+    'profiles/delete': {'scope': 'universe', 'access': {'action': 'manageProfile', 'kind': 'universe'}, 'summary': 'Delete an agent profile', 'description': 'Hides the profile, so that no session can start with it. Its revisions stay, and sessions that were created or configured from it keep their configuration. Saving a profile under the same ID continues its numbering.', 'streaming': False, 'notifications': []},
+    'profiles/revisions/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List the revisions of an agent profile', 'description': 'Returns the saved states of the profile, newest first, also of one that was deleted. Read a state with profiles/read and its revision.', 'streaming': False, 'notifications': []},
     'blobs/put': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Store content-addressed blobs', 'description': 'Decodes and stores a batch of base64 payloads, returning immutable content references in request order. Re-uploading identical bytes is naturally deduplicated.', 'streaming': False, 'notifications': []},
     'blobs/compose': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Join uploaded parts into one blob', 'description': 'Streams the part blobs, in order, into blobRef and verifies its length and SHA-256 before publishing. Upload a large file as parts with blobs/upload, use blobs/has to resume, then compose. Composing existing content only renews its grace. Parts stay ordinary blobs, collected after the usual grace period.', 'streaming': False, 'notifications': []},
     'blobs/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a content-addressed blob', 'description': 'Streams immutable blob bytes from this universe. Accepts one `Range: bytes=` range (start-, start-end or -suffix) and answers it with 206 and Content-Range; other ranges are ignored and the whole blob is sent. An unsatisfiable range gets 416 with the blob length. Content-Length reports the size of the sent bytes.', 'streaming': False, 'notifications': []},
@@ -252,8 +268,12 @@ OPERATION_INFO = {
     'vfs/workspaces/create': {'scope': 'universe', 'access': {'action': 'createWorkspace', 'kind': 'universe'}, 'summary': 'Create a mutable VFS workspace', 'description': 'Creates a universe workspace attributed to the caller at an optional seed snapshot; absence starts from a server-created empty snapshot.', 'streaming': False, 'notifications': []},
     'vfs/workspaces/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a VFS workspace', 'description': 'Returns workspace metadata, current head snapshot, and revision for safe updates.', 'streaming': False, 'notifications': []},
     'vfs/workspaces/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List VFS workspaces', 'description': 'Lists the mutable universe workspaces with head snapshots, sizes, and revisions.', 'streaming': False, 'notifications': []},
-    'vfs/workspaces/update': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Update a VFS workspace', 'description': 'Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. Pass expectedRevision from a read to prevent lost updates.', 'streaming': False, 'notifications': []},
+    'vfs/workspaces/update': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Update a VFS workspace', 'description': 'Moves the workspace head to an existing snapshot, which requires use of the workspace, and updates its display name, which requires configuring it. A new name alone keeps the revision. Pass expectedRevision from a read to prevent lost updates.', 'streaming': False, 'notifications': []},
+    'vfs/workspaces/files/update': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Change files of a VFS workspace', 'description': 'Writes, removes and moves files without sending the others. Upload new contents first. All changes become one revision or none, and none if they change nothing. Somebody else may change other files at the same time. Say with expected what a path has to hold, and the call fails with a conflict that names every path where something else is.', 'streaming': False, 'notifications': []},
     'vfs/workspaces/delete': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Delete a VFS workspace', 'description': 'Deletes the mutable workspace record; immutable snapshots and blobs remain content-addressed resources.', 'streaming': False, 'notifications': []},
+    'vfs/workspaces/environments/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List the environments a VFS workspace is connected to', 'description': 'Returns the machines that have the workspace as a folder, and whether each is up to date. Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.', 'streaming': False, 'notifications': []},
+    'vfs/workspaces/revisions/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List earlier states of a VFS workspace', 'description': 'Returns the states that the workspace had, newest first, with who made them and why. Read a state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced it.', 'streaming': False, 'notifications': []},
+    'vfs/workspaces/revisions/restore': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Restore an earlier state of a VFS workspace', 'description': 'Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost: the state before it stays in the list. Pass expectedRevision from a read to prevent lost updates.', 'streaming': False, 'notifications': []},
     'mcp/servers/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Create or replace an MCP server record', 'description': "Stores the complete catalog document with its optional credential from one of the universe's vaults. A new server is attributed to the caller. Use expectedRevision when replacing; token material is never accepted or returned, but serverUrl is stored and shown as written, so keep secrets out of it.", 'streaming': False, 'notifications': []},
     'mcp/servers/tools/discover': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Discover MCP server tools', 'description': 'Connects directly to the configured MCP server with its current universe credential and returns one bounded live tools/list result. The inventory is never persisted or cached and no tool is invoked.', 'streaming': False, 'notifications': []},
     'mcp/servers/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an MCP server record', 'description': 'Returns one catalog document with defaults, auth policy, non-secret credential binding, status, and revision; no credential value is exposed.', 'streaming': False, 'notifications': []},
@@ -328,8 +348,11 @@ CLIENT_HELPERS = {
     'list_sessions': 'session/list',
     'rename_session': 'session/rename',
     'put_session_metadata': 'session/metadata/put',
-    'get_session_config_options': 'session/config/options',
     'put_session_config': 'session/config/put',
+    'put_session_environment': 'session/environment/put',
+    'start_external_session': 'session/external/start',
+    'read_external_session': 'session/external/read',
+    'put_external_session': 'session/external/put',
     'share_session': 'session/share',
     'unshare_session': 'session/unshare',
     'restart_session': 'session/restart',
@@ -341,15 +364,13 @@ CLIENT_HELPERS = {
     'respond_interactions': 'session/interactions/respond',
     'append_context': 'session/context/append',
     'compact_context': 'session/context/compact',
-    'apply_profile': 'session/profiles/apply',
     'list_session_skills': 'session/skills/list',
-    'activate_environment': 'session/environments/activate',
-    'deactivate_environment': 'session/environments/deactivate',
     'create_profile': 'profiles/create',
     'read_profile': 'profiles/read',
     'list_profiles': 'profiles/list',
     'put_profile': 'profiles/put',
     'delete_profile': 'profiles/delete',
+    'list_profile_revisions': 'profiles/revisions/list',
     'list_models': 'models/list',
     'read_model_defaults': 'models/defaults/read',
     'create_environment': 'environments/create',
@@ -357,6 +378,9 @@ CLIENT_HELPERS = {
     'list_environment_agents': 'environments/agents/list',
     'list_environments': 'environments/list',
     'close_environment': 'environments/close',
+    'start_environment_command': 'environments/commands/start',
+    'read_environment_command': 'environments/commands/read',
+    'cancel_environment_command': 'environments/commands/cancel',
     'list_environment_templates': 'environments/templates/list',
     'create_workspace': 'vfs/workspaces/create',
     'read_workspace': 'vfs/workspaces/read',
@@ -372,9 +396,15 @@ CLIENT_HELPERS = {
     'put_session_retention': 'session/retention/put',
     'remove_context': 'session/context/remove',
     'replace_context': 'session/context/replace',
-    'bind_environment_credential': 'environments/credentials/bind',
-    'list_environment_credentials': 'environments/credentials/list',
-    'unbind_environment_credential': 'environments/credentials/unbind',
+    'put_environment_variables': 'environments/variables/put',
+    'list_environment_variables': 'environments/variables/list',
+    'delete_environment_variable': 'environments/variables/delete',
+    'put_environment_workspaces': 'environments/workspaces/put',
+    'list_environment_workspaces': 'environments/workspaces/list',
+    'delete_environment_workspace': 'environments/workspaces/delete',
+    'list_workspace_environments': 'vfs/workspaces/environments/list',
+    'read_environment_network': 'environments/network/read',
+    'update_environment_network': 'environments/network/update',
     'update_environment': 'environments/update',
     'create_external_environment': 'environments/external/create',
     'put_registered_environment': 'environments/registered/put',
@@ -384,9 +414,6 @@ CLIENT_HELPERS = {
     'list_available_environment_providers': 'environments/providers/list',
     'read_available_environment_provider': 'environments/providers/read',
     'read_environment_template': 'environments/templates/read',
-    'create_environment_jobs': 'environments/jobs/create',
-    'read_environment_jobs': 'environments/jobs/read',
-    'cancel_environment_jobs': 'environments/jobs/cancel',
     'create_environment_registration_key': 'environments/registration-keys/create',
     'put_environment_registration_key': 'environments/registration-keys/put',
     'read_environment_registration_key': 'environments/registration-keys/read',
@@ -404,6 +431,9 @@ CLIENT_HELPERS = {
     'commit_snapshot': 'vfs/snapshots/commit',
     'read_snapshot': 'vfs/snapshots/read',
     'update_workspace': 'vfs/workspaces/update',
+    'update_workspace_files': 'vfs/workspaces/files/update',
+    'list_workspace_revisions': 'vfs/workspaces/revisions/list',
+    'restore_workspace_revision': 'vfs/workspaces/revisions/restore',
     'put_mcp_server': 'mcp/servers/put',
     'discover_mcp_server_tools': 'mcp/servers/tools/discover',
     'delete_mcp_server': 'mcp/servers/delete',
@@ -508,11 +538,20 @@ class GeneratedClient:
     async def call(self, method: Literal['session/list'], params: Api.SessionListParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionListResponse: ...
     @overload
-    async def call(self, method: Literal['session/config/options'], params: Api.SessionConfigOptionsParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigOptionsResponse: ...
-    @overload
     async def call(self, method: Literal['session/config/put'], params: Api.SessionConfigPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionConfigPutResponse: ...
+    @overload
+    async def call(self, method: Literal['session/environment/put'], params: Api.SessionEnvironmentPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionEnvironmentPutResponse: ...
+    @overload
+    async def call(self, method: Literal['session/external/start'], params: Api.ExternalSessionStartParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionStartResponse: ...
+    @overload
+    async def call(self, method: Literal['session/external/read'], params: Api.ExternalSessionReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ExternalSessionReadResponse: ...
+    @overload
+    async def call(self, method: Literal['session/external/put'], params: Api.ExternalSessionPutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ExternalSessionPutResponse: ...
     @overload
     async def call(self, method: Literal['session/rename'], params: Api.SessionRenameParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionRenameResponse: ...
@@ -577,23 +616,29 @@ class GeneratedClient:
     async def call(self, method: Literal['session/skills/list'], params: Api.SkillListParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SkillListResponse: ...
     @overload
-    async def call(self, method: Literal['session/profiles/apply'], params: Api.ProfileApplyParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProfileApplyResponse: ...
+    async def call(self, method: Literal['environments/variables/put'], params: Api.EnvironmentVariablePutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentVariablePutResponse: ...
     @overload
-    async def call(self, method: Literal['session/environments/activate'], params: Api.SessionEnvironmentActivateParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionEnvironmentActivateResponse: ...
+    async def call(self, method: Literal['environments/variables/list'], params: Api.EnvironmentVariableListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentVariableListResponse: ...
     @overload
-    async def call(self, method: Literal['session/environments/deactivate'], params: Api.SessionEnvironmentDeactivateParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.SessionEnvironmentDeactivateResponse: ...
+    async def call(self, method: Literal['environments/variables/delete'], params: Api.EnvironmentVariableDeleteParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentVariableDeleteResponse: ...
     @overload
-    async def call(self, method: Literal['environments/credentials/bind'], params: Api.EnvironmentCredentialBindParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCredentialBindResponse: ...
+    async def call(self, method: Literal['environments/workspaces/put'], params: Api.EnvironmentWorkspacePutParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentWorkspacePutResponse: ...
     @overload
-    async def call(self, method: Literal['environments/credentials/list'], params: Api.EnvironmentCredentialListParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCredentialListResponse: ...
+    async def call(self, method: Literal['environments/workspaces/list'], params: Api.EnvironmentWorkspaceListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentWorkspaceListResponse: ...
     @overload
-    async def call(self, method: Literal['environments/credentials/unbind'], params: Api.EnvironmentCredentialUnbindParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCredentialUnbindResponse: ...
+    async def call(self, method: Literal['environments/workspaces/delete'], params: Api.EnvironmentWorkspaceDeleteParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentWorkspaceDeleteResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/network/read'], params: Api.EnvironmentNetworkReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentNetworkReadResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/network/update'], params: Api.EnvironmentNetworkUpdateParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentNetworkUpdateResponse: ...
     @overload
     async def call(self, method: Literal['environments/create'], params: Api.EnvironmentCreateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCreateResponse: ...
@@ -628,6 +673,15 @@ class GeneratedClient:
     async def call(self, method: Literal['environments/power/put'], params: Api.EnvironmentPowerPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentPowerPutResponse: ...
     @overload
+    async def call(self, method: Literal['environments/commands/start'], params: Api.EnvironmentCommandStartParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCommandStartResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/commands/read'], params: Api.EnvironmentCommandReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCommandReadResponse: ...
+    @overload
+    async def call(self, method: Literal['environments/commands/cancel'], params: Api.EnvironmentCommandCancelParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentCommandCancelResponse: ...
+    @overload
     async def call(self, method: Literal['environments/providers/list'], params: Api.AvailableEnvironmentProviderListParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.AvailableEnvironmentProviderListResponse: ...
     @overload
@@ -639,15 +693,6 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['environments/templates/read'], params: Api.EnvironmentTemplateReadParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentTemplateReadResponse: ...
-    @overload
-    async def call(self, method: Literal['environments/jobs/create'], params: Api.EnvironmentJobCreateParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentJobCreateResponse: ...
-    @overload
-    async def call(self, method: Literal['environments/jobs/read'], params: Api.EnvironmentJobReadParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentJobReadResponse: ...
-    @overload
-    async def call(self, method: Literal['environments/jobs/cancel'], params: Api.EnvironmentJobCancelParams,
-                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentJobCancelResponse: ...
     @overload
     async def call(self, method: Literal['environments/registration-keys/create'], params: Api.EnvironmentRegistrationKeyCreateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.EnvironmentRegistrationKeyCreateResponse: ...
@@ -703,6 +748,9 @@ class GeneratedClient:
     async def call(self, method: Literal['profiles/delete'], params: Api.ProfileDeleteParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProfileDeleteResponse: ...
     @overload
+    async def call(self, method: Literal['profiles/revisions/list'], params: Api.ProfileRevisionListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProfileRevisionListResponse: ...
+    @overload
     async def call(self, method: Literal['blobs/put'], params: Api.BlobPutParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.BlobPutResponse: ...
     @overload
@@ -733,8 +781,20 @@ class GeneratedClient:
     async def call(self, method: Literal['vfs/workspaces/update'], params: Api.VfsWorkspaceUpdateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceUpdateResponse: ...
     @overload
+    async def call(self, method: Literal['vfs/workspaces/files/update'], params: Api.VfsWorkspaceFilesUpdateParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceFilesUpdateResponse: ...
+    @overload
     async def call(self, method: Literal['vfs/workspaces/delete'], params: Api.VfsWorkspaceDeleteParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceDeleteResponse: ...
+    @overload
+    async def call(self, method: Literal['vfs/workspaces/environments/list'], params: Api.VfsWorkspaceEnvironmentListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceEnvironmentListResponse: ...
+    @overload
+    async def call(self, method: Literal['vfs/workspaces/revisions/list'], params: Api.VfsWorkspaceRevisionListParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceRevisionListResponse: ...
+    @overload
+    async def call(self, method: Literal['vfs/workspaces/revisions/restore'], params: Api.VfsWorkspaceRevisionRestoreParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.VfsWorkspaceRevisionRestoreResponse: ...
     @overload
     async def call(self, method: Literal['mcp/servers/put'], params: Api.McpServerPutParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.McpServerPutResponse: ...
@@ -946,36 +1006,36 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         return cast(Api.ConnectionResponse, await self._invoke('initialize', params, headers))
 
-    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.SessionConfigDocument | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, engine: Api.SessionEngineInput | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.ProfileSource | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
+    async def start_session(self, *, access: Api.AccessInput | None | Unset = UNSET, config: Api.AgentConfig | None | Unset = UNSET, delete_after_close_ms: int | None | Unset = UNSET, display_name: str | None | Unset = UNSET, environment: Api.SessionEnvironment | None | Unset = UNSET, integration: Api.SessionIntegrationInput | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, profile: Api.SessionProfile | None | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
         """Start a session
 
-        Defaults to Lightspeed. Set engine to use an advertised agent. Sessions start unshared by
-        default. For Lightspeed, explicit metadata and retention override profile values, and the
-        default environment becomes active. Retrying an ID returns the session and restarts it if
-        stopped and without an integration. Failed Lightspeed setup closes a server-allocated ID.
+        Starts a session of Lightspeed's agent with a profile or a configuration, unshared by
+        default. Explicit metadata and retention override those of the profile. Retrying an ID
+        returns the session and restarts it if stopped and without an integration. If the start
+        fails, a server-allocated ID is closed. For an agent on a machine use
+        session/external/start.
 
         Args:
             access: Audience of the new session, set atomically with its creation. Absent means
                 unshared until `session/share`; a retry keeps the original.
-            config: Must match the selected engine. External overrides are stored at creation and
-                applied when the harness conversation runs.
+            config: A configuration of the session's own.
             delete_after_close_ms: Root-owned automatic soft deletion measured from close. Absent
                 inherits a profile default, explicit null keeps the tree, and a duration overrides
                 the profile.
             display_name: Cannot contain NUL.
-            engine: Immutable engine selection. A new session defaults to the Lightspeed core. A
-                named retry may omit the engine to observe the existing session.
+            environment: Where the session works, if not where its profile says.
             integration: Immutable lifecycle controller and workflow tools connecting this session
                 to outside workflows, admitted only when it is first created, with bound dispatch
-                stated explicitly. This document is not part of `SessionConfig` and cannot be
-                changed through `session/config/put`. Retrying an id with an integration requires
-                the same one, and a session started without one cannot gain one. Any retry of an
-                integrated session answers `sessionExecutionStopped` for a stopped workflow
+                stated explicitly. It can't be changed later. Retrying an id with an integration
+                requires the same one, and a session started without one cannot gain one. Any retry
+                of an integrated session answers `sessionExecutionStopped` for a stopped workflow
                 execution instead of restarting it.
             metadata: Descriptive key/value metadata, applied only when the session is first
                 created: at most 32 entries, keys 1..=64 bytes, values 1..=256 bytes, no control
                 characters, no `lightspeed.` prefix. It never affects routing, authority, or
                 selection; filter on it with `session/list`.
+            profile: The profile that the session uses. Excludes `config`. With neither, the session
+                has the defaults.
         """
         params: dict[str, Any] = {}
         if access is not UNSET:
@@ -986,8 +1046,8 @@ class GeneratedClient:
             params['deleteAfterCloseMs'] = delete_after_close_ms
         if display_name is not UNSET:
             params['displayName'] = display_name
-        if engine is not UNSET:
-            params['engine'] = engine
+        if environment is not UNSET:
+            params['environment'] = environment
         if integration is not UNSET:
             params['integration'] = integration
         if metadata is not UNSET:
@@ -1014,7 +1074,7 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.SessionReadResponse, await self._invoke('session/read', params, headers))
 
-    async def list_sessions(self, *, closed: bool | None | Unset = UNSET, cursor: str | None | Unset = UNSET, lifecycle_controlled: bool | None | Unset = UNSET, limit: int | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, parent: str | None | Unset = UNSET, subagent: bool | None | Unset = UNSET, trees: list[str] | Unset = UNSET, visible_to: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionListResponse:
+    async def list_sessions(self, *, closed: bool | None | Unset = UNSET, cursor: str | None | Unset = UNSET, lifecycle_controlled: bool | None | Unset = UNSET, limit: int | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, parent: str | None | Unset = UNSET, profile_id: Api.ProfileId | None | Unset = UNSET, subagent: bool | None | Unset = UNSET, trees: list[str] | Unset = UNSET, visible_to: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionListResponse:
         """List sessions
 
         Returns a cursor-paginated summary list ordered by most recent update, optionally narrowed
@@ -1031,6 +1091,7 @@ class GeneratedClient:
             metadata: Only sessions matching every entry (AND semantics). A non-empty value requires
                 an exact key/value pair; an empty value requires key presence.
             parent: Only sub-agent sessions this session delegated directly.
+            profile_id: Only sessions that use this profile, on whichever revision.
             subagent: Only sub-agent sessions (`true`), or only root sessions (`false`). Absent
                 lists both.
             trees: Only these root sessions and all their sub-agents.
@@ -1050,6 +1111,8 @@ class GeneratedClient:
             params['metadata'] = metadata
         if parent is not UNSET:
             params['parent'] = parent
+        if profile_id is not UNSET:
+            params['profileId'] = profile_id
         if subagent is not UNSET:
             params['subagent'] = subagent
         if trees is not UNSET:
@@ -1087,34 +1150,121 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.SessionMetadataPutResponse, await self._invoke('session/metadata/put', params, headers))
 
-    async def get_session_config_options(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionConfigOptionsResponse:
-        """Discover external session settings
+    async def put_session_config(self, session_id: str, *, config: Api.AgentConfig | None | Unset = UNSET, environment: Api.SessionEnvironment | None | Unset = UNSET, expected_config_revision: int | None | Unset = UNSET, profile: Api.SessionProfile | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
+        """Configure a session
 
-        Returns the harness's current settings and this session's saved overrides. May wake the
-        selected external agent. Requires an open external session.
-        """
-        params: dict[str, Any] = {}
-        params['sessionId'] = session_id
-        return cast(Api.SessionConfigOptionsResponse, await self._invoke('session/config/options', params, headers))
-
-    async def put_session_config(self, session_id: str, *, config: Api.SessionConfigDocument, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionConfigPutResponse:
-        """Replace session configuration
-
-        Replaces the idle session's config. Pass expectedConfigRevision to guard edits. Identical
-        writes preserve the revision. For a Lightspeed session, omitting the model keeps the current
-        model. Any omitted features are revoked, and new MCP attachments must be usable. Removing an
-        external option releases its override. The agent may keep its current value.
+        Gives the session a profile, at one revision or following the latest, or a configuration of
+        its own, and optionally another environment. Allowed at any time; the next run that starts
+        uses it. The model's provider and API kind stay fixed. What doesn't fit is refused and not
+        saved.
 
         Args:
-            expected_config_revision: Checked against the session's current config revision when
-                present; absent replaces unconditionally.
+            config: Replaces everything that the session had from its profile, also the machine of
+                the profile.
+            environment: Also choose where the session works, checked and saved together with the
+                rest. Absent keeps the session's own choice, and null removes it.
+            expected_config_revision: Refuse if `configRevision` of the session is another one;
+                absent replaces unconditionally.
         """
         params: dict[str, Any] = {}
-        params['config'] = config
+        if config is not UNSET:
+            params['config'] = config
+        if environment is not UNSET:
+            params['environment'] = environment
+        if expected_config_revision is not UNSET:
+            params['expectedConfigRevision'] = expected_config_revision
+        if profile is not UNSET:
+            params['profile'] = profile
+        params['sessionId'] = session_id
+        return cast(Api.SessionConfigPutResponse, await self._invoke('session/config/put', params, headers))
+
+    async def put_session_environment(self, session_id: str, *, environment: Api.SessionEnvironment | None, expected_config_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionEnvironmentPutResponse:
+        """Choose where a session works
+
+        Sets the session's machine, its directory, or both, from the next run that starts. With only
+        a directory, it stays on the machine of its profile. Null removes the choice, so that the
+        profile's counts again. Needs environmentUse in the profile or configuration. The machine
+        may still be starting, asleep or away. Commands on the former machine continue there.
+
+        Args:
+            environment: Null removes the session's own choice, so that the one of its profile
+                counts again.
+            expected_config_revision: Refuse if `configRevision` of the session is another one;
+                absent replaces unconditionally.
+        """
+        params: dict[str, Any] = {}
+        params['environment'] = environment
         if expected_config_revision is not UNSET:
             params['expectedConfigRevision'] = expected_config_revision
         params['sessionId'] = session_id
-        return cast(Api.SessionConfigPutResponse, await self._invoke('session/config/put', params, headers))
+        return cast(Api.SessionEnvironmentPutResponse, await self._invoke('session/environment/put', params, headers))
+
+    async def start_external_session(self, *, access: Api.AccessInput | None | Unset = UNSET, agent_id: str, delete_after_close_ms: int | None | Unset = UNSET, directory: str | None | Unset = UNSET, display_name: str | None | Unset = UNSET, environment_id: str, metadata: dict[str, str] | Unset = UNSET, options: dict[str, Api.ExternalOptionValue] | Unset = UNSET, session_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.SessionStartResponse:
+        """Start an external session
+
+        Starts a conversation with an agent that is installed on a machine, such as Claude Code or
+        Codex, unshared by default. environments/agents/list names them. Retrying an ID returns the
+        session. Runs, events and everything else work as in other sessions.
+
+        Args:
+            access: Audience of the new session. Absent means unshared until `session/share`; a
+                retry keeps the original.
+            agent_id: One of the agents that `environments/agents/list` names.
+            delete_after_close_ms: Hide the session this long after it was closed. Absent keeps it.
+            directory: Where the agent works. A relative one is below the root directory of the
+                machine, and absent means that directory. It can't be changed later.
+            display_name: Cannot contain NUL.
+            metadata: Like the metadata of `session/start`.
+            options: Options of the agent, by the ids that `session/external/read` names. Applied
+                when the conversation starts.
+            session_id: Retrying an id returns the session that is there.
+        """
+        params: dict[str, Any] = {}
+        if access is not UNSET:
+            params['access'] = access
+        params['agentId'] = agent_id
+        if delete_after_close_ms is not UNSET:
+            params['deleteAfterCloseMs'] = delete_after_close_ms
+        if directory is not UNSET:
+            params['directory'] = directory
+        if display_name is not UNSET:
+            params['displayName'] = display_name
+        params['environmentId'] = environment_id
+        if metadata is not UNSET:
+            params['metadata'] = metadata
+        if options is not UNSET:
+            params['options'] = options
+        if session_id is not UNSET:
+            params['sessionId'] = session_id
+        return cast(Api.SessionStartResponse, await self._invoke('session/external/start', params, headers))
+
+    async def read_external_session(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.ExternalSessionReadResponse:
+        """Read an external agent's options
+
+        Returns the options that the agent of the session offers with their current values, and
+        those that were set. May wake the machine. Requires an open external session.
+        """
+        params: dict[str, Any] = {}
+        params['sessionId'] = session_id
+        return cast(Api.ExternalSessionReadResponse, await self._invoke('session/external/read', params, headers))
+
+    async def put_external_session(self, session_id: str, *, expected_revision: int | None | Unset = UNSET, options: dict[str, Api.ExternalOptionValue], headers: HeadersInput | None = None) -> Api.ExternalSessionPutResponse:
+        """Set an external agent's options
+
+        Replaces the options that are set for the agent of an idle external session. Leaving one out
+        releases it, and the agent may keep its current value. The same options leave the revision
+        untouched.
+
+        Args:
+            expected_revision: Refuse if the options have another revision; absent replaces
+                unconditionally.
+        """
+        params: dict[str, Any] = {}
+        if expected_revision is not UNSET:
+            params['expectedRevision'] = expected_revision
+        params['options'] = options
+        params['sessionId'] = session_id
+        return cast(Api.ExternalSessionPutResponse, await self._invoke('session/external/put', params, headers))
 
     async def share_session(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionShareResponse:
         """Share a session with the universe
@@ -1275,22 +1425,6 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.ContextCompactResponse, await self._invoke('session/context/compact', params, headers))
 
-    async def apply_profile(self, session_id: str, *, expected_config_revision: int | None | Unset = UNSET, expected_tools_revision: int | None | Unset = UNSET, profile: Api.ProfileSource, headers: HeadersInput | None = None) -> Api.ProfileApplyResponse:
-        """Apply a profile to a session
-
-        Applies a named or inline profile's config, instructions, and environment setup to an
-        existing session; mutating profile sections require it to be open and idle. Pass current
-        revisions to guard concurrent changes.
-        """
-        params: dict[str, Any] = {}
-        if expected_config_revision is not UNSET:
-            params['expectedConfigRevision'] = expected_config_revision
-        if expected_tools_revision is not UNSET:
-            params['expectedToolsRevision'] = expected_tools_revision
-        params['profile'] = profile
-        params['sessionId'] = session_id
-        return cast(Api.ProfileApplyResponse, await self._invoke('session/profiles/apply', params, headers))
-
     async def list_session_skills(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SkillListResponse:
         """List available session skills
 
@@ -1302,26 +1436,6 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.SkillListResponse, await self._invoke('session/skills/list', params, headers))
 
-    async def activate_environment(self, session_id: str, environment_id: str, *, headers: HeadersInput | None = None) -> Api.SessionEnvironmentActivateResponse:
-        """Activate a session environment
-
-        Selects an attached, live universe environment for environment-targeted tools while the
-        session is idle.
-        """
-        params: dict[str, Any] = {}
-        params['environmentId'] = environment_id
-        params['sessionId'] = session_id
-        return cast(Api.SessionEnvironmentActivateResponse, await self._invoke('session/environments/activate', params, headers))
-
-    async def deactivate_environment(self, session_id: str, *, headers: HeadersInput | None = None) -> Api.SessionEnvironmentDeactivateResponse:
-        """Deactivate the session environment
-
-        Clears active environment selection without changing or closing the universe environment.
-        """
-        params: dict[str, Any] = {}
-        params['sessionId'] = session_id
-        return cast(Api.SessionEnvironmentDeactivateResponse, await self._invoke('session/environments/deactivate', params, headers))
-
     async def create_profile(self, *, profile: Api.AgentProfileInput, headers: HeadersInput | None = None) -> Api.ProfileCreateResponse:
         """Create an agent profile
 
@@ -1332,13 +1446,20 @@ class GeneratedClient:
         params['profile'] = profile
         return cast(Api.ProfileCreateResponse, await self._invoke('profiles/create', params, headers))
 
-    async def read_profile(self, profile_id: Api.ProfileId, *, headers: HeadersInput | None = None) -> Api.ProfileReadResponse:
+    async def read_profile(self, profile_id: Api.ProfileId, *, revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ProfileReadResponse:
         """Read an agent profile
 
-        Returns the complete profile document and current revision.
+        Returns the complete profile document, of the current revision or of an earlier one. The
+        revisions of a deleted profile stay readable.
+
+        Args:
+            revision: Absent reads the current revision. With a revision, a deleted profile can be
+                read too.
         """
         params: dict[str, Any] = {}
         params['profileId'] = profile_id
+        if revision is not UNSET:
+            params['revision'] = revision
         return cast(Api.ProfileReadResponse, await self._invoke('profiles/read', params, headers))
 
     async def list_profiles(self, *, headers: HeadersInput | None = None) -> Api.ProfileListResponse:
@@ -1352,8 +1473,10 @@ class GeneratedClient:
     async def put_profile(self, *, expected_revision: int | None | Unset = UNSET, profile: Api.AgentProfileInput, headers: HeadersInput | None = None) -> Api.ProfilePutResponse:
         """Create or replace an agent profile
 
-        Stores the complete profile document. Use expectedRevision from profiles/read when replacing
-        to prevent lost updates; absence writes unconditionally.
+        Saves the complete profile document as a new revision. If nothing changed, the current
+        revision stays. Earlier revisions stay readable; to go back, save one of them again. Use
+        expectedRevision from profiles/read when replacing to prevent lost updates; absence writes
+        unconditionally.
 
         Args:
             expected_revision: Checked only when the profile already exists; absent replaces (or
@@ -1368,12 +1491,31 @@ class GeneratedClient:
     async def delete_profile(self, profile_id: Api.ProfileId, *, headers: HeadersInput | None = None) -> Api.ProfileDeleteResponse:
         """Delete an agent profile
 
-        Deletes the catalog document; sessions previously created or configured from it retain their
-        materialized state.
+        Hides the profile, so that no session can start with it. Its revisions stay, and sessions
+        that were created or configured from it keep their configuration. Saving a profile under the
+        same ID continues its numbering.
         """
         params: dict[str, Any] = {}
         params['profileId'] = profile_id
         return cast(Api.ProfileDeleteResponse, await self._invoke('profiles/delete', params, headers))
+
+    async def list_profile_revisions(self, profile_id: Api.ProfileId, *, before: int | None | Unset = UNSET, limit: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ProfileRevisionListResponse:
+        """List the revisions of an agent profile
+
+        Returns the saved states of the profile, newest first, also of one that was deleted. Read a
+        state with profiles/read and its revision.
+
+        Args:
+            before: Only revisions older than this one. Pass nextBefore of the previous page.
+            limit: At most this many revisions, 50 unless given and never more than 200.
+        """
+        params: dict[str, Any] = {}
+        if before is not UNSET:
+            params['before'] = before
+        if limit is not UNSET:
+            params['limit'] = limit
+        params['profileId'] = profile_id
+        return cast(Api.ProfileRevisionListResponse, await self._invoke('profiles/revisions/list', params, headers))
 
     async def list_models(self, *, selectable_only: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ModelListResponse:
         """Discover available models
@@ -1402,24 +1544,31 @@ class GeneratedClient:
         params: dict[str, Any] = {}
         return cast(Api.ModelDefaultsResponse, await self._invoke('models/defaults/read', params, headers))
 
-    async def create_environment(self, *, display_name: str | None | Unset = UNSET, environment_id: str | None | Unset = UNSET, idle: Api.EnvironmentIdlePolicyView | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, provider_id: str, request_id: str, template_id: str, headers: HeadersInput | None = None) -> Api.EnvironmentCreateResponse:
+    async def create_environment(self, *, display_name: str | None | Unset = UNSET, environment_id: str | None | Unset = UNSET, idle: Api.EnvironmentIdlePolicyView | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, network: Api.EnvironmentNetworkInput | None | Unset = UNSET, provider_id: str, request_id: str, template_id: str, variables: dict[str, Api.EnvironmentVariableInput] | Unset = UNSET, workspaces: dict[str, Api.EnvironmentWorkspaceInput] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentCreateResponse:
         """Create an environment
 
         Creates a provisioned environment, attributed to the caller, from a template of a provider
         enabled for the universe. Idempotent per requestId: same inputs, same environment; others
         conflict. Provisioning until the target's first envd handshake, then open; idle overrides
-        the template default.
+        the template default. Variables, network and workspaces are in place before a command.
 
         Args:
-            environment_id: The id profiles and bindings use for the environment. Omit it to have
-                one allocated. An id already in use is a conflict.
+            environment_id: The id profiles use for the environment. Omit it to have one allocated.
+                An id already in use is a conflict.
             idle: Idle policy passed to the provider in place of the template's `idle`. The provider
                 runs the idle clock; it cannot be changed after create.
+            network: Where its programs may connect to, from their start. If the template cannot
+                enforce a `restricted` network, the environment becomes `failed` and nothing runs in
+                it. Omit it for an open one.
             provider_id: The provider to create the environment with; it must be available to the
                 universe.
             request_id: Stable caller-generated retry identity, unique inside the universe. Retrying
                 with identical inputs returns the same environment.
             template_id: The provider template to create the environment from.
+            variables: Variables the environment starts with, by name. Like `network`, they are set
+                when the environment is created; a retry changes neither.
+            workspaces: Workspaces that are folders on the machine, by workspace id. Commands wait
+                until each has been complete once.
         """
         params: dict[str, Any] = {}
         if display_name is not UNSET:
@@ -1430,9 +1579,15 @@ class GeneratedClient:
             params['idle'] = idle
         if metadata is not UNSET:
             params['metadata'] = metadata
+        if network is not UNSET:
+            params['network'] = network
         params['providerId'] = provider_id
         params['requestId'] = request_id
         params['templateId'] = template_id
+        if variables is not UNSET:
+            params['variables'] = variables
+        if workspaces is not UNSET:
+            params['workspaces'] = workspaces
         return cast(Api.EnvironmentCreateResponse, await self._invoke('environments/create', params, headers))
 
     async def read_environment(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentReadResponse:
@@ -1503,11 +1658,106 @@ class GeneratedClient:
         params['environmentId'] = environment_id
         return cast(Api.EnvironmentCloseResponse, await self._invoke('environments/close', params, headers))
 
+    async def start_environment_command(self, environment_id: str, command_id: str, *, argv: list[str], cwd: str | None | Unset = UNSET, env: dict[str, str] | Unset = UNSET, max_bytes: int | None | Unset = UNSET, secrets: Api.EnvironmentCommandSecrets | None | Unset = UNSET, stdin: str | None | Unset = UNSET, timeout_ms: int | None | Unset = UNSET, wait_ms: int | Unset = UNSET, wake: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentCommandStartResponse:
+        """Start a command
+
+        Runs one command on an environment, without a session, and waits up to waitMs for its end. A
+        repeated start with the same commandId and command answers the command that is there. Only
+        the machine keeps the result: fetch it within two hours. Retry environmentNotReady with
+        backoff, and operationPending with the same commandId.
+
+        Args:
+            command_id: Chosen by the caller, for this command alone: 1 to 120 letters, digits, `_`,
+                `-`, `.` or `:`, with a letter or digit first. Whoever repeats a start with the same
+                ID and command gets the command that is already there. Another command under the ID
+                is a conflict.
+            argv: The program and its arguments. No shell reads them.
+            cwd: Absolute directory on the machine; absent uses the daemon's default.
+            env: Counts before a variable of the environment with the same name.
+            max_bytes: Most output bytes to return; 65536 by default.
+            secrets: Which secrets of the environment the command gets: `all`, `none`, or their
+                names. Absent means `all`. Plain variables are always there.
+            stdin: Everything the command can read from its standard input.
+            timeout_ms: Stop the command after this time. Absent means no limit.
+            wait_ms: Wait this long for the end of the command, at most 30 seconds.
+            wake: Whether to wake a machine that is asleep. With false, nothing is started there,
+                and the answer says `unavailable`.
+        """
+        params: dict[str, Any] = {}
+        params['argv'] = argv
+        params['commandId'] = command_id
+        if cwd is not UNSET:
+            params['cwd'] = cwd
+        if env is not UNSET:
+            params['env'] = env
+        params['environmentId'] = environment_id
+        if max_bytes is not UNSET:
+            params['maxBytes'] = max_bytes
+        if secrets is not UNSET:
+            params['secrets'] = secrets
+        if stdin is not UNSET:
+            params['stdin'] = stdin
+        if timeout_ms is not UNSET:
+            params['timeoutMs'] = timeout_ms
+        if wait_ms is not UNSET:
+            params['waitMs'] = wait_ms
+        if wake is not UNSET:
+            params['wake'] = wake
+        return cast(Api.EnvironmentCommandStartResponse, await self._invoke('environments/commands/start', params, headers))
+
+    async def read_environment_command(self, environment_id: str, command_id: str, *, after: int | None | Unset = UNSET, max_bytes: int | None | Unset = UNSET, tail_bytes: int | None | Unset = UNSET, wait_ms: int | Unset = UNSET, wake: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentCommandReadResponse:
+        """Read a command
+
+        Returns the state of a command that environments/commands/start began and a page of its
+        output, from the beginning, from after, or the last tailBytes. Waits up to waitMs for its
+        end. Once its end was read with all output, the machine keeps the result for one more
+        minute.
+
+        Args:
+            after: Byte offset to read the output from, such as `output.next` of the page before.
+                Without it and `tailBytes`, the output is read from its beginning.
+            max_bytes: Most output bytes to return; 65536 by default.
+            tail_bytes: Read the last bytes of the output instead; excludes `after`.
+            wait_ms: Wait this long for the end of the command, at most 30 seconds.
+            wake: Whether to wake a machine that is asleep.
+        """
+        params: dict[str, Any] = {}
+        if after is not UNSET:
+            params['after'] = after
+        params['commandId'] = command_id
+        params['environmentId'] = environment_id
+        if max_bytes is not UNSET:
+            params['maxBytes'] = max_bytes
+        if tail_bytes is not UNSET:
+            params['tailBytes'] = tail_bytes
+        if wait_ms is not UNSET:
+            params['waitMs'] = wait_ms
+        if wake is not UNSET:
+            params['wake'] = wake
+        return cast(Api.EnvironmentCommandReadResponse, await self._invoke('environments/commands/read', params, headers))
+
+    async def cancel_environment_command(self, environment_id: str, command_id: str, *, force: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentCommandCancelResponse:
+        """Cancel a command
+
+        Asks a command and what it started to stop, and ends them by force after a grace period, or
+        at once with force. Returns the state right after that; read the command to see how it
+        ended. Wakes a sleeping machine.
+
+        Args:
+            force: End it at once, without a grace period.
+        """
+        params: dict[str, Any] = {}
+        params['commandId'] = command_id
+        params['environmentId'] = environment_id
+        if force is not UNSET:
+            params['force'] = force
+        return cast(Api.EnvironmentCommandCancelResponse, await self._invoke('environments/commands/cancel', params, headers))
+
     async def list_environment_templates(self, *, provider_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentTemplateListResponse:
         """List environment templates
 
         Reads templates live from the controllers of every provider available to the universe, or of
-        one provider: compute, power states, public ingress, and default idle policy.
+        one provider: compute, power states, public ingress, network rules, and default idle policy.
 
         Args:
             provider_id: Only this provider's templates; omit for every provider available to the
@@ -1690,40 +1940,149 @@ class GeneratedClient:
         params['sessionId'] = session_id
         return cast(Api.ContextReplaceResponse, await self._invoke('session/context/replace', params, headers))
 
-    async def bind_environment_credential(self, environment_id: str, env_name: str, *, source: Api.EnvironmentCredentialSourceView, headers: HeadersInput | None = None) -> Api.EnvironmentCredentialBindResponse:
-        """Bind a credential into an environment
+    async def put_environment_variables(self, environment_id: str, *, create_only: bool | Unset = UNSET, variables: dict[str, Api.EnvironmentVariableInput], headers: HeadersInput | None = None) -> Api.EnvironmentVariablePutResponse:
+        """Set environment variables
 
-        Maps an environment variable name to a retrievable credential or to a bindable model API key
-        provider's stored key, from one of the universe's vaults. Commands in the environment
-        receive the plain value, so a brokered credential and any other provider credential are
-        refused. The response names the source and its vault, never secret material.
+        Sets one or several variables that commands in the environment receive: plain values, or
+        secrets from a retrievable credential or a bindable model API key provider in one of the
+        universe's vaults. All or none are set; createOnly refuses names that exist. PATH, HOME and
+        names starting with LIGHTSPEED_ are refused. Secret material is never returned.
+
+        Args:
+            create_only: Refuse the request as a conflict if one of the names exists already.
+            variables: The variables to set, by name. Either all of them are set or none. Variables
+                that are not named stay as they are.
         """
         params: dict[str, Any] = {}
-        params['envName'] = env_name
+        if create_only is not UNSET:
+            params['createOnly'] = create_only
         params['environmentId'] = environment_id
-        params['source'] = source
-        return cast(Api.EnvironmentCredentialBindResponse, await self._invoke('environments/credentials/bind', params, headers))
+        params['variables'] = variables
+        return cast(Api.EnvironmentVariablePutResponse, await self._invoke('environments/variables/put', params, headers))
 
-    async def list_environment_credentials(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentCredentialListResponse:
-        """List environment credential bindings
+    async def list_environment_variables(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentVariableListResponse:
+        """List environment variables
 
-        Returns variable names and credential source handles for a universe environment; resolved
-        secret values are never returned.
+        Returns the environment's variables with their plain values or the source of their secret,
+        and why a variable cannot be delivered at the moment. Resolved secrets are never returned.
         """
         params: dict[str, Any] = {}
         params['environmentId'] = environment_id
-        return cast(Api.EnvironmentCredentialListResponse, await self._invoke('environments/credentials/list', params, headers))
+        return cast(Api.EnvironmentVariableListResponse, await self._invoke('environments/variables/list', params, headers))
 
-    async def unbind_environment_credential(self, environment_id: str, env_name: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentCredentialUnbindResponse:
-        """Unbind an environment credential
+    async def delete_environment_variable(self, environment_id: str, name: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentVariableDeleteResponse:
+        """Delete an environment variable
 
-        Removes one variable-to-credential mapping without deleting the credential or provider it
-        names.
+        Removes one variable without touching the credential or provider it names. Running programs
+        keep what they have.
         """
         params: dict[str, Any] = {}
-        params['envName'] = env_name
         params['environmentId'] = environment_id
-        return cast(Api.EnvironmentCredentialUnbindResponse, await self._invoke('environments/credentials/unbind', params, headers))
+        params['name'] = name
+        return cast(Api.EnvironmentVariableDeleteResponse, await self._invoke('environments/variables/delete', params, headers))
+
+    async def put_environment_workspaces(self, environment_id: str, *, create_only: bool | Unset = UNSET, force: bool | Unset = UNSET, workspaces: dict[str, Api.EnvironmentWorkspaceInput], headers: HeadersInput | None = None) -> Api.EnvironmentWorkspacePutResponse:
+        """Connect workspaces to an environment
+
+        Makes VFS workspaces folders on the machine that are kept the same, or changes such
+        connections. With access edit, changes on the machine go to the workspace too. All or none
+        are written. A new folder must be empty. The first sync wakes no sleeping machine. Switching
+        to read saves the machine's changes first, or is refused unless force is set.
+
+        Args:
+            create_only: Refuse the request as a conflict if one of them is connected already.
+            force: Switch from `edit` to `read` without a last sync, also while the machine is away,
+                cannot save everything, or is being disconnected. From then on, nothing that was
+                changed on the machine gets into the workspace. When the machine is back, its
+                versions of the workspace's files are replaced and kept as an earlier revision, and
+                its other files stay in the folder.
+            workspaces: The workspaces to connect, by workspace id. Either all of them are written
+                or none. Connections that are not named stay as they are.
+        """
+        params: dict[str, Any] = {}
+        if create_only is not UNSET:
+            params['createOnly'] = create_only
+        params['environmentId'] = environment_id
+        if force is not UNSET:
+            params['force'] = force
+        params['workspaces'] = workspaces
+        return cast(Api.EnvironmentWorkspacePutResponse, await self._invoke('environments/workspaces/put', params, headers))
+
+    async def list_environment_workspaces(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentWorkspaceListResponse:
+        """List an environment's connected workspaces
+
+        Returns the workspaces that are folders on the machine, whether each is up to date, and what
+        stays on the machine only.
+        """
+        params: dict[str, Any] = {}
+        params['environmentId'] = environment_id
+        return cast(Api.EnvironmentWorkspaceListResponse, await self._invoke('environments/workspaces/list', params, headers))
+
+    async def delete_environment_workspace(self, environment_id: str, workspace_id: str, *, force: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentWorkspaceDeleteResponse:
+        """Disconnect a workspace from an environment
+
+        Syncs a last time and ends the connection. The folder stays on the machine as an ordinary
+        one, and the workspace is kept. If the last sync is not possible, for example because the
+        machine is asleep, the call fails and the workspace stays connected; force disconnects it
+        without that sync.
+
+        Args:
+            force: Disconnect at once, without a last sync. What was changed on the machine and has
+                not been synced stays only there.
+        """
+        params: dict[str, Any] = {}
+        params['environmentId'] = environment_id
+        if force is not UNSET:
+            params['force'] = force
+        params['workspaceId'] = workspace_id
+        return cast(Api.EnvironmentWorkspaceDeleteResponse, await self._invoke('environments/workspaces/delete', params, headers))
+
+    async def list_workspace_environments(self, workspace_id: str, *, headers: HeadersInput | None = None) -> Api.VfsWorkspaceEnvironmentListResponse:
+        """List the environments a VFS workspace is connected to
+
+        Returns the machines that have the workspace as a folder, and whether each is up to date.
+        Connect and disconnect with environments/workspaces/put and environments/workspaces/delete.
+        """
+        params: dict[str, Any] = {}
+        params['workspaceId'] = workspace_id
+        return cast(Api.VfsWorkspaceEnvironmentListResponse, await self._invoke('vfs/workspaces/environments/list', params, headers))
+
+    async def read_environment_network(self, environment_id: str, *, headers: HeadersInput | None = None) -> Api.EnvironmentNetworkReadResponse:
+        """Read an environment's network
+
+        Returns where the environment's programs may connect to, and what its provider last reported
+        as active.
+        """
+        params: dict[str, Any] = {}
+        params['environmentId'] = environment_id
+        return cast(Api.EnvironmentNetworkReadResponse, await self._invoke('environments/network/read', params, headers))
+
+    async def update_environment_network(self, environment_id: str, *, access: Api.EnvironmentNetworkAccessView | None | Unset = UNSET, create_only: bool | Unset = UNSET, destinations: dict[str, Api.EnvironmentDestinationInput] | Unset = UNSET, remove_destinations: list[str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentNetworkUpdateResponse:
+        """Change an environment's network
+
+        Opens or restricts where programs may connect to, and sets or removes named destinations,
+        all at once. Applied while the machine runs; Lightspeed retries until its provider has it.
+        On a machine nothing can enforce it for, a restriction is stored and reported as not
+        enforced. Connections that are already open may continue.
+
+        Args:
+            access: Omit it to keep the current access.
+            create_only: Refuse the request as a conflict if one of the destinations to set exists
+                already.
+            destinations: Destinations to set, by name.
+            remove_destinations: Names of destinations to remove. Each must exist.
+        """
+        params: dict[str, Any] = {}
+        if access is not UNSET:
+            params['access'] = access
+        if create_only is not UNSET:
+            params['createOnly'] = create_only
+        if destinations is not UNSET:
+            params['destinations'] = destinations
+        params['environmentId'] = environment_id
+        if remove_destinations is not UNSET:
+            params['removeDestinations'] = remove_destinations
+        return cast(Api.EnvironmentNetworkUpdateResponse, await self._invoke('environments/network/update', params, headers))
 
     async def update_environment(self, environment_id: str, *, display_name: str | None | Unset = UNSET, metadata: dict[str, str] | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentUpdateResponse:
         """Update an environment
@@ -1752,8 +2111,8 @@ class GeneratedClient:
         Args:
             endpoint: `ws://`, `wss://` or `unix://` URL of an envd instance reachable from
                 Lightspeed.
-            environment_id: The id profiles and bindings use for the environment. Omit it to have
-                one allocated. An id already in use is a conflict.
+            environment_id: The id profiles use for the environment. Omit it to have one allocated.
+                An id already in use is a conflict.
             request_id: Stable caller-generated retry identity, unique inside the universe.
         """
         params: dict[str, Any] = {}
@@ -1776,7 +2135,7 @@ class GeneratedClient:
         metadata converge. The key and name are fixed. Conflict: an id or name in use.
 
         Args:
-            environment_id: The id profiles and bindings use for the environment.
+            environment_id: The id profiles use for the environment.
             name: The name the daemon registers under: 1 to 128 bytes without control characters,
                 unique among the open environments of the key. It cannot be changed afterwards.
             registration_key_id: The persistent registration key whose daemons may fill it. It
@@ -1797,8 +2156,8 @@ class GeneratedClient:
 
         Forgets the daemon bound to a declared environment and ends its connection, so another
         daemon identity may bind under the same key and name. The environment keeps its id, its
-        name, its credential bindings and every reference to it. No effect when no daemon is bound.
-        Refused for an environment that was not declared.
+        name, its variables and every reference to it. No effect when no daemon is bound. Refused
+        for an environment that was not declared.
         """
         params: dict[str, Any] = {}
         params['environmentId'] = environment_id
@@ -1867,56 +2226,6 @@ class GeneratedClient:
         params['providerId'] = provider_id
         params['templateId'] = template_id
         return cast(Api.EnvironmentTemplateReadResponse, await self._invoke('environments/templates/read', params, headers))
-
-    async def create_environment_jobs(self, environment_id: str, *, jobs: list[Api.SessionJobStartSpecInput], request_id: str, headers: HeadersInput | None = None) -> Api.EnvironmentJobCreateResponse:
-        """Create environment jobs
-
-        Starts a dependency-aware job group on one environment instance, injecting its configured
-        credentials at provider start. requestId is the retry identity; jobs are owned by the
-        instance, not a session. A powered-down environment wakes on its data route; the call fails
-        with environmentNotReady while it wakes or reconnects; retry with backoff.
-        """
-        params: dict[str, Any] = {}
-        params['environmentId'] = environment_id
-        params['jobs'] = jobs
-        params['requestId'] = request_id
-        return cast(Api.EnvironmentJobCreateResponse, await self._invoke('environments/jobs/create', params, headers))
-
-    async def read_environment_jobs(self, *, after: int | None | Unset = UNSET, jobs: list[Api.SessionJobHandleInput], max_bytes: int | None | Unset = UNSET, tail_bytes: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentJobReadResponse:
-        """Read environment jobs
-
-        Reads selected job handles with bounded output from a byte offset or the output tail;
-        continue from each entry's outputNext and poll on the returned status.
-
-        Args:
-            after: Byte offset to read each job's output from: a previous entry's `outputNext`.
-                Omitted with `tailBytes` omitted reads from the start.
-            max_bytes: Most output bytes per job; omit for the server's default page.
-            tail_bytes: Read each job's last `tailBytes` of output instead; excludes `after`.
-        """
-        params: dict[str, Any] = {}
-        if after is not UNSET:
-            params['after'] = after
-        params['jobs'] = jobs
-        if max_bytes is not UNSET:
-            params['maxBytes'] = max_bytes
-        if tail_bytes is not UNSET:
-            params['tailBytes'] = tail_bytes
-        return cast(Api.EnvironmentJobReadResponse, await self._invoke('environments/jobs/read', params, headers))
-
-    async def cancel_environment_jobs(self, *, force: bool | Unset = UNSET, jobs: list[Api.SessionJobHandleInput], scope: Api.SessionJobCancelScopeView | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentJobCancelResponse:
-        """Cancel environment jobs
-
-        Requests cancellation for selected jobs, optionally including dependents. Force is
-        provider-specific escalation; inspect each per-job result.
-        """
-        params: dict[str, Any] = {}
-        if force is not UNSET:
-            params['force'] = force
-        params['jobs'] = jobs
-        if scope is not UNSET:
-            params['scope'] = scope
-        return cast(Api.EnvironmentJobCancelResponse, await self._invoke('environments/jobs/cancel', params, headers))
 
     async def create_environment_registration_key(self, *, declared_only: bool | Unset = UNSET, display_name: str, ephemeral_disconnect_grace_ms: int | None | Unset = UNSET, expires_at_ms: int | None | Unset = UNSET, identity_mode: Api.EnvironmentIdentityModeView, max_active_environments: int | None | Unset = UNSET, offline_close_after_ms: int | None | Unset = UNSET, registration_key_id: str | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.EnvironmentRegistrationKeyCreateResponse:
         """Mint an environment registration key
@@ -2206,8 +2515,8 @@ class GeneratedClient:
         """Update a VFS workspace
 
         Moves the workspace head to an existing snapshot, which requires use of the workspace, and
-        updates its display name, which requires configuring it. Pass expectedRevision from a read
-        to prevent lost updates.
+        updates its display name, which requires configuring it. A new name alone keeps the
+        revision. Pass expectedRevision from a read to prevent lost updates.
         """
         params: dict[str, Any] = {}
         if display_name is not UNSET:
@@ -2217,6 +2526,64 @@ class GeneratedClient:
         params['snapshotRef'] = snapshot_ref
         params['workspaceId'] = workspace_id
         return cast(Api.VfsWorkspaceUpdateResponse, await self._invoke('vfs/workspaces/update', params, headers))
+
+    async def update_workspace_files(self, workspace_id: str, *, changes: list[Api.VfsWorkspaceFileChange], expected_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.VfsWorkspaceFilesUpdateResponse:
+        """Change files of a VFS workspace
+
+        Writes, removes and moves files without sending the others. Upload new contents first. All
+        changes become one revision or none, and none if they change nothing. Somebody else may
+        change other files at the same time. Say with expected what a path has to hold, and the call
+        fails with a conflict that names every path where something else is.
+
+        Args:
+            changes: Applied in this order, each to the result of those before it.
+            expected_revision: Fail if the workspace has another revision, whichever files changed.
+                Usually `expected` of each change is what you want.
+        """
+        params: dict[str, Any] = {}
+        params['changes'] = changes
+        if expected_revision is not UNSET:
+            params['expectedRevision'] = expected_revision
+        params['workspaceId'] = workspace_id
+        return cast(Api.VfsWorkspaceFilesUpdateResponse, await self._invoke('vfs/workspaces/files/update', params, headers))
+
+    async def list_workspace_revisions(self, workspace_id: str, *, before: int | None | Unset = UNSET, limit: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.VfsWorkspaceRevisionListResponse:
+        """List earlier states of a VFS workspace
+
+        Returns the states that the workspace had, newest first, with who made them and why. Read a
+        state with vfs/snapshots/read. A state is kept for 30 days after another one has replaced
+        it.
+
+        Args:
+            before: Only revisions older than this one. Pass nextBefore of the previous page.
+            limit: At most this many revisions, 50 unless given and never more than 200.
+        """
+        params: dict[str, Any] = {}
+        if before is not UNSET:
+            params['before'] = before
+        if limit is not UNSET:
+            params['limit'] = limit
+        params['workspaceId'] = workspace_id
+        return cast(Api.VfsWorkspaceRevisionListResponse, await self._invoke('vfs/workspaces/revisions/list', params, headers))
+
+    async def restore_workspace_revision(self, workspace_id: str, revision: int, *, expected_revision: int | None | Unset = UNSET, headers: HeadersInput | None = None) -> Api.VfsWorkspaceRevisionRestoreResponse:
+        """Restore an earlier state of a VFS workspace
+
+        Makes the state of an earlier revision the newest one, as a new revision. Nothing is lost:
+        the state before it stays in the list. Pass expectedRevision from a read to prevent lost
+        updates.
+
+        Args:
+            revision: The revision whose state becomes the newest one.
+            expected_revision: The current revision of the workspace, to fail if somebody changed
+                it.
+        """
+        params: dict[str, Any] = {}
+        if expected_revision is not UNSET:
+            params['expectedRevision'] = expected_revision
+        params['revision'] = revision
+        params['workspaceId'] = workspace_id
+        return cast(Api.VfsWorkspaceRevisionRestoreResponse, await self._invoke('vfs/workspaces/revisions/restore', params, headers))
 
     async def put_mcp_server(self, *, expected_revision: int | None | Unset = UNSET, server: Api.McpServerInput, headers: HeadersInput | None = None) -> Api.McpServerPutResponse:
         """Create or replace an MCP server record

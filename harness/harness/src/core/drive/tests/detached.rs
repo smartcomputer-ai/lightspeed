@@ -12,6 +12,9 @@ fn create(logged: &mut LoggedDrive, number: u64) -> PromiseId {
         payload_ref: None,
         error_ref: None,
         deadline_at_ms: None,
+        delivered: false,
+        notify: true,
+        summary: None,
     };
     logged.log.extend(
         commit_core_event_result(
@@ -29,6 +32,7 @@ fn resolution(promise_id: PromiseId) -> CoreAgentCommand {
         promise_id,
         resolution: PromiseResolution::Resolved {
             payload_ref: Some(BlobRef::from_bytes(b"payload")),
+            summary: None,
         },
     }
 }
@@ -89,7 +93,7 @@ fn preparation_preserves_accepted_identity_and_reconstructs_materialized_input()
         ..Default::default()
     };
     let run_id = RunId::new(1);
-    let prepare = CoreAgentCommand::PrepareDetachedRun {
+    let prepare = CoreAgentCommand::PrepareRun {
         run_id,
         input: input.clone(),
         model_facts: facts.clone(),
@@ -147,6 +151,29 @@ fn preparation_preserves_accepted_identity_and_reconstructs_materialized_input()
     logged.assert_replays(|_| {});
 }
 
+/// Logs from before other runs were prepared at their start don't say so on the event.
+#[test]
+fn an_older_detached_run_still_waits_for_its_input() {
+    let logged = started();
+    let mut entries = logged
+        .log
+        .iter()
+        .map(|entry| CoreAgentCodec.encode_entry(entry).unwrap())
+        .collect::<Vec<_>>();
+    for entry in &mut entries {
+        if entry.event.kind == crate::event_kind::RUN_ACCEPTED {
+            let run = entry.event.payload["run"]["accepted"]
+                .as_object_mut()
+                .expect("accepted run");
+            assert!(run.remove("prepare_at_start").is_some());
+        }
+    }
+    let mut replayed =
+        CoreAgentDrive::from_replayed(logged.drive.session_id().clone(), CoreAgentState::new());
+    replayed.resume_appended(entries).expect("the log replays");
+    assert_eq!(replayed.state(), logged.drive.state());
+}
+
 #[test]
 fn refused_preparation_leaves_the_run_for_failure_and_the_queue_usable() {
     let mut logged = started();
@@ -174,7 +201,7 @@ fn refused_preparation_leaves_the_run_for_failure_and_the_queue_usable() {
             CommandRejectionKind::InputTypeUnsupported,
         ),
     ] {
-        let command = CoreAgentCommand::PrepareDetachedRun {
+        let command = CoreAgentCommand::PrepareRun {
             run_id,
             input,
             model_facts,
@@ -188,6 +215,7 @@ fn refused_preparation_leaves_the_run_for_failure_and_the_queue_usable() {
     logged.admit(CoreAgentCommand::FailRun {
         run_id,
         message_ref: BlobRef::from_bytes(b"refused"),
+        kind: crate::RunFailureKind::Internal,
     });
     assert_eq!(logged.last_run().status, RunStatus::Failed);
     assert!(matches!(
@@ -242,6 +270,7 @@ fn only_the_matching_parked_await_consumes_a_detached_result() {
             &mut logged.drive,
             CoreAgentEvent::Promise(PromiseEvent::Detached {
                 promise_id: promise_id.clone(),
+                notify: true,
             }),
             76,
         )

@@ -46,7 +46,7 @@ const UNIVERSE_STATS_SELECT: &str = r#"
         (SELECT count(*) FROM vfs_workspaces w
             WHERE w.universe_id = u.universe_id) AS workspaces,
         (SELECT count(*) FROM agent_profiles p
-            WHERE p.universe_id = u.universe_id) AS profiles,
+            WHERE p.universe_id = u.universe_id AND p.deleted_at_ms IS NULL) AS profiles,
         COALESCE((SELECT sum(b.byte_len) FROM cas_blobs b
             WHERE b.universe_id = u.universe_id), 0)::bigint AS blob_bytes
     FROM universes u
@@ -297,6 +297,23 @@ async fn delete_universe_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     universe_id: Uuid,
 ) -> Result<bool, PgStoreError> {
+    // Each blob has several foreign keys to check, all with the plans from the start
+    // of the statement. If the statistics say that a table is nearly empty, each check
+    // reads all of it. Fresh ones only cost a sample.
+    let many_blobs: bool = sqlx::query_scalar(
+        "SELECT count(*) = 1000 FROM (
+             SELECT 1 FROM cas_blobs WHERE universe_id = $1 LIMIT 1000
+         ) AS sample",
+    )
+    .bind(universe_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if many_blobs {
+        // A role that doesn't own the tables gets a warning and goes on without them.
+        sqlx::query("ANALYZE cas_blobs, cas_blob_edges, cas_session_roots, cas_bot_event_roots")
+            .execute(&mut **tx)
+            .await?;
+    }
     sqlx::query("DELETE FROM cas_blob_edges WHERE universe_id = $1")
         .bind(universe_id)
         .execute(&mut **tx)
@@ -567,7 +584,7 @@ async fn begin_universe_deletion_locked(
                     'sessions', (SELECT count(*) FROM sessions WHERE universe_id = u.universe_id),
                     'bots', (SELECT count(*) FROM bots WHERE universe_id = u.universe_id),
                     'workspaces', (SELECT count(*) FROM vfs_workspaces WHERE universe_id = u.universe_id),
-                    'profiles', (SELECT count(*) FROM agent_profiles WHERE universe_id = u.universe_id),
+                    'profiles', (SELECT count(*) FROM agent_profiles WHERE universe_id = u.universe_id AND deleted_at_ms IS NULL),
                     'environments', jsonb_build_object(
                         'provisioned', (SELECT count(*) FROM environments WHERE universe_id = u.universe_id AND source_kind = 'provisioned'),
                         'registered', (SELECT count(*) FROM environments WHERE universe_id = u.universe_id AND source_kind = 'registered'),

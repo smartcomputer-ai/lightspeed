@@ -26,7 +26,7 @@ use credentials::{
     CredentialExposure, CredentialId, CredentialProviderId, CredentialProviderKind, SecretValue,
 };
 pub use environment_protocol::{
-    control::target::{PowerState, TargetPhase},
+    control::target::{MountAccess, PowerState, TargetMount, TargetPhase},
     idle::IdlePolicy,
 };
 use environment_protocol::{
@@ -42,6 +42,7 @@ use harness::{StringIdError, validate_general_string_id};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use thiserror::Error;
 use uuid::Uuid;
+pub use vfs::VfsWorkspaceId;
 
 /// Gateway policy. Providers route distinct browser origins, never users.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -128,7 +129,6 @@ macro_rules! registry_string_id {
 registry_string_id!(EnvironmentProviderId);
 registry_string_id!(EnvironmentProvisionRequestId);
 registry_string_id!(EnvironmentTemplateId);
-registry_string_id!(EnvironmentJobGroupId);
 registry_string_id!(EnvironmentRegistrationKeyId);
 registry_string_id!(EnvironmentDaemonId);
 
@@ -187,6 +187,10 @@ pub enum EnvironmentRegistryError {
         registration_key_id: String,
         limit: u32,
     },
+
+    /// Something is under way that has to end first.
+    #[error("{message}")]
+    Busy { message: String },
 
     #[error("environment registry store failure: {message}")]
     Store { message: String },
@@ -955,14 +959,66 @@ pub struct DaemonBuild {
     pub version: Option<String>,
     pub git_sha: Option<String>,
     pub protocol_version: u32,
+    /// Counts additions to the version; never compared.
+    pub protocol_revision: u32,
+    /// What the machine runs, as far as the daemon has said it.
+    #[serde(default)]
+    pub os: Option<DaemonOs>,
+}
+
+/// The operating system of a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonOs {
+    Linux,
+    Macos,
+    Windows,
+    Other,
+}
+
+impl DaemonOs {
+    const ALL: [Self; 4] = [Self::Linux, Self::Macos, Self::Windows, Self::Other];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Macos => "macos",
+            Self::Windows => "windows",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|os| os.as_str() == value)
+    }
+
+    /// The system in a Rust target, such as `x86_64-unknown-linux-musl`.
+    fn of_target(target: &str) -> Self {
+        let has = |part: &str| target.split('-').any(|each| each == part);
+        if has("linux") {
+            Self::Linux
+        } else if has("darwin") {
+            Self::Macos
+        } else if has("windows") {
+            Self::Windows
+        } else {
+            Self::Other
+        }
+    }
 }
 
 impl DaemonBuild {
-    pub fn from_implementation(implementation: &ImplementationInfo, protocol_version: u32) -> Self {
+    pub fn from_implementation(
+        implementation: &ImplementationInfo,
+        protocol_version: u32,
+        protocol_revision: u32,
+    ) -> Self {
         Self {
             version: implementation.version().map(str::to_owned),
             git_sha: implementation.git_sha().map(str::to_owned),
             protocol_version,
+            protocol_revision,
+            os: implementation.target().map(DaemonOs::of_target),
         }
     }
 
@@ -980,6 +1036,10 @@ pub struct ObservedTarget {
     /// Present only when `phase` is `active`.
     pub power: Option<PowerState>,
     pub message: Option<String>,
+    /// Folders of the host that the target sees.
+    pub mounts: Vec<TargetMount>,
+    /// The network as realized; `None` when the provider enforces none.
+    pub network: Option<NetworkObservation>,
     pub observed_at_ms: i64,
 }
 
@@ -1139,6 +1199,8 @@ pub enum EnvironmentWaitReason {
     Waking,
     /// The target runs but `envd` is not answering yet.
     Booting,
+    /// The host has no room to start the target right now.
+    Capacity,
 }
 
 impl EnvironmentWaitReason {
@@ -1148,13 +1210,18 @@ impl EnvironmentWaitReason {
             Self::Disconnected => "disconnected",
             Self::Waking => "waking",
             Self::Booting => "booting",
+            Self::Capacity => "capacity",
         }
     }
 }
 
+/// As people and agents read it.
 impl fmt::Display for EnvironmentWaitReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+        formatter.write_str(match self {
+            Self::Capacity => "the host has no room for another machine right now",
+            reason => reason.as_str(),
+        })
     }
 }
 
@@ -1217,6 +1284,7 @@ impl EnvironmentUse {
         match refusal {
             DataRouteRefusal::Waking {} => wait(EnvironmentWaitReason::Waking),
             DataRouteRefusal::Booting {} => wait(EnvironmentWaitReason::Booting),
+            DataRouteRefusal::Capacity {} => wait(EnvironmentWaitReason::Capacity),
             DataRouteRefusal::Provisioning {} => wait(EnvironmentWaitReason::Provisioning),
             DataRouteRefusal::Disconnected {} => wait(EnvironmentWaitReason::Disconnected),
             DataRouteRefusal::Away {} => Self::Gone {
@@ -1253,6 +1321,11 @@ impl EnvironmentRecord {
             EnvironmentSource::Provisioned(source) => Some(source),
             EnvironmentSource::External { .. } | EnvironmentSource::Registered(_) => None,
         }
+    }
+
+    /// The network the provider last reported as realized.
+    pub fn reported_network(&self) -> Option<&NetworkObservation> {
+        self.provisioned()?.observed.as_ref()?.network.as_ref()
     }
 
     pub fn registered(&self) -> Option<&RegisteredSource> {
@@ -1555,7 +1628,9 @@ pub fn clean_state_message(text: &str) -> Option<String> {
 /// Create a provisioned environment. The store checks that the provider
 /// exists (`NotFound`) and is bound to the universe (`InvalidInput`).
 /// The same `request_id` with identical inputs returns the stored row.
-/// Different inputs yield `AlreadyExists`.
+/// Different inputs yield `AlreadyExists`. The variables, the network and
+/// the workspaces are written together with the row; they may have changed since, so a retry
+/// neither compares nor writes them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateEnvironment {
     pub request_id: EnvironmentProvisionRequestId,
@@ -1565,10 +1640,53 @@ pub struct CreateEnvironment {
     pub idle: Option<IdlePolicy>,
     pub display_name: Option<String>,
     pub metadata: BTreeMap<String, String>,
+    pub variables: BTreeMap<String, EnvironmentVariableDraft>,
+    pub network: Option<EnvironmentNetworkDraft>,
+    /// Each with a path, because the store does not know the names of workspaces.
+    pub workspaces: BTreeMap<VfsWorkspaceId, EnvironmentWorkspaceDraft>,
     pub created_at_ms: i64,
 }
 
 impl CreateEnvironment {
+    /// The variables the new environment starts with.
+    pub fn variable_records(
+        &self,
+    ) -> Result<Vec<EnvironmentVariableRecord>, EnvironmentRegistryError> {
+        PutEnvironmentVariables {
+            environment_id: self.environment_id.clone(),
+            variables: self.variables.clone(),
+            create_only: false,
+            at_ms: self.created_at_ms,
+        }
+        .records(&[])
+    }
+
+    /// The network the new environment starts with.
+    pub fn network_record(
+        &self,
+    ) -> Result<Option<EnvironmentNetworkRecord>, EnvironmentRegistryError> {
+        self.network
+            .clone()
+            .map(|network| network.into_record(self.environment_id.clone(), self.created_at_ms))
+            .transpose()
+    }
+
+    /// The workspaces the new environment is connected to, with one of
+    /// `numbers` for each.
+    pub fn workspace_records(
+        &self,
+        numbers: &[u64],
+    ) -> Result<Vec<EnvironmentWorkspaceRecord>, EnvironmentRegistryError> {
+        PutEnvironmentWorkspaces {
+            environment_id: self.environment_id.clone(),
+            workspaces: self.workspaces.clone(),
+            create_only: false,
+            force: false,
+            at_ms: self.created_at_ms,
+        }
+        .records(&[], numbers)
+    }
+
     /// The validated record this create inserts: `provisioning`, due at
     /// once.
     pub fn record(&self) -> Result<EnvironmentRecord, EnvironmentRegistryError> {
@@ -2460,163 +2578,6 @@ pub struct EnvironmentPage {
 }
 
 // ---------------------------------------------------------------------------
-// Environment credentials
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvironmentCredentialRecord {
-    pub environment_id: EnvironmentId,
-    pub env_name: String,
-    pub source: EnvironmentCredentialSource,
-    pub created_at_ms: i64,
-    pub updated_at_ms: i64,
-}
-
-impl EnvironmentCredentialRecord {
-    pub fn validate(&self) -> Result<(), EnvironmentRegistryError> {
-        validate_env_name(&self.env_name)?;
-        validate_timestamps(self.created_at_ms, self.updated_at_ms)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PutEnvironmentCredential {
-    pub environment_id: EnvironmentId,
-    pub env_name: String,
-    pub source: EnvironmentCredentialSource,
-    pub created_at_ms: i64,
-}
-
-impl PutEnvironmentCredential {
-    pub fn into_record(self) -> EnvironmentCredentialRecord {
-        EnvironmentCredentialRecord {
-            environment_id: self.environment_id,
-            env_name: self.env_name,
-            source: self.source,
-            created_at_ms: self.created_at_ms,
-            updated_at_ms: self.created_at_ms,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum EnvironmentCredentialSource {
-    /// A retrievable credential; the broker mints or returns its
-    /// token for the machine's commands.
-    Credential {
-        credential_id: CredentialId,
-        /// The vault holding the credential, one of the universe's vaults.
-        vault_id: Uuid,
-    },
-    /// The stored API key of a model API key provider.
-    ProviderKey {
-        provider_id: CredentialProviderId,
-        /// The vault holding the provider, one of the universe's vaults.
-        vault_id: Uuid,
-    },
-}
-
-impl EnvironmentCredentialSource {
-    /// The vault the source's credential is read from.
-    pub fn vault_id(&self) -> Uuid {
-        match self {
-            Self::Credential { vault_id, .. } | Self::ProviderKey { vault_id, .. } => *vault_id,
-        }
-    }
-}
-
-/// Why a credential source may not supply a variable of an environment.
-///
-/// A bound value is handed to the commands of the machine in plain form, so
-/// binding is a way to read a credential. The sources that may be bound are
-/// therefore the ones whose plain value is already meant to leave the
-/// runtime: retrievable credentials, and the API key of a model provider.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
-pub enum EnvironmentCredentialSourceRefusal {
-    #[error(
-        "credential {credential_id} is brokered, so its value never leaves the runtime and it cannot be bound into an environment; create a credential with retrievable exposure and bind that one"
-    )]
-    BrokeredCredential { credential_id: CredentialId },
-
-    #[error(
-        "provider {provider_id} is a GitHub App, whose private key cannot be bound into an environment; bind a retrievable GitHub App installation credential instead, which supplies a short-lived installation token"
-    )]
-    GitHubAppProvider { provider_id: CredentialProviderId },
-
-    #[error(
-        "provider {provider_id} is not a model API key provider; only the stored API key of a model provider can be bound into an environment"
-    )]
-    NotModelApiKeyProvider { provider_id: CredentialProviderId },
-
-    #[error(
-        "provider {provider_id} does not allow its API key to be bound into an environment; whoever manages its vault can make it bindable"
-    )]
-    ProviderNotBindable { provider_id: CredentialProviderId },
-}
-
-/// A credential may be bound into an environment only when it is retrievable.
-/// Checked when the binding is made and again each time it is resolved, so
-/// a binding that predates the rule is refused too.
-pub fn require_bindable_credential(
-    credential_id: &CredentialId,
-    exposure: CredentialExposure,
-) -> Result<(), EnvironmentCredentialSourceRefusal> {
-    match exposure {
-        CredentialExposure::Retrievable => Ok(()),
-        CredentialExposure::Brokered => {
-            Err(EnvironmentCredentialSourceRefusal::BrokeredCredential {
-                credential_id: credential_id.clone(),
-            })
-        }
-    }
-}
-
-/// A provider's stored credential may be bound into an environment only
-/// when the provider is a model API key provider. This is the one source
-/// whose plain value reaches a machine without a retrievable credential: the key
-/// exists to call the model provider, and commands on the machine make the
-/// same calls. Any other provider credential is long-lived authority to
-/// mint tokens (a GitHub App private key) and stays in the runtime.
-///
-/// The provider must also be `bindable`: whoever manages a shared vault
-/// decides whether its keys reach the machines of the universes that have
-/// it.
-pub fn require_bindable_provider(
-    provider_id: &CredentialProviderId,
-    provider_kind: CredentialProviderKind,
-    bindable: bool,
-) -> Result<(), EnvironmentCredentialSourceRefusal> {
-    match provider_kind {
-        CredentialProviderKind::ModelApiKey if bindable => Ok(()),
-        CredentialProviderKind::ModelApiKey => {
-            Err(EnvironmentCredentialSourceRefusal::ProviderNotBindable {
-                provider_id: provider_id.clone(),
-            })
-        }
-        CredentialProviderKind::GitHubApp => {
-            Err(EnvironmentCredentialSourceRefusal::GitHubAppProvider {
-                provider_id: provider_id.clone(),
-            })
-        }
-        CredentialProviderKind::StaticToken
-        | CredentialProviderKind::McpOAuth
-        | CredentialProviderKind::CustomOAuth
-        | CredentialProviderKind::ModelOAuth
-        | CredentialProviderKind::ModelEndpoint => {
-            Err(EnvironmentCredentialSourceRefusal::NotModelApiKeyProvider {
-                provider_id: provider_id.clone(),
-            })
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListEnvironmentCredentials {
-    pub environment_id: EnvironmentId,
-}
-
-// ---------------------------------------------------------------------------
 // Store traits
 // ---------------------------------------------------------------------------
 
@@ -2809,23 +2770,6 @@ pub trait EnvironmentStore: Send + Sync {
     ) -> Result<EnvironmentRecord, EnvironmentRegistryError>;
 }
 
-#[async_trait]
-pub trait EnvironmentCredentialStore: Send + Sync {
-    async fn bind_credential(
-        &self,
-        record: PutEnvironmentCredential,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError>;
-    async fn list_credentials(
-        &self,
-        request: ListEnvironmentCredentials,
-    ) -> Result<Vec<EnvironmentCredentialRecord>, EnvironmentRegistryError>;
-    async fn unbind_credential(
-        &self,
-        environment_id: &EnvironmentId,
-        env_name: &str,
-    ) -> Result<EnvironmentCredentialRecord, EnvironmentRegistryError>;
-}
-
 pub fn template_record(
     value: &EnvironmentTemplate,
 ) -> Result<EnvironmentTemplateId, EnvironmentRegistryError> {
@@ -2842,6 +2786,12 @@ pub mod endpoint;
 pub use endpoint::{EndpointError, EndpointScheme, EnvironmentEndpoint, MAX_ENDPOINT_BYTES};
 mod memory;
 pub use memory::InMemoryEnvironmentRegistryStore;
+mod network;
+pub use network::*;
+mod variables;
+pub use variables::*;
+mod workspaces;
+pub use workspaces::*;
 
 fn invalid<T>(message: impl Into<String>) -> Result<T, EnvironmentRegistryError> {
     Err(invalid_error(message))
@@ -2935,19 +2885,6 @@ pub(crate) fn validate_nonnegative_i64(
 ) -> Result<(), EnvironmentRegistryError> {
     if value < 0 {
         return invalid(format!("{name} must be nonnegative"));
-    }
-    Ok(())
-}
-
-fn validate_env_name(value: &str) -> Result<(), EnvironmentRegistryError> {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return invalid("credential env_name must not be empty");
-    };
-    if !(first == '_' || first.is_ascii_alphabetic())
-        || chars.any(|value| !(value == '_' || value.is_ascii_alphanumeric()))
-    {
-        return invalid("credential env_name must match [A-Za-z_][A-Za-z0-9_]*");
     }
     Ok(())
 }

@@ -116,14 +116,9 @@ pub fn resolve(
                 Err(error) => return Err(error),
             };
             if prefers_patches && variant.operation() == BuiltinToolOperation::WriteFile {
-                let patch_name = if variant.logical_id().starts_with("vfs.") {
-                    "vfs_apply_patch"
-                } else {
-                    "apply_patch"
-                };
-                definition.description.get_or_insert_default().push_str(&format!(
-                    " Prefer {patch_name} for ordinary text edits. Use this tool for whole-file writes, including binary content and blob transfers."
-                ));
+                definition.description.get_or_insert_default().push_str(
+                    " Prefer apply_patch for ordinary text edits. Use this tool for whole-file writes, including binary content from a reference.",
+                );
             }
             resolved.push(ResolvedBuiltin {
                 name: definition.name.clone(),
@@ -226,7 +221,7 @@ pub fn resolve(
             .find(|definition| format!("concurrency.{}", definition.name) == name)
             .ok_or_else(|| unknown(id))?
         }
-        name if name.starts_with("environment.") => environment_control_tool_definitions(true)?
+        name if name.starts_with("environment.") => environment_control_tool_definitions()?
             .into_iter()
             .find(|definition| {
                 format!(
@@ -283,18 +278,12 @@ pub(crate) fn resolve_call_binding(
             return Ok(tool.with_one_shot(settings.one_shot).binding(target));
         }
     }
-    // Completions previously advertised canonical process and patch tools.
-    // Retried or parked calls retain their admitted identity, original name,
-    // settings, and model, including the one-shot execution restriction.
+    // Completions previously advertised the patch tool. Retried or parked calls
+    // retain their admitted identity, original name, settings, and model.
     if target.api_kind == ProviderApiKind::OpenAiCompletions
         && settings.presentation == BuiltinToolPresentation::ProviderDefault
         && let Some(tool) = BuiltinTool::from_logical_id(id.as_str())
-        && matches!(
-            tool.operation(),
-            BuiltinToolOperation::RunProcess
-                | BuiltinToolOperation::ContinueProcess
-                | BuiltinToolOperation::ApplyPatch
-        )
+        && tool.operation() == BuiltinToolOperation::ApplyPatch
         && tool.name_str() == exposed_name.as_str()
     {
         return Ok(tool.with_one_shot(settings.one_shot).binding(target));
@@ -341,7 +330,7 @@ mod tests {
             };
             for (id, name) in [
                 ("env.edit_file", "edit_file"),
-                ("vfs.edit_file", "vfs_edit_file"),
+                ("vfs.edit_file", "edit_file"),
             ] {
                 let id = ToolId::new(id);
                 let name = ToolName::new(name);
@@ -365,10 +354,8 @@ mod tests {
             settings: json!({}),
         };
         for (id, name) in [
-            ("env.run_process", "run_process"),
-            ("env.continue_process", "continue_process"),
             ("env.apply_patch", "apply_patch"),
-            ("vfs.apply_patch", "vfs_apply_patch"),
+            ("vfs.apply_patch", "apply_patch"),
         ] {
             let id = ToolId::new(id);
             let name = ToolName::new(name);
@@ -385,9 +372,10 @@ mod tests {
         }
         for (id, name) in [
             ("env.run_process", "Bash"),
-            ("env.run_process", "continue_process"),
+            ("env.run_process", "run_process"),
+            ("env.continue_process", "continue_process"),
             ("env.apply_patch", "vfs_apply_patch"),
-            ("vfs.apply_patch", "apply_patch"),
+            ("vfs.apply_patch", "vfs_apply_patch"),
             ("env.edit_file", "apply_patch"),
         ] {
             assert!(matches!(
@@ -395,27 +383,16 @@ mod tests {
                 Err(ToolError::UnsupportedCapability { .. })
             ));
         }
-        for (target, settings) in [
-            (target, json!({"presentation":"codex_like"})),
-            (
-                ToolTarget::api_kind(ProviderApiKind::OpenAiResponses),
-                json!({}),
+        // Anthropic never had this tool, so there is no earlier call to honor.
+        assert!(matches!(
+            resolve_call_binding(
+                &ToolId::new("env.apply_patch"),
+                &spec,
+                &ToolTarget::api_kind(ProviderApiKind::AnthropicMessages),
+                &ToolName::new("apply_patch")
             ),
-            (
-                ToolTarget::api_kind(ProviderApiKind::AnthropicMessages),
-                json!({}),
-            ),
-        ] {
-            assert!(matches!(
-                resolve_call_binding(
-                    &ToolId::new("env.run_process"),
-                    &BuiltinToolSpec { settings },
-                    &target,
-                    &ToolName::new("run_process")
-                ),
-                Err(ToolError::UnsupportedCapability { .. })
-            ));
-        }
+            Err(ToolError::UnsupportedCapability { .. })
+        ));
     }
 
     #[test]

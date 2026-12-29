@@ -1,5 +1,5 @@
-//! The execution primitive processes and jobs share: the command, its
-//! input, its output stream and its outcome.
+//! What a process runs and answers: the command, its input, its output
+//! stream and its outcome.
 //!
 //! **Output positions.** A handle's output is one byte stream: stdout,
 //! stderr and the PTY interleaved in arrival order. Positions are byte
@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    bytes::{ByteChunk, SecretString},
+    bytes::ByteChunk,
+    data::{folder::RequiredFolder, secret::SecretVariable},
     paths::EnvironmentPath,
     serde_util::{is_false, is_zero_u32},
 };
 
-/// What to run. Shared by `process/start` and `job/start`.
+/// What `process/start` runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -37,9 +38,22 @@ pub struct CommandSpec {
     /// Variables added to the daemon's scrubbed environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
-    /// Like `env`, but every value is redacted from the command's output.
+    /// Secrets and plain files, by variable name. Only secrets are masked
+    /// in the command's output. No name is also in `env`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub secret_env: BTreeMap<String, SecretString>,
+    pub secret_env: BTreeMap<String, SecretVariable>,
+    /// The names of all variables this environment delivers as files, also of
+    /// those that `secretEnv` leaves out here; one that `secretEnv` delivers
+    /// as a file and this list omits is `invalidParams`. Files of any other
+    /// name are removed before the start. Absent when the caller does not
+    /// know the complete list, in which case no file is removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_files: Option<Vec<String>>,
+    /// Connected folders that have to be in place. If one is not, the start is
+    /// `failedPrecondition` (`folderNotReady`), and nothing runs. Not part of
+    /// what makes two starts the same. Requires `capabilities.folder`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<RequiredFolder>,
     /// Standard input; none by default.
     #[serde(default, skip_serializing_if = "ExecInput::is_none")]
     pub input: ExecInput,
@@ -66,8 +80,7 @@ pub enum ExecInput {
     /// These bytes, then end of file. Written by a writer task after the
     /// output readers, the exit watcher and the deadline are in place.
     Bytes { data: ByteChunk },
-    /// A persistent pipe fed by `process/write` until closed. Processes
-    /// only; `job/start` refuses it with `invalidParams`.
+    /// A persistent pipe fed by `process/write` until closed.
     Pipe {},
 }
 
@@ -96,7 +109,7 @@ impl PtySize {
     pub const MAX_DIMENSION: u32 = 4096;
 }
 
-/// Which descriptor produced a chunk. Jobs never produce `pty`.
+/// Which descriptor produced a chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "camelCase")]
@@ -110,7 +123,7 @@ pub enum OutputStream {
 /// Contiguous output bytes from one stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct OutputChunk {
     /// Byte offset of the chunk's first byte in the combined output.
     pub offset: u64,
@@ -122,7 +135,7 @@ pub struct OutputChunk {
 /// return.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct OutputGap {
     pub offset: u64,
     pub omitted_bytes: u64,
@@ -132,6 +145,7 @@ pub struct OutputGap {
 /// Why a range of output cannot be returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(extend("x-lightspeed-unknown-value" = "unknown")))]
 #[serde(rename_all = "camelCase")]
 pub enum GapReason {
     /// Never delivered: dropped from the middle because retained output
@@ -140,16 +154,18 @@ pub enum GapReason {
     /// Already delivered through the daemon cursor (or acknowledged) and
     /// released since.
     Expired,
+    /// A reason this side does not know yet. The bytes cannot be returned.
+    #[serde(other)]
+    Unknown,
 }
 
-/// One page of a handle's output. Returned by `process/read` and in every
-/// `job/read` entry. A page holds at most
+/// One page of a process's output. A page holds at most
 /// [`MAX_PAGE_CHUNKS`](crate::limits::MAX_PAGE_CHUNKS) chunks and gaps
-/// together (for `job/read`, across all entries); one that reaches it ends
-/// early, and `next` says where to continue.
+/// together; one that reaches it ends early, and `next` says where to
+/// continue.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct OutputPage {
     /// In offset order, at most `maxBytes` of `data` in total.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -175,8 +191,8 @@ pub enum ReturnOn {
     Window,
     /// Return as soon as any output past the start position exists.
     AnyOutput,
-    /// Return only at the settled exit (for `job/read`: once every entry is
-    /// terminal), even if more than `maxBytes` of output accumulates.
+    /// Return only at the settled exit, even if more than `maxBytes` of
+    /// output accumulates.
     Exit,
 }
 
@@ -196,8 +212,7 @@ pub enum ExecState {
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
+    rename_all_fields = "camelCase"
 )]
 pub enum ExitStatus {
     /// Native exit status. Windows preserves all 32 bits by interpreting the
@@ -212,7 +227,7 @@ pub enum ExitStatus {
     },
 }
 
-/// Why the daemon stopped a process or job that did not exit on its own.
+/// Why the daemon stopped a process that did not exit on its own.
 /// Set only when the daemon signalled a root that was still running.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -220,11 +235,10 @@ pub enum ExitStatus {
 pub enum StoppedBy {
     /// `timeoutMs` expired; stopped using the advertised termination mode.
     Timeout,
-    /// `process/terminate` with `terminate`, or `job/cancel` without
-    /// `force`: stopped using the advertised termination mode.
+    /// `process/terminate` with `terminate`: stopped using the advertised
+    /// termination mode.
     Terminate,
-    /// `process/terminate` with `kill`, or `job/cancel` with `force`:
-    /// forced tree termination at once.
+    /// `process/terminate` with `kill`: forced tree termination at once.
     Kill,
 }
 
@@ -285,12 +299,12 @@ impl<'de> Deserialize<'de> for SignalName {
 }
 
 /// Processes of a command's group still alive after its root exited.
-/// Present only when there is at least one.
+/// Present only when there is at least one. They keep running and keep the
+/// environment's lifetime, and are reported until they exit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LeftoverReport {
-    pub disposition: LeftoverDisposition,
     /// At most [`MAX_LEFTOVER_PROCESSES`](crate::limits::MAX_LEFTOVER_PROCESSES),
     /// lowest pid first; never empty.
     pub processes: Vec<LeftoverProcess>,
@@ -299,23 +313,10 @@ pub struct LeftoverReport {
     pub omitted_process_count: u32,
 }
 
-/// What the daemon did with leftovers. The policies differ on purpose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase")]
-pub enum LeftoverDisposition {
-    /// Left running (processes): they keep the environment's lifetime and
-    /// are reported until they exit.
-    Kept,
-    /// Terminated when the job finished (jobs); the submitter should fix
-    /// its script's teardown.
-    Swept,
-}
-
 /// One leftover process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct LeftoverProcess {
     pub pid: u32,
     /// Command line when the platform exposes it, otherwise the executable

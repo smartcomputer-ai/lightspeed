@@ -19,6 +19,7 @@ use environment_protocol::{application::verify_ticket, limits::MIN_INTERMEDIARY_
 use tokio_tungstenite::{
     MaybeTlsStream, client_async, connect_async, tungstenite::client::IntoClientRequest as _,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::relay;
 
@@ -176,7 +177,9 @@ impl Relay<'_> {
                 upgrade.set_selected_protocol(protocol.clone());
             }
             return Ok(upgrade
-                .on_upgrade(move |socket| relay::proxy(idle, socket, guest))
+                .on_upgrade(move |socket| {
+                    relay::proxy(idle, socket, guest, CancellationToken::new())
+                })
                 .into_response());
         }
         if method == Method::CONNECT || headers.contains_key(header::UPGRADE) {

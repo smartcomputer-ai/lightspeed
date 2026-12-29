@@ -143,16 +143,16 @@ lightspeed model defaults clear agent-run
 
 | Default | Used for |
 | --- | --- |
-| `agent-run` | New sessions whose setup and profile name no model. |
+| `agent-run` | New sessions whose profile or configuration names no model. |
 | `speech-to-text` | Transcriptions that name no model. |
 
-For a new session, the model in the request comes first, then the profile's
-model, then the universe's `agent-run` default. If none is set, the session is
+For a new session, the model of its profile or its own configuration comes first, then
+the universe's `agent-run` default. If none is set, the session is
 refused with `modelDefaultUnset`. A connected provider alone does not set a
 default, and the deployment has none of its own.
 
-The session saves its model when it starts. Changing a default does not change
-existing sessions.
+A session whose profile names no model keeps the default that applied when it started.
+Changing a default does not change existing sessions.
 
 `defaults set` does not ask the provider whether the model exists. Add
 `--expected-revision` with the revision from `defaults read` if several people
@@ -161,10 +161,11 @@ faster.
 
 ## Change the model of a session
 
-You can switch to another model of the same provider and API kind while the
-session is idle. In the terminal chat, use `/model`. Through the API, name the
-model in `session/runs/start` for one run, or change the session's configuration
-to keep it.
+You can switch to another model of the same provider and API kind at any time. In
+the terminal chat, use `/model`. Through the API, name the [model of a single
+run](sessions-and-runs.md#choose-options-for-a-single-run) in `session/runs/start`. To
+keep another model, change the profile, or give the session a [configuration
+of its own](profiles-and-instructions.md#choose-a-profile-or-a-configuration-of-its-own).
 
 The provider and the API kind are fixed for the life of a session, because its
 conversation contains data in the provider's own format. Start a new session to
@@ -249,8 +250,8 @@ lightspeed credential revoke tracker-token
   the new value from its next request.
 - `revoke` makes the credential unusable. Every use of it fails from then on.
 - `--audience` limits the credential to this address and the paths below it.
-- `--retrievable` allows the plain value to leave the runtime, for example to a
-  [process on a machine](../environments/credentials.md). Without it, only the
+- `--retrievable` allows the plain value to leave the runtime, for example in a
+  [variable of an environment](../environments/variables.md). Without it, only the
   runtime uses the value, for its own requests. You cannot change this later.
 
 The runtime never returns a stored value.
@@ -306,4 +307,4 @@ explains how to create a shared vault and give it to a universe.
 | A compatible service cannot be reached | Test the address from the runtime's network, and check the API path. |
 | The provider refuses tools or parameters | Leave optional settings unset and grant fewer tools. Some Anthropic models refuse a forced tool choice. |
 | The provider refuses a request after a model switch | Switch back to the earlier model, or start a new session. |
-| A changed profile has no effect on a session | Apply the profile to the session. See [Profiles and instructions](profiles-and-instructions.md#apply-changes-deliberately). |
+| A changed profile has no effect on a session | The session stays on the revision that it started with. Move it to the new one, or let it follow. See [Profiles and instructions](profiles-and-instructions.md#change-it-later). |

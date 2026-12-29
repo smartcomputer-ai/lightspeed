@@ -393,20 +393,12 @@ fn lifecycle_event(at_ms: u64, kind: &'static str) -> UncommittedStoredEvent {
     let event = match kind {
         event_kind::LIFECYCLE_OPENED => {
             CoreAgentEvent::Lifecycle(harness::CoreAgentLifecycleEvent::Opened {
-                config: harness::SessionConfig {
-                    model: harness::ModelSelection {
-                        api_kind: harness::ProviderApiKind::OpenAiResponses,
-                        provider_id: "openai".to_owned(),
-                        model: "gpt-test".to_owned(),
-                    },
-                    generation: Default::default(),
-                    limits: Default::default(),
-                    context: harness::ContextConfig {
-                        input_limit_tokens: None,
-                        compaction: None,
-                    },
-                    features: Default::default(),
-                },
+                config: harness::SessionConfig::new(harness::ModelSelection {
+                    api_kind: harness::ProviderApiKind::OpenAiResponses,
+                    provider_id: "openai".to_owned(),
+                    model: "gpt-test".to_owned(),
+                }),
+                origin: Default::default(),
             })
         }
         event_kind::LIFECYCLE_CLOSED => {

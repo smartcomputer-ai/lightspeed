@@ -86,7 +86,8 @@ pub async fn expect_refusal(
 /// refusal on the way must conform ([`check_refusal`]), be a 503 and answer
 /// within [`MAX_DATA_ROUTE_HOLD_MS`]; the next dial follows its
 /// `Retry-After`. Returns the 503 refusals seen, in order: `waking` for a
-/// powered-down target the dial woke, `booting` while envd starts.
+/// powered-down target the dial woke, `booting` while envd starts,
+/// `capacity` while the host has no room.
 pub async fn await_upgrade(
     url: &str,
     options: ConnectOptions,

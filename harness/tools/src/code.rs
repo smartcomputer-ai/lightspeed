@@ -1,8 +1,6 @@
 //! Model contract and admission metadata for composed JavaScript tool calls.
 
-use std::collections::BTreeSet;
-
-use harness::{BlobRef, CodeModeLimits, ToolId};
+use harness::{BlobRef, CodeModeLimits};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -69,8 +67,6 @@ pub struct CodeExecutionContextV1 {
     pub parent_run_id: u64,
     pub source_ref: BlobRef,
     pub limits: CodeModeLimits,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_tools: Option<BTreeSet<ToolId>>,
 }
 
 impl CodeExecutionContextV1 {
@@ -87,20 +83,6 @@ impl CodeExecutionContextV1 {
             .map_err(|error| ToolError::InvalidRequest {
                 message: error.to_string(),
             })?;
-        if let Some(allowed) = &self.allowed_tools
-            && (allowed.len() > 4096
-                || allowed.iter().any(|name| {
-                    name.as_str().trim().is_empty()
-                        || name.as_str().len() > 512
-                        || matches!(name.as_str(), CODE_EXECUTE_TOOL_NAME | "code.execute")
-                }))
-        {
-            return Err(ToolError::InvalidRequest {
-                message:
-                    "invalid code execution tool allowlist; recursive execution is unavailable"
-                        .to_owned(),
-            });
-        }
         Ok(())
     }
 }
@@ -108,7 +90,7 @@ impl CodeExecutionContextV1 {
 pub fn code_execute_tool_definition() -> ToolResult<crate::runtime::FunctionDefinition> {
     Ok(crate::runtime::FunctionDefinition::new(
         CODE_EXECUTE_TOOL_NAME,
-        "Run a JavaScript async function body once. Call the session's granted tools with await tools.tool_name(arguments), or tools[\"tool_name\"](arguments); tool arguments and successful JSON values follow the ordinary tool contracts. JavaScript await waits for the call, not for work behind a returned promise ID. Use tools.await when available. Use text(value) for selected JSON output, await media(source, options) to show a supported image/PDF to the model, or await file(source, options) for a downloadable file attachment/link. Both helpers accept a full content reference, recorded media:/file: handle, tool-result descriptor, or explicit inline {text:...}, {json:...}, or {bytes:[0..255]}; a string always means a reference, never literal text or a path. Options are optional descriptive name/media_type metadata. Helpers return the admitted descriptor. They call the ordinary blob tools: media requires blob_read, file requires blob_info, and inline input additionally requires blob_put. Those calls use the same allowlist, call counts, and byte limits as tools calls. Only explicitly selected assets enter the outer result; text objects and return values never attach media/files. Await helpers to retain their output, and return a JSON value separately. Failed calls reject with kind, message, and optional value. There is no filesystem, network, module loading, TypeScript, or recursive code_execute; external effects must use tools. Unawaited calls are cancelled when the script finishes. Failure reports retain completed tool outcomes and earlier selected output; completed side effects are not rolled back and the whole script is not retried.",
+        "Run a JavaScript async function body once. Call the session's granted tools with await tools.tool_name(arguments), or tools[\"tool_name\"](arguments); tool arguments and successful JSON values follow the ordinary tool contracts. JavaScript await waits for the call, not for work behind a returned promise ID. Use tools.await when available. If that work may take longer than the script, return its promise ID and await it afterwards. Use text(value) for selected JSON output, await media(source, options) to show a supported image/PDF to the model, or await file(source, options) for a downloadable file attachment/link. Both helpers accept a full content reference, recorded media:/file: handle, tool-result descriptor, or explicit inline {text:...}, {json:...}, or {bytes:[0..255]}; a string always means a reference, never literal text or a path. Options are optional descriptive name/media_type metadata. Helpers return the admitted descriptor. They call the ordinary blob tools: media requires blob_read, file requires blob_info, and inline input additionally requires blob_put. Those calls use the same call counts and byte limits as tools calls. Only explicitly selected assets enter the outer result; text objects and return values never attach media/files. Await helpers to retain their output, and return a JSON value separately. Failed calls reject with kind, message, and optional value. There is no filesystem, network, module loading, TypeScript, or recursive code_execute; external effects must use tools. Unawaited calls are cancelled when the script finishes. Failure reports retain completed tool outcomes and earlier selected output; completed side effects are not rolled back and the whole script is not retried.",
         json!({
             "type": "object",
             "properties": {
@@ -236,24 +218,5 @@ mod tests {
             )
             .is_err()
         );
-    }
-
-    #[test]
-    fn empty_allowlist_is_valid_and_recursive_allowlist_is_rejected() {
-        let mut context = CodeExecutionContextV1 {
-            version: 1,
-            parent_session_id: "session".into(),
-            parent_run_id: 1,
-            source_ref: BlobRef::from_bytes(b"return 1"),
-            limits: Default::default(),
-            allowed_tools: Some(BTreeSet::new()),
-        };
-        context.validate().unwrap();
-        context
-            .allowed_tools
-            .as_mut()
-            .unwrap()
-            .insert(ToolId::new(CODE_EXECUTE_TOOL_NAME));
-        assert!(context.validate().is_err());
     }
 }

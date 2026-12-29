@@ -270,14 +270,14 @@ impl SubagentOriginAgent {
 
     pub fn permitted_by(
         &self,
-        policy: &crate::SubagentsFeature,
-        environments: Option<&crate::EnvironmentsFeature>,
+        policy: &crate::SubagentsConfig,
+        machine: Option<(&crate::SessionEnvironment, &crate::EnvironmentUse)>,
     ) -> bool {
         match self {
             Self::Profile { profile_id, .. } => policy.agent_allowed(profile_id),
-            Self::External { external } => {
-                policy.environment_agent_allowed(&external.environment_id, environments)
-            }
+            Self::External { external } => machine.is_some_and(|(environment, environment_use)| {
+                environment_use.agents && environment.environment_id == external.environment_id
+            }),
         }
     }
 }
@@ -2441,20 +2441,12 @@ mod tests {
         match kind {
             event_kind::LIFECYCLE_OPENED => {
                 CoreAgentEvent::Lifecycle(CoreAgentLifecycleEvent::Opened {
-                    config: crate::SessionConfig {
-                        model: crate::ModelSelection {
-                            api_kind: crate::ProviderApiKind::OpenAiResponses,
-                            provider_id: "openai".to_owned(),
-                            model: "gpt-test".to_owned(),
-                        },
-                        generation: Default::default(),
-                        limits: Default::default(),
-                        context: crate::ContextConfig {
-                            input_limit_tokens: None,
-                            compaction: None,
-                        },
-                        features: Default::default(),
-                    },
+                    origin: Default::default(),
+                    config: crate::SessionConfig::new(crate::ModelSelection {
+                        api_kind: crate::ProviderApiKind::OpenAiResponses,
+                        provider_id: "openai".to_owned(),
+                        model: "gpt-test".to_owned(),
+                    }),
                 })
             }
             event_kind::LIFECYCLE_CLOSED => {
@@ -2467,6 +2459,7 @@ mod tests {
                     source: crate::RunSource::Input { input: Vec::new() },
                     run_config: Default::default(),
                     model_facts: Default::default(),
+                    prepare_at_start: false,
                     config_revision: 0,
                     notify_on_terminal: Vec::new(),
                     requested_by: None,
@@ -2966,6 +2959,7 @@ mod tests {
                             source,
                             run_config: Default::default(),
                             model_facts: Default::default(),
+                            prepare_at_start: false,
                             config_revision: 0,
                             notify_on_terminal: Vec::new(),
                             requested_by: None,
@@ -4202,6 +4196,7 @@ mod tests {
                 source: crate::RunSource::Input { input: Vec::new() },
                 run_config: Default::default(),
                 model_facts: Default::default(),
+                prepare_at_start: false,
                 config_revision: 0,
                 notify_on_terminal: Vec::new(),
                 requested_by: None,

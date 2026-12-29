@@ -1,25 +1,27 @@
 //! Live coverage for run execution, retries, tool batches, cancellation,
 //! steering, queueing, and long drive sequences.
 
+#[path = "support/gated.rs"]
+mod gated;
 #[path = "runs_live/queued_steering.rs"]
 mod queued_steering;
+#[path = "runs_live/run_preparation.rs"]
+mod run_preparation;
 mod support;
 
 use std::time::Duration;
 
 use api::{
     AgentApiErrorKind, AgentApiService, ContextEntryKindView, ContextMessageRoleView, InputItem,
-    RunCancelParams, RunStartParams, RunStartSource, RunSteerParams, SessionConfig,
-    SessionEventsReadParams, SessionStartParams,
+    RunCancelParams, RunStartParams, RunStartSource, RunSteerParams, SessionEventsReadParams,
 };
-use api_projection::model_to_api;
 use harness::{ModelSelection, SessionId};
 use support::live::{
-    LIVE_TEST_LOCK, fake_worker_activities_for_run_control,
+    LIVE_TEST_LOCK, config_with_model, fake_worker_activities_for_run_control,
     fake_worker_activities_with_parallel_tool_calls,
     fake_worker_activities_with_refused_generations, fake_worker_activities_with_tool_rounds,
     fake_worker_activities_with_transient_llm_failures, final_assistant_text, live_workflow_handle,
-    read_run, require_storage_live_env, run_with_live_worker, start_text_run,
+    read_run, require_storage_live_env, run_with_live_worker, session_with, start_text_run,
     terminate_live_session, wait_for_terminal_run, wait_until,
 };
 use temporal_runtime::{gateway::GatewayAgentApi, pg_store_from_env};
@@ -240,32 +242,19 @@ async fn temporal_live_queued_runs_return_promptly_and_run_in_order() -> anyhow:
     .await
 }
 
-fn run_control_session_config(model: &ModelSelection, workspace_id: &str) -> SessionConfig {
-    // A read-only workspace attachment derives the VFS read tools, giving the
-    // fake model a function tool to call, so runs have a tool-call turn
-    // followed by a final turn.
-    SessionConfig {
-        model: Some(model_to_api(model)),
-        features: Some(api::FeaturesConfig {
-            vfs: Some(api::VfsFeature {
-                working_directory: None,
-                version: api::CURRENT_FEATURE_VERSION,
-                workspaces: vec![read_only_workspace(workspace_id)],
-                prompts: None,
-                skills: None,
-            }),
-            ..api::FeaturesConfig::default()
+/// Reading an attached workspace gives the fake model a function tool to call, so runs have
+/// a tool-call turn followed by a final turn.
+fn run_control_config(model: &ModelSelection, workspace_id: &str) -> api::AgentConfig {
+    api::AgentConfig {
+        workspaces: Some(api::Workspaces {
+            attached: vec![api::WorkspaceAttachment {
+                path: "/workspace".to_owned(),
+                workspace_id: workspace_id.to_owned(),
+                access: api::WorkspaceAccess::Read,
+            }],
+            ..Default::default()
         }),
-        ..SessionConfig::default()
-    }
-}
-
-fn read_only_workspace(workspace_id: &str) -> api::WorkspaceAttachment {
-    api::WorkspaceAttachment {
-        path: "/workspace".to_owned(),
-        workspace_id: Some(workspace_id.to_owned()),
-        snapshot_ref: None,
-        access: api::WorkspaceAccess::Read,
+        ..config_with_model(model)
     }
 }
 
@@ -286,25 +275,11 @@ async fn run_control_api(
             .create_vfs_workspace(api::VfsWorkspaceCreateParams::default())
             .await?
             .workspace;
-        run_control_session_config(&model, &workspace.workspace_id)
+        run_control_config(&model, &workspace.workspace_id)
     } else {
-        SessionConfig {
-            model: Some(model_to_api(&model)),
-            ..SessionConfig::default()
-        }
+        config_with_model(&model)
     };
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(config.into()),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(session_with(session_id, config)).await?;
     Ok(api)
 }
 
@@ -644,23 +619,10 @@ async fn run_oversized_text_live_client(
         .create_vfs_workspace(api::VfsWorkspaceCreateParams::default())
         .await?
         .workspace;
-    let mut config = run_control_session_config(&model, &workspace.workspace_id);
-    config.context = Some(api::ContextConfig {
-        input_limit_tokens: Some(4_000),
-        compaction: None,
-    });
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(config.into()),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    let mut config = run_control_config(&model, &workspace.workspace_id);
+    let options = &mut config.model.as_mut().expect("a model").options;
+    options.input_limit_tokens = Some(4_000);
+    api.start_session(session_with(&session_id, config)).await?;
     let oversized = || {
         vec![InputItem::Text {
             provenance_ref: None,
@@ -1041,17 +1003,10 @@ async fn run_parallel_tool_batch_live_client(
         .create_vfs_workspace(api::VfsWorkspaceCreateParams::default())
         .await?
         .workspace;
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(run_control_session_config(&model, &workspace.workspace_id).into()),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
+    api.start_session(session_with(
+        &session_id,
+        run_control_config(&model, &workspace.workspace_id),
+    ))
     .await?;
 
     let started = api
@@ -1163,18 +1118,8 @@ async fn run_transient_llm_retry_live_client(
         .with_task_queue(task_queue)
         .build();
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: None,
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(session_with(&session_id, api::AgentConfig::default()))
+        .await?;
 
     let started = api
         .start_run(RunStartParams {
@@ -1247,63 +1192,13 @@ async fn run_harness_refusal_live_client(
         .with_task_queue(task_queue)
         .build();
 
-    // A choice naming no tool is refused while the caller can still change it,
-    // before any run depends on it.
-    let dangling = SessionConfig {
-        generation: Some(api::GenerationConfig {
-            tool_choice: Some(api::ToolChoice::Specific {
-                tool_id: "typo".to_owned(),
-            }),
-            ..Default::default()
-        }),
-        ..SessionConfig::default()
-    };
-    let refused_session = SessionId::new(format!("{session_id}-dangling"));
-    let refused = api
-        .start_session(SessionStartParams {
-            engine: None,
-            access: None,
-            metadata: Default::default(),
-            session_id: Some(refused_session.as_str().to_owned()),
-            display_name: None,
-            config: Some(dangling.clone().into()),
-            profile: None,
-            delete_after_close_ms: None,
-            integration: None,
-        })
-        .await
-        .expect_err("session start refuses a dangling tool choice");
-    assert_eq!(refused.kind, AgentApiErrorKind::InvalidRequest, "{refused}");
-    assert!(refused.message.contains("typo"), "{refused}");
-    terminate_live_session(&client, &refused_session, "refusal live test cleanup").await;
-
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: None,
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(session_with(&session_id, api::AgentConfig::default()))
+        .await?;
     let temporal_run_id = live_workflow_handle(&client, &session_id)?
         .describe(WorkflowDescribeOptions::default())
         .await?
         .run_id()
         .to_owned();
-
-    let put = api
-        .put_session_config(api::SessionConfigPutParams {
-            session_id: session_id.as_str().to_owned(),
-            expected_config_revision: None,
-            config: dangling.into(),
-        })
-        .await
-        .expect_err("config put refuses a dangling tool choice");
-    assert_eq!(put.kind, AgentApiErrorKind::InvalidRequest, "{put}");
 
     let first = start_text_run(&api, &session_id, "this one is refused").await?;
     let first = wait_for_terminal_run(&api, &session_id, &first.id).await?;
@@ -1360,18 +1255,8 @@ async fn run_llm_retry_exhaustion_live_client(
         .with_task_queue(task_queue)
         .build();
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: None,
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(session_with(&session_id, api::AgentConfig::default()))
+        .await?;
 
     let first = api
         .start_run(RunStartParams {
@@ -1471,34 +1356,8 @@ async fn run_unbounded_hosted_run_live_client(
         .with_task_queue(task_queue)
         .build();
 
-    api.start_session(SessionStartParams {
-        engine: None,
-        access: None,
-        metadata: Default::default(),
-        session_id: Some(session_id.as_str().to_owned()),
-        display_name: None,
-        config: Some(
-            SessionConfig {
-                model: Some(model_to_api(&model)),
-                features: Some(api::FeaturesConfig {
-                    vfs: Some(api::VfsFeature {
-                        working_directory: None,
-                        version: api::CURRENT_FEATURE_VERSION,
-                        workspaces: Vec::new(),
-                        prompts: None,
-                        skills: None,
-                    }),
-                    ..api::FeaturesConfig::default()
-                }),
-                ..SessionConfig::default()
-            }
-            .into(),
-        ),
-        profile: None,
-        delete_after_close_ms: None,
-        integration: None,
-    })
-    .await?;
+    api.start_session(session_with(&session_id, config_with_model(&model)))
+        .await?;
     let initial_temporal_run_id = live_workflow_handle(&client, &session_id)?
         .describe(WorkflowDescribeOptions::default())
         .await?

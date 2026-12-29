@@ -213,7 +213,7 @@ export const DEVELOPMENT_DEFAULT_MODELS = {
     speechToText: { providerId: "openai", apiKind: "openai:audio-transcriptions", model: "gpt-transcribe" },
   },
   anthropic: {
-    agentRun: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-sonnet-5-5" },
+    agentRun: { providerId: "anthropic", apiKind: "anthropic:messages", model: "claude-opus-5-6" },
   },
 };
 

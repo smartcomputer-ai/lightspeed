@@ -15,6 +15,7 @@ use llm_runtime::{
 };
 use mcp::search::McpToolSearchQuery;
 use tokio::sync::Mutex;
+use tools::environment::variables::missing_variable_sentences;
 use url::Url;
 
 use crate::{
@@ -762,7 +763,7 @@ impl RuntimeMcpExecutor {
             )
             .await
             .map_err(|error| error.message)?;
-        let note = called.restarted.then(|| {
+        let restarted = called.restarted.then(|| {
             format!(
                 "Note: MCP server {} was started again for this call, because its earlier \
                  process had stopped. State that process held, such as open pages, \
@@ -770,7 +771,17 @@ impl RuntimeMcpExecutor {
                 called.server
             )
         });
-        completed_tool_call(called.result, note)
+        let missing = missing_variable_sentences(&called.missing_variables);
+        let missing = (!missing.is_empty()).then(|| {
+            format!(
+                "Note about MCP server {}: {} It keeps running like this until it is \
+                 started again.",
+                called.server,
+                missing.join(" ")
+            )
+        });
+        let notes: Vec<_> = restarted.into_iter().chain(missing).collect();
+        completed_tool_call(called.result, (!notes.is_empty()).then(|| notes.join("\n")))
     }
 
     /// The record a runtime call runs against. Its errors become model-visible
@@ -1533,6 +1544,13 @@ mod tests {
             _server_id: &mcp::McpServerId,
         ) -> Result<mcp::McpServerRecord, mcp::McpRegistryError> {
             Ok(server_input("http://127.0.0.1/mcp", true).into_record())
+        }
+
+        async fn read_servers(
+            &self,
+            _server_ids: &[mcp::McpServerId],
+        ) -> Result<Vec<mcp::McpServerRecord>, mcp::McpRegistryError> {
+            unreachable!("the cache tests only read one server")
         }
 
         async fn list_servers(

@@ -118,10 +118,7 @@ pub async fn run(runtime: DaemonRuntime) -> DaemonExit {
     let exit = serve(runtime.clone()).await;
     runtime.shutdown_servers().await;
     #[cfg(windows)]
-    {
-        runtime.processes().shutdown();
-        runtime.jobs().shutdown();
-    }
+    runtime.processes().shutdown();
     match (exit, on_closed) {
         (DaemonExit::EnvironmentClosed, OnClosed::Park) => park(&shutdown).await,
         (exit, _) => exit,
@@ -572,9 +569,8 @@ fn encode_reply(
     }
 }
 
-/// `initialize`: the version is compared before the strict decode, so a
-/// client of another version learns that rather than which field it sent
-/// that this daemon does not know.
+/// `initialize`: the version is compared before the params are decoded, so a
+/// client of another version learns that, and not which member is wrong.
 fn initialize(
     runtime: &DaemonRuntime,
     request: &Request,
@@ -903,6 +899,81 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn cancelling_a_start_ends_its_wait_and_still_answers_it() {
+        let (_temp, runtime) = runtime();
+        let mut client = initialized(&runtime).await;
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": "start", "method": "process/start", "params": {
+                "processId": "quiet",
+                "command": {"argv": crate::test_support::shell("sleep 30", "Start-Sleep -Seconds 30"), "timeoutMs": 60000},
+                "read": {"maxBytes": 1024, "waitMs": 30000, "returnOn": "exit"},
+            }}),
+        )
+        .await;
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": "start"}}),
+        )
+        .await;
+        let started = next_json(&mut client).await;
+        assert_eq!(started["id"], "start");
+        assert!(started["result"]["pid"].is_u64(), "{started}");
+        assert_eq!(started["result"]["read"]["state"], "running");
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": "kill", "method": "process/terminate", "params": {"processId": "quiet", "signal": "kill"}}),
+        )
+        .await;
+        assert_eq!(next_json(&mut client).await["result"]["running"], true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_open_connection_does_not_keep_the_environment_awake() {
+        let (_temp, runtime) = runtime();
+        let mut client = initialized(&runtime).await;
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": "start", "method": "process/start", "params": {
+                "processId": "short",
+                "command": {"argv": crate::test_support::shell("exit 0", "exit 0")},
+                "read": {"maxBytes": 0, "waitMs": 30000, "returnOn": "exit"},
+            }}),
+        )
+        .await;
+        assert_eq!(
+            next_json(&mut client).await["result"]["read"]["state"],
+            "exited"
+        );
+        // Neither the connection, its pings nor a look at a process count.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        client
+            .send(Message::Ping(Vec::new().into()))
+            .await
+            .expect("ping");
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": "wait", "method": "process/wait", "params": {
+                "processIds": ["short"], "waitMs": 30000,
+            }}),
+        )
+        .await;
+        assert_eq!(
+            next_json(&mut client).await["result"]["processes"][0]["kind"],
+            "exited"
+        );
+        send(
+            &mut client,
+            json!({"jsonrpc": "2.0", "id": "idle", "method": "env/getIdle"}),
+        )
+        .await;
+        let idle = next_json(&mut client).await["result"]["idleForMs"]
+            .as_u64()
+            .expect("idleForMs");
+        assert!(idle >= 100, "idle for {idle} ms");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn requests_beyond_the_concurrency_ceiling_are_busy() {
         let (_temp, runtime) = runtime();
         let mut client = initialized(&runtime).await;
@@ -946,6 +1017,8 @@ mod tests {
             json!({"jsonrpc": "2.0", "id": "kill", "method": "process/terminate", "params": {"processId": "quiet", "signal": "kill"}}),
         )
         .await;
+        // The connection must not close before the kill was delivered.
+        while next_json(&mut client).await["id"] != "kill" {}
     }
 
     /// A cursor read whose connection drops is cancelled and consumes

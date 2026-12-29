@@ -19,9 +19,17 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
-                "namespaceSelector": { "type": "object" },
-                "podSelector": { "type": "object" },
-                "ipBlock": { "type": "object", "required": ["cidr"] }
+                "namespaceSelector": { "$ref": "#/definitions/labelSelector" },
+                "podSelector": { "$ref": "#/definitions/labelSelector" },
+                "ipBlock": {
+                  "type": "object",
+                  "required": ["cidr"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "cidr": { "$ref": "#/definitions/cidr" },
+                    "except": { "type": "array", "items": { "$ref": "#/definitions/cidr" } }
+                  }
+                }
               }
             }
           },
@@ -39,6 +47,11 @@
           }
         }
       }
+    },
+    "networkPolicies": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": { "enforced": { "type": "boolean" } }
     },
     "applicationBaseUrl": {
       "type": "string",
@@ -94,6 +107,27 @@
     }
   },
   "definitions": {
+    "cidr": { "type": "string", "pattern": "^[0-9a-fA-F.:]+/[0-9]{1,3}$" },
+    "labelSelector": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "matchLabels": { "type": "object", "additionalProperties": { "type": "string" } },
+        "matchExpressions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["key", "operator"],
+            "additionalProperties": false,
+            "properties": {
+              "key": { "type": "string" },
+              "operator": { "enum": ["In", "NotIn", "Exists", "DoesNotExist"] },
+              "values": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
     "imagePullSecrets": {
       "type": "array",
       "items": {
