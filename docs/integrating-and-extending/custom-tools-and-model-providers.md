@@ -169,8 +169,9 @@ usage for that generation.
 
 Compatibility still needs validation. A service can accept one model request
 while rejecting tool schemas, media, or reasoning settings. The runtime also
-has targeted request adjustments for exact provider IDs such as `deepseek`
-and `openrouter`; assigning an arbitrary alias does not select those rules.
+has targeted request adjustments for exact provider IDs such as `deepseek`,
+`openrouter`, and `trustedrouter`; assigning an arbitrary alias does not select
+those rules.
 
 ## Add a native model integration
 
