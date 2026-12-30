@@ -385,8 +385,8 @@ async fn exercise_migrator(pool: &sqlx::PgPool) -> Result<(), String> {
     pool.execute(
         "INSERT INTO universes (universe_id, handle)
          VALUES ('00000000-0000-4000-8000-000000000001', 'checkpoint-cascade');
-         INSERT INTO sessions (universe_id, session_id, retention_root_session_id, created_at_ms, updated_at_ms)
-         SELECT universe_id, 'session', 'session', 1, 1 FROM universes;
+         INSERT INTO sessions (universe_id, session_id, retention_root_session_id, root_session_id, created_at_ms, updated_at_ms)
+         SELECT universe_id, 'session', 'session', 'session', 1, 1 FROM universes;
          INSERT INTO cas_blobs (universe_id, digest, byte_len, storage_kind, inline_bytes, created_at_ms, touched_at_ms)
          SELECT universe_id, repeat('a', 64), 0, 'inline', ''::bytea, 1, 1 FROM universes;
          INSERT INTO session_checkpoints (universe_id, session_id, through_seq, format_version, state_digest, byte_len, created_at_ms)
@@ -1320,6 +1320,229 @@ async fn exercise_workspace_revisions(pool: &sqlx::PgPool) -> Result<(), String>
     };
     if revisions != [expected] {
         return Err(format!("unexpected revisions: {revisions:?}"));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn existing_delegations_become_released_assignments_of_their_tree() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!("lightspeed_assignments_test_{}", Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_assignments(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("moving delegations failed: {message}"));
+}
+
+/// The last schema revision with a table for the delegations of sub-agents.
+const REVISION_BEFORE_ASSIGNMENTS: i64 = 27;
+
+async fn exercise_assignments(pool: &sqlx::PgPool) -> Result<(), String> {
+    migrate_through(pool, REVISION_BEFORE_ASSIGNMENTS).await?;
+    let universe_id = Uuid::new_v4();
+    // A tree of three, and a fork of the child, which is a root but is deleted with the tree.
+    pool.execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        r#"INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ('{universe_id}', 'tree', 1);
+         INSERT INTO sessions (universe_id, session_id, retention_root_session_id, head_seq, source_session_id, source_seq,
+                               origin_json, origin_root_session_id, origin_parent_session_id, created_at_ms, updated_at_ms)
+         VALUES ('{universe_id}', 'root', 'root', NULL, NULL, NULL, NULL, NULL, NULL, 1, 1),
+                ('{universe_id}', 'child', 'root', NULL, NULL, NULL, '{{}}', 'root', 'root', 1, 1),
+                ('{universe_id}', 'grandchild', 'root', NULL, NULL, NULL, '{{}}', 'root', 'child', 1, 1),
+                ('{universe_id}', 'fork', 'root', 1, 'child', 1, NULL, NULL, NULL, 1, 1);
+         INSERT INTO session_subagent_delegations (universe_id, execution_id, parent_session_id, child_session_id, submission_id, released)
+         VALUES ('{universe_id}', 'running', 'child', 'grandchild', 'subagent_run_1', false),
+                ('{universe_id}', 'ended', 'root', 'child', 'subagent_run_2', true),
+                ('{universe_id}', 'cancelled', 'root', NULL, NULL, true);"#
+    ))))
+    .await
+    .map_err(|error| format!("seed the tree: {error}"))?;
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate to the assignments: {error}"))?;
+
+    let roots: Vec<(String, String)> =
+        sqlx::query_as("SELECT session_id, root_session_id FROM sessions ORDER BY session_id")
+            .fetch_all(pool)
+            .await
+            .map_err(|error| error.to_string())?;
+    let expected = [
+        ("child", "root"),
+        ("fork", "fork"),
+        ("grandchild", "root"),
+        ("root", "root"),
+    ]
+    .map(|(session, root)| (session.to_owned(), root.to_owned()));
+    if roots != expected {
+        return Err(format!("unexpected roots: {roots:?}"));
+    }
+    let assignments: Vec<(String, String, String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT execution_id, caller_session_id, caller_root_session_id, target_session_id, released
+         FROM session_assignments ORDER BY execution_id",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    let expected = [
+        ("cancelled", "root", None),
+        ("ended", "root", Some("child")),
+        ("running", "child", Some("grandchild")),
+    ]
+    .map(|(execution, caller, target)| {
+        (
+            execution.to_owned(),
+            caller.to_owned(),
+            "root".to_owned(),
+            target.map(str::to_owned),
+            true,
+        )
+    });
+    if assignments != expected {
+        return Err(format!("unexpected assignments: {assignments:?}"));
+    }
+    // The shape of an origin stays protected without the column that was dropped.
+    if pool
+        .execute("UPDATE sessions SET origin_json = NULL WHERE session_id = 'child'")
+        .await
+        .is_ok()
+    {
+        return Err("a child must keep its origin".to_owned());
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires ./dev.sh infra or compatible Postgres env"]
+async fn stored_configurations_get_one_section_for_other_agents() {
+    let database_url = std::env::var("LIGHTSPEED_TEST_POSTGRES_URL")
+        .expect("LIGHTSPEED_TEST_POSTGRES_URL must be set; run ./dev.sh infra and source scripts/dev/env.sh");
+    let admin = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&database_url)
+        .await
+        .expect("connect to live Postgres");
+    let schema = format!("lightspeed_agents_test_{}", Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"CREATE SCHEMA "{schema}""#
+        ))))
+        .await
+        .expect("create isolated migration schema");
+    let options = PgConnectOptions::from_str(&database_url)
+        .expect("parse Postgres URL")
+        .options([("search_path", schema.as_str())]);
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect_with(options)
+        .await
+        .expect("connect to isolated migration schema");
+
+    let result = exercise_agent_settings(&pool).await;
+    pool.close().await;
+    admin
+        .execute(sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            r#"DROP SCHEMA "{schema}" CASCADE"#
+        ))))
+        .await
+        .expect("drop isolated migration schema");
+    result.unwrap_or_else(|message| panic!("moving the settings failed: {message}"));
+}
+
+/// The last schema revision with `subagents` in configurations.
+const REVISION_BEFORE_AGENT_SETTINGS: i64 = 28;
+
+async fn exercise_agent_settings(pool: &sqlx::PgPool) -> Result<(), String> {
+    migrate_through(pool, REVISION_BEFORE_AGENT_SETTINGS).await?;
+    let universe_id = Uuid::new_v4();
+    let cases = [
+        (
+            r#"{"instructions": "Lead", "subagents": {"agents": ["tester"], "maxDepth": 3}, "environmentUse": {"access": "exec", "skills": true, "agents": true}}"#,
+            r#"{"instructions": "Lead", "agents": {"profiles": ["tester"], "installed": "all", "maxDepth": 3}, "environmentUse": {"access": "exec", "skills": true}}"#,
+        ),
+        (
+            r#"{"environmentUse": {"access": "exec", "agents": true}}"#,
+            r#"{"environmentUse": {"access": "exec"}, "agents": {"installed": "all"}}"#,
+        ),
+        (
+            r#"{"environmentUse": {"access": "exec", "agents": false}, "subagents": {}}"#,
+            r#"{"environmentUse": {"access": "exec"}, "agents": {}}"#,
+        ),
+        (
+            r#"{"environmentUse": {"access": "read"}}"#,
+            r#"{"environmentUse": {"access": "read"}}"#,
+        ),
+    ];
+    sqlx::query(
+        "INSERT INTO universes (universe_id, handle, created_at_ms) VALUES ($1, 'agents', 1)",
+    )
+    .bind(universe_id)
+    .execute(pool)
+    .await
+    .map_err(|error| error.to_string())?;
+    for (index, (old, _)) in cases.iter().enumerate() {
+        let id = format!("case-{index}");
+        for statement in [
+            "INSERT INTO agent_profiles (universe_id, profile_id, current_revision, created_at_ms, updated_at_ms) VALUES ($1, $2, 1, 1, 1) RETURNING $3::jsonb",
+            "INSERT INTO agent_profile_revisions (universe_id, profile_id, revision, document_json, saved_at_ms) VALUES ($1, $2, 1, $3::jsonb, 1)",
+            "INSERT INTO sessions (universe_id, session_id, root_session_id, retention_root_session_id, created_at_ms, updated_at_ms) VALUES ($1, $2, $2, $2, 1, 1) RETURNING $3::jsonb",
+            "INSERT INTO session_configs (universe_id, session_id, config_json, model_provider_id, model_api_kind, model, revision, updated_at_ms) VALUES ($1, $2, $3::jsonb, 'openai', 'openai:responses', 'test', 1, 1)",
+        ] {
+            sqlx::query(statement)
+                .bind(universe_id)
+                .bind(&id)
+                .bind(old)
+                .execute(pool)
+                .await
+                .map_err(|error| format!("{statement}: {error}"))?;
+        }
+    }
+
+    PgStore::migrate(pool)
+        .await
+        .map_err(|error| format!("migrate the settings: {error}"))?;
+
+    for (index, (old, new)) in cases.iter().enumerate() {
+        let expected: serde_json::Value = serde_json::from_str(new).unwrap();
+        for query in [
+            "SELECT document_json FROM agent_profile_revisions WHERE profile_id = $1",
+            "SELECT config_json FROM session_configs WHERE session_id = $1",
+        ] {
+            let stored: serde_json::Value = sqlx::query_scalar(query)
+                .bind(format!("case-{index}"))
+                .fetch_one(pool)
+                .await
+                .map_err(|error| error.to_string())?;
+            if stored != expected {
+                return Err(format!("{old} became {stored}, not {expected}"));
+            }
+        }
     }
     Ok(())
 }

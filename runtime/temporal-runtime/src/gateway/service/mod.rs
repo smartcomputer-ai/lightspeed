@@ -1,6 +1,7 @@
 //! `api` gateway for the Temporal-backed agent workflow.
 
 mod agent_messages;
+pub(crate) mod agent_tools;
 pub(crate) mod api_config;
 pub(crate) mod authorization;
 mod blobs;
@@ -473,12 +474,22 @@ fn caller_submission_id(value: String) -> Result<SubmissionId, AgentApiError> {
         || id
             .as_str()
             .starts_with(harness::QUEUED_STEERING_SUBMISSION_PREFIX)
+        || id.as_str().starts_with(harness::SUBAGENT_SUBMISSION_PREFIX)
     {
         return Err(AgentApiError::invalid_request(
             "submission id uses a reserved internal delivery prefix",
         ));
     }
     Ok(id)
+}
+
+/// The runtime names the run of an assignment itself.
+fn run_submission_id(value: String, assignment: bool) -> Result<SubmissionId, AgentApiError> {
+    if assignment && value.starts_with(harness::SUBAGENT_SUBMISSION_PREFIX) {
+        return SubmissionId::try_new(value)
+            .map_err(|error| AgentApiError::internal(format!("invalid submission id: {error}")));
+    }
+    caller_submission_id(value)
 }
 
 fn duplicate_submission_error(submission_id: &SubmissionId) -> AgentApiError {
@@ -1000,13 +1011,14 @@ impl GatewayAgentApi {
                 .await;
         }
         let loaded = self.load_core_state(record).await?;
+        let assignment = assignment_notifications.is_some();
         let notify_on_terminal = run_terminal_notify_intents(
             loaded.state.workflow_tools.lifecycle_controller.as_ref(),
             notify_on_terminal,
             assignment_notifications.unwrap_or_default(),
         )?;
         let submission_id = match submission_id {
-            Some(submission_id) => caller_submission_id(submission_id)?,
+            Some(submission_id) => run_submission_id(submission_id, assignment)?,
             None => self.allocate_submission_id(),
         };
         let session_config = loaded.state.lifecycle.config.as_ref().ok_or_else(|| {
@@ -1246,12 +1258,21 @@ impl GatewayAgentApi {
             return self.external_session_page(record, run_limit).await;
         }
         let loaded = self.load_core_state(record).await?;
+        self.project_core_session_page(&loaded, run_limit).await
+    }
+
+    async fn project_core_session_page(
+        &self,
+        loaded: &LoadedSession,
+        run_limit: usize,
+    ) -> Result<(SessionView, Option<api::RunId>, bool), AgentApiError> {
+        let session_id = &loaded.record.session_id;
         let retention_root = self.load_retention_root(&loaded.record).await?;
         let retention = session_retention_view(&loaded.record, &retention_root);
         let access = self
             .access_summary(&ResourceRef::Session(session_id.as_str().to_owned()))
             .await?;
-        let chosen = self.chosen_config(&loaded).await?;
+        let chosen = self.chosen_config(loaded).await?;
         self.projector()
             .project_session(ProjectSession {
                 chosen,
@@ -1657,7 +1678,7 @@ fn run_terminal_notify_intents(
 }
 
 fn is_core_subagent_binding(binding: &harness::WorkflowToolBinding) -> bool {
-    tools::subagents::is_subagent_workflow_tool_id(binding.definition.workflow_tool_id.as_str())
+    tools::agents::is_subagent_workflow_tool_id(binding.definition.workflow_tool_id.as_str())
 }
 
 fn validate_code_deadline_for_existing_bindings(
@@ -2085,7 +2106,6 @@ impl AgentApiService for GatewayAgentApi {
         }
         self.start_session_internal(
             params,
-            false,
             false,
             workflow_tools,
             session_lifecycle::StoppedExecution::Restart,

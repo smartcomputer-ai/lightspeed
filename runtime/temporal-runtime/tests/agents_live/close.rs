@@ -8,17 +8,21 @@ use tools::agent_close::AGENT_CLOSE_TOOL_NAME;
 const OUTSTANDING: &str = "still has an outstanding assignment";
 
 /// Briefs: `CLOSE_CHILD_FLOW <child> <grandchild>` for the parent,
-/// `SLOW_AGENT_RUN <grandchild>` for the child, which holds its assignment
+/// `SLOW_AGENT_START <grandchild>` for the child, which holds its assignment
 /// open for a while before it runs a grandchild, and `USE_CLOSED_CHILD <id>`
 /// for a follow-up assignment to a closed child.
 pub(super) fn handles(brief: &str) -> bool {
-    ["CLOSE_CHILD_FLOW ", "SLOW_AGENT_RUN ", "USE_CLOSED_CHILD "]
-        .iter()
-        .any(|prefix| brief.starts_with(prefix))
+    [
+        "CLOSE_CHILD_FLOW ",
+        "SLOW_AGENT_START ",
+        "USE_CLOSED_CHILD ",
+    ]
+    .iter()
+    .any(|prefix| brief.starts_with(prefix))
 }
 
 pub(super) async fn generate(
-    model: &SubagentScriptedLlm,
+    model: &ScriptedAgentLlm,
     request: &LlmGenerationRequest,
     brief: &str,
 ) -> Result<LlmGenerationResult, CoreAgentIoError> {
@@ -33,11 +37,10 @@ pub(super) async fn generate(
             continue;
         }
         let tool = [
-            AGENT_DELEGATE_TOOL_NAME,
-            AGENT_RUN_TOOL_NAME,
+            AGENT_START_TOOL_NAME,
+            AGENT_ASSIGN_TOOL_NAME,
             AGENT_CLOSE_TOOL_NAME,
             AWAIT_TOOL_NAME,
-            "agent_list",
         ]
         .into_iter()
         .find(|name| call_id.as_str().starts_with(&format!("{name}_call_")))
@@ -51,8 +54,11 @@ pub(super) async fn generate(
     }
     let call = |name, arguments| model.tool_calls_result(request, vec![(name, arguments)]);
 
-    if let Some(grandchild) = brief.strip_prefix("SLOW_AGENT_RUN ") {
-        if let Some((_, result)) = results.first() {
+    if let Some(grandchild) = brief.strip_prefix("SLOW_AGENT_START ") {
+        if let Some(wait) = model.await_started(request).await? {
+            return Ok(wait);
+        }
+        if let Some((_, result)) = results.last() {
             return model
                 .final_result(request, format!("child done: {result}"))
                 .await;
@@ -60,8 +66,8 @@ pub(super) async fn generate(
         // Keep the assignment outstanding while the parent tries to close.
         tokio::time::sleep(Duration::from_secs(8)).await;
         return call(
-            AGENT_RUN_TOOL_NAME,
-            json!({"agent": grandchild, "input": "CHILD_TASK 0", "label": "grandchild"}),
+            AGENT_START_TOOL_NAME,
+            json!({"profile": grandchild, "input": "CHILD_TASK 0", "label": "grandchild"}),
         )
         .await;
     }
@@ -70,8 +76,8 @@ pub(super) async fn generate(
             return model.final_result(request, result.clone()).await;
         }
         return call(
-            AGENT_RUN_TOOL_NAME,
-            json!({"child_session_id": child, "input": "CHILD_TASK 1"}),
+            AGENT_ASSIGN_TOOL_NAME,
+            json!({"session_id": child, "input": "CHILD_TASK 1"}),
         )
         .await;
     }
@@ -81,30 +87,20 @@ pub(super) async fn generate(
         .ok_or_else(|| io_error(format!("unexpected close brief: {brief}")))?;
     let Some((_, ack)) = results.first() else {
         return call(
-            AGENT_DELEGATE_TOOL_NAME,
+            AGENT_START_TOOL_NAME,
             json!({
-                "agent": child_profile,
-                "input": format!("SLOW_AGENT_RUN {grandchild_profile}"),
+                "profile": child_profile,
+                "input": format!("SLOW_AGENT_START {grandchild_profile}"),
                 "label": "closable child"
             }),
         )
         .await;
     };
     let promise = parse_reply_promise(ack).ok_or_else(|| io_error(format!("no promise: {ack}")))?;
-    // The spawned child appears in the listing once its session exists.
-    let child = results
-        .iter()
-        .filter(|(tool, _)| *tool == "agent_list")
-        .find_map(|(_, listing)| listed_child(listing));
-    let Some(child) = child else {
-        if results.len() > 60 {
-            return Err(io_error("the delegated child never appeared in agent_list"));
-        }
-        if results.len() > 1 {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-        return call("agent_list", json!({})).await;
-    };
+    let child = serde_json::from_str::<serde_json::Value>(ack)
+        .ok()
+        .and_then(|ack| ack["session_id"].as_str().map(str::to_owned))
+        .ok_or_else(|| io_error(format!("no session: {ack}")))?;
     let closes: Vec<_> = results
         .iter()
         .filter(|(tool, _)| *tool == AGENT_CLOSE_TOOL_NAME)
@@ -115,7 +111,7 @@ pub(super) async fn generate(
         .find(|(tool, _)| *tool == AWAIT_TOOL_NAME)
         .map(|(_, text)| text.as_str());
     match (closes.as_slice(), awaited) {
-        ([], None) => call(AGENT_CLOSE_TOOL_NAME, json!({"child_session_id": child})).await,
+        ([], None) => call(AGENT_CLOSE_TOOL_NAME, json!({"session_id": child})).await,
         ([_], None) => {
             call(
                 AWAIT_TOOL_NAME,
@@ -123,7 +119,7 @@ pub(super) async fn generate(
             )
             .await
         }
-        ([_], Some(_)) => call(AGENT_CLOSE_TOOL_NAME, json!({"child_session_id": child})).await,
+        ([_], Some(_)) => call(AGENT_CLOSE_TOOL_NAME, json!({"session_id": child})).await,
         ([refused, closed], Some(awaited)) => model
             .final_result(
                 request,
@@ -135,28 +131,18 @@ pub(super) async fn generate(
     }
 }
 
-fn listed_child(listing: &str) -> Option<String> {
-    let listing: serde_json::Value = serde_json::from_str(listing).ok()?;
-    listing["agents"]
-        .as_array()?
-        .iter()
-        .find(|agent| agent["relation"] == "child")
-        .and_then(|agent| agent["session_id"].as_str())
-        .map(str::to_owned)
-}
-
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
 async fn agent_close_closes_an_awaited_child_and_its_descendants() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
-    run_with_scripted_subagent_live_worker(async |client, parent, api, _blobs, sessions, model| {
+    run_with_scripted_agents(async |client, parent, api, _blobs, sessions, model| {
         let grandchild_profile = create_child_profile(api.as_ref()).await?;
         let child_profile = create_child_profile_with_config(
             api.as_ref(),
             // The tree's limit counts the child's own assignment.
-            subagents_config(&grandchild_profile, 4),
+            agents_config(&grandchild_profile, 4),
         )
         .await?;
         let scenario = close_flow(
@@ -183,7 +169,7 @@ async fn agent_close_closes_an_awaited_child_and_its_descendants() -> anyhow::Re
                 profile_id: grandchild_profile,
             })
             .await;
-        cleanup_subagent_test(&client, api.as_ref(), child_profile, &cleanup).await;
+        cleanup_agent_test(&client, api.as_ref(), child_profile, &cleanup).await;
         scenario
     })
     .await
@@ -197,7 +183,7 @@ async fn close_flow(
     child_profile: &ProfileId,
     grandchild_profile: &ProfileId,
 ) -> anyhow::Result<()> {
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         parent,
         model,
@@ -217,10 +203,10 @@ async fn close_flow(
     let report: serde_json::Value = serde_json::from_str(
         final_assistant_text(&run).ok_or_else(|| anyhow::anyhow!("no parent answer: {run:?}"))?,
     )?;
-    let child = SessionId::new(report["child"].as_str().unwrap_or_default());
+    let handle = report["child"].as_str().unwrap_or_default();
     let refused = report["refused"].as_str().unwrap_or_default();
     anyhow::ensure!(
-        refused.contains(OUTSTANDING) && refused.contains(child.as_str()),
+        refused.contains(OUTSTANDING) && refused.contains(handle),
         "agent_close was not refused while the assignment was outstanding: {refused}"
     );
     anyhow::ensure!(
@@ -230,7 +216,9 @@ async fn close_flow(
         "the awaited assignment did not complete: {report}"
     );
     anyhow::ensure!(
-        report["closed"].as_str() == Some(format!("Closed child {child}.").as_str()),
+        report["closed"]
+            .as_str()
+            .is_some_and(|text| text.contains(handle)),
         "{report}"
     );
     let closes: Vec<_> = run
@@ -249,7 +237,8 @@ async fn close_flow(
     let [listed] = children.as_slice() else {
         anyhow::bail!("expected one child, got {children:?}")
     };
-    anyhow::ensure!(listed.session_id == child);
+    let child = listed.session_id.clone();
+    anyhow::ensure!(session_handle(&child).await? == handle);
     let grandchildren = list_children(sessions, &child).await?;
     anyhow::ensure!(
         grandchildren.len() == 1,
@@ -269,20 +258,20 @@ async fn close_flow(
 
     // A closed child takes no further assignment.
     let follow_up =
-        support::live::start_text_run(api, parent, &format!("USE_CLOSED_CHILD {child}")).await?;
+        support::live::start_text_run(api, parent, &format!("USE_CLOSED_CHILD {handle}")).await?;
     let follow_up = wait_for_terminal_run(api.as_ref(), parent, &follow_up.id).await?;
     let call = follow_up
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .find(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
-        .ok_or_else(|| anyhow::anyhow!("no follow-up agent_run: {follow_up:?}"))?;
+        .find(|call| call.tool_name == AGENT_ASSIGN_TOOL_NAME)
+        .ok_or_else(|| anyhow::anyhow!("no follow-up agent_assign: {follow_up:?}"))?;
     anyhow::ensure!(
         call.status == api::ToolItemStatus::Failed
             && call
                 .output
                 .as_deref()
-                .is_some_and(|text| text.contains("must identify an open direct child")),
+                .is_some_and(|text| text.contains("one of your open children")),
         "{call:?}"
     );
     Ok(())

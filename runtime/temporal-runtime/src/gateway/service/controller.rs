@@ -17,6 +17,8 @@ pub struct ControllerContext {
     /// The actor's audience root, resolved when the context is built.
     pub root: ResourceRef,
     pub cause: String,
+    /// The agent that asked, if one did: its session and run.
+    pub asked_by: Option<(harness::SessionId, harness::RunId)>,
 }
 
 /// What internal work may do, decided from the facts of the target when
@@ -84,6 +86,7 @@ mod tests {
             actor: ResourceRef::Bot(id.into()),
             root: ResourceRef::Bot(id.into()),
             cause: "test".into(),
+            asked_by: None,
         }
     }
 
@@ -152,6 +155,7 @@ mod tests {
             actor: ResourceRef::Session("agent_child".into()),
             root: draft.clone(),
             cause: "delegation".into(),
+            asked_by: None,
         };
         assert!(authorize_controller(
             &child,

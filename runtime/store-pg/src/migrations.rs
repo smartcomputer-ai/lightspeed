@@ -52,7 +52,9 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "environments",
     "mcp_server_headers",
     "mcp_servers",
+    "resource_handles",
     "runtime_instances",
+    "session_assignments",
     "session_checkpoints",
     "session_configs",
     "session_draft_attempts",
@@ -62,7 +64,6 @@ const LIGHTSPEED_TABLES: &[&str] = &[
     "session_external_import_blocks",
     "session_external_import_items",
     "session_external_imports",
-    "session_subagent_delegations",
     "session_summary",
     "sessions",
     "universe_model_defaults",
@@ -216,9 +217,24 @@ pub const MIGRATIONS: &[EmbeddedMigration] = &[
         name: "session_configs",
         sql: include_str!("../migrations/027_session_configs.sql"),
     },
+    EmbeddedMigration {
+        version: 28,
+        name: "session_assignments",
+        sql: include_str!("../migrations/028_session_assignments.sql"),
+    },
+    EmbeddedMigration {
+        version: 29,
+        name: "agent_settings",
+        sql: include_str!("../migrations/029_agent_settings.sql"),
+    },
+    EmbeddedMigration {
+        version: 30,
+        name: "resource_handles",
+        sql: include_str!("../migrations/030_resource_handles.sql"),
+    },
 ];
 
-pub const REQUIRED_SCHEMA_REVISION: i64 = 27;
+pub const REQUIRED_SCHEMA_REVISION: i64 = 30;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {

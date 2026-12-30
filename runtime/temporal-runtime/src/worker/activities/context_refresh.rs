@@ -3,14 +3,14 @@ use temporal_workflow::{
     RuntimeProjectionRefreshActivityRequest, RuntimeProjectionRefreshActivityResult,
 };
 use temporalio_sdk::activities::ActivityError;
+use tools::agents::{
+    SubagentCatalogAgent, SubagentCatalogSnapshot, prepare_subagent_catalog_publication,
+};
 use tools::catalog::{
     SKILL_CATALOG_CONTEXT_KEY, SUBAGENT_CATALOG_CONTEXT_KEY, VFS_CATALOG_CONTEXT_KEY,
     clear_catalog_command,
 };
 use tools::environment::attachments::{EnvironmentCatalogRecord, EnvironmentCatalogSnapshot};
-use tools::subagents::{
-    SubagentCatalogAgent, SubagentCatalogSnapshot, prepare_subagent_catalog_publication,
-};
 use tools::{
     environment::projection::{
         prepare_vfs_catalog_publication, vfs_catalog_from_workspace_attachments,
@@ -56,20 +56,24 @@ pub(super) async fn changed_identity(
             .map_err(activity_error)?,
         None => None,
     };
-    Ok(identity_update(
+    let handles = if let Some(store) = &state.preparation_store {
+        let mut ids = vec![session_id.to_string()];
+        if let Some(origin) = &record.origin {
+            ids.push(origin.parent_session_id.to_string());
+        }
+        store
+            .resource_handles(store_pg::HandleKind::Session, &ids)
+            .await
+            .map_err(activity_error)?
+    } else {
+        Default::default()
+    };
+    let text = crate::session_identity::render_with_handles(
+        &handles,
         &record,
         access.as_ref().map(|a| &a.audience),
-        previous,
-    ))
-}
-
-fn identity_update(
-    record: &harness::storage::SessionRecord,
-    access: Option<&api::ResourceAccessSummary>,
-    previous: Option<&harness::BlobRef>,
-) -> Option<String> {
-    let text = crate::session_identity::render(record, access);
-    (previous != Some(&harness::BlobRef::from_bytes(text.as_bytes()))).then_some(text)
+    );
+    Ok((previous != Some(&harness::BlobRef::from_bytes(text.as_bytes()))).then_some(text))
 }
 
 pub(super) async fn session_identity(
@@ -131,23 +135,51 @@ pub(super) async fn refresh_context(
     let current_environments = request.active_catalogs.get(&ContextEntryKey::new(
         tools::catalog::ENVIRONMENT_CATALOG_CONTEXT_KEY,
     ));
-    let subagents = config.delegation();
+    let agents = config.agents.as_ref();
     let mut commands = Vec::new();
-    let environment_sources = crate::environments::sources::Discovery::new(
+    let former = tools::environment::attachments::published_environment_catalog(
+        deps.blobs.as_ref(),
+        current_environments,
+    )
+    .await
+    .map_err(activity_error)?;
+    let environment_handles =
+        if let (Some(store), Some((environment, _))) = (&deps.handles, machine) {
+            let mut ids = vec![environment.environment_id.clone()];
+            if let Some(previous) = &former {
+                if previous.environment.environment_id != environment.environment_id {
+                    ids.push(previous.environment.environment_id.clone());
+                } else if let Some(old) = &previous.moved_from {
+                    ids.push(old.environment_id.clone());
+                }
+            }
+            store
+                .resource_handles(store_pg::HandleKind::Environment, &ids)
+                .await
+                .map_err(activity_error)?
+        } else {
+            Default::default()
+        };
+    let mut discovery = crate::environments::sources::Discovery::new(
         deps.environment_resolver.as_ref(),
         deps.environment_gateway.as_ref(),
         deps.environment_workspaces.as_deref(),
         machine,
-    )
-    .refresh(
-        deps.blobs.as_ref(),
-        &request.session_id,
-        request.active_catalogs.get(&ContextEntryKey::new(
-            tools::skills::environment::ENVIRONMENT_SKILL_CATALOG_CONTEXT_KEY,
-        )),
-    )
-    .await
-    .map_err(activity_error)?;
+        agents.is_some_and(|agents| !agents.installed.is_none()),
+    );
+    discovery.environment_handle = machine
+        .and_then(|(env, _)| environment_handles.get(&env.environment_id))
+        .cloned();
+    let environment_sources = discovery
+        .refresh(
+            deps.blobs.as_ref(),
+            &request.session_id,
+            request.active_catalogs.get(&ContextEntryKey::new(
+                tools::skills::environment::ENVIRONMENT_SKILL_CATALOG_CONTEXT_KEY,
+            )),
+        )
+        .await
+        .map_err(activity_error)?;
     if let Some(command) = environment_sources.skill_command {
         commands.push(command);
     }
@@ -170,22 +202,14 @@ pub(super) async fn refresh_context(
         });
     }
 
-    let former = tools::environment::attachments::published_environment_catalog(
-        deps.blobs.as_ref(),
-        current_environments,
-    )
-    .await
-    .map_err(activity_error)?;
-
     // Sub-agent catalog: follows the grant, refreshed like the
     // skill catalog so profile description edits land at the next run.
     let is_child = request
         .session_id
         .as_str()
         .starts_with(temporal_workflow::SUBAGENT_SESSION_ID_PREFIX);
-    let snapshot = if subagents.is_some() || is_child {
-        let environment_agents = match (machine, environment_sources.agent_ids) {
-            (Some((_, granted)), _) if !granted.agents => Vec::new(),
+    let snapshot = if agents.is_some() || is_child {
+        let mut environment_agents = match (machine, environment_sources.agent_ids) {
             (None, _) => Vec::new(),
             (Some(_), Ok(agents)) => agents,
             (Some(_), Err(ObservationError::Invalid(_))) => Vec::new(),
@@ -201,13 +225,13 @@ pub(super) async fn refresh_context(
             }
             (Some(_), Err(ObservationError::Unavailable(_))) => Vec::new(),
         };
+        environment_agents
+            .retain(|name| agents.is_some_and(|agents| agents.installed.contains(name)));
         subagent_catalog_snapshot(
             deps.profiles.as_deref(),
             deps.sessions.as_ref(),
-            deps.blobs.as_ref(),
             &request.session_id,
-            subagents.as_ref(),
-            machine,
+            agents,
             environment_agents,
         )
         .await
@@ -216,7 +240,25 @@ pub(super) async fn refresh_context(
         None
     };
     let command = match snapshot {
-        Some(snapshot) => {
+        Some(mut snapshot) => {
+            if let Some(agents) = agents
+                && config
+                    .universe
+                    .as_ref()
+                    .is_some_and(|u| !u.environments.is_none())
+            {
+                snapshot.installed_elsewhere = agents.installed.clone();
+                if let harness::Selection::Listed(names) = &mut snapshot.installed_elsewhere {
+                    names.sort();
+                }
+            }
+            if let Some(store) = &deps.handles {
+                let mut fields = crate::model_handles::Fields::default();
+                for entry in &mut snapshot.sessions {
+                    fields.agent(entry);
+                }
+                fields.present(store).await.map_err(activity_error)?;
+            }
             prepare_subagent_catalog_publication(deps.blobs.as_ref(), current_subagents, &snapshot)
                 .await
                 .map_err(activity_error)?
@@ -231,7 +273,7 @@ pub(super) async fn refresh_context(
     // registry name, variables and folders. It never connects to or wakes a machine.
     match machine {
         Some((environment, granted)) => {
-            let snapshot = environment_catalog_snapshot(
+            let mut snapshot = environment_catalog_snapshot(
                 deps.environment_resolver.as_ref(),
                 deps.environment_variables.as_deref(),
                 deps.environment_workspaces.as_deref(),
@@ -240,6 +282,12 @@ pub(super) async fn refresh_context(
                 former.as_ref(),
             )
             .await;
+            snapshot.environment.handle = environment_handles
+                .get(&snapshot.environment.environment_id)
+                .cloned();
+            if let Some(old) = &mut snapshot.moved_from {
+                old.handle = environment_handles.get(&old.environment_id).cloned();
+            }
             if let Some(command) =
                 tools::environment::attachments::prepare_environment_catalog_publication(
                     deps.blobs.as_ref(),
@@ -498,37 +546,28 @@ async fn published_environment_agents(
     Ok(serde_json::from_slice::<SubagentCatalogSnapshot>(&bytes)
         .ok()
         .filter(|previous| {
-            previous.schema_version == tools::subagents::SUBAGENT_CATALOG_SCHEMA_VERSION
+            previous.schema_version == tools::agents::SUBAGENT_CATALOG_SCHEMA_VERSION
         })
         .map(|previous| previous.environment_agents)
         .unwrap_or_default())
 }
 
-/// The menu includes each delegate binding and the relationships visible to this session.
+/// The menu names what the session can start and the agents that it works with.
 pub async fn subagent_catalog_snapshot(
     profiles: Option<&dyn ::profiles::ProfileStore>,
     sessions: &dyn harness::storage::SessionStore,
-    blobs: &dyn harness::storage::BlobStore,
     caller: &harness::SessionId,
-    grant: Option<&harness::SubagentsConfig>,
-    machine: Option<(&harness::SessionEnvironment, &harness::EnvironmentUse)>,
+    grant: Option<&harness::AgentsConfig>,
     environment_agents: Vec<String>,
 ) -> anyhow::Result<Option<SubagentCatalogSnapshot>> {
-    let directory = crate::worker::agent_directory::list(
-        sessions,
-        blobs,
-        caller,
-        crate::worker::agent_directory::OwnGrant::Prepared(grant, machine),
-        None,
-    )
-    .await?;
-    if grant.is_none() && directory.agents.is_empty() {
+    let (related, more) = crate::worker::agent_directory::related(sessions, caller).await?;
+    if grant.is_none() && related.is_empty() {
         return Ok(None);
     }
-    let empty = harness::SubagentsConfig::default();
-    let subagents = grant.unwrap_or(&empty);
-    let mut agents = Vec::with_capacity(subagents.agents.len());
-    for agent in &subagents.agents {
+    let grant = grant.cloned().unwrap_or_default();
+    let listed = grant.profiles.listed().unwrap_or_default();
+    let mut agents = Vec::with_capacity(listed.len());
+    for agent in listed {
         let id = api::ProfileId::try_new(agent.clone());
         let missing = id.is_err();
         let record = match (profiles, id) {
@@ -537,13 +576,14 @@ pub async fn subagent_catalog_snapshot(
         };
         agents.push(catalog_profile(agent.clone(), record, missing)?);
     }
-    let mut catalog = SubagentCatalogSnapshot::new(agents, environment_agents, subagents.limits);
-    catalog.sessions = directory
-        .agents
-        .into_iter()
-        .map(|entry| entry.session)
-        .collect();
-    catalog.more_sessions = directory.next_after.is_some();
+    let mut catalog = SubagentCatalogSnapshot::new(agents, environment_agents, grant.limits);
+    catalog.can_start = grant.can_start();
+    catalog.all_profiles = grant.profiles == harness::Selection::ALL;
+    catalog.own_config = grant.configure;
+    catalog.configure_self = grant.configure_self;
+    catalog.shared_sessions = grant.reach.is_some();
+    catalog.sessions = related;
+    catalog.more_sessions = more;
     Ok(Some(catalog))
 }
 
@@ -583,6 +623,64 @@ mod tests {
             environment_id: id.to_owned(),
             directory: None,
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn agent_catalog_tracks_permissions_and_membership_without_following_renames() {
+        use crate::worker::agent_directory::tests::open;
+        use harness::storage::{
+            DisplayNameSource, InMemorySessionStore, SessionStore, SubagentOriginAgent,
+        };
+
+        let sessions = InMemorySessionStore::new();
+        let blobs = InMemoryBlobStore::new();
+        let root = harness::SessionId::new("root");
+        open(&sessions, "root", None, 1).await;
+        let snapshot = async |grant: &harness::AgentsConfig| {
+            subagent_catalog_snapshot(None, &sessions, &root, Some(grant), vec![])
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let mut grant = harness::AgentsConfig {
+            configure: true,
+            ..Default::default()
+        };
+        let first = snapshot(&grant).await;
+        assert!(first.own_config && !first.configure_self && !first.shared_sessions);
+        grant.configure_self = true;
+        grant.reach = Some(harness::SelectAll::All);
+        let expanded = snapshot(&grant).await;
+        assert!(expanded.configure_self && expanded.shared_sessions);
+        let child = SubagentOriginAgent::Config { config_revision: 1 };
+        open(&sessions, "agent_child", Some(("root", child)), 2).await;
+        let family = snapshot(&grant).await;
+        assert_eq!(family.sessions.len(), 1);
+        let mut current = None;
+        for next in [first, expanded, family] {
+            let Some(CoreAgentCommand::UpsertContext { entry, .. }) =
+                prepare_subagent_catalog_publication(&blobs, current.as_ref(), &next)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected the changed catalog to be published");
+            };
+            current = Some(entry);
+        }
+        sessions
+            .set_session_display_name(
+                &harness::SessionId::new("agent_child"),
+                Some("A new name".into()),
+                Some(DisplayNameSource::Agent),
+            )
+            .await
+            .unwrap();
+        assert!(
+            prepare_subagent_catalog_publication(&blobs, current.as_ref(), &snapshot(&grant).await)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

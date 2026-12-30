@@ -1,7 +1,7 @@
 //! Access records core keeps: who started a session or created a bot, and
 //! which sessions are shared with the universe. Core holds no identities: actors are opaque strings a key asserted.
 //!
-//! A session's root is its `origin_root_session_id`, or the session itself;
+//! A session's root is its `root_session_id`, or the session itself;
 //! a bot's session follows its bot, which is shared. Lineage is written only
 //! by the runtime, so decisions may read it.
 
@@ -58,7 +58,7 @@ fn error(error: impl std::fmt::Display) -> AccessStoreError {
 
 /// Joins the root of session `s` as `r`. A left join: a root that is gone
 /// leaves its tree unshared and created by no one.
-pub(crate) const SESSION_ROOT_JOIN: &str = "LEFT JOIN sessions r ON r.universe_id = s.universe_id AND r.deleted_at_ms IS NULL AND r.session_id = COALESCE(s.origin_root_session_id, s.session_id)";
+pub(crate) const SESSION_ROOT_JOIN: &str = "LEFT JOIN sessions r ON r.universe_id = s.universe_id AND r.deleted_at_ms IS NULL AND r.session_id = s.root_session_id";
 
 /// A root without a recorded visibility reads as unshared.
 pub(crate) const SESSION_VISIBILITY: &str = "COALESCE(r.visibility, 'restricted')";
@@ -115,7 +115,7 @@ impl AccessFilter {
             "AND (${p}::text IS NULL OR {SESSION_VISIBILITY} = 'universe' OR {visible_to})
              AND (${root_kind}::text IS NULL OR {SESSION_VISIBILITY} = 'universe'
                   OR (${root_kind} = 'session'
-                      AND COALESCE(s.origin_root_session_id, s.session_id) = ${root_id}))",
+                      AND s.root_session_id = ${root_id}))",
             visible_to = actor_match("r.created_by", p),
             root_kind = p + 1,
             root_id = p + 2,
@@ -252,14 +252,14 @@ impl PgAccessStore {
             "WITH changed AS (
                 UPDATE sessions SET created_by = $3, visibility = $4, revision = revision + 1
                 WHERE universe_id = $1 AND session_id = $2 AND deleted_at_ms IS NULL
-                  AND created_by IS NULL AND origin_root_session_id IS NULL
+                  AND created_by IS NULL AND origin_parent_session_id IS NULL
                 RETURNING session_id, revision
              ), owner AS (
                 INSERT INTO bot_sessions (universe_id, root_session_id, bot_id)
                 SELECT $1, session_id, $5 FROM changed WHERE $5::text IS NOT NULL
              ), children AS (
                 UPDATE sessions SET revision = revision + 1
-                WHERE universe_id = $1 AND origin_root_session_id IN (SELECT session_id FROM changed)
+                WHERE universe_id = $1 AND root_session_id IN (SELECT session_id FROM changed) AND session_id <> root_session_id
                   AND deleted_at_ms IS NULL
                 RETURNING session_id, revision
              )
@@ -317,7 +317,7 @@ impl PgAccessStore {
     ) -> Result<Option<ResourceAccess>, AccessStoreError> {
         let summary = session_summary_columns();
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT s.origin_parent_session_id, COALESCE(s.origin_root_session_id, s.session_id) AS root_session_id,
+            "SELECT s.origin_parent_session_id, s.root_session_id,
                     owner.bot_id AS root_bot_id, {summary}
              FROM sessions s {SESSION_ROOT_JOIN}
              LEFT JOIN bot_sessions owner ON owner.universe_id = r.universe_id AND owner.root_session_id = r.session_id
@@ -375,9 +375,9 @@ impl PgAccessStore {
     ) -> Result<bool, AccessStoreError> {
         let rows = sqlx::query_as::<_, (String, i64)>(
             "WITH changed AS (UPDATE sessions SET visibility = 'universe', revision=revision+1
-             WHERE deleted_at_ms IS NULL AND universe_id = $1 AND session_id = $2 AND origin_root_session_id IS NULL
+             WHERE deleted_at_ms IS NULL AND universe_id = $1 AND session_id = $2 AND origin_parent_session_id IS NULL
                AND COALESCE(visibility, 'restricted') = 'restricted' RETURNING session_id,revision),
-             children AS (UPDATE sessions SET revision=revision+1 WHERE universe_id=$1 AND origin_root_session_id IN (SELECT session_id FROM changed) AND deleted_at_ms IS NULL RETURNING session_id,revision)
+             children AS (UPDATE sessions SET revision=revision+1 WHERE universe_id=$1 AND root_session_id IN (SELECT session_id FROM changed) AND session_id <> root_session_id AND deleted_at_ms IS NULL RETURNING session_id,revision)
              SELECT * FROM changed UNION ALL SELECT * FROM children",
         )
         .bind(universe)
@@ -400,11 +400,11 @@ impl PgAccessStore {
     ) -> Result<bool, AccessStoreError> {
         let rows = sqlx::query_as::<_, (String, i64)>(
             "WITH changed AS (UPDATE sessions SET visibility = 'restricted', revision=revision+1
-             WHERE deleted_at_ms IS NULL AND universe_id = $1 AND session_id = $2 AND origin_root_session_id IS NULL
+             WHERE deleted_at_ms IS NULL AND universe_id = $1 AND session_id = $2 AND origin_parent_session_id IS NULL
                AND visibility = 'universe'
                AND NOT EXISTS (SELECT 1 FROM bot_sessions b WHERE b.universe_id = $1 AND b.root_session_id = $2)
              RETURNING session_id,revision),
-             children AS (UPDATE sessions SET revision=revision+1 WHERE universe_id=$1 AND origin_root_session_id IN (SELECT session_id FROM changed) AND deleted_at_ms IS NULL RETURNING session_id,revision)
+             children AS (UPDATE sessions SET revision=revision+1 WHERE universe_id=$1 AND root_session_id IN (SELECT session_id FROM changed) AND session_id <> root_session_id AND deleted_at_ms IS NULL RETURNING session_id,revision)
              SELECT * FROM changed UNION ALL SELECT * FROM children",
         )
         .bind(universe)

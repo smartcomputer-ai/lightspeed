@@ -1,190 +1,74 @@
-//! Scoped projections of the direct sessions that a native agent can reach.
+//! The agents that a session works with, for the catalog in its context: its parent, siblings
+//! and children. All others are found with `agent_list`.
 use harness::{
-    EnvironmentUse, SessionConfig, SessionEnvironment, SessionId, SubagentsConfig,
-    storage::{BlobStore, SessionEngine, SessionLifecycleStatus, SessionRecord, SessionStore},
+    SessionId,
+    storage::{SessionEngine, SessionLifecycleStatus, SessionRecord, SessionStore},
 };
-use tools::agent_list::{AgentDirectoryEntry, AgentListEntry, AgentListOutput, AgentRelation};
+use tools::agent_list::{AgentDirectoryEntry, AgentRelation};
 
-const PAGE_SIZE: usize = 100;
+const MOST: usize = 100;
 
-/// The machine of a session and how its agent may use it.
-type Machine<'a> = (&'a SessionEnvironment, &'a EnvironmentUse);
-
-/// A prepared catalog uses the proposed own grant. A live tool also intersects its
-/// pinned invocation grant with the session's current grant.
-pub(super) enum OwnGrant<'a> {
-    Prepared(Option<&'a SubagentsConfig>, Option<Machine<'a>>),
-    Invocation(Option<&'a SubagentsConfig>, Option<Machine<'a>>),
-}
-
-#[derive(Clone, Copy)]
-struct Grant<'a> {
-    subagents: &'a SubagentsConfig,
-    machine: Option<Machine<'a>>,
-}
-
-impl<'a> Grant<'a> {
-    fn new(subagents: &'a SubagentsConfig, machine: Option<Machine<'a>>) -> Self {
-        Self { subagents, machine }
-    }
-
-    fn permits(self, agent: &harness::storage::SubagentOriginAgent) -> bool {
-        agent.permitted_by(self.subagents, self.machine)
-    }
-}
-
-pub(super) async fn list(
+/// Sorted by ID, and whether there are more.
+pub(super) async fn related(
     sessions: &dyn SessionStore,
-    blobs: &dyn BlobStore,
     caller: &SessionId,
-    own: OwnGrant<'_>,
-    after: Option<&SessionId>,
-) -> anyhow::Result<AgentListOutput> {
+) -> anyhow::Result<(Vec<AgentDirectoryEntry>, bool)> {
     let Some(actor) = sessions.load_session(caller).await? else {
-        return Ok(AgentListOutput::default());
+        return Ok(Default::default());
     };
     if actor.engine != SessionEngine::Core
         || actor.lifecycle_status == SessionLifecycleStatus::Closed
     {
-        return Ok(AgentListOutput::default());
+        return Ok(Default::default());
     }
-    let mut entries = Vec::new();
-    let current;
-    let current_subagents;
-    let grants = match own {
-        OwnGrant::Prepared(subagents, machine) => subagents.map(|subagents| {
-            let grant = Grant::new(subagents, machine);
-            (grant, grant)
-        }),
-        OwnGrant::Invocation(Some(pinned), machine) => {
-            current = session_config(sessions, blobs, &actor).await?;
-            current_subagents = current.as_ref().and_then(SessionConfig::delegation);
-            current
-                .as_ref()
-                .zip(current_subagents.as_ref())
-                .map(|(config, subagents)| {
-                    (
-                        Grant::new(pinned, machine),
-                        Grant::new(subagents, config.machine()),
-                    )
-                })
-        }
-        OwnGrant::Invocation(None, _) => None,
-    };
-    if let Some(grants) = grants {
-        entries = related_children(
-            sessions,
-            caller,
-            caller,
-            AgentRelation::Child,
-            grants,
-            after,
-        )
-        .await?;
-    }
-    if let Some(origin) = actor.origin.as_ref()
-        && let Some(parent) = sessions.load_session(&origin.parent_session_id).await?
-        && parent.engine == SessionEngine::Core
-        && parent.lifecycle_status == SessionLifecycleStatus::Open
-        && let Some(config) = session_config(sessions, blobs, &parent).await?
-        && let Some(subagents) = config.delegation()
-        && let grant = Grant::new(&subagents, config.machine())
-        && grant.permits(&origin.agent)
-    {
-        entries.extend(
-            related_children(
-                sessions,
-                &parent.session_id,
-                caller,
-                AgentRelation::Sibling,
-                (grant, grant),
-                after,
-            )
-            .await?,
-        );
-        if after.is_none_or(|after| parent.session_id > *after) {
-            entries.push(entry(parent, AgentRelation::Parent));
-        }
-    }
-    entries.sort_by(|left, right| left.session.session_id.cmp(&right.session.session_id));
-    let more = entries.len() > PAGE_SIZE;
-    entries.truncate(PAGE_SIZE);
-    Ok(AgentListOutput {
-        next_after: more.then(|| entries[PAGE_SIZE - 1].session.session_id.clone()),
-        agents: entries,
-    })
-}
-
-async fn session_config(
-    sessions: &dyn SessionStore,
-    blobs: &dyn BlobStore,
-    record: &SessionRecord,
-) -> anyhow::Result<Option<SessionConfig>> {
-    Ok(crate::checkpoint::load_reduction(sessions, blobs, record)
+    let mut entries: Vec<_> = sessions
+        .list_open_children(caller, None, MOST + 1)
         .await?
-        .reduced
-        .core_state
-        .lifecycle
-        .config)
-}
-
-async fn related_children(
-    sessions: &dyn SessionStore,
-    parent: &SessionId,
-    caller: &SessionId,
-    relation: AgentRelation,
-    (pinned, current): (Grant<'_>, Grant<'_>),
-    after: Option<&SessionId>,
-) -> anyhow::Result<Vec<AgentListEntry>> {
-    let mut cursor = after.cloned();
-    let mut matches = Vec::new();
-    loop {
-        let records = sessions
-            .list_open_children(parent, cursor.as_ref(), PAGE_SIZE + 1)
+        .into_iter()
+        .map(|record| entry(record, AgentRelation::Child))
+        .collect();
+    if let Some(origin) = &actor.origin
+        && let Some(parent) = sessions.load_session(&origin.parent_session_id).await?
+        && parent.lifecycle_status == SessionLifecycleStatus::Open
+    {
+        // One more, because the caller is among them.
+        let siblings = sessions
+            .list_open_children(&parent.session_id, None, MOST + 2)
             .await?;
-        let full_page = records.len() > PAGE_SIZE;
-        cursor = records.last().map(|r| r.session_id.clone());
-        for record in records {
-            if record.session_id != *caller
-                && record.origin.as_ref().is_some_and(|origin| {
-                    pinned.permits(&origin.agent) && current.permits(&origin.agent)
-                })
-            {
-                matches.push(entry(record, relation));
-                if matches.len() > PAGE_SIZE {
-                    return Ok(matches);
-                }
-            }
-        }
-        if !full_page {
-            return Ok(matches);
-        }
+        entries.extend(
+            siblings
+                .into_iter()
+                .filter(|record| record.session_id != *caller)
+                .map(|record| entry(record, AgentRelation::Sibling)),
+        );
+        // It is never cut off.
+        entries.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        entries.insert(0, entry(parent, AgentRelation::Parent));
     }
+    let more = entries.len() > MOST;
+    entries.truncate(MOST);
+    Ok((entries, more))
 }
 
-fn entry(record: SessionRecord, relation: AgentRelation) -> AgentListEntry {
-    AgentListEntry {
-        session: AgentDirectoryEntry {
-            session_id: record.session_id.to_string(),
-            relation,
-            engine: record.engine,
-            environment_id: record
-                .origin
-                .as_ref()
-                .and_then(|origin| match &origin.agent {
-                    harness::storage::SubagentOriginAgent::External { external } => {
-                        Some(external.environment_id.clone())
-                    }
-                    _ => None,
-                }),
-            agent: record.origin.map(|origin| origin.agent.name().to_owned()),
-            label: record
-                .display_name
-                .as_deref()
-                .map(|name| tools::agent_list::bounded_label(name).into_owned()),
-            label_source: record.display_name_source,
-        },
-        activity: record.activity,
+fn entry(record: SessionRecord, relation: AgentRelation) -> AgentDirectoryEntry {
+    AgentDirectoryEntry {
+        session_id: record.session_id.to_string(),
+        relation,
+        engine: record.engine,
+        environment_id: record
+            .origin
+            .as_ref()
+            .and_then(|origin| match &origin.agent {
+                harness::storage::SubagentOriginAgent::External { external } => {
+                    Some(external.environment_id.clone())
+                }
+                _ => None,
+            }),
+        agent: record.origin.map(|origin| origin.agent.name().to_owned()),
+        // Keep both the catalog text and its provenance stable across renames.
+        // The live agent_list result carries the current name and its source.
+        label: None,
+        label_source: None,
     }
 }
 
@@ -192,8 +76,8 @@ fn entry(record: SessionRecord, relation: AgentRelation) -> AgentListEntry {
 pub(super) mod tests {
     use super::*;
     use harness::storage::{
-        AppendSessionEvents, CreateSession, InMemoryBlobStore, InMemorySessionStore, SessionOrigin,
-        SessionOriginKind, SubagentOriginAgent,
+        AppendSessionEvents, CreateSession, InMemorySessionStore, SessionOrigin, SessionOriginKind,
+        SubagentOriginAgent,
     };
 
     fn profile(name: &str) -> SubagentOriginAgent {
@@ -207,7 +91,6 @@ pub(super) mod tests {
         sessions: &InMemorySessionStore,
         id: &str,
         origin: Option<(&str, SubagentOriginAgent)>,
-        grant: Option<SubagentsConfig>,
         time: u64,
     ) {
         let session_id = SessionId::new(id);
@@ -255,26 +138,11 @@ pub(super) mod tests {
             .uncommitted(time)
             .unwrap()
         } else {
-            let mut config = SessionConfig::new(harness::ModelSelection {
+            let config = harness::SessionConfig::new(harness::ModelSelection {
                 api_kind: harness::ProviderApiKind::OpenAiResponses,
                 provider_id: "test".into(),
                 model: "test".into(),
             });
-            // Whoever may delegate has a machine, too.
-            if grant.is_some() {
-                config.environment = Some(SessionEnvironment {
-                    environment_id: "dev".into(),
-                    directory: None,
-                });
-                config.environment_use = Some(EnvironmentUse {
-                    access: harness::EnvironmentAccess::Exec,
-                    instructions: false,
-                    skills: false,
-                    mcp_servers: false,
-                    agents: true,
-                });
-            }
-            config.subagents = grant;
             harness::CoreAgentCodec
                 .encode_uncommitted(&harness::UncommittedCoreAgentEvent {
                     observed_at_ms: time,
@@ -299,136 +167,54 @@ pub(super) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn native_leaf_discovers_its_granted_parent_and_siblings_including_external() {
+    async fn a_session_works_with_its_parent_siblings_and_children() {
         let sessions = InMemorySessionStore::new();
-        let blobs = InMemoryBlobStore::new();
         let external = harness::SubagentExternalConfig {
             environment_id: "dev".into(),
-            agent_id: "acp".into(),
+            agent_id: "codex".into(),
         };
-        let grant = SubagentsConfig {
-            agents: vec!["engineer".into()],
-            ..Default::default()
-        };
-        open(&sessions, "root", None, Some(grant.clone()), 1).await;
-        open(
-            &sessions,
-            "agent_self",
-            Some(("root", profile("engineer"))),
-            None,
-            2,
-        )
-        .await;
-        open(
-            &sessions,
-            "agent_peer",
-            Some(("root", profile("engineer"))),
-            None,
-            3,
-        )
-        .await;
-        open(
-            &sessions,
-            "agent_external",
-            Some(("root", SubagentOriginAgent::External { external })),
-            None,
-            4,
-        )
-        .await;
-        open(
-            &sessions,
-            "agent_revoked",
-            Some(("root", profile("old"))),
-            None,
-            5,
-        )
-        .await;
-        open(
-            &sessions,
-            "agent_detached",
-            Some((
+        open(&sessions, "root", None, 1).await;
+        open(&sessions, "other_root", None, 1).await;
+        for (id, parent, agent) in [
+            ("agent_self", "root", profile("engineer")),
+            ("agent_peer", "root", profile("engineer")),
+            (
+                "agent_external",
                 "root",
-                SubagentOriginAgent::External {
-                    external: harness::SubagentExternalConfig {
-                        environment_id: "detached".into(),
-                        agent_id: "acp".into(),
-                    },
-                },
-            )),
-            None,
-            5,
-        )
-        .await;
-        open(&sessions, "other_root", None, Some(grant), 6).await;
-        open(
-            &sessions,
-            "other_child",
-            Some(("other_root", profile("engineer"))),
-            None,
-            7,
-        )
-        .await;
-
-        let leaf = SessionId::new("agent_self");
-        let live = list(
-            &sessions,
-            &blobs,
-            &leaf,
-            OwnGrant::Invocation(None, None),
-            None,
-        )
-        .await
-        .unwrap();
+                SubagentOriginAgent::External { external },
+            ),
+            (
+                "agent_child",
+                "agent_self",
+                SubagentOriginAgent::Config { config_revision: 1 },
+            ),
+            ("agent_nephew", "agent_peer", profile("engineer")),
+            ("agent_stranger", "other_root", profile("engineer")),
+        ] {
+            open(&sessions, id, Some((parent, agent)), 2).await;
+        }
+        let (found, more) = related(&sessions, &SessionId::new("agent_self"))
+            .await
+            .unwrap();
+        assert!(!more);
+        assert_eq!(found[2].environment_id.as_deref(), Some("dev"));
         assert_eq!(
-            live.agents[0].session.environment_id.as_deref(),
-            Some("dev")
-        );
-        assert_eq!(
-            live.agents[0].session.label_source,
-            Some(harness::storage::DisplayNameSource::User)
-        );
-        let reachable = live
-            .agents
-            .iter()
-            .map(|e| {
-                (
-                    e.session.session_id.as_str(),
-                    e.session.relation,
-                    e.session.engine,
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            reachable,
+            found
+                .iter()
+                .map(|entry| (entry.session_id.as_str(), entry.relation, entry.engine))
+                .collect::<Vec<_>>(),
             [
+                ("root", AgentRelation::Parent, SessionEngine::Core),
+                ("agent_child", AgentRelation::Child, SessionEngine::Core),
                 (
                     "agent_external",
                     AgentRelation::Sibling,
                     SessionEngine::External
                 ),
                 ("agent_peer", AgentRelation::Sibling, SessionEngine::Core),
-                ("root", AgentRelation::Parent, SessionEngine::Core),
             ]
         );
-        let snapshot = crate::worker::subagent_catalog_snapshot(
-            None,
-            &sessions,
-            &blobs,
-            &leaf,
-            None,
-            None,
-            vec![],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            snapshot.sessions,
-            live.agents
-                .into_iter()
-                .map(|e| e.session)
-                .collect::<Vec<_>>()
-        );
+        // Work must not change what the prompt cache holds.
         let external_id = SessionId::new("agent_external");
         sessions
             .append(AppendSessionEvents {
@@ -442,118 +228,31 @@ pub(super) mod tests {
             })
             .await
             .unwrap();
-        let working = list(
-            &sessions,
-            &blobs,
-            &leaf,
-            OwnGrant::Invocation(None, None),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            working.agents[0].activity,
-            harness::storage::SessionActivity::Working
+        let again = related(&sessions, &SessionId::new("agent_self")).await;
+        assert_eq!(again.unwrap().0, found);
+        assert!(
+            related(&sessions, &SessionId::new("gone"))
+                .await
+                .unwrap()
+                .0
+                .is_empty()
         );
-        let refreshed = crate::worker::subagent_catalog_snapshot(
-            None,
-            &sessions,
-            &blobs,
-            &leaf,
-            None,
-            None,
-            vec![],
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            snapshot, refreshed,
-            "activity or recency must not change a cached directory"
-        );
-
-        let revoked = list(
-            &sessions,
-            &blobs,
-            &SessionId::new("agent_revoked"),
-            OwnGrant::Invocation(None, None),
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(revoked.agents.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn directory_pages_sort_by_id_before_truncation_and_filter_revoked_bindings() {
+    async fn a_large_family_is_cut_and_says_so() {
         let sessions = InMemorySessionStore::new();
-        let blobs = InMemoryBlobStore::new();
-        let grant = SubagentsConfig {
-            agents: vec!["engineer".into()],
-            ..Default::default()
-        };
-        open(&sessions, "root", None, Some(grant.clone()), 1).await;
-        open(
-            &sessions,
-            "agent_000_old",
-            Some(("root", profile("old"))),
-            None,
-            2,
-        )
-        .await;
-        for n in 0..=PAGE_SIZE {
-            open(
-                &sessions,
-                &format!("agent_{n:03}"),
-                Some(("root", profile("engineer"))),
-                None,
-                (n + 2) as u64,
-            )
-            .await;
+        open(&sessions, "root", None, 1).await;
+        for n in 0..=MOST {
+            let id = format!("agent_{n:03}");
+            open(&sessions, &id, Some(("root", profile("engineer"))), 2).await;
         }
-
-        let id = SessionId::new("root");
-        let first = list(
-            &sessions,
-            &blobs,
-            &id,
-            OwnGrant::Invocation(Some(&grant), None),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(first.agents.len(), PAGE_SIZE);
-        assert_eq!(first.agents[0].session.session_id, "agent_000");
-        assert_eq!(first.next_after.as_deref(), Some("agent_099"));
-        let after = first.next_after.map(SessionId::new);
-        let second = list(
-            &sessions,
-            &blobs,
-            &id,
-            OwnGrant::Invocation(Some(&grant), None),
-            after.as_ref(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(second.agents.len(), 1);
-        assert_eq!(second.agents[0].session.session_id, "agent_100");
-        assert_eq!(second.next_after, None);
-        let old_pin = SubagentsConfig {
-            agents: vec!["old".into()],
-            ..Default::default()
-        };
-        assert!(
-            list(
-                &sessions,
-                &blobs,
-                &id,
-                OwnGrant::Invocation(Some(&old_pin), None),
-                None
-            )
+        let (children, more) = related(&sessions, &SessionId::new("root")).await.unwrap();
+        assert_eq!((children.len(), more), (MOST, true));
+        let (family, more) = related(&sessions, &SessionId::new("agent_100"))
             .await
-            .unwrap()
-            .agents
-            .is_empty()
-        );
+            .unwrap();
+        assert_eq!((family.len(), more), (MOST, true));
+        assert_eq!(family[0].relation, AgentRelation::Parent);
     }
 }

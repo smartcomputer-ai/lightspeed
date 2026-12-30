@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    agents::{SubagentToolKind, subagent_tool_definition},
     builtin::{BuiltinTool, BuiltinToolOperation},
     concurrency::{ConcurrencyToolsetConfig, concurrency_tool_definitions},
     environment::control::environment_control_tool_definitions,
     error::{ToolError, ToolResult},
     runtime::{FunctionDefinition, ToolBinding, ToolTarget},
-    subagents::{SubagentToolKind, subagent_tool_definition},
     toolset::BuiltinToolPresentation,
     web::{
         fetch::{anthropic_messages_web_fetch_definition, web_fetch_definition},
@@ -176,12 +176,14 @@ pub fn resolve(
         crate::agent_list::AGENT_LIST_TOOL_ID => crate::agent_list::definition(),
         crate::agent_message::AGENT_MESSAGE_TOOL_ID => crate::agent_message::definition(),
         crate::ask_user::ASK_USER_TOOL_ID => crate::ask_user::definition(),
-        crate::session_rename::SESSION_RENAME_TOOL_ID => crate::session_rename::definition(),
+        crate::agent_configure::AGENT_CONFIGURE_TOOL_ID => crate::agent_configure::definition(),
+        crate::agent_read::AGENT_READ_TOOL_ID => crate::agent_read::definition(),
+        crate::agent_rename::AGENT_RENAME_TOOL_ID => crate::agent_rename::definition(),
+        crate::universe::UNIVERSE_LIST_TOOL_ID => crate::universe::list_definition(),
+        crate::universe::UNIVERSE_READ_TOOL_ID => crate::universe::read_definition(),
         "code.execute" => crate::code::code_execute_tool_definition()?,
-        "subagent.run" => subagent_tool_definition(SubagentToolKind::Run)?,
-        crate::subagents::AGENT_DELEGATE_TOOL_ID => {
-            subagent_tool_definition(SubagentToolKind::Delegate)?
-        }
+        crate::agents::AGENT_START_TOOL_ID => subagent_tool_definition(SubagentToolKind::Start)?,
+        crate::agents::AGENT_ASSIGN_TOOL_ID => subagent_tool_definition(SubagentToolKind::Assign)?,
         harness::MCP_FIND_TOOLS_TOOL_ID => FunctionDefinition::new(
             "mcp_find_tools",
             format!(

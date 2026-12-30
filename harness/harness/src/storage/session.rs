@@ -70,34 +70,74 @@ pub fn native_submission_key(event: &UncommittedStoredEvent) -> Option<&str> {
         .or_else(|| event.event.payload.pointer(path)?.as_str())
 }
 
-/// Admission and cancellation share an assignment claim keyed by child and
-/// submission ID. Both engines publish the accepted submission before starting work.
-pub fn accepted_submission(
+/// What a stored event means for work that one session gave to another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AssignmentEvent {
+    /// The target took the work. Stores refuse this without a claimed assignment.
+    Accepted {
+        run_id: u64,
+        submission_id: crate::SubmissionId,
+    },
+    /// A run ended. If it belongs to an assignment, that one is released.
+    Ended { run_id: u64 },
+}
+
+/// Both engines publish the accepted submission before they start its work.
+pub fn assignment_event(
     event: &crate::StoredEvent,
-) -> Result<Option<crate::SubmissionId>, SessionStoreError> {
+) -> Result<Option<AssignmentEvent>, SessionStoreError> {
     let invalid = |message: String| SessionStoreError::DataRejected { message };
-    match event.kind.as_str() {
-        event_kind::RUN_ACCEPTED => {
-            let CoreAgentEvent::Run(crate::RunEvent::Accepted(run)) = CoreAgentCodec
+    let accepted = |run_id: u64, submission_id: Option<crate::SubmissionId>| {
+        submission_id
+            .filter(|id| id.as_str().starts_with(crate::SUBAGENT_SUBMISSION_PREFIX))
+            .map(|submission_id| AssignmentEvent::Accepted {
+                run_id,
+                submission_id,
+            })
+    };
+    let kind = event.kind.as_str();
+    if kind == event_kind::RUN_ACCEPTED || is_terminal_run_kind(kind) {
+        if kind.starts_with(crate::external::kind::PREFIX) {
+            let event = crate::external::ExternalCodec
                 .decode_event(event)
-                .map_err(|e| invalid(e.to_string()))?
-            else {
-                return Err(invalid("invalid accepted core run".into()));
-            };
-            Ok(run.submission_id)
+                .map_err(|error| invalid(error.to_string()))?;
+            return Ok(event
+                .run_id()
+                .map(|run_id| AssignmentEvent::Ended { run_id }));
         }
-        crate::external::kind::RUN_ACCEPTED => {
-            let crate::external::ExternalEvent::RunAccepted { submission_id, .. } =
-                crate::external::ExternalCodec
-                    .decode_event(event)
-                    .map_err(|e| invalid(e.to_string()))?
-            else {
-                return Err(invalid("invalid accepted external run".into()));
-            };
-            Ok(submission_id)
-        }
-        _ => Ok(None),
+        let event = CoreAgentCodec
+            .decode_event(event)
+            .map_err(|error| invalid(error.to_string()))?;
+        return Ok(match event {
+            CoreAgentEvent::Run(crate::RunEvent::Accepted(run)) => {
+                accepted(run.run_id.as_u64(), run.submission_id)
+            }
+            CoreAgentEvent::Run(
+                crate::RunEvent::Completed { run_id, .. }
+                | crate::RunEvent::Failed { run_id, .. }
+                | crate::RunEvent::Cancelled { run_id, .. }
+                | crate::RunEvent::ForceCancelled { run_id, .. }
+                | crate::RunEvent::QueuedCancelled { run_id, .. },
+            ) => Some(AssignmentEvent::Ended {
+                run_id: run_id.as_u64(),
+            }),
+            _ => return Err(invalid(format!("invalid run event {kind}"))),
+        });
     }
+    if kind == crate::external::kind::RUN_ACCEPTED {
+        let crate::external::ExternalEvent::RunAccepted {
+            run_id,
+            submission_id,
+            ..
+        } = crate::external::ExternalCodec
+            .decode_event(event)
+            .map_err(|error| invalid(error.to_string()))?
+        else {
+            return Err(invalid("invalid accepted external run".into()));
+        };
+        return Ok(accepted(run_id, submission_id));
+    }
+    Ok(None)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +298,8 @@ pub enum SubagentOriginAgent {
     External {
         external: crate::SubagentExternalConfig,
     },
+    /// Its parent wrote the configuration. The revision is the one that it started with.
+    Config { config_revision: u64 },
 }
 
 impl SubagentOriginAgent {
@@ -265,19 +307,7 @@ impl SubagentOriginAgent {
         match self {
             Self::Profile { profile_id, .. } => profile_id,
             Self::External { external } => &external.agent_id,
-        }
-    }
-
-    pub fn permitted_by(
-        &self,
-        policy: &crate::SubagentsConfig,
-        machine: Option<(&crate::SessionEnvironment, &crate::EnvironmentUse)>,
-    ) -> bool {
-        match self {
-            Self::Profile { profile_id, .. } => policy.agent_allowed(profile_id),
-            Self::External { external } => machine.is_some_and(|(environment, environment_use)| {
-                environment_use.agents && environment.environment_id == external.environment_id
-            }),
+            Self::Config { .. } => "own configuration",
         }
     }
 }
@@ -693,7 +723,8 @@ pub trait SessionStore: Send + Sync {
         existing: bool,
     ) -> Result<SessionRecord, SessionStoreError>;
 
-    /// Return the child of an active assignment for cancellation and recovery.
+    /// The target of an assignment, also after its work ended. `None` once it was given
+    /// up before the target accepted the work, which then never starts.
     async fn subagent_assignment_child(
         &self,
         execution_id: &str,
@@ -705,8 +736,10 @@ pub trait SessionStore: Send + Sync {
         child_session_id: &SessionId,
     ) -> Result<bool, SessionStoreError>;
 
-    /// Fence late reservations, including one that has not yet reached storage.
-    /// Return the original child on retries so cleanup can resume after a crash.
+    /// Give an assignment up. Work that its target has not accepted never starts, even if
+    /// the reservation reaches storage later. The end of the run and the closing of either
+    /// session release it too, so a lost execution holds no slot. Returns the original
+    /// target on retries, so that cleanup can resume after a crash.
     async fn release_subagent_assignment(
         &self,
         execution_id: &str,
@@ -972,7 +1005,9 @@ struct InMemorySessionStoreInner {
 struct AssignmentReservation {
     submission_id: Option<crate::SubmissionId>,
     parent: SessionId,
+    parent_root: SessionId,
     child: Option<SessionId>,
+    run_id: Option<u64>,
     released: bool,
 }
 
@@ -1154,7 +1189,8 @@ impl SessionStore for InMemorySessionStore {
         };
         let origin = child.origin.as_ref().ok_or_else(denied)?;
         let parent = origin.parent_session_id.clone();
-        for id in [&parent, &origin.root_session_id] {
+        let parent_root = origin.root_session_id.clone();
+        for id in [&parent, &parent_root] {
             if inner
                 .records
                 .get(id)
@@ -1164,7 +1200,8 @@ impl SessionStore for InMemorySessionStore {
             }
         }
         if let Some(prior) = inner.assignments.get(execution_id) {
-            if prior.released
+            // Accepted work cannot start twice, so its retry only finds the child again.
+            if prior.released && prior.run_id.is_none()
                 || prior.submission_id.as_ref() != Some(submission_id)
                 || prior.parent != parent
                 || prior.child.as_ref() != Some(&child.session_id)
@@ -1207,7 +1244,9 @@ impl SessionStore for InMemorySessionStore {
             AssignmentReservation {
                 submission_id: Some(submission_id.clone()),
                 parent,
+                parent_root,
                 child: Some(record.session_id.clone()),
+                run_id: None,
                 released: false,
             },
         );
@@ -1224,7 +1263,7 @@ impl SessionStore for InMemorySessionStore {
         Ok(inner
             .assignments
             .get(execution_id)
-            .filter(|slot| !slot.released)
+            .filter(|slot| !slot.released || slot.run_id.is_some())
             .and_then(|slot| slot.child.clone()))
     }
 
@@ -1249,16 +1288,24 @@ impl SessionStore for InMemorySessionStore {
         let mut inner = self.inner.write().map_err(|_| SessionStoreError::Store {
             message: "session store write lock poisoned".into(),
         })?;
-        if !inner.records.contains_key(parent_session_id) {
+        let Some(parent_root) = inner.records.get(parent_session_id).map(|parent| {
+            parent
+                .origin
+                .as_ref()
+                .map_or(&parent.session_id, |origin| &origin.root_session_id)
+                .clone()
+        }) else {
             return Ok(None);
-        }
+        };
         let slot = inner
             .assignments
             .entry(execution_id.to_owned())
             .or_insert_with(|| AssignmentReservation {
                 submission_id: None,
                 parent: parent_session_id.clone(),
+                parent_root,
                 child: None,
+                run_id: None,
                 released: true,
             });
         if &slot.parent != parent_session_id {
@@ -1830,19 +1877,29 @@ impl SessionStore for InMemorySessionStore {
                 actual: actual_head,
             });
         }
+        let mut accepted = Vec::new();
+        let mut ended = Vec::new();
         for event in &request.events {
             stored.engine.validate_event(event)?;
-            if stored.origin.is_some()
-                && let Some(id) = accepted_submission(&event.event)?
-                && inner.assignments.values().any(|claim| {
-                    claim.child.as_ref() == Some(&stored.session_id)
-                        && claim.submission_id.as_ref() == Some(&id)
-                        && claim.released
-                })
-            {
-                return Err(SessionStoreError::SubagentAssignmentConflict {
-                    session_id: stored.session_id.clone(),
-                });
+            match assignment_event(&event.event)? {
+                Some(AssignmentEvent::Accepted {
+                    run_id,
+                    submission_id,
+                }) => {
+                    let claim = inner.assignments.iter().find(|(_, claim)| {
+                        claim.child.as_ref() == Some(&stored.session_id)
+                            && claim.submission_id.as_ref() == Some(&submission_id)
+                            && !claim.released
+                    });
+                    let Some((execution_id, _)) = claim else {
+                        return Err(SessionStoreError::SubagentAssignmentConflict {
+                            session_id: stored.session_id.clone(),
+                        });
+                    };
+                    accepted.push((execution_id.clone(), run_id));
+                }
+                Some(AssignmentEvent::Ended { run_id }) => ended.push(run_id),
+                None => {}
             }
             super::blob_roots::check_typed_walk_sees_every_ref(&event.event)?;
         }
@@ -1854,8 +1911,8 @@ impl SessionStore for InMemorySessionStore {
             .expect("validated session record");
         let closed_before = record.closed_at_ms;
         let committed = commit_uncommitted_events(record, request.events, self.blobs.as_ref());
-        let closed_root = closed_before != record.closed_at_ms
-            && record.session_id == record.retention_root_session_id;
+        let closed = closed_before != record.closed_at_ms;
+        let closed_root = closed && record.session_id == record.retention_root_session_id;
         if closed_root {
             for child in inner.records.values_mut().filter(|child| {
                 child.retention_root_session_id == request.session_id
@@ -1863,6 +1920,18 @@ impl SessionStore for InMemorySessionStore {
             }) {
                 child.revision += 1;
             }
+        }
+
+        for (execution_id, run_id) in accepted {
+            if let Some(claim) = inner.assignments.get_mut(&execution_id) {
+                claim.run_id = Some(run_id);
+            }
+        }
+        for claim in inner.assignments.values_mut() {
+            let target = claim.child.as_ref() == Some(&request.session_id);
+            let caller = claim.parent == request.session_id;
+            claim.released |= (closed && (target || caller))
+                || (target && claim.run_id.is_some_and(|run_id| ended.contains(&run_id)));
         }
 
         let entries = inner
@@ -2040,6 +2109,7 @@ impl SessionStore for InMemorySessionStore {
     }
 }
 
+/// Slots held in the tree that gave the work.
 fn in_memory_active_assignments(
     inner: &InMemorySessionStoreInner,
     root_session_id: &SessionId,
@@ -2047,17 +2117,7 @@ fn in_memory_active_assignments(
     inner
         .assignments
         .values()
-        .filter(|slot| !slot.released)
-        .filter_map(|slot| inner.records.get(slot.child.as_ref()?))
-        // A closed child runs nothing, so a slot its execution never released
-        // (one terminated with its workflow) heals when the child closes.
-        .filter(|child| child.lifecycle_status != SessionLifecycleStatus::Closed)
-        .filter(|child| {
-            child
-                .origin
-                .as_ref()
-                .is_some_and(|origin| &origin.root_session_id == root_session_id)
-        })
+        .filter(|slot| !slot.released && &slot.parent_root == root_session_id)
         .count() as u64
 }
 
@@ -2175,8 +2235,12 @@ fn run_boundary(entry: &StoredSessionEntry) -> Option<RunBoundary> {
 }
 
 pub fn is_terminal_run_entry(entry: &StoredSessionEntry) -> bool {
+    is_terminal_run_kind(entry.event.kind.as_str())
+}
+
+fn is_terminal_run_kind(kind: &str) -> bool {
     matches!(
-        entry.event.kind.as_str(),
+        kind,
         event_kind::RUN_COMPLETED
             | crate::external::kind::RUN_COMPLETED
             | crate::external::kind::RUN_FAILED
@@ -2938,7 +3002,7 @@ mod tests {
                 )),
                 ..parent.clone()
             };
-            let id = crate::SubmissionId::new("assignment");
+            let id = crate::SubmissionId::new("subagent_run_1");
             store
                 .reserve_subagent_assignment(engine.as_str(), &id, child, engine, false)
                 .await
@@ -2990,6 +3054,10 @@ mod tests {
                 SessionStoreError::SubagentAssignmentConflict { .. }
             ));
             assert!(error.is_data_rejection());
+            assert!(matches!(
+                append(crate::SubmissionId::new("subagent_run_unknown")).await,
+                Err(SessionStoreError::SubagentAssignmentConflict { .. })
+            ));
             append(crate::SubmissionId::new("user-run"))
                 .await
                 .expect("ordinary child admission remains available");
@@ -3385,13 +3453,128 @@ mod tests {
         close_session(&store, "orphan").await;
         assign("next", child("next"))
             .await
-            .expect("the closed child's unreleased slot no longer counts");
-        assert!(
-            !store
-                .child_has_active_assignment(&SessionId::new("root"))
+            .expect("the closed child holds no slot");
+        for id in ["orphan", "root"] {
+            assert!(
+                !store
+                    .child_has_active_assignment(&SessionId::new(id))
+                    .await
+                    .unwrap()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_end_of_a_run_releases_its_assignment_and_a_retry_still_finds_it() {
+        let store = InMemorySessionStore::new();
+        let root = SessionId::new("root");
+        let spec = CreateSession {
+            session_id: root.clone(),
+            display_name: None,
+            display_name_source: None,
+            metadata: Default::default(),
+            origin: None,
+            delete_after_close_ms: None,
+            created_at_ms: 1,
+        };
+        store.create_session(spec.clone()).await.unwrap();
+        let child = CreateSession {
+            session_id: SessionId::new("worker"),
+            origin: Some(subagent_origin(
+                "root",
+                "root",
+                1,
+                SubagentLimits::default(),
+            )),
+            ..spec
+        };
+        let assign = async |execution: &str, existing| {
+            store
+                .reserve_subagent_assignment(
+                    execution,
+                    &crate::SubmissionId::new(format!("subagent_run_{execution}")),
+                    child.clone(),
+                    SessionEngine::Core,
+                    existing,
+                )
+                .await
+        };
+        let append = async |event| {
+            store
+                .append(AppendSessionEvents {
+                    session_id: child.session_id.clone(),
+                    expected_head: store.head(&child.session_id).await.unwrap(),
+                    events: vec![encoded_event(
+                        2,
+                        Default::default(),
+                        CoreAgentEvent::Run(event),
+                    )],
+                })
+                .await
+        };
+        let accepted = |run: u64, id: String| {
+            crate::RunEvent::Accepted(crate::AcceptedRunEvent {
+                run_id: crate::RunId::new(run),
+                submission_id: Some(crate::SubmissionId::new(id)),
+                source: crate::RunSource::Input { input: vec![] },
+                run_config: Default::default(),
+                model_facts: Default::default(),
+                prepare_at_start: false,
+                config_revision: 0,
+                notify_on_terminal: Vec::new(),
+                requested_by: None,
+            })
+        };
+        let active = async || {
+            store
+                .child_has_active_assignment(&child.session_id)
                 .await
                 .unwrap()
+        };
+
+        assign("work", false).await.unwrap();
+        append(accepted(1, "user-run".into())).await.unwrap();
+        append(accepted(2, "subagent_run_work".into()))
+            .await
+            .unwrap();
+        append(crate::RunEvent::QueuedCancelled {
+            run_id: crate::RunId::new(1),
+            requested_by: None,
+        })
+        .await
+        .unwrap();
+        assert!(active().await, "another run ended");
+        append(crate::RunEvent::QueuedCancelled {
+            run_id: crate::RunId::new(2),
+            requested_by: None,
+        })
+        .await
+        .unwrap();
+        assert!(!active().await);
+
+        // The execution may learn of the end late, or retry its start.
+        assign("work", false).await.expect("the work was accepted");
+        assert_eq!(
+            store.subagent_assignment_child("work").await.unwrap(),
+            Some(child.session_id.clone())
         );
+        assert!(!active().await);
+        assert_eq!(
+            store
+                .release_subagent_assignment("work", &root)
+                .await
+                .unwrap(),
+            Some(child.session_id.clone())
+        );
+
+        // A closed caller gives up what it has given.
+        assign("late", true).await.unwrap();
+        close_session(&store, "root").await;
+        assert!(!active().await);
+        assert!(matches!(
+            append(accepted(3, "subagent_run_late".into())).await,
+            Err(SessionStoreError::SubagentAssignmentConflict { .. })
+        ));
     }
 
     #[tokio::test(flavor = "current_thread")]

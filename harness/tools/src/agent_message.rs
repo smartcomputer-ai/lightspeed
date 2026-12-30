@@ -1,13 +1,13 @@
-//! Passive notes from a native session to its parent, child or sibling.
+//! Passive notes from a native session to another one that it can see.
 
 use crate::{
-    ToolError, ToolResult, definitions::output_schema_for, runtime::FunctionDefinition,
-    subagents::MAX_SUBAGENT_INPUT_BYTES,
+    ToolError, ToolResult, agents::MAX_SUBAGENT_INPUT_BYTES, definitions::output_schema_for,
+    runtime::FunctionDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const AGENT_MESSAGE_TOOL_ID: &str = "subagent.message";
+pub const AGENT_MESSAGE_TOOL_ID: &str = "agent.message";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,9 +18,12 @@ pub struct AgentMessageArgs {
 
 impl AgentMessageArgs {
     pub fn validate(&self) -> ToolResult<()> {
-        if self.to != "parent" && harness::SessionId::try_new(&self.to).is_err() {
+        if self.to != "parent"
+            && !self.to.starts_with('@')
+            && harness::SessionId::try_new(&self.to).is_err()
+        {
             return Err(ToolError::InvalidRequest {
-                message: "to must be parent or a child or sibling session ID".into(),
+                message: "to must be `parent` or a session ID".into(),
             });
         }
         if self.text.trim().is_empty() || self.text.len() > MAX_SUBAGENT_INPUT_BYTES {
@@ -54,11 +57,11 @@ pub struct AgentMessageOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         "agent_message",
-        "Leave a note without starting work or interrupting a wait. Native agents read it at their next model step; external agents on their next explicit prompt, subject to input limits.",
+        "Leave a note for another agent. It starts no work and interrupts no wait. The other one reads it with its next step, an installed agent with its next work.",
         json!({
             "type": "object",
             "properties": {
-                "to": { "type": "string", "minLength": 1, "description": "Use `parent` or a direct child or sibling session ID from agent_list." },
+                "to": { "type": "string", "minLength": 1, "description": "`parent`, a session handle from agent_list such as @s12, or a full session ID." },
                 "text": { "type": "string", "minLength": 1, "description": "Note for the recipient." }
             },
             "required": ["to", "text"],

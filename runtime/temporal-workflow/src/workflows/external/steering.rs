@@ -19,7 +19,11 @@ pub(super) struct Pending {
 // Match native queued steering eligibility. External runs retain attribution
 // on the queue itself, including internal deliveries that look like user text.
 fn queued_input(run: &harness::external::ExternalRunRecord) -> Option<&[ContextEntryInput]> {
-    if run.cancellation_requested || matches!(run.requested_by, Some(Attribution::Internal { .. }))
+    if run.cancellation_requested
+        || run
+            .requested_by
+            .as_ref()
+            .is_some_and(Attribution::is_own_work)
     {
         return None;
     }

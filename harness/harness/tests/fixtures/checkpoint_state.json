@@ -1,5 +1,5 @@
 {
-  "format_version": 5,
+  "format_version": 6,
   "state": {
     "code_tools": {
       "scopes": {
@@ -472,13 +472,24 @@
     },
     "lifecycle": {
       "config": {
+        "agents": {
+          "configure": true,
+          "configure_self": true,
+          "installed": "all",
+          "max_concurrent": 3,
+          "max_depth": 2,
+          "profiles": [
+            "researcher"
+          ],
+          "reach": "all",
+          "run_timeout_ms": 60000
+        },
         "environment": {
           "directory": "/home",
           "environment_id": "env"
         },
         "environment_use": {
           "access": "exec",
-          "agents": true,
           "instructions": true,
           "mcp_servers": true,
           "skills": true
@@ -508,14 +519,6 @@
             }
           }
         },
-        "subagents": {
-          "agents": [
-            "researcher"
-          ],
-          "max_concurrent": 3,
-          "max_depth": 2,
-          "run_timeout_ms": 60000
-        },
         "tools": {
           "code_mode": {
             "max_tool_calls": 9,
@@ -532,6 +535,13 @@
             ]
           }
         },
+        "universe": {
+          "environments": "all",
+          "mcp_servers": [
+            "server"
+          ],
+          "workspaces": "all"
+        },
         "workspaces": {
           "attached": [
             {
@@ -546,16 +556,16 @@
       },
       "config_revision": 3,
       "origin": {
+        "config_revision": 2,
         "profile_id": "coder",
-        "profile_revision": 7,
-        "config_revision": 2
+        "profile_revision": 7
       },
       "refused": {
         "message": "refused",
         "origin": {
+          "config_revision": 2,
           "profile_id": "coder",
-          "profile_revision": 8,
-          "config_revision": 2
+          "profile_revision": 8
         }
       },
       "status": "open"

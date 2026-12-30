@@ -5,7 +5,7 @@ has a job of its own. This page shows how to set up both.
 
 A **sub-agent** is a child session. It gets an assignment, returns a result, and can
 take further assignments in the same conversation. It belongs to the session that
-started it.
+started it, and closes with it.
 
 **Federation** connects independent [bots](bots-and-triggers.md). One bot sends an
 event to the other, which decides itself when and how to handle it.
@@ -33,8 +33,8 @@ Add the reviewer to that file, and import it again with
 `lightspeed profile import release-editor.json`:
 
 ```json
-"subagents": {
-  "agents": ["release-reviewer"],
+"agents": {
+  "profiles": ["release-reviewer"],
   "maxDepth": 1,
   "maxConcurrent": 2,
   "runTimeoutMs": 300000
@@ -56,7 +56,8 @@ files, and tell me which changes you recommend. Do not edit anything yet.
 
 The editor finds the reviewer in a list of the profiles that it may use, with the
 name and description of each. Write descriptions that say when to choose a
-profile.
+profile. With `"profiles": "all"`, it can use every profile of the universe and searches
+them itself.
 
 A sub-agent is an ordinary session, so you can look at its work. `/status` in the
 chat shows the ID of the parent's session.
@@ -80,71 +81,91 @@ writes. Consider this before you add a profile to the list.
 
 - **Files.** Attach the same workspace to both profiles. Give a reviewer `read`
   access.
-- **Machine.** The child works on the machine that its own profile names. If the profile
-  has `environmentUse` but names none, the child gets the machine and the directory of its
-  parent, with the access of its own profile. If the parent has none, the child has none.
-  Both share the machine's files and its [variables](../environments/variables.md),
-  secrets included.
-- **People.** Nobody answers a sub-agent. A tool call that needs approval is
-  rejected automatically in a child with a Lightspeed profile.
+- **Machine.** The parent can choose the machine and the directory of a child, see [Let an
+  agent look things up](#let-an-agent-look-things-up). Without a choice, the child works on
+  the machine that its own profile names. If the profile has `environmentUse` but names none,
+  the child gets the machine and the directory of its parent, with the access of its own
+  profile. If the parent has none, the child has none. Both share the machine's files and its
+  [variables](../environments/variables.md), secrets included.
+- **People.** A child can wait for an approval, and it can ask a question. Answer in the
+  child's session. An approval holds up its assignment until then, or until `runTimeoutMs`. A
+  question ends the assignment, and the parent gets what the child said so far. Your answer
+  then starts a run of the child that the parent does not hear about.
 
 ### Delegate to an installed agent
 
 A parent can also delegate to an agent that is
 [installed on an environment](sessions-and-runs.md#run-an-installed-agent-on-an-environment),
-such as Codex. The parent's profile needs `exec` access and `agents`:
+such as Codex. List it under `installed` in the parent's profile, or write `"all"`:
 
 ```json
 {
   "environment": { "environmentId": "devbox" },
-  "environmentUse": { "access": "exec", "agents": true }
+  "environmentUse": { "access": "exec" },
+  "agents": { "installed": ["codex"] },
+  "universe": { "environments": ["devbox", "build"] }
 }
 ```
 
-The parent finds the agents of the machine that it works on. The limits in `subagents`
-hold for them too. Such an agent works with the credentials that it has on that
-machine and with the [variables](../environments/variables.md) of the environment. An
-environment can offer the same agent several times with different settings, for example
+The parent can start the agent on its own machine and on the environments under
+`universe`. The limits in `agents` hold for it too. Such an agent works with the credentials
+that it has on that machine, whatever `access` the parent has there, and with
+the [variables](../environments/variables.md) of the environment. An environment can offer the same agent several times with different settings, for example
 `codex-fast` and `codex-review`, or with [different
 accounts](../environments/variables.md#use-two-accounts-on-one-machine). See
 [Configured servers](../reference/environment-protocol.md#configured-servers).
 
+## Refer to sessions, environments and workspaces
+
+Agents see short handles for sessions (`@s12`), environments (`@e2`) and workspaces
+(`@w3`). Each handle always refers to the same ID within one universe. An agent
+can pass a handle to another agent in a message. The receiver still needs access
+to the resource. Promise IDs belong to the session that made the call.
+
+Agent tools accept either the handle or the full ID, including inside a
+configuration. For example, an agent can take `@w3` from `universe_list` and use
+it as `config.workspaces.attached[0].workspaceId` in `agent_start`. The runtime
+saves the full ID. Use full IDs in API calls, SDKs and profile documents.
+
 ## Join a result or use a promise
 
-The model has two tools to assign work:
-
-- `agent_run` waits for the result. Several calls in one turn run at the same time.
-- `agent_delegate` returns at once with the child's session ID and a **promise**, a
-  handle for the result. The parent can continue and collect the result later.
-
-Both take the same arguments:
+The model starts a child with `agent_start`. It supplies `input` and exactly one of
+`profile`, `config` or `installed_agent`. The call returns at once with the child's
+session ID and a **promise**, a handle for the result. The parent can wait for it with
+`await`, or go on and collect the result later. Several children work at the same time.
 
 ```json
 {
-  "agent": "release-reviewer",
+  "profile": "release-reviewer",
   "input": "Compare /workspace/release-notes.md with /workspace/changes.md. Report unsupported claims and omitted changes. Do not edit files.",
   "label": "Review Acorn release notes"
 }
 ```
 
-For an installed agent, `environment_agent` replaces `agent`:
+For an installed agent, `installed_agent` replaces `profile`. `environment` chooses where
+the child works, and `options` are the settings that this agent offers:
 
 ```json
 {
-  "environment_agent": { "environment_id": "devbox", "agent_id": "codex-review" },
+  "installed_agent": "codex-review",
+  "environment": { "environment_id": "devbox", "directory": "shop" },
+  "options": { "mode": "read-only" },
   "input": "Compare release-notes.md with changes.md in your working directory.",
   "label": "Review Acorn release notes"
 }
 ```
+
+If an option is wrong, the assignment fails, and its error names the possible ones.
 
 | The parent wants to | It uses |
 | --- | --- |
 | Wait for promises | `await` with their IDs. `mode` `any` continues at the first result, `all` waits for every one. A `timeout_ms` ends only the wait. The promises of [running commands](../environments/commands.md#continue-with-a-running-command) can be in the same call. |
 | Stop an assignment | `cancel` with its promise. The child stays available. |
 | Let work continue after the run ends | `detach`. The result starts a new run later, unless `notify` is `false`. Without `detach`, open assignments are cancelled with the run. |
-| Give the same child more work | `child_session_id` instead of `agent`. The child still knows the earlier conversation. |
+| Give the same child more work | `agent_assign`. The child still knows the earlier conversation. |
 | Close a child | `agent_close`, after its assignments have ended. Its transcript stays readable. |
-| See related sessions and their state | `agent_list` |
+| See open sessions in its tree, their current names and activity | `agent_list` |
+| Know what a child did, or what it asks | `agent_read`. It shows the state of a session and its conversation, newest first, and can search it. With `self`, an agent finds what is no longer in its own context. |
 | Leave a note for the parent, a sibling, or a child | `agent_message`. It starts no work and interrupts nothing. The receiver reads it before its next model turn, an installed agent with its next task. |
 
 A child stays open until the parent closes it or is closed itself. A follow-up looks
@@ -152,17 +173,87 @@ like this:
 
 ```json
 {
-  "child_session_id": "agent_…",
+  "session_id": "@s12",
   "input": "I fixed the release date that you flagged. Check that paragraph again."
 }
 ```
 
-An installed agent can take a follow-up while the parent still has access to its
-environment, and as long as the agent
-[can load its conversation](sessions-and-runs.md#keep-the-agents-conversation).
+Only the parent can give a child work. An installed agent can take a follow-up as long as it
+[can load its conversation](sessions-and-runs.md#keep-the-agents-conversation), also after
+the parent has moved to another machine.
 
 A result contains the child's session ID, the status of the assignment, and its
 output or error.
+
+## Let an agent look things up
+
+With `universe`, an agent can find out what the universe has, and choose from it for the
+children that it starts:
+
+```json
+"agents": { "profiles": "all" },
+"universe": {
+  "environments": "all",
+  "mcpServers": ["github"],
+  "workspaces": ["release-notes"]
+}
+```
+
+Each list holds IDs or is `"all"`. What is left out, the agent does not see. It gets the
+tools `universe_list` and `universe_read`, which never show secrets or the addresses of
+servers. An ID that does not exist is no error.
+
+An agent can start children only on its own machine and on those under `environments`. This
+way, one agent can give the same task to several machines.
+
+## Let an agent describe other agents
+
+If no profile fits, an agent can write the configuration of a child itself. Two switches in
+`agents` allow this:
+
+| Field | What the agent may do |
+| --- | --- |
+| `configure` | Start a child with a configuration that it writes, and change its children later |
+| `configureSelf` | Change its own configuration |
+
+With `configure`, the parent can start a child with the universe's default model
+and no optional capabilities by passing an empty `config`. For example,
+`{"input": "What is the sum of 1 through 20?", "config": {}}` is a complete
+`agent_start` call. To choose a machine with `environment`, include
+`environmentUse` in the custom configuration.
+
+For an example configuration, call `universe_read` with `kind` set to `profile` and
+the `id` of an allowed profile. Adapt `value.config` and pass it as `config` to
+`agent_start` or `agent_configure`. A profile only shows the fields it uses.
+If a section has the wrong shape, the error includes that section's schema.
+
+For a native agent, pass `session_id` and either `profile` or a complete replacement
+`config` to `agent_configure`. To keep existing settings, start from the configuration shown by
+`agent_read` or look up the agent's profile. For an idle installed agent, pass only
+the `options` to change. Those changes apply immediately. Omitted options keep
+their current values.
+
+`config_revision` is optional. Pass the revision from `agent_read` to protect an
+edit based on what you read. If the revision has changed, read again before retrying.
+Without it, a replacement can overwrite edits made since you last read the agent.
+
+A native change takes effect with the next run. Until then, `agent_read` shows the saved
+choice, including the machine and directory for that run. Leaving out `environment`
+keeps that choice if the new configuration uses a machine. The model provider stays
+the same.
+
+**With `configure`, an agent can give a child anything that the universe has**, also what is
+not on its own lists. `configureSelf` lets it give itself the same. Only the limits
+[below](#bound-the-delegation-tree) hold in any case. The lists give an agent its focus,
+they do not protect the universe from it.
+
+## Work with sessions outside the tree
+
+An agent sees its own tree: the session that everything started from, and all below it.
+With `"reach": "all"` in `agents`, it can also list, read and message the sessions that are
+shared with the universe. Pass `"scope": "all"` to `agent_list` to include those sessions.
+Private sessions of others stay hidden. It can't give them work,
+change them or close them.
 
 ## Return file attachments
 
@@ -180,7 +271,7 @@ files](../environments/files.md) for how an agent creates such references.
 
 ## Bound the delegation tree
 
-These limits in `subagents` hold for a session and everything below it:
+These limits in `agents` hold for a session and everything below it:
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -192,7 +283,8 @@ An idle child does not count as an assignment. A child that delegates further ca
 only make the limits smaller.
 
 A child stays on the revision of the profile that it started with. Later changes to the
-profile do not affect it.
+profile do not affect it. Changed lists and limits of the parent hold for what it starts
+from then on.
 
 ## Connect two independent bots
 
@@ -280,9 +372,11 @@ other.
 
 | What you see | What to check |
 | --- | --- |
-| The parent does not find a profile | Add it to `subagents.agents`, and give it a description. |
+| The parent does not find a profile | Add it to `agents.profiles`, and give it a description. |
+| The parent does not find a machine | Add it to `universe.environments`. |
 | The child cannot read the parent's files | Attach the workspace to the child's profile. The brief gives no access. |
-| A delegation is refused | Check `maxDepth`, `maxConcurrent`, and whether the parent still has the feature. |
+| A child is not started, or its promise fails at once | Check `maxDepth`, `maxConcurrent`, and whether the profile, agent and machine are on the parent's lists. |
+| A child does not go on | It can wait for an approval. Open its session and answer. |
 | An assignment is cancelled when the parent's run ends | The parent must wait for it or call `detach`. |
 | `agent_close` is refused | An assignment is still open. Wait for it or cancel it. |
 | A follow-up to an installed agent fails | It could not load its conversation. Start a new child. |

@@ -317,7 +317,7 @@ impl GatewayAgentApi {
                         .map_err(map_session_store_error)?;
                     if !matches!(original.map(|entry| entry.event),
                         Some(harness::CoreAgentEvent::Run(harness::RunEvent::Accepted(run)))
-                            if run.run_id == *id && !matches!(run.requested_by, Some(harness::Attribution::Internal { .. })))
+                            if run.run_id == *id && !run.requested_by.as_ref().is_some_and(harness::Attribution::is_own_work))
                     {
                         return Err(AgentApiError::rejected(
                             "queued run is not a user submission",

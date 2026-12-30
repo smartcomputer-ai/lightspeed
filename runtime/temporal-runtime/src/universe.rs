@@ -34,11 +34,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    agents::AgentApiSubagentRuntime,
     config::{DeploymentStores, TaskQueues},
     credential_vaults::CredentialVaults,
     environments::{gateway::EnvironmentGatewayClientConfig, signals::EnvironmentSignals},
     gateway::{GatewayAgentApi, service::ModelDiscoveryCache},
-    subagents::AgentApiSubagentRuntime,
     worker::{ActivityState, AudioTranscoder},
 };
 

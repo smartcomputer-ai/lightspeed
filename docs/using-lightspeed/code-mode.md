@@ -80,8 +80,8 @@ not supported.
 - **MCP.** Scripts can call the tools of a server that Lightspeed connects to, which
   is `execution: runtime`, the default. For servers with tools on demand, they use
   `mcp_find_tools` and `mcp_call`.
-- **Sub-agents.** `agent_run` waits for the result. `agent_delegate` returns a
-  `promise` that a script can wait for with `tools.await`.
+- **Sub-agents.** `agent_start` and `agent_assign` return a `promise` that a script can
+  wait for with `tools.await`.
 
 ## Wait for commands and sub-agents
 

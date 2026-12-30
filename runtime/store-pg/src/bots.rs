@@ -132,7 +132,7 @@ impl PgStore {
                        COALESCE(bool_or(a.activity = 'waiting'), false) AS waiting
                 FROM bot_sessions owner
                 JOIN sessions s ON s.universe_id = owner.universe_id
-                    AND COALESCE(s.origin_root_session_id, s.session_id) = owner.root_session_id
+                    AND s.root_session_id = owner.root_session_id
                 LEFT JOIN session_summary a ON a.universe_id=s.universe_id AND a.session_id=s.session_id
                 WHERE owner.universe_id = b.universe_id AND owner.bot_id = b.bot_id
                   AND s.deleted_at_ms IS NULL

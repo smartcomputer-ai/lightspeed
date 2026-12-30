@@ -234,10 +234,27 @@ cd sdks/python
 LIGHTSPEED_TEST_GATEWAY=1 uv run pytest tests/test_gateway_live.py
 ```
 
+### Test agent coordination with a model
+
+Most `agents_live` tests use scripted models. To run both a parent and a
+child through OpenAI, set `OPENAI_API_KEY` and start the local services with
+`./dev.sh infra`. This test makes billable calls. Set `LIGHTSPEED_OPENAI_MODEL`
+to choose a different model for both sessions.
+
+```bash
+source scripts/dev/env.sh
+cargo test -p temporal-runtime --test agents_live \
+  session_tools::openai_starts_waits_for_and_reads_a_child \
+  -- --ignored --test-threads=1
+```
+
+The test checks that the parent starts a child, waits for its answer and
+reads that child's conversation. It checks both answers as well.
+
 ### Test ACP sessions
 
 On Linux or macOS, the scripted ACP cases in `external_sessions_live` and
-`subagents_live` use a local `python3` fixture. The installed-agent cases
+`agents_live` use a local `python3` fixture. The installed-agent cases
 require an authenticated ACP adapter. Set `LIGHTSPEED_TEST_ACP_ARGV` to its
 command and arguments as a JSON array. The adapter uses model turns when a
 test sends prompts. To run the full `external_sessions_live` suite, choose an
@@ -251,7 +268,7 @@ export LIGHTSPEED_TEST_ACP_ARGV='["opencode","acp"]'
 cargo test -p acp --test installed_agent -- --ignored
 source scripts/dev/env.sh
 cargo test -p temporal-runtime --test external_sessions_live -- --ignored --test-threads=1
-cargo test -p temporal-runtime --test subagents_live \
+cargo test -p temporal-runtime --test agents_live \
   external::parent_discovers_and_reuses_an_installed_environment_reviewer \
   -- --ignored --test-threads=1
 ```

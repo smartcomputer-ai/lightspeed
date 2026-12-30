@@ -22,11 +22,11 @@ use crate::worker::mcp::{
 };
 use crate::worker::mcp_environment::{EnvironmentMcp, GatewayDialer};
 use crate::{
+    agents::{SubagentChildRuntime, SubagentService},
     config::pg_store_from_env,
     credential_vaults::{CredentialVaults, UniverseModelProviders},
     environment_variables::EnvironmentVariableResolver,
     environments::{gateway::EnvironmentGatewayClientConfig, workspaces::gate::FolderGate},
-    subagents::{SubagentChildRuntime, SubagentService},
     worker::{BrokerSecretResolver, SessionTools},
 };
 
@@ -69,6 +69,7 @@ pub struct ToolActivityDeps {
 
 #[derive(Clone)]
 pub struct RuntimeProjectionActivityDeps {
+    pub(super) handles: Option<Arc<PgStore>>,
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) environment_resolver: Option<crate::environments::resolver::EnvironmentResolver>,
     pub(super) environment_gateway: Option<EnvironmentGatewayClientConfig>,
@@ -191,6 +192,7 @@ impl ActivityState {
         workspace_store: Arc<dyn VfsWorkspaceStore>,
     ) -> Self {
         self.runtime_projection = Some(RuntimeProjectionActivityDeps {
+            handles: self.preparation_store.clone(),
             sessions: self.storage.sessions.clone(),
             environment_resolver: None,
             environment_gateway: None,
@@ -225,14 +227,14 @@ impl ActivityState {
         if let Some(hosted) = &mut self.tools.hosted {
             Arc::make_mut(hosted).subagent_runtime = Some(runtime.clone());
         }
-        self.subagents = Some(SubagentActivityDeps {
-            service: SubagentService::new(
-                self.storage.sessions.clone(),
-                self.storage.blobs.clone(),
-                runtime,
-            )
-            .with_blob_graph(self.storage.blob_graph.clone()),
-        });
+        let mut service = SubagentService::new(
+            self.storage.sessions.clone(),
+            self.storage.blobs.clone(),
+            runtime,
+        )
+        .with_blob_graph(self.storage.blob_graph.clone());
+        service.handles = self.preparation_store.clone();
+        self.subagents = Some(SubagentActivityDeps { service });
         self
     }
 

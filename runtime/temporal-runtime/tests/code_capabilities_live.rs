@@ -1,5 +1,5 @@
 //! Code-mode integration with runtime MCP, commands on a registered environment, and
-//! real sub-agent sessions. Only model generation and the remote MCP service
+//! real agent sessions. Only model generation and the remote MCP service
 //! are scripted; all Lightspeed workflows, activities, and JS are production.
 
 #[path = "support/code_log.rs"]
@@ -36,12 +36,12 @@ use support::live::{
 };
 use temporal_runtime::{
     DeploymentStores, GatewayAuthMode, UniverseRuntime,
+    agents::AgentApiSubagentRuntime,
     environments::gateway::EnvironmentGatewayClientConfig,
     gateway::{
         DEFAULT_MAX_REQUEST_BODY_BYTES, GatewayAgentApi, GatewayDeploymentApi, GatewayRoutes,
         GatewayState, gateway_router, request_context::with_request_context,
     },
-    subagents::AgentApiSubagentRuntime,
     worker::{
         ActivityState, CodeWorkerActivities, SessionTools, WorkerActivities, code_worker,
         worker_runtime,
@@ -654,11 +654,11 @@ async fn a_program_runs_a_command_with_the_secrets_it_chooses() -> anyhow::Resul
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal/PostgreSQL/MinIO; starts a registered environment daemon; run serially"]
-async fn code_mode_runs_real_commands_and_subagents() -> anyhow::Result<()> {
-    scenario(true, commands_and_subagents_case).await
+async fn code_mode_runs_real_commands_and_agents() -> anyhow::Result<()> {
+    scenario(true, commands_and_agents_case).await
 }
 
-async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
+async fn commands_and_agents_case(fixture: Fixture) -> anyhow::Result<()> {
     let environment = fixture
         .environment
         .as_ref()
@@ -678,26 +678,30 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     let document = serde_json::from_value(json!({
         "environment":{"environmentId":environment,"directory":fixture.root},
         "environmentUse":{"access":"exec"},
-        "subagents":{"agents":[child.profile_id],"maxDepth":2,"maxConcurrent":2,"runTimeoutMs":60000}
+        "agents":{"profiles":[child.profile_id],"maxDepth":2,"maxConcurrent":2,"runTimeoutMs":60000}
     }))?;
     let (model, scope) = fixture.run(document, r#"
-            const [command, agent] = await Promise.all([
+            const [command, first] = await Promise.all([
                 tools.exec_command({cmd:"printf joined-value > joined.txt; printf joined-value"}),
-                tools.agent_run({agent:"code_child",input:"CHILD:joined",label:"joined child"})
+                tools.agent_start({profile:"code_child",input:"CHILD:first",label:"first child"})
             ]);
+            const work = async promise =>
+                (await tools.await({promises:[promise],mode:"all",timeout_ms:30000})).results[0].output;
+            const agent = await work(first.promise);
             const [submitted, delegated] = await Promise.all([
                 tools.exec_command({cmd:"sleep 1; cat joined.txt > submitted.txt; printf submitted-value",yield_time_ms:0}),
-                tools.agent_delegate({agent:"code_child",input:"CHILD:delegated",label:"delegated child"})
+                tools.agent_start({profile:"code_child",input:"CHILD:delegated",label:"delegated child"})
             ]);
             const promises = [submitted.promise, delegated.promise];
             const waited = await tools.await({promises,mode:"all",timeout_ms:30000});
-            const followup = await tools.agent_run({child_session_id:delegated.session_id,input:"CHILD:follow-up"});
+            const again = await tools.agent_assign({session_id:delegated.session_id,input:"CHILD:follow-up"});
+            const followup = await work(again.promise);
             text({command,agent,waited});
             return {command,agent,submitted,delegated,waited,followup};
         "#).await?;
     let result = &model["return_value"];
     anyhow::ensure!(
-        result["agent"]["status"] == "completed" && result["agent"]["output"] == "CHILD:joined",
+        result["agent"]["status"] == "completed" && result["agent"]["output"] == "CHILD:first",
         "{model}"
     );
     let followup = &result["followup"];
@@ -735,10 +739,10 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         .iter()
         .find(|reply| reply["promise_id"] == result["delegated"]["promise"])
         .ok_or_else(|| anyhow::anyhow!("delegated child promise was not resolved: {model}"))?;
-    let delegated: tools::subagents::SubagentResultEnvelope =
+    let delegated: tools::agents::SubagentResultEnvelope =
         serde_json::from_value(child_reply["output"].clone())?;
     anyhow::ensure!(
-        delegated.status == tools::subagents::SubagentResultStatus::Completed
+        delegated.status == tools::agents::SubagentResultStatus::Completed
             && delegated.output.as_deref() == Some("CHILD:delegated"),
         "{delegated:?}"
     );
@@ -748,7 +752,7 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         "the commands must perform their dependent filesystem effects"
     );
     anyhow::ensure!(
-        scope.calls.len() == 6
+        scope.calls.len() == 8
             && scope
                 .calls
                 .values()
@@ -765,8 +769,8 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
         names
             == [
                 "env.run_process",
-                "subagent.run",
-                "subagent.delegate",
+                "agent.start",
+                "agent.assign",
                 "concurrency.await"
             ]
             .into_iter()
@@ -788,14 +792,16 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
     );
     let child_ids: std::collections::BTreeSet<_> =
         children.iter().map(|child| child.id.as_str()).collect();
+    let handles = [
+        result["agent"]["session_id"].as_str().unwrap().to_owned(),
+        delegated.session_id.clone(),
+    ];
+    let resolved = fixture
+        .store
+        .resolve_handles(store_pg::HandleKind::Session, &handles)
+        .await?;
     anyhow::ensure!(
-        child_ids
-            == [
-                result["agent"]["session_id"].as_str().unwrap(),
-                delegated.session_id.as_str()
-            ]
-            .into_iter()
-            .collect(),
+        child_ids == resolved.values().map(String::as_str).collect(),
         "replies must name the actual owned child sessions"
     );
     for child in children {
@@ -817,7 +823,7 @@ async fn commands_and_subagents_case(fixture: Fixture) -> anyhow::Result<()> {
             "child must be idle, open and owned by the parent: {}",
             view.id
         );
-        let expected_runs = if view.id == delegated.session_id {
+        let expected_runs = if view.id == resolved[&delegated.session_id] {
             2
         } else {
             1

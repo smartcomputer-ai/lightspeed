@@ -146,8 +146,8 @@ existing session; routing is a choice in the trigger configuration.
 ## Sub-agents delegate a task
 
 A session can delegate a bounded task to a sub-agent using an allowed profile.
-The child has its own session, returns a result, and closes when the delegation
-finishes. Limits control how much delegation the parent can create.
+The child has its own session and returns a result. It can take more work until the
+parent closes it or closes itself. Limits control how much delegation the parent can create.
 
 For example, the incident reviewer might ask one sub-agent to examine logs and
 another to inspect a configuration change. Bot federation serves a different

@@ -124,7 +124,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
             builtin("vfs.read_file"),
             builtin("concurrency.sleep"),
             builtin("concurrency.await"),
-            builtin("subagent.delegate"),
+            builtin("agent.start"),
             builtin("env.run_process"),
             builtin("blob.info"),
             builtin("code.execute"),
@@ -193,7 +193,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                         },
                     },
                 ),
-                (ToolId::new("subagent.delegate"), single_promise),
+                (ToolId::new("agent.start"), single_promise),
             ]
             .into_iter()
             .collect(),
@@ -240,7 +240,7 @@ async fn descriptions_match_call_results_without_changing_provider_input_contrac
                 .contains("No output schema is declared"),
             "an arbitrary workflow must not inherit the schema of the built-in tool"
         );
-        let acknowledgement = return_schema(function(&presented, "agent_delegate"));
+        let acknowledgement = return_schema(function(&presented, "agent_start"));
         assert_eq!(acknowledgement["properties"]["accepted"]["const"], true);
         assert!(acknowledgement["properties"].get("promises").is_none());
         let required = acknowledgement["required"].as_array().unwrap();

@@ -130,8 +130,22 @@ class AttributionInternal(TypedDict):
     kind: Literal['internal']
 
 
+class AttributionSession(TypedDict):
+    """
+    An agent, with one of its tools: the session and the run that it asked in.
+    """
+
+    kind: Literal['session']
+    runId: str
+    sessionId: str
+
+
 Attribution: TypeAlias = (
-    AttributionActor | AttributionToken | AttributionLocal | AttributionInternal
+    AttributionActor
+    | AttributionToken
+    | AttributionLocal
+    | AttributionInternal
+    | AttributionSession
 )
 """
 Who created a resource or authored bytes. Actors are opaque caller claims;
@@ -2237,10 +2251,6 @@ class EnvironmentUse(TypedDict):
     """
 
     access: EnvironmentAccess
-    agents: NotRequired[bool]
-    """
-    Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
-    """
     instructions: NotRequired[bool]
     """
     Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's
@@ -3833,6 +3843,16 @@ class RunViewSourceDetachedPromise(TypedDict):
 RuntimeKind: TypeAlias = Literal['runtime', 'platform']
 
 
+SelectAll: TypeAlias = Literal['all']
+
+
+Selection: TypeAlias = SelectAll | list[str]
+"""
+Entries of one kind: `"all"`, or a list of IDs. An ID that doesn't exist is no error,
+because a list outlives what it names.
+"""
+
+
 class ServerInfo(TypedDict):
     environmentProtocols: EnvironmentProtocols
     gitSha: str
@@ -4637,6 +4657,17 @@ class SubagentAgentPin1(TypedDict):
     revision: int
 
 
+class SubagentAgentPin3(TypedDict):
+    """
+    Its parent wrote the configuration.
+    """
+
+    configRevision: int
+    """
+    The revision of the configuration that it started with.
+    """
+
+
 class SubagentEnvironmentAgent(TypedDict):
     """
     Identifies an advertised agent on its environment.
@@ -4652,31 +4683,6 @@ class SubagentLimitsView(TypedDict):
     runTimeoutMs: NotRequired[int | None]
     """
     Absent when a child's run has no time limit.
-    """
-
-
-class Subagents(TypedDict):
-    """
-    Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
-    delegated work, also that of agents on the machine. Every outstanding assignment counts
-    against the root session's limit. Nested grants can only narrow the limits.
-    """
-
-    agents: NotRequired[list[ProfileId]]
-    """
-    IDs of profiles.
-    """
-    maxConcurrent: NotRequired[int | None]
-    """
-    Outstanding assignments across the delegation tree. 8 unless given.
-    """
-    maxDepth: NotRequired[int | None]
-    """
-    A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
-    """
-    runTimeoutMs: NotRequired[int | None]
-    """
-    Deadline for each run of a child in milliseconds. No limit unless given.
     """
 
 
@@ -4911,6 +4917,20 @@ Current state after the immediate deletion fence has been applied.
 UniverseDeletionStep: TypeAlias = Literal[
     'intake', 'workflows', 'environments', 'storage'
 ]
+
+
+class UniverseLookup(TypedDict):
+    """
+    What an agent can find with `universe_list` and `universe_read`. Profiles follow from
+    `agents.profiles`.
+    """
+
+    environments: NotRequired[Selection]
+    """
+    Environments that it can find and choose for its children. Its own always counts.
+    """
+    mcpServers: NotRequired[Selection]
+    workspaces: NotRequired[Selection]
 
 
 class UniverseVaultListParams(TypedDict):
@@ -5545,6 +5565,49 @@ class AgentProfileSummary(TypedDict):
     profileId: ProfileId
     revision: int
     updatedAtMs: int
+
+
+class Agents(TypedDict):
+    """
+    The agents that an agent can start and reach. Those that it starts are its children: they
+    close with it, and it can give them more work. Every open assignment counts against the
+    limit of the root session. A child can't have higher limits than its parent.
+    """
+
+    configure: NotRequired[bool]
+    """
+    Lets it write the configuration of its children, with anything that the universe has.
+    """
+    configureSelf: NotRequired[bool]
+    """
+    Lets it change its own configuration, from its next run.
+    """
+    installed: NotRequired[Selection]
+    """
+    Agents that are installed on machines, by their names, such as `codex`. It can start
+    them on its own machine and on those in `universe.environments`.
+    """
+    maxConcurrent: NotRequired[int | None]
+    """
+    Outstanding assignments across the delegation tree. 8 unless given.
+    """
+    maxDepth: NotRequired[int | None]
+    """
+    A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
+    """
+    profiles: NotRequired[Selection]
+    """
+    Profiles that it can start.
+    """
+    reach: NotRequired[SelectAll | None]
+    """
+    `"all"`: it can also list, read and message sessions beyond its own tree that are
+    shared with the universe. Private sessions stay hidden.
+    """
+    runTimeoutMs: NotRequired[int | None]
+    """
+    Deadline for each run of a child in milliseconds. No limit unless given.
+    """
 
 
 class AvailableEnvironmentProviderListResponse(TypedDict):
@@ -7599,7 +7662,7 @@ class SubagentAgentPin2(TypedDict):
     external: SubagentEnvironmentAgent
 
 
-SubagentAgentPin: TypeAlias = SubagentAgentPin1 | SubagentAgentPin2
+SubagentAgentPin: TypeAlias = SubagentAgentPin1 | SubagentAgentPin2 | SubagentAgentPin3
 """
 The delegate selected when the child was created. Native children pin a
 profile revision. External children pin the named environment agent.
@@ -7830,6 +7893,10 @@ class AgentProfile(TypedDict):
     A reusable configuration, and what a session gets from it when it starts.
     """
 
+    agents: NotRequired[Agents | None]
+    """
+    Which agents it can start and reach.
+    """
     createdAtMs: int
     description: NotRequired[str | None]
     displayName: NotRequired[str | None]
@@ -7870,13 +7937,13 @@ class AgentProfile(TypedDict):
     """
     profileId: ProfileId
     revision: int
-    subagents: NotRequired[Subagents | None]
-    """
-    Profiles that the agent can delegate work to.
-    """
     tools: NotRequired[Tools]
     """
     What Lightspeed itself brings.
+    """
+    universe: NotRequired[UniverseLookup | None]
+    """
+    What it can look up in its universe.
     """
     updatedAtMs: int
     workspaces: NotRequired[Workspaces | None]
@@ -7890,6 +7957,10 @@ class AgentProfileInput(TypedDict):
     A reusable configuration, and what a session gets from it when it starts.
     """
 
+    agents: NotRequired[Agents | None]
+    """
+    Which agents it can start and reach.
+    """
     description: NotRequired[str | None]
     displayName: NotRequired[str | None]
     environment: NotRequired[SessionEnvironment | None]
@@ -7928,13 +7999,13 @@ class AgentProfileInput(TypedDict):
     Omitted, the session keeps the universe's default model from its start.
     """
     profileId: ProfileId
-    subagents: NotRequired[Subagents | None]
-    """
-    Profiles that the agent can delegate work to.
-    """
     tools: NotRequired[Tools]
     """
     What Lightspeed itself brings.
+    """
+    universe: NotRequired[UniverseLookup | None]
+    """
+    What it can look up in its universe.
     """
     workspaces: NotRequired[Workspaces | None]
     """
@@ -9234,6 +9305,7 @@ class ActiveConfig(TypedDict):
     `session/environment/put`. The instructions are in the session's context.
     """
 
+    agents: NotRequired[Agents | None]
     environment: NotRequired[SessionEnvironment | None]
     """
     The machine that the session works on. Absent if it has none.
@@ -9241,8 +9313,8 @@ class ActiveConfig(TypedDict):
     environmentUse: NotRequired[EnvironmentUse | None]
     mcpServers: NotRequired[list[str]]
     model: AgentModel
-    subagents: NotRequired[Subagents | None]
     tools: NotRequired[Tools]
+    universe: NotRequired[UniverseLookup | None]
     workspaces: NotRequired[Workspaces | None]
 
 
@@ -9253,6 +9325,10 @@ class AgentConfig(TypedDict):
     are filled in for the session's configuration.
     """
 
+    agents: NotRequired[Agents | None]
+    """
+    Which agents it can start and reach.
+    """
     environmentUse: NotRequired[EnvironmentUse | None]
     """
     How the agent may use its machine. Without it, a session can't have one.
@@ -9272,13 +9348,13 @@ class AgentConfig(TypedDict):
     """
     Omitted, the session keeps the universe's default model from its start.
     """
-    subagents: NotRequired[Subagents | None]
-    """
-    Profiles that the agent can delegate work to.
-    """
     tools: NotRequired[Tools]
     """
     What Lightspeed itself brings.
+    """
+    universe: NotRequired[UniverseLookup | None]
+    """
+    What it can look up in its universe.
     """
     workspaces: NotRequired[Workspaces | None]
     """

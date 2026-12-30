@@ -3,6 +3,7 @@
 //! This crate owns the process-facing Temporal gateway and worker wiring. The
 //! deterministic workflow contract remains in `temporal-workflow`.
 
+pub mod agents;
 pub mod bots;
 pub(crate) mod checkpoint;
 pub mod code;
@@ -13,10 +14,10 @@ pub(crate) mod environment_variables;
 pub mod environments;
 pub(crate) mod external_log;
 pub mod gateway;
+mod model_handles;
 pub mod roles;
 pub(crate) mod session_deletion;
 pub(crate) mod session_identity;
-pub mod subagents;
 pub mod universe;
 mod universe_deletion;
 mod universe_workflows;
@@ -27,3 +28,7 @@ pub use config::{
     task_queue_from_env, universe_id_from_env,
 };
 pub use universe::{UniverseError, UniverseRuntime, UniverseState};
+
+// Keep existing Rust imports working.
+#[doc(hidden)]
+pub use agents as subagents;

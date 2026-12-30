@@ -79,6 +79,24 @@ impl ConfigOption {
     }
 }
 
+impl std::fmt::Display for ConfigOption {
+    /// The ID with the values that it takes.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let values = match &self.control {
+            ConfigControl::Boolean { .. } => vec!["true", "false"],
+            ConfigControl::Select { options, .. } => options
+                .iter()
+                .flat_map(|entry| match entry {
+                    SelectEntry::Choice(choice) => std::slice::from_ref(choice),
+                    SelectEntry::Group { options, .. } => options,
+                })
+                .map(|choice| choice.value.as_str())
+                .collect(),
+        };
+        write!(f, "{} ({})", self.id, values.join(", "))
+    }
+}
+
 /// Maximum serialized settings payload retained in a session or workflow checkpoint.
 pub const MAX_CONFIG_BYTES: usize = 128 * 1024;
 

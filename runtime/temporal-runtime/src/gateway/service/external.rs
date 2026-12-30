@@ -49,7 +49,7 @@ impl ExternalBinding {
     }
 }
 
-fn parse_options(
+pub(super) fn parse_options(
     options: BTreeMap<String, ExternalOptionValue>,
 ) -> Result<BTreeMap<String, ExternalConfigValue>, AgentApiError> {
     // They are kept in Temporal input and in the read projection.
@@ -650,6 +650,24 @@ impl GatewayAgentApi {
             .ok_or_else(missing)
     }
 
+    // Keep successive pages at the same session head. Starts and cancellations
+    // committed during a read belong to the next snapshot of the queue.
+    async fn external_run_page_entries(
+        &self,
+        record: &SessionRecord,
+        before: u64,
+        limit: usize,
+    ) -> Result<Vec<harness::storage::StoredSessionEntry>, AgentApiError> {
+        let Some(head) = &record.head else {
+            return Ok(Vec::new());
+        };
+        let mut entries = self
+            .external_run_entries(&record.session_id, before, limit)
+            .await?;
+        entries.retain(|entry| entry.position.seq <= head.seq);
+        Ok(entries)
+    }
+
     pub(super) async fn external_run_list(
         &self,
         record: &SessionRecord,
@@ -660,7 +678,7 @@ impl GatewayAgentApi {
         let before = cursor.map_or(upper, |c| upper.min(c.as_u64()));
         let records = external_runs(
             &self
-                .external_run_entries(&record.session_id, before, limit + 1)
+                .external_run_page_entries(record, before, limit + 1)
                 .await?,
         )?;
         let has_older_runs = records.len() > limit;
@@ -674,6 +692,44 @@ impl GatewayAgentApi {
             next_cursor,
             has_older_runs,
         })
+    }
+
+    /// External runs start in admission order. Newer runs can be cancelled
+    /// before starting, so only a start bounds the queue, even between runs.
+    pub(super) async fn external_agent_session(
+        &self,
+        record: &SessionRecord,
+    ) -> Result<(SessionView, usize), AgentApiError> {
+        let (session, cursor, _) = self.external_session_page(record.clone(), 1).await?;
+        let Some(latest) = session.runs.first() else {
+            return Ok((session, 0));
+        };
+        let mut queued = usize::from(latest.status == api::RunStatus::Queued);
+        if latest.started_at_ms.is_none()
+            && let Some(cursor) = cursor
+        {
+            // Read only indexed run events, without projecting older input previews.
+            let mut before = parse_api_run_id(&cursor)?.as_u64();
+            let first = record.summary.active_external_run_id.unwrap_or(0) + 1;
+            while before > first {
+                let limit = (before - first).min(MAX_RUN_SUMMARY_LIMIT as u64) as usize;
+                let entries = self
+                    .external_run_page_entries(record, before, limit)
+                    .await?;
+                queued += external_runs(&entries)?
+                    .values()
+                    .filter(|run| run.status == api::RunStatus::Queued)
+                    .count();
+                if entries
+                    .iter()
+                    .any(|entry| entry.event.kind == harness::external::kind::RUN_STARTED)
+                {
+                    break;
+                }
+                before -= limit as u64;
+            }
+        }
+        Ok((session, queued))
     }
 
     pub(super) async fn external_session_page(
@@ -759,32 +815,6 @@ impl GatewayAgentApi {
 
     /// A parent can change its environment grants between tool admission and
     /// workflow dispatch, or between assignments to the same child.
-    pub(super) async fn require_current_delegation_grant(
-        &self,
-        origin: &harness::storage::SessionOrigin,
-    ) -> Result<(), AgentApiError> {
-        let parent = self.load_session_state(&origin.parent_session_id).await?;
-        let grant = parent
-            .state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(SessionConfig::delegation);
-        if parent.state.lifecycle.status == CoreAgentStatus::Open
-            && grant.is_some_and(|grant| {
-                origin
-                    .agent
-                    .permitted_by(&grant, parent.state.environment())
-            })
-        {
-            Ok(())
-        } else {
-            Err(AgentApiError::rejected(
-                "child's delegate binding is no longer granted",
-            ))
-        }
-    }
-
     pub(super) async fn start_external_run(
         &self,
         record: &SessionRecord,
@@ -810,7 +840,7 @@ impl GatewayAgentApi {
             assignment_notifications.unwrap_or_default(),
         )?;
         let submission = match submission {
-            Some(value) => caller_submission_id(value)?,
+            Some(value) => run_submission_id(value, delegated_assignment)?,
             None => self.allocate_submission_id(),
         };
         let request = harness::RunRequestCommand {
@@ -822,9 +852,7 @@ impl GatewayAgentApi {
             notify_on_terminal: notify,
             requested_by: self.requested_by()?,
         };
-        let run = self
-            .admit_external_run(record, submission, request, delegated_assignment)
-            .await?;
+        let run = self.admit_external_run(record, submission, request).await?;
         Ok(RunStartResponse { run })
     }
 
@@ -833,7 +861,6 @@ impl GatewayAgentApi {
         record: &SessionRecord,
         submission: SubmissionId,
         request: harness::RunRequestCommand,
-        delegated_assignment: bool,
     ) -> Result<RunSummaryView, AgentApiError> {
         let session_id = &record.session_id;
         let mut changes = self.store.changes().subscribe(
@@ -876,12 +903,6 @@ impl GatewayAgentApi {
                 store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
             } else {
                 require_open(record)?;
-                if delegated_assignment {
-                    let origin = record.origin.as_ref().ok_or_else(|| {
-                        AgentApiError::conflict("missing external child reservation")
-                    })?;
-                    self.require_current_delegation_grant(origin).await?;
-                }
                 let token = self
                     .submit_core_command(session_id, CoreAgentCommand::RequestRun(request.clone()))
                     .await?;
@@ -1064,7 +1085,7 @@ impl GatewayAgentApi {
                     requested_by: self.requested_by()?,
                 };
                 let run = self
-                    .admit_external_run(&current, submission_id, request, false)
+                    .admit_external_run(&current, submission_id, request)
                     .await?;
                 return Ok(RunSteerResponse {
                     steering_id: None,

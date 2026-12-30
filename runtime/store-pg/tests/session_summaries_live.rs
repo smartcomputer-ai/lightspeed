@@ -73,7 +73,6 @@ fn moved(machine: &str) -> CoreAgentEvent {
                 instructions: false,
                 skills: false,
                 mcp_servers: false,
-                agents: false,
             }),
             ..config()
         },

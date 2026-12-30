@@ -57,9 +57,6 @@ pub struct AgentSessionArgs {
     pub continue_as_new_history_threshold: Option<u32>,
     #[serde(default)]
     pub close_on_terminal: bool,
-    /// Unattended sessions can reject approvals automatically and continue their run.
-    #[serde(default)]
-    pub auto_reject_approvals: bool,
     /// This execution takes over an open session whose last execution stopped. The
     /// log already holds the session's declaration and its configuration, so neither is
     /// repeated or checked against these args. Rollovers keep the flag, because they

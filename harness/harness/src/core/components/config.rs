@@ -15,6 +15,7 @@ const MIN_ANTHROPIC_MESSAGES_COMPACT_THRESHOLD: u32 = 50_000;
 ///
 /// Everything is off unless it is named: an absent section grants no tools and no access.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RecordedSessionConfig")]
 pub struct SessionConfig {
     pub model: ModelSelection,
     #[serde(default, skip_serializing_if = "ModelOptions::is_default")]
@@ -32,9 +33,86 @@ pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<SubagentsConfig>,
+    pub agents: Option<AgentsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe: Option<UniverseConfig>,
     #[serde(default, skip_serializing_if = "ToolsConfig::is_default")]
     pub tools: ToolsConfig,
+}
+
+/// A configuration as logs hold it. Earlier builds recorded the agents that a session can
+/// start as `subagents`, and those of its machine in `environment_use`.
+#[derive(Deserialize)]
+struct RecordedSessionConfig {
+    model: ModelSelection,
+    #[serde(default)]
+    options: ModelOptions,
+    #[serde(default)]
+    environment: Option<SessionEnvironment>,
+    #[serde(default)]
+    environment_use: Option<RecordedEnvironmentUse>,
+    #[serde(default)]
+    workspaces: Option<WorkspacesConfig>,
+    #[serde(default)]
+    mcp_servers: Vec<String>,
+    #[serde(default)]
+    agents: Option<AgentsConfig>,
+    #[serde(default)]
+    universe: Option<UniverseConfig>,
+    #[serde(default)]
+    subagents: Option<RecordedSubagents>,
+    #[serde(default)]
+    tools: ToolsConfig,
+}
+
+#[derive(Deserialize)]
+struct RecordedEnvironmentUse {
+    #[serde(flatten)]
+    environment_use: EnvironmentUse,
+    #[serde(default)]
+    agents: bool,
+}
+
+#[derive(Default, Deserialize)]
+struct RecordedSubagents {
+    #[serde(default)]
+    agents: Vec<String>,
+    #[serde(flatten)]
+    limits: SubagentLimits,
+}
+
+impl From<RecordedSessionConfig> for SessionConfig {
+    fn from(recorded: RecordedSessionConfig) -> Self {
+        let installed = recorded
+            .environment_use
+            .as_ref()
+            .is_some_and(|environment_use| environment_use.agents);
+        let earlier = (installed || recorded.subagents.is_some()).then(|| {
+            let subagents = recorded.subagents.unwrap_or_default();
+            AgentsConfig {
+                profiles: Selection::Listed(subagents.agents),
+                installed: match installed {
+                    true => Selection::ALL,
+                    false => Selection::default(),
+                },
+                limits: subagents.limits,
+                ..Default::default()
+            }
+        });
+        Self {
+            model: recorded.model,
+            options: recorded.options,
+            environment: recorded.environment,
+            environment_use: recorded
+                .environment_use
+                .map(|recorded| recorded.environment_use),
+            workspaces: recorded.workspaces,
+            mcp_servers: recorded.mcp_servers,
+            agents: recorded.agents.or(earlier),
+            universe: recorded.universe,
+            tools: recorded.tools,
+        }
+    }
 }
 
 impl SessionConfig {
@@ -47,7 +125,8 @@ impl SessionConfig {
             environment_use: None,
             workspaces: None,
             mcp_servers: Vec::new(),
-            subagents: None,
+            agents: None,
+            universe: None,
             tools: ToolsConfig::default(),
         }
     }
@@ -64,8 +143,13 @@ impl SessionConfig {
             validate_workspace_attachments(&workspaces.attached)?;
         }
         validate_ids("MCP server", &self.mcp_servers)?;
-        if let Some(subagents) = &self.subagents {
-            validate_subagents(subagents)?;
+        if let Some(agents) = &self.agents {
+            validate_agents(agents)?;
+        }
+        if let Some(universe) = &self.universe {
+            universe.environments.validate("environment")?;
+            universe.mcp_servers.validate("MCP server")?;
+            universe.workspaces.validate("workspace")?;
         }
         if let Some(search) = &self.tools.web_search {
             validate_web_search(search, &self.model.api_kind)?;
@@ -81,14 +165,9 @@ impl SessionConfig {
         self.environment.as_ref().zip(self.environment_use.as_ref())
     }
 
-    /// The grant to delegate work: to the listed profiles, to the agents of the machine, or
-    /// both. `None` if there is nobody to delegate to.
-    pub fn delegation(&self) -> Option<SubagentsConfig> {
-        let machine = self
-            .machine()
-            .is_some_and(|(_, environment_use)| environment_use.agents);
-        let grant = self.subagents.clone().unwrap_or_default();
-        (machine || !grant.agents.is_empty()).then_some(grant)
+    /// The grant to start children. `None` if the session can't start any.
+    pub fn delegation(&self) -> Option<&AgentsConfig> {
+        self.agents.as_ref().filter(|agents| agents.can_start())
     }
 }
 
@@ -199,9 +278,6 @@ pub struct EnvironmentUse {
     /// with the machine's variables.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp_servers: bool,
-    /// Offer the agents that the machine advertises as sub-agents. Needs `exec`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub agents: bool,
 }
 
 /// Ordered: each level implies the ones before it. `exec` grants processes, which can write
@@ -275,21 +351,93 @@ impl WorkspaceAccess {
     }
 }
 
-/// Delegation to profiles, and the limits of all delegated work. Descendants inherit the
-/// root's limits.
+/// Entries of one kind that an agent may use: all of them, or those that are listed. An
+/// unknown ID is no error, because a list outlives what it names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Selection {
+    All(SelectAll),
+    Listed(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectAll {
+    All,
+}
+
+impl Selection {
+    pub const ALL: Self = Self::All(SelectAll::All);
+
+    pub fn contains(&self, id: &str) -> bool {
+        match self {
+            Self::All(_) => true,
+            Self::Listed(ids) => ids.iter().any(|listed| listed == id),
+        }
+    }
+
+    /// Whether nothing is selected.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::Listed(ids) if ids.is_empty())
+    }
+
+    /// The IDs, unless everything is selected.
+    pub fn listed(&self) -> Option<&[String]> {
+        match self {
+            Self::All(_) => None,
+            Self::Listed(ids) => Some(ids),
+        }
+    }
+
+    fn validate(&self, what: &str) -> Result<(), DomainError> {
+        validate_ids(what, self.listed().unwrap_or_default())
+    }
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self::Listed(Vec::new())
+    }
+}
+
+/// Which agents a session can start and reach, and the limits of its tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubagentsConfig {
-    /// Ids of profiles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<String>,
+pub struct AgentsConfig {
+    /// Profiles that it can start.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub profiles: Selection,
+    /// Agents that are installed on machines, by their names.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub installed: Selection,
+    /// List, read and message sessions beyond its own tree. Those that are shared with the
+    /// universe, never private ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<SelectAll>,
+    /// Write configurations for its children.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configure: bool,
+    /// Change its own configuration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configure_self: bool,
     #[serde(flatten)]
     pub limits: SubagentLimits,
 }
 
-impl SubagentsConfig {
-    pub fn agent_allowed(&self, profile_id: &str) -> bool {
-        self.agents.iter().any(|agent| agent == profile_id)
+impl AgentsConfig {
+    pub fn can_start(&self) -> bool {
+        self.configure || !self.profiles.is_none() || !self.installed.is_none()
     }
+}
+
+/// What a session can look up in its universe, and which machines it can choose.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniverseConfig {
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub environments: Selection,
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub mcp_servers: Selection,
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub workspaces: Selection,
 }
 
 /// Identifies an advertised agent on its environment.
@@ -660,11 +808,11 @@ fn validate_environment(
         }
     }
     if let Some(environment_use) = environment_use
-        && (environment_use.mcp_servers || environment_use.agents)
+        && environment_use.mcp_servers
         && !environment_use.access.allows_exec()
     {
         return Err(invalid(
-            "the MCP servers and agents of an environment need exec access",
+            "the MCP servers of an environment need exec access",
         ));
     }
     Ok(())
@@ -683,18 +831,17 @@ fn validate_ids(what: &str, ids: &[String]) -> Result<(), DomainError> {
     Ok(())
 }
 
-fn validate_subagents(subagents: &SubagentsConfig) -> Result<(), DomainError> {
-    validate_ids("sub-agent profile", &subagents.agents)?;
-    let limits = &subagents.limits;
+fn validate_agents(agents: &AgentsConfig) -> Result<(), DomainError> {
+    agents.profiles.validate("agent profile")?;
+    agents.installed.validate("installed agent")?;
+    let limits = &agents.limits;
     if limits.max_depth == 0 || limits.max_concurrent == 0 {
         return Err(invalid(
-            "subagents limits maxDepth and maxConcurrent must be at least 1",
+            "agents limits maxDepth and maxConcurrent must be at least 1",
         ));
     }
     if limits.run_timeout_ms == Some(0) {
-        return Err(invalid(
-            "subagents runTimeoutMs must be at least 1 when set",
-        ));
+        return Err(invalid("agents runTimeoutMs must be at least 1 when set"));
     }
     Ok(())
 }
@@ -1346,7 +1493,6 @@ mod tests {
                 instructions: true,
                 skills: true,
                 mcp_servers: false,
-                agents: false,
             }),
             ..config(ProviderApiKind::OpenAiResponses, None)
         }
@@ -1405,44 +1551,110 @@ mod tests {
     }
 
     #[test]
-    fn servers_and_agents_of_a_machine_need_exec() {
+    fn servers_of_a_machine_need_exec() {
         for access in [
             EnvironmentAccess::Read,
             EnvironmentAccess::Edit,
             EnvironmentAccess::Exec,
         ] {
-            for (mcp_servers, agents) in [(true, false), (false, true)] {
-                let mut config = on_machine(access);
-                let environment_use = config.environment_use.as_mut().unwrap();
-                environment_use.mcp_servers = mcp_servers;
-                environment_use.agents = agents;
-                assert_eq!(config.validate().is_ok(), access.allows_exec());
-            }
+            let mut config = on_machine(access);
+            config.environment_use.as_mut().unwrap().mcp_servers = true;
+            assert_eq!(config.validate().is_ok(), access.allows_exec());
         }
     }
 
     #[test]
-    fn delegation_needs_a_profile_or_the_agents_of_a_machine() {
-        let mut config = on_machine(EnvironmentAccess::Exec);
-        config.subagents = Some(SubagentsConfig::default());
-        config.validate().expect("a grant without agents is inert");
+    fn starting_children_needs_something_to_start() {
+        let mut config = config(ProviderApiKind::OpenAiResponses, None);
         assert_eq!(config.delegation(), None);
-
-        config.environment_use.as_mut().unwrap().agents = true;
-        config.subagents = None;
-        assert_eq!(config.delegation(), Some(SubagentsConfig::default()));
-        config.environment = None;
+        config.agents = Some(AgentsConfig {
+            reach: Some(SelectAll::All),
+            configure_self: true,
+            ..Default::default()
+        });
+        config.validate().expect("reading others needs no children");
         assert_eq!(config.delegation(), None);
-
-        let grant = SubagentsConfig {
-            agents: vec!["reviewer".to_owned()],
-            limits: SubagentLimits {
-                max_depth: 1,
+        for agents in [
+            AgentsConfig {
+                profiles: Selection::ALL,
                 ..Default::default()
             },
+            AgentsConfig {
+                installed: Selection::Listed(vec!["codex".to_owned()]),
+                ..Default::default()
+            },
+            AgentsConfig {
+                configure: true,
+                ..Default::default()
+            },
+        ] {
+            config.agents = Some(agents.clone());
+            assert_eq!(config.delegation(), Some(&agents));
+        }
+    }
+
+    #[test]
+    fn what_earlier_builds_recorded_keeps_its_grants() {
+        let recorded = |environment_use, subagents| {
+            let mut value =
+                serde_json::to_value(config(ProviderApiKind::OpenAiResponses, None)).unwrap();
+            for (key, section) in [
+                ("environment_use", environment_use),
+                ("subagents", subagents),
+            ] {
+                value[key] = section;
+            }
+            serde_json::from_value::<SessionConfig>(value).unwrap()
         };
-        config.subagents = Some(grant.clone());
-        assert_eq!(config.delegation(), Some(grant));
+        let machine = |agents| serde_json::json!({ "access": "exec", "agents": agents });
+        let subagents = serde_json::json!({ "agents": ["reviewer"], "max_depth": 1 });
+        let limits = SubagentLimits {
+            max_depth: 1,
+            ..Default::default()
+        };
+
+        let both = recorded(machine(true), subagents.clone());
+        assert!(both.environment_use.unwrap().access.allows_exec());
+        assert_eq!(
+            both.agents,
+            Some(AgentsConfig {
+                profiles: Selection::Listed(vec!["reviewer".to_owned()]),
+                installed: Selection::ALL,
+                limits,
+                ..Default::default()
+            })
+        );
+        let profiles = recorded(machine(false), subagents).agents.unwrap();
+        assert!(profiles.installed.is_none());
+        let installed = recorded(machine(true), serde_json::Value::Null)
+            .agents
+            .unwrap();
+        assert!(installed.profiles.is_none());
+        assert_eq!(installed.limits, SubagentLimits::default());
+        assert_eq!(
+            recorded(machine(false), serde_json::Value::Null).agents,
+            None
+        );
+    }
+
+    #[test]
+    fn a_selection_is_all_or_a_list() {
+        for (json, selection) in [
+            (serde_json::json!("all"), Selection::ALL),
+            (
+                serde_json::json!(["reviewer"]),
+                Selection::Listed(vec!["reviewer".to_owned()]),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&selection).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<Selection>(json).unwrap(),
+                selection
+            );
+        }
+        assert!(serde_json::from_value::<Selection>(serde_json::json!("some")).is_err());
+        assert!(Selection::ALL.contains("anything") && !Selection::ALL.is_none());
+        assert!(Selection::default().is_none() && !Selection::default().contains("reviewer"));
     }
 
     #[test]
@@ -1458,8 +1670,8 @@ mod tests {
             config.mcp_servers = ids.clone();
             assert_eq!(config.validate().is_ok(), valid, "{ids:?}");
             config.mcp_servers.clear();
-            config.subagents = Some(SubagentsConfig {
-                agents: ids.clone(),
+            config.agents = Some(AgentsConfig {
+                profiles: Selection::Listed(ids.clone()),
                 ..Default::default()
             });
             assert_eq!(config.validate().is_ok(), valid, "{ids:?}");
@@ -1574,18 +1786,19 @@ mod tests {
     #[test]
     fn limits_are_positive_when_set() {
         let mut valid = config(ProviderApiKind::OpenAiResponses, None);
-        valid.subagents = Some(SubagentsConfig {
-            agents: vec!["reviewer".to_owned()],
+        valid.agents = Some(AgentsConfig {
+            profiles: Selection::Listed(vec!["reviewer".to_owned()]),
             limits: SubagentLimits {
                 run_timeout_ms: Some(30 * 24 * 60 * 60 * 1_000),
                 ..Default::default()
             },
+            ..Default::default()
         });
         valid.validate().unwrap();
         let changes: [fn(&mut SessionConfig); 4] = [
-            |config| config.subagents.as_mut().unwrap().limits.max_depth = 0,
-            |config| config.subagents.as_mut().unwrap().limits.max_concurrent = 0,
-            |config| config.subagents.as_mut().unwrap().limits.run_timeout_ms = Some(0),
+            |config| config.agents.as_mut().unwrap().limits.max_depth = 0,
+            |config| config.agents.as_mut().unwrap().limits.max_concurrent = 0,
+            |config| config.agents.as_mut().unwrap().limits.run_timeout_ms = Some(0),
             |config| config.options.reasoning_effort = Some("  ".to_owned()),
         ];
         for change in changes {
@@ -1645,9 +1858,9 @@ mod tests {
         let mut full = on_machine(EnvironmentAccess::Exec);
         full.options.reasoning_effort = Some("high".to_owned());
         full.tools.timers = true;
-        full.subagents = Some(SubagentsConfig::default());
+        full.agents = Some(AgentsConfig::default());
         let value = serde_json::to_value(&full).expect("serialize");
-        assert_eq!(value["subagents"]["max_depth"], 2);
+        assert_eq!(value["agents"]["max_depth"], 2);
         let decoded: SessionConfig = serde_json::from_value(value).expect("deserialize");
         assert_eq!(decoded, full);
     }

@@ -159,6 +159,9 @@ After:
 }
 ```
 
+In a release with schema revision 29 or later, [write `agents` instead of
+`subagents`](#settings-for-sub-agents-are-converted) as well.
+
 [What a profile contains](../using-lightspeed/profiles-and-instructions.md#what-a-profile-contains)
 shows every setting. **Programs that call the API** use the same structure: `session/start` takes
 a `profile` or a `config`, and `session/config/put` and `session/environment/put` change them
@@ -166,6 +169,31 @@ later. A session with an [installed
 agent](../using-lightspeed/sessions-and-runs.md#run-an-installed-agent-on-an-environment) has
 methods of its own: `session/external/start`, `session/external/read`, and
 `session/external/put`.
+
+### Settings for sub-agents are converted
+
+With schema revision 29, everything that an agent may do with other agents is in one section
+of its profile, and it has [new tools](../using-lightspeed/subagents-and-federation.md) for it.
+Stop every runtime before you run `migrate`, and start the new one on [a new Temporal
+namespace](#move-a-breaking-release-to-a-new-namespace). **Let open assignments end before**, or
+they are cancelled.
+
+`migrate` converts all profiles with their revisions, and the configurations of sessions:
+
+| Before | Now |
+| --- | --- |
+| `subagents.agents` | `agents.profiles` |
+| `subagents.maxDepth`, `maxConcurrent`, `runTimeoutMs` | The same in `agents` |
+| `environmentUse.agents: true` | `agents.installed: "all"` |
+
+- **Change your own profile files and programs.** The API refuses the old names.
+- **Instructions and skills** that name `agent_run` or `agent_delegate` need a change:
+  `agent_start` starts a child, `agent_assign` gives it more work, and `await` waits for the
+  result. `session_rename` is now `agent_rename`.
+- **Sub-agents can wait for people.** A call that needs approval was rejected in a sub-agent
+  until now. It waits for an answer in the sub-agent's session. Set `runTimeoutMs` if nobody
+  looks after it.
+- **Submission IDs that begin with `subagent_run_`** are reserved for the runtime.
 
 ## Decide whether the release breaks open work
 

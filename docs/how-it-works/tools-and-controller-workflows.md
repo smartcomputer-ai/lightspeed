@@ -61,7 +61,7 @@ so revision checks and the resource's own concurrency rules remain relevant.
 activity after the batch's other calls, because their waiting and invocation order
 is shared. That activity can return a durable suspension rather than remain occupied
 until all outside work finishes. The session workflow then owns the wait. So a batch
-holding a `sleep` and an `agent_delegate` takes both paths, and it stays one logical
+holding a `sleep` and an `agent_start` takes both paths, and it stays one logical
 batch to the model.
 
 Web and MCP tools make the execution boundary particularly visible. Hosted
@@ -88,7 +88,7 @@ This is not a universal human-approval layer around every built-in tool.
 
 A gated call does not interrupt its siblings. The calls in flight beside it finish
 and commit, and the run then parks once for every call waiting on a decision. Calls
-later in the batch, including `agent_delegate` or anything in the batch activity, wait
+later in the batch, including `agent_start` or anything in the batch activity, wait
 for the decision.
 
 A durable promise records an outstanding result in session state. It is
@@ -229,15 +229,14 @@ started is retried there once. An event whose run was under way ends as `runFail
 
 Suppose the release editor asks a reviewer to check a claim. The runtime
 checks the editor's delegation grant and available capacity, then starts a
-run in a child session. The child can use a Lightspeed profile or an agent on
-the parent's machine. Its delegation workflow returns the result through
-the same tool protocol in either case. `agent_run` waits for that result.
-`agent_delegate` returns the child session ID and a promise the editor can
-await later.
+run in a child session. The child can use a Lightspeed profile, a configuration that the
+editor writes, or an agent that is installed on a machine. `agent_start` returns the child
+session ID and a promise, and the delegation workflow settles the promise through the same
+tool protocol in each case.
 
-The child starts with the configuration of its own profile and a brief from the parent. It can read
+The child starts with its own configuration and a brief from the parent. It can read
 shared workspace files if both sessions have the attachments. If its profile allows work
-on a machine but names none, it gets the machine and directory of the parent when the first
+on a machine and neither it nor the call names one, it gets the machine and directory of the parent when the first
 assignment is admitted, and keeps them. When the editor asks
 the reviewer to check a fix, the runtime rechecks the grant and starts
 another run in the same child conversation.

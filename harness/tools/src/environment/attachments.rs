@@ -25,7 +25,6 @@ use crate::catalog::{
     ENVIRONMENT_CATALOG_CONTEXT_KEY, catalog_context_input, catalog_publication_command,
 };
 use crate::environment::control::ENVIRONMENT_READ_TOOL_NAME;
-use crate::environment::handles::environment_handle;
 use crate::untrusted::{MAX_NAME_CHARS, quoted};
 
 pub const ENVIRONMENT_CATALOG_SCHEMA_VERSION: &str = "lightspeed.environments.catalog.v2";
@@ -53,6 +52,8 @@ pub struct EnvironmentCatalogSnapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormerEnvironment {
+    #[serde(skip)]
+    pub handle: Option<String>,
     pub environment_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -60,6 +61,8 @@ pub struct FormerEnvironment {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvironmentCatalogEntry {
+    #[serde(skip)]
+    pub handle: Option<String>,
     pub environment_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
@@ -132,6 +135,7 @@ impl EnvironmentCatalogSnapshot {
                 previous.moved_from.clone()
             } else {
                 Some(FormerEnvironment {
+                    handle: None,
                     environment_id: previous.environment.environment_id.clone(),
                     display_name: previous.environment.display_name.clone(),
                 })
@@ -140,6 +144,7 @@ impl EnvironmentCatalogSnapshot {
         Self {
             schema_version: ENVIRONMENT_CATALOG_SCHEMA_VERSION.to_owned(),
             environment: EnvironmentCatalogEntry {
+                handle: None,
                 environment_id: environment.environment_id.clone(),
                 display_name: record.display_name,
                 access,
@@ -152,12 +157,12 @@ impl EnvironmentCatalogSnapshot {
     }
 }
 
-fn named(environment_id: &str, display_name: Option<&str>) -> String {
+fn named(environment_id: &str, handle: Option<&str>, display_name: Option<&str>) -> String {
     let name = display_name
         .filter(|name| !name.trim().is_empty() && *name != environment_id)
         .map(|name| format!(" ({name})"))
         .unwrap_or_default();
-    format!("{}{name}", environment_handle(environment_id))
+    format!("{}{name}", handle.unwrap_or(environment_id))
 }
 
 pub(crate) fn environment_catalog_text(catalog: &EnvironmentCatalogSnapshot) -> String {
@@ -166,12 +171,16 @@ pub(crate) fn environment_catalog_text(catalog: &EnvironmentCatalogSnapshot) -> 
     if let Some(former) = &catalog.moved_from {
         text.push_str(&format!(
             "This session has moved here from {}. Paths and files that came up before are on that machine, not on this one. Commands that still run there report their results as usual.\n\n",
-            named(&former.environment_id, former.display_name.as_deref())
+            named(&former.environment_id, former.handle.as_deref(), former.display_name.as_deref())
         ));
     }
     text.push_str(&format!(
         "The machine of this session. File tools and commands work on it.\n\n- {}\n  access: {}\n",
-        named(&entry.environment_id, entry.display_name.as_deref()),
+        named(
+            &entry.environment_id,
+            entry.handle.as_deref(),
+            entry.display_name.as_deref()
+        ),
         entry.access.describe()
     ));
     if let Some(directory) = &entry.directory {

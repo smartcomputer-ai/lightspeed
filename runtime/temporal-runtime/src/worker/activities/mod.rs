@@ -45,9 +45,9 @@ mod run_preparation;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
 pub(crate) use external_session::import::seal_open_items;
+mod agents;
 mod state;
 mod storage;
-mod subagents;
 mod tools;
 mod workflow_tools;
 
@@ -360,7 +360,8 @@ mod tests {
                     promise_id_base: 1,
                     environment: None,
                     environment_use: None,
-                    subagents_policy: None,
+                    agents_policy: None,
+                    universe_policy: None,
                     code_mode_policy: None,
                     workspace_attachments: Vec::new(),
                     calls: vec![ToolInvocationRequest {
@@ -834,7 +835,7 @@ impl WorkerActivities {
         let state = self
             .state_for_request(&ctx, request.start.universe_id)
             .await?;
-        subagents::prepare(state.subagents(), request).await
+        agents::prepare(state.subagents(), request).await
     }
 
     #[activity(name = ACTIVITY_SUBAGENT_RESOLVE)]
@@ -844,7 +845,7 @@ impl WorkerActivities {
         request: temporal_workflow::SubagentResolveActivityRequest,
     ) -> Result<harness::PromiseResolution, ActivityError> {
         let state = self.state_for_request(&ctx, request.universe_id).await?;
-        subagents::resolve(state.subagents(), request).await
+        agents::resolve(state.subagents(), request).await
     }
 
     #[activity(name = ACTIVITY_SUBAGENT_FINISH_ASSIGNMENT)]
@@ -854,7 +855,7 @@ impl WorkerActivities {
         request: temporal_workflow::SubagentFinishAssignmentRequest,
     ) -> Result<(), ActivityError> {
         let state = self.state_for_request(&ctx, request.universe_id).await?;
-        subagents::finish_assignment(state.subagents(), request).await
+        agents::finish_assignment(state.subagents(), request).await
     }
 
     #[activity(name = ACTIVITY_SUBAGENT_LIVENESS)]
@@ -864,7 +865,7 @@ impl WorkerActivities {
         request: temporal_workflow::SubagentLivenessActivityRequest,
     ) -> Result<temporal_workflow::SubagentLivenessActivityResult, ActivityError> {
         let state = self.state_for_request(&ctx, request.universe_id).await?;
-        subagents::liveness(state.subagents(), request).await
+        agents::liveness(state.subagents(), request).await
     }
 }
 

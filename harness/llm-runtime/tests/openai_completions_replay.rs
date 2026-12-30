@@ -315,21 +315,21 @@ async fn a_note_recorded_during_a_tool_call_follows_its_result_on_every_provider
             "openai",
             "gpt-6.1-terra",
             llm_runtime::openai_completions::OPENAI_COMPLETIONS_TOOL_CALL_PROVIDER_KIND,
-            json!({"type":"function","id":"call_1","function":{"name":"agent_run","arguments":"{}"}}),
+            json!({"type":"function","id":"call_1","function":{"name":"agent_start","arguments":"{}"}}),
         ),
         (
             ProviderApiKind::OpenAiResponses,
             "openai",
             "gpt-6.1-terra",
             "openai.responses.function_call",
-            json!({"type":"function_call", "call_id":"call_1","name":"agent_run","arguments":"{}"}),
+            json!({"type":"function_call", "call_id":"call_1","name":"agent_start","arguments":"{}"}),
         ),
         (
             ProviderApiKind::AnthropicMessages,
             "anthropic",
             "claude-sonnet-4-6",
             "anthropic.messages.tool_use",
-            json!({"type":"tool_use","id":"call_1","name":"agent_run","input":{}}),
+            json!({"type":"tool_use","id":"call_1","name":"agent_start","input":{}}),
         ),
     ] {
         let call_id = ToolCallId::new("call_1");
@@ -337,7 +337,7 @@ async fn a_note_recorded_during_a_tool_call_follows_its_result_on_every_provider
             2,
             ContextEntryKind::ToolCall {
                 call_id: call_id.clone(),
-                name: harness::ToolName::new("agent_run"),
+                name: harness::ToolName::new("agent_start"),
             },
             ContextEntrySource::AssistantOutput {
                 run_id: RunId::new(1),

@@ -23,9 +23,10 @@ pub struct ToolsetConfig {
     pub ask_user: bool,
     /// Closing a direct child follows the delegation grant itself.
     pub agent_close: bool,
-    /// `session_rename`, bound to the calling session. Independent of the
-    /// delegation grant.
-    pub session_rename: bool,
+    /// `agent_rename` and `agent_read`. Every native session can rename and read itself.
+    pub agent_self: bool,
+    pub agent_configure: bool,
+    pub universe: bool,
     pub environment_read: bool,
     /// Scripts store contents of their own and publish them. Elsewhere, the file tools
     /// do that, and only `blob_read` is offered.
@@ -41,7 +42,9 @@ impl ToolsetConfig {
             agent_message: false,
             ask_user: false,
             agent_close: false,
-            session_rename: false,
+            agent_self: false,
+            agent_configure: false,
+            universe: false,
             environment_read: false,
             code_mode: false,
         }
@@ -471,10 +474,37 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
         ))?;
     }
-    if config.session_rename {
+    if config.agent_configure {
+        add(register(
+            crate::agent_configure::AGENT_CONFIGURE_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::Exclusive,
+            ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
+        ))?;
+    }
+    if config.universe {
+        for id in [
+            crate::universe::UNIVERSE_LIST_TOOL_ID,
+            crate::universe::UNIVERSE_READ_TOOL_ID,
+        ] {
+            add(register(
+                id,
+                BuiltinSettings::default(),
+                ToolParallelism::ParallelSafe,
+                ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
+            ))?;
+        }
+    }
+    if config.agent_self {
+        add(register(
+            crate::agent_read::AGENT_READ_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::ParallelSafe,
+            ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, true),
+        ))?;
         // Keep calls ordered and do not retry a lost response over a newer name.
         add(register(
-            crate::session_rename::SESSION_RENAME_TOOL_ID,
+            crate::agent_rename::AGENT_RENAME_TOOL_ID,
             BuiltinSettings::default(),
             ToolParallelism::Exclusive,
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
@@ -520,10 +550,10 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::agents::AGENT_START_TOOL_NAME;
     use crate::concurrency::{
         AWAIT_TOOL_NAME, CANCEL_TOOL_NAME, DETACH_TOOL_NAME, SLEEP_TOOL_NAME,
     };
-    use crate::subagents::AGENT_DELEGATE_TOOL_NAME;
     use crate::web::fetch::WEB_FETCH_TOOL_NAME;
     use crate::web::search::WebSearchToolConfig;
 
@@ -925,7 +955,7 @@ mod tests {
             assert!(names.contains(&name.to_owned()), "missing {name}");
             assert!(toolset.catalog.get(&ToolName::new(name)).is_some());
         }
-        for name in [SLEEP_TOOL_NAME, AGENT_DELEGATE_TOOL_NAME] {
+        for name in [SLEEP_TOOL_NAME, AGENT_START_TOOL_NAME] {
             assert!(!names.contains(&name.to_owned()), "unexpected {name}");
         }
 
@@ -997,26 +1027,29 @@ mod tests {
         assert!(optional_tool_names(&toolset).contains(&"agent_close".to_owned()));
         assert_eq!(
             input_schema(&toolset, "agent_close")["required"],
-            json!(["child_session_id"])
+            json!(["session_id"])
         );
     }
 
     #[test]
-    fn session_rename_is_registered_only_with_its_own_flag() {
+    fn reading_and_renaming_itself_have_their_own_flag() {
         let target = target(ProviderApiKind::OpenAiResponses);
         let mut config = ToolsetConfig::empty();
         config.agent_message = true;
         config.agent_close = true;
         assert!(
             !optional_tool_names(&present_toolset(&target, &config).unwrap())
-                .contains(&"session_rename".to_owned())
+                .contains(&"agent_rename".to_owned())
         );
         let mut config = ToolsetConfig::empty();
-        config.session_rename = true;
+        config.agent_self = true;
         let toolset = present_toolset(&target, &config).unwrap();
-        assert_eq!(optional_tool_names(&toolset), ["session_rename"]);
         assert_eq!(
-            input_schema(&toolset, "session_rename")["required"],
+            optional_tool_names(&toolset),
+            ["agent_read", "agent_rename"]
+        );
+        assert_eq!(
+            input_schema(&toolset, "agent_rename")["required"],
             json!(["name"])
         );
     }
@@ -1049,7 +1082,7 @@ mod tests {
         assert!(names.contains(&AWAIT_TOOL_NAME.to_owned()));
         assert!(names.contains(&CANCEL_TOOL_NAME.to_owned()));
         assert!(names.contains(&SLEEP_TOOL_NAME.to_owned()));
-        assert!(!names.contains(&AGENT_DELEGATE_TOOL_NAME.to_owned()));
+        assert!(!names.contains(&AGENT_START_TOOL_NAME.to_owned()));
     }
 
     #[test]

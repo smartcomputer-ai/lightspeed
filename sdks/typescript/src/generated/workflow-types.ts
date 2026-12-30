@@ -36,6 +36,11 @@ export type Attribution =
       cause: string;
       component: string;
       kind: "internal";
+    }
+  | {
+      kind: "session";
+      runId: string;
+      sessionId: string;
     };
 export type CodeExecutionInterruption =
   | "holder_cancelled"

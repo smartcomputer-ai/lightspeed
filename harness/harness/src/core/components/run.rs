@@ -127,7 +127,7 @@ impl RunSource {
                     "internal:",
                     "detached_promise_",
                     "answer-interaction_",
-                    "subagent_run_",
+                    crate::SUBAGENT_SUBMISSION_PREFIX,
                     "bot-event-v1-",
                 ]
                 .iter()

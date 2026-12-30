@@ -340,11 +340,8 @@ pub(super) async fn drive_until_idle(
                 tool_batches::invoke_tool_batch(ctx, drive, request).await?;
             }
             CoreAgentAction::Idle | CoreAgentAction::Closed => {
-                if !args.auto_reject_approvals || !auto_reject_pending_approvals(ctx, drive).await?
-                {
-                    maybe_close_on_terminal(ctx, args, drive).await?;
-                    return Ok(DriveOutcome::Idle);
-                }
+                maybe_close_on_terminal(ctx, args, drive).await?;
+                return Ok(DriveOutcome::Idle);
             }
             CoreAgentAction::StepLimitReached => {
                 anyhow::bail!("unbounded hosted drive unexpectedly reached a step limit");
@@ -413,73 +410,6 @@ fn drive_boundary_after_commit(
         ctx.state(|state| wait_loop::transport_work_due(state, now_ms))
             .then_some(DriveOutcome::YieldForWorkflowWork)
     })
-}
-
-async fn auto_reject_pending_approvals(
-    ctx: &mut WorkflowContext<AgentSessionWorkflow>,
-    drive: &mut CoreAgentDrive,
-) -> anyhow::Result<bool> {
-    const NOTE: &str = "approval required, but no approval surface reaches this session";
-    if drive.state().runs.active.is_none() {
-        return Ok(false);
-    }
-    let pending = drive
-        .state()
-        .runs
-        .active
-        .as_ref()
-        .expect("active run was resolved above")
-        .open_interactions()
-        .map(|record| record.request.clone())
-        .collect::<Vec<_>>();
-    if pending.is_empty() {
-        return Ok(false);
-    }
-    for approval in pending {
-        let response = match &approval.continuation {
-            harness::InteractionContinuation::ProviderMcp {
-                provider_request_id,
-            } => {
-                let (bytes, entry) = crate::provider_mcp_approval_response(
-                    provider_request_id,
-                    false,
-                    "MCP tool call auto-rejected in unattended session",
-                );
-                ctx.execute_activity(
-                    WorkflowActivities::put_blob,
-                    PutBlobRequest { bytes },
-                    activity_options(),
-                )
-                .await
-                .map_err(|error| anyhow::anyhow!("{error}"))?;
-                Some(entry)
-            }
-            harness::InteractionContinuation::RuntimeMcp { .. }
-            | harness::InteractionContinuation::Input => None,
-        };
-        match admit_and_append_command(
-            ctx,
-            drive,
-            CoreAgentCommand::RespondInteraction(harness::InteractionResponseCommand {
-                interaction_id: approval.interaction_id,
-                action: harness::InteractionAction::Decline,
-                values: Default::default(),
-                note: Some(NOTE.to_owned()),
-                responded_by: None,
-                response,
-                delivery: None,
-            }),
-            None,
-        )
-        .await?
-        {
-            CommandAdmissionResult::Accepted => {}
-            CommandAdmissionResult::Rejected(failure) => {
-                anyhow::bail!("auto-reject approval command failed: {}", failure.message)
-            }
-        }
-    }
-    Ok(true)
 }
 
 fn history_boundary_outcome(

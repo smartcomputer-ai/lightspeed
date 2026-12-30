@@ -801,7 +801,8 @@ fn tool_call(
         workspace_attachments: Vec::new(),
         environment: active().machine,
         environment_use: None,
-        subagents_policy: None,
+        agents_policy: None,
+        universe_policy: None,
         code_mode_policy: None,
         promise_id_base: 1,
         call: harness::ToolInvocationRequest {

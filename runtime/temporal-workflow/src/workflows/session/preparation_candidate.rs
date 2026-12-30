@@ -216,7 +216,6 @@ mod tests {
             instructions: true,
             skills: true,
             mcp_servers: false,
-            agents: false,
         });
     }
 

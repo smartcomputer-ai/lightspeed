@@ -41,7 +41,10 @@ lightspeed chat --profile release-builder "Run the tests and summarize the failu
 | `access` | What the agent may do on the machine. Required. See [Choose the access level](#choose-the-access-level). |
 | `instructions`, `skills` | Load the instructions and skills that the machine has. See [Use instructions and skills on a machine](../using-lightspeed/workspaces-and-skills.md#use-instructions-and-skills-on-a-machine). |
 | `mcpServers` | Offer the [MCP servers that are installed there](../using-lightspeed/tools-and-mcp.md#use-mcp-servers-installed-on-a-machine). Needs `exec`. |
-| `agents` | Offer the [agents that are installed there](../using-lightspeed/subagents-and-federation.md#delegate-to-an-installed-agent) as sub-agents. Needs `exec`. |
+
+Agents that are installed on a machine can work as
+[sub-agents](../using-lightspeed/subagents-and-federation.md#delegate-to-an-installed-agent). The
+profile lists them under `agents`.
 
 Except for `access`, all of these are off unless they are `true`. **Nothing in
 `environmentUse` belongs to a certain machine**, so it also holds when a session chooses
@@ -191,7 +194,9 @@ machines when they must not see each other's files or secrets.
 machine. An execution poll that names no environment also runs there. See
 [Bots and triggers](../using-lightspeed/bots-and-triggers.md).
 
-**Sub-agents.** A child works on the machine that its own profile names. If the profile has
+**Sub-agents.** The parent can choose the machine of a child, from its own and those in
+[`universe.environments`](../using-lightspeed/subagents-and-federation.md#let-an-agent-look-things-up).
+Otherwise the child works on the machine that its own profile names. If the profile has
 `environmentUse` but names no machine, the child gets the machine and the directory of its
 parent, with the access of its own profile:
 

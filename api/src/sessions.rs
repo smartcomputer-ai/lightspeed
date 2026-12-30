@@ -693,6 +693,12 @@ pub enum SubagentAgentPin {
     External {
         external: SubagentEnvironmentAgent,
     },
+    /// Its parent wrote the configuration.
+    Config {
+        /// The revision of the configuration that it started with.
+        #[serde(rename = "configRevision")]
+        config_revision: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

@@ -2456,7 +2456,8 @@ mod tests {
                 promise_id_base: 1,
                 environment: None,
                 environment_use: None,
-                subagents_policy: None,
+                agents_policy: None,
+                universe_policy: None,
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![ToolInvocationRequest {

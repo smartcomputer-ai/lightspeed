@@ -118,11 +118,14 @@ pub struct ToolInvocationBatchRequest {
     pub environment: Option<crate::SessionEnvironment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_use: Option<crate::EnvironmentUse>,
-    /// Admitted sub-agent grant for this tool batch. Runtime executors pin
+    /// The admitted `agents` section for this tool batch. Runtime executors pin
     /// it into sub-agent invocations instead of reconstructing the owning
     /// session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents_policy: Option<crate::SubagentsConfig>,
+    pub agents_policy: Option<crate::AgentsConfig>,
+    /// What the session can look up, and which machines it can choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe_policy: Option<crate::UniverseConfig>,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_policy: Option<crate::CodeModeConfig>,
@@ -400,7 +403,10 @@ pub struct ToolInvocationCallRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_use: Option<crate::EnvironmentUse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents_policy: Option<crate::SubagentsConfig>,
+    pub agents_policy: Option<crate::AgentsConfig>,
+    /// What the session can look up, and which machines it can choose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe_policy: Option<crate::UniverseConfig>,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_policy: Option<crate::CodeModeConfig>,
@@ -435,7 +441,8 @@ impl ToolInvocationCallRequest {
             workspace_attachments: self.workspace_attachments,
             environment: self.environment,
             environment_use: self.environment_use,
-            subagents_policy: self.subagents_policy,
+            agents_policy: self.agents_policy,
+            universe_policy: self.universe_policy,
             code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base,
             calls: vec![self.call],
@@ -471,7 +478,8 @@ impl ToolInvocationBatchRequest {
             workspace_attachments: self.workspace_attachments.clone(),
             environment: self.environment.clone(),
             environment_use: self.environment_use.clone(),
-            subagents_policy: self.subagents_policy.clone(),
+            agents_policy: self.agents_policy.clone(),
+            universe_policy: self.universe_policy.clone(),
             code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base + index as u64,
             call,
@@ -716,7 +724,8 @@ mod tests {
                 directory: None,
             }),
             environment_use: None,
-            subagents_policy: None,
+            agents_policy: None,
+            universe_policy: None,
             code_mode_policy: None,
             calls: call_ids
                 .iter()
@@ -870,7 +879,8 @@ mod promise_base_tests {
             workspace_attachments: Vec::new(),
             environment: None,
             environment_use: None,
-            subagents_policy: None,
+            agents_policy: None,
+            universe_policy: None,
             code_mode_policy: None,
             promise_id_base: 7,
             calls: vec![call("a"), call("b"), call("c")],

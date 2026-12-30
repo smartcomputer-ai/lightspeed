@@ -1,16 +1,48 @@
-//! Discovery of the sessions available to a native agent.
+//! Finding the sessions that a native agent can see.
 use crate::{definitions::output_schema_for, runtime::FunctionDefinition};
 use harness::storage::{DisplayNameSource, SessionActivity, SessionEngine};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const AGENT_LIST_TOOL_ID: &str = "subagent.list";
+pub const AGENT_LIST_TOOL_ID: &str = "agent.list";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentListArgs {
+    #[serde(default)]
+    pub scope: AgentListScope,
+    pub query: Option<String>,
     pub after: Option<String>,
+}
+
+pub const MAX_QUERY_BYTES: usize = 200;
+
+impl AgentListArgs {
+    pub fn validate(&self) -> crate::ToolResult<()> {
+        validate_query(self.query.as_deref())
+    }
+}
+
+pub fn validate_query(query: Option<&str>) -> crate::ToolResult<()> {
+    if query.is_some_and(|query| {
+        query.trim().is_empty() || query.len() > MAX_QUERY_BYTES || query.contains('\0')
+    }) {
+        return Err(crate::ToolError::InvalidRequest {
+            message: format!("query must have 1 to {MAX_QUERY_BYTES} bytes"),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentListScope {
+    /// Everything under the same root.
+    #[default]
+    Tree,
+    /// Also what is shared with the universe.
+    All,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -19,11 +51,15 @@ pub enum AgentRelation {
     Parent,
     Child,
     Sibling,
+    /// Elsewhere in the same tree.
+    Tree,
+    /// Outside of the tree.
+    Other,
 }
 
 /// Older names and user-supplied names may exceed the agent label limit.
 pub fn bounded_label(label: &str) -> std::borrow::Cow<'_, str> {
-    let limit = crate::subagents::MAX_SUBAGENT_LABEL_BYTES;
+    let limit = crate::agents::MAX_SUBAGENT_LABEL_BYTES;
     if label.len() <= limit {
         return label.into();
     }
@@ -40,7 +76,7 @@ pub struct AgentDirectoryEntry {
     pub engine: SessionEngine,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub agent: Option<String>,
-    /// For an external child, the environment on which this agent is pinned.
+    /// Where it works.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub environment_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -69,11 +105,20 @@ pub struct AgentListOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         "agent_list",
-        "List open parent, child and sibling sessions with IDs, labels, who chose them and current activity. Only direct children can take assignments from you.",
+        "List open agents with their session handles (such as @s12), names and what they are doing. `waiting` means that one waits for a person to approve something. An idle one can have a question open: agent_read shows it.",
         json!({
             "type": "object",
-            "properties": {"after": {"type": "string", "description": "Session ID returned as next_after on the previous page."}},
+            "properties": {
+                "scope": {
+                    "type": "string",
+                    "enum": ["tree", "all"],
+                    "description": "`tree`: who started you, and all that was started from there. `all`: also agents that are shared with everybody in the universe, if you may reach them. Default: tree."
+                },
+                "query": { "type": "string", "minLength": 1, "description": "Part of a name or session ID." },
+                "after": { "type": "string", "description": "next_after of the previous page." }
+            },
             "additionalProperties": false
         }),
-    ).with_output_schema(output_schema_for::<AgentListOutput>())
+    )
+    .with_output_schema(output_schema_for::<AgentListOutput>())
 }

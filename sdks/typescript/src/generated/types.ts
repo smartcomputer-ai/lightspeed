@@ -10,6 +10,12 @@
  */
 export type Visibility = "universe" | "restricted";
 /**
+ * Entries of one kind: `"all"`, or a list of IDs. An ID that doesn't exist is no error,
+ * because a list outlives what it names.
+ */
+export type Selection = SelectAll | string[];
+export type SelectAll = "all";
+/**
  * What an agent may do on its machine, an ordered ladder: `edit` adds file editing to
  * `read`, `exec` adds commands. Processes can write files regardless of the file tools, so
  * read-only files with commands are deliberately not expressible.
@@ -32,7 +38,6 @@ export type CompactionPolicy =
  * Provider processing class used by session defaults and per-run overrides.
  */
 export type ModelProcessingTier = "standard" | "fast" | "flex";
-export type ProfileId = string;
 /**
  * Access to an attached workspace; `edit` implies `read`.
  */
@@ -157,6 +162,11 @@ export type Attribution =
       cause: string;
       component: string;
       kind: "internal";
+    }
+  | {
+      kind: "session";
+      runId: string;
+      sessionId: string;
     };
 /**
  * What a session is doing now. A queued run counts as idle until it starts;
@@ -200,7 +210,14 @@ export type SubagentAgentPin =
     }
   | {
       external: SubagentEnvironmentAgent;
+    }
+  | {
+      /**
+       * The revision of the configuration that it started with.
+       */
+      configRevision: number;
     };
+export type ProfileId = string;
 export type SessionOriginKind = "subagent";
 export type BotId = string;
 /**
@@ -1924,6 +1941,7 @@ export interface AccessInput {
  * `session/environment/put`. The instructions are in the session's context.
  */
 export interface ActiveConfig {
+  agents?: Agents | null;
   /**
    * The machine that the session works on. Absent if it has none.
    */
@@ -1931,9 +1949,50 @@ export interface ActiveConfig {
   environmentUse?: EnvironmentUse | null;
   mcpServers?: string[];
   model: AgentModel;
-  subagents?: Subagents | null;
   tools?: Tools;
+  universe?: UniverseLookup | null;
   workspaces?: Workspaces | null;
+}
+/**
+ * The agents that an agent can start and reach. Those that it starts are its children: they
+ * close with it, and it can give them more work. Every open assignment counts against the
+ * limit of the root session. A child can't have higher limits than its parent.
+ */
+export interface Agents {
+  /**
+   * Lets it write the configuration of its children, with anything that the universe has.
+   */
+  configure?: boolean;
+  /**
+   * Lets it change its own configuration, from its next run.
+   */
+  configureSelf?: boolean;
+  /**
+   * Agents that are installed on machines, by their names, such as `codex`. It can start
+   * them on its own machine and on those in `universe.environments`.
+   */
+  installed?: Selection;
+  /**
+   * Outstanding assignments across the delegation tree. 8 unless given.
+   */
+  maxConcurrent?: number | null;
+  /**
+   * A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
+   */
+  maxDepth?: number | null;
+  /**
+   * Profiles that it can start.
+   */
+  profiles?: Selection;
+  /**
+   * `"all"`: it can also list, read and message sessions beyond its own tree that are
+   * shared with the universe. Private sessions stay hidden.
+   */
+  reach?: SelectAll | null;
+  /**
+   * Deadline for each run of a child in milliseconds. No limit unless given.
+   */
+  runTimeoutMs?: number | null;
 }
 /**
  * Where a session works: a machine, a directory, or both.
@@ -1956,10 +2015,6 @@ export interface SessionEnvironment {
  */
 export interface EnvironmentUse {
   access: EnvironmentAccess;
-  /**
-   * Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
-   */
-  agents?: boolean;
   /**
    * Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's
    * directory, the home folder on the machine, and every connected workspace.
@@ -2026,29 +2081,6 @@ export interface ModelOptions {
   reasoningEffort?: string | null;
 }
 /**
- * Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
- * delegated work, also that of agents on the machine. Every outstanding assignment counts
- * against the root session's limit. Nested grants can only narrow the limits.
- */
-export interface Subagents {
-  /**
-   * IDs of profiles.
-   */
-  agents?: ProfileId[];
-  /**
-   * Outstanding assignments across the delegation tree. 8 unless given.
-   */
-  maxConcurrent?: number | null;
-  /**
-   * A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
-   */
-  maxDepth?: number | null;
-  /**
-   * Deadline for each run of a child in milliseconds. No limit unless given.
-   */
-  runTimeoutMs?: number | null;
-}
-/**
  * What Lightspeed itself brings. Each is off unless named.
  */
 export interface Tools {
@@ -2083,6 +2115,18 @@ export interface WebSearch {
    */
   allowedDomains?: string[];
   blockedDomains?: string[];
+}
+/**
+ * What an agent can find with `universe_list` and `universe_read`. Profiles follow from
+ * `agents.profiles`.
+ */
+export interface UniverseLookup {
+  /**
+   * Environments that it can find and choose for its children. Its own always counts.
+   */
+  environments?: Selection;
+  mcpServers?: Selection;
+  workspaces?: Selection;
 }
 /**
  * Workspaces attached to a session without a machine. The file tools work in them: any
@@ -2123,6 +2167,10 @@ export interface ToolView {
  */
 export interface AgentConfig {
   /**
+   * Which agents it can start and reach.
+   */
+  agents?: Agents | null;
+  /**
    * How the agent may use its machine. Without it, a session can't have one.
    * Excludes `workspaces`.
    */
@@ -2142,13 +2190,13 @@ export interface AgentConfig {
    */
   model?: AgentModel | null;
   /**
-   * Profiles that the agent can delegate work to.
-   */
-  subagents?: Subagents | null;
-  /**
    * What Lightspeed itself brings.
    */
   tools?: Tools;
+  /**
+   * What it can look up in its universe.
+   */
+  universe?: UniverseLookup | null;
   /**
    * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
    */
@@ -2621,6 +2669,10 @@ export interface VfsWorkspaceView {
  * A reusable configuration, and what a session gets from it when it starts.
  */
 export interface AgentProfile {
+  /**
+   * Which agents it can start and reach.
+   */
+  agents?: Agents | null;
   createdAtMs: number;
   description?: string | null;
   displayName?: string | null;
@@ -2664,13 +2716,13 @@ export interface AgentProfile {
   profileId: ProfileId;
   revision: number;
   /**
-   * Profiles that the agent can delegate work to.
-   */
-  subagents?: Subagents | null;
-  /**
    * What Lightspeed itself brings.
    */
   tools?: Tools;
+  /**
+   * What it can look up in its universe.
+   */
+  universe?: UniverseLookup | null;
   updatedAtMs: number;
   /**
    * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
@@ -2687,6 +2739,10 @@ export interface ProfileLifecycle {
  * A reusable configuration, and what a session gets from it when it starts.
  */
 export interface AgentProfileInput {
+  /**
+   * Which agents it can start and reach.
+   */
+  agents?: Agents | null;
   description?: string | null;
   displayName?: string | null;
   /**
@@ -2728,13 +2784,13 @@ export interface AgentProfileInput {
   model?: AgentModel | null;
   profileId: ProfileId;
   /**
-   * Profiles that the agent can delegate work to.
-   */
-  subagents?: Subagents | null;
-  /**
    * What Lightspeed itself brings.
    */
   tools?: Tools;
+  /**
+   * What it can look up in its universe.
+   */
+  universe?: UniverseLookup | null;
   /**
    * Workspaces that the agent works in without a machine. Excludes `environmentUse`.
    */

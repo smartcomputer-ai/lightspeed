@@ -2,10 +2,10 @@
 //! Needs no database.
 
 use api::{
-    AgentConfig, AgentModel, CodeMode, CompactionPolicy, EnvironmentAccess, EnvironmentUse,
+    AgentConfig, AgentModel, Agents, CodeMode, CompactionPolicy, EnvironmentAccess, EnvironmentUse,
     ModelConfig, ModelOptions, ModelProcessingTier, ProfileDocument, ProfileId, ProfileLifecycle,
-    SessionEnvironment, Subagents, Tools, WebSearch, WorkspaceAccess, WorkspaceAttachment,
-    Workspaces,
+    SelectAll, Selection, SessionEnvironment, Tools, WebSearch, WorkspaceAccess,
+    WorkspaceAttachment, Workspaces,
 };
 use serde::{Deserialize, Deserializer, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -106,6 +106,7 @@ pub(super) fn convert_config(
         ));
     }
     let machine = choose_machine(&features, user, &mut notes);
+    let agents = convert_agents(features.subagents, machine.installed_agents, &mut notes);
     Ok(Converted {
         config: AgentConfig {
             instructions: None,
@@ -113,7 +114,8 @@ pub(super) fn convert_config(
             environment_use: machine.environment_use,
             workspaces: machine.workspaces,
             mcp_servers: convert_mcp_servers(features.mcp, &mut notes),
-            subagents: convert_subagents(features.subagents, &mut notes),
+            agents,
+            universe: None,
             tools: Tools {
                 web_fetch: features.web.fetch.is_some(),
                 web_search: features.web.search.map(|search| WebSearch {
@@ -182,6 +184,8 @@ struct Place {
     environment_use: Option<EnvironmentUse>,
     environment: Option<SessionEnvironment>,
     workspaces: Option<Workspaces>,
+    /// The agents that are installed there could be started.
+    installed_agents: bool,
 }
 
 /// One machine, or the attached workspaces if there is none.
@@ -249,7 +253,8 @@ fn choose_machine(features: &OldFeatures, user: User<'_>, notes: &mut Notes) -> 
             }
         };
         return Place {
-            environment_use,
+            installed_agents: environment_use.as_ref().is_some_and(|(_, agents)| *agents),
+            environment_use: environment_use.map(|(environment_use, _)| environment_use),
             environment: None,
             workspaces,
         };
@@ -257,8 +262,10 @@ fn choose_machine(features: &OldFeatures, user: User<'_>, notes: &mut Notes) -> 
     for workspace in &features.vfs.workspaces {
         notes.add(format!("workspace {} beside a machine", workspace.name()));
     }
+    let (environment_use, installed_agents) = environment_use(features, grant.access.into(), notes);
     Place {
-        environment_use: Some(environment_use(features, grant.access.into(), notes)),
+        installed_agents,
+        environment_use: Some(environment_use),
         environment: chosen.map(|machine| SessionEnvironment {
             environment_id: machine.environment_id.clone(),
             directory: machine
@@ -283,11 +290,12 @@ fn note_machine_grants(features: &OldFeatures, notes: &mut Notes) {
     }
 }
 
+/// How the machine may be used, and whether its agents could be started.
 fn environment_use(
     features: &OldFeatures,
     access: EnvironmentAccess,
     notes: &mut Notes,
-) -> EnvironmentUse {
+) -> (EnvironmentUse, bool) {
     let can_execute = access == EnvironmentAccess::Exec;
     let mut needs_exec = |granted: bool, what: &str| {
         if granted && !can_execute {
@@ -326,13 +334,13 @@ fn environment_use(
         }
         source.is_some()
     };
-    EnvironmentUse {
+    let environment_use = EnvironmentUse {
         access,
         instructions: sourced(&environments.prompts, "instructions"),
         skills: sourced(&environments.skills, "skills"),
         mcp_servers,
-        agents,
-    }
+    };
+    (environment_use, agents)
 }
 
 fn convert_workspaces(vfs: &OldVfs, notes: &mut Notes) -> Option<Workspaces> {
@@ -382,10 +390,20 @@ fn convert_mcp_servers(mcp: OldMcp, notes: &mut Notes) -> Vec<String> {
     servers
 }
 
-fn convert_subagents(subagents: Option<OldSubagents>, notes: &mut Notes) -> Option<Subagents> {
+fn convert_agents(
+    subagents: Option<OldSubagents>,
+    installed: bool,
+    notes: &mut Notes,
+) -> Option<Agents> {
     let subagents = subagents?;
-    let limits = Subagents {
-        agents: Vec::new(),
+    let mut profiles: Vec<String> = Vec::new();
+    for agent in subagents.agents {
+        let id = agent.profile_id.to_string();
+        if !profiles.contains(&id) {
+            profiles.push(id);
+        }
+    }
+    let agents = Agents {
         max_depth: subagents
             .max_depth
             .filter(|depth| *depth != harness::SUBAGENT_DEFAULT_MAX_DEPTH),
@@ -393,16 +411,18 @@ fn convert_subagents(subagents: Option<OldSubagents>, notes: &mut Notes) -> Opti
             .max_concurrent
             .filter(|most| *most != harness::SUBAGENT_DEFAULT_MAX_CONCURRENT),
         run_timeout_ms: positive(subagents.run_timeout_ms, "runTimeoutMs", notes),
+        installed: if installed {
+            Selection::All(SelectAll::All)
+        } else {
+            Selection::default()
+        },
+        ..Default::default()
     };
-    let mut agents: Vec<ProfileId> = Vec::new();
-    for agent in subagents.agents {
-        if !agents.contains(&agent.profile_id) {
-            agents.push(agent.profile_id);
-        }
-    }
-    let has_effect = !agents.is_empty()
-        || (subagents.allow_environment_agents && limits != Subagents::default());
-    has_effect.then_some(Subagents { agents, ..limits })
+    let has_effect = installed || !profiles.is_empty();
+    has_effect.then_some(Agents {
+        profiles: Selection::Listed(profiles),
+        ..agents
+    })
 }
 
 fn convert_code_mode(code_mode: OldCodeMode, notes: &mut Notes) -> CodeMode {

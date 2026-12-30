@@ -510,6 +510,8 @@ impl Drop for ResumableUpload {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     /// Bytes that depend on their position, from a machine that can be lost.
@@ -517,8 +519,8 @@ mod tests {
         offset: u64,
         ends_at: u64,
         lost_at: Option<u64>,
-        /// Hangs instead of failing.
-        hangs: bool,
+        /// Hangs instead of failing, and says so here.
+        hangs: Option<Arc<tokio::sync::Notify>>,
         skips: bool,
         read: u64,
     }
@@ -529,7 +531,7 @@ mod tests {
                 offset: 0,
                 ends_at: size,
                 lost_at: None,
-                hangs: false,
+                hangs: None,
                 skips: true,
                 read: 0,
             }
@@ -551,7 +553,8 @@ mod tests {
 
         async fn read_chunk(&mut self, max_bytes: usize) -> Result<Vec<u8>, BlobStoreError> {
             if self.lost_at.is_some_and(|at| self.offset >= at) {
-                if self.hangs {
+                if let Some(hangs) = &self.hangs {
+                    hangs.notify_one();
                     std::future::pending::<()>().await;
                 }
                 return Err(failure("the machine is lost"));
@@ -658,23 +661,17 @@ mod tests {
         let store = object_store::memory::InMemory::new();
         let universe = Uuid::new_v4();
         let expected = BlobRef::from_bytes(&content(0, SIZE));
+        let hangs = Arc::new(tokio::sync::Notify::new());
         let mut hanging = Source {
             lost_at: Some(LOST_AT),
-            hangs: true,
+            hangs: Some(hangs.clone()),
             ..Source::new(SIZE)
         };
-        {
-            let mut dropped =
-                std::pin::pin!(upload(&store, universe, &expected, "a", &mut hanging));
-            while paused().is_empty() && futures_util::poll!(dropped.as_mut()).is_pending() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                if tokio::time::timeout(Duration::from_millis(200), dropped.as_mut())
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
+        tokio::select! {
+            result = upload(&store, universe, &expected, "a", &mut hanging) => {
+                panic!("it hangs, but ended with {result:?}")
             }
+            () = hangs.notified() => {}
         }
         let mut back = Source::new(SIZE);
         upload(&store, universe, &expected, "b", &mut back)

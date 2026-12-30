@@ -796,7 +796,6 @@ mod tests {
                 instructions: false,
                 skills: false,
                 mcp_servers: true,
-                agents: false,
             }),
             ..crate::SessionConfig::new(crate::ModelSelection {
                 api_kind: api_kind.clone(),

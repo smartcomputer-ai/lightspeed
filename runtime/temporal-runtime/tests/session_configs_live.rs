@@ -282,7 +282,6 @@ fn on_a_machine(access: api::EnvironmentAccess) -> AgentConfig {
             instructions: false,
             skills: false,
             mcp_servers: false,
-            agents: false,
         }),
         ..plain()
     }
@@ -890,41 +889,39 @@ async fn temporal_live_a_refused_revision_is_used_once_nothing_is_in_its_way() -
         f.save(document(plain())).await?;
         let id = f.session("waiting");
         f.start(&id, f.following()).await?;
-        let reviewer = ProfileId::new(format!("reviewer-{}", f.unique));
-        let delegating = f
+        let notes = format!("notes-{}", f.unique);
+        let attaching = f
             .save(document(AgentConfig {
-                subagents: Some(api::Subagents {
-                    agents: vec![reviewer.clone()],
-                    max_depth: None,
-                    max_concurrent: None,
-                    run_timeout_ms: None,
+                workspaces: Some(api::Workspaces {
+                    attached: vec![api::WorkspaceAttachment {
+                        path: "/notes".to_owned(),
+                        workspace_id: notes.clone(),
+                        access: api::WorkspaceAccess::Read,
+                    }],
+                    instructions: false,
+                    skills: false,
                 }),
                 ..plain()
             }))
             .await?;
-        for text in ["without the reviewer", "and once more"] {
+        for text in ["without the notes", "and once more"] {
             f.run(&id, text).await?;
             let status = f.status(&id).await?;
-            let refused = status.refused.expect("the reviewer is missing").message;
-            assert!(refused.contains(reviewer.as_str()), "{refused}");
+            let refused = status.refused.expect("the workspace is missing").message;
+            assert!(refused.contains(&notes), "{refused}");
         }
 
         // Nobody touches the session or its profile.
         f.api
-            .put_profile(api::ProfilePutParams {
-                profile: api::AgentProfileInput {
-                    profile_id: reviewer,
-                    display_name: None,
-                    description: None,
-                    document: document(plain()),
-                },
-                expected_revision: None,
+            .create_vfs_workspace(api::VfsWorkspaceCreateParams {
+                workspace_id: Some(notes),
+                ..Default::default()
             })
             .await?;
-        f.run(&id, "with the reviewer").await?;
+        f.run(&id, "with the notes").await?;
         let status = f.status(&id).await?;
         assert!(status.refused.is_none() && !status.pending, "{status:?}");
-        assert_eq!(status.applied.unwrap().profile_revision, Some(delegating));
+        assert_eq!(status.applied.unwrap().profile_revision, Some(attaching));
         let refusals = f.events(&id).await?;
         let refusals = refusals
             .iter()

@@ -59,8 +59,22 @@ class AttributionInternal(TypedDict):
     kind: Literal['internal']
 
 
+class AttributionSession(TypedDict):
+    """
+    An agent, with one of its tools: the session and the run that it asked in.
+    """
+
+    kind: Literal['session']
+    runId: str
+    sessionId: str
+
+
 Attribution: TypeAlias = (
-    AttributionActor | AttributionToken | AttributionLocal | AttributionInternal
+    AttributionActor
+    | AttributionToken
+    | AttributionLocal
+    | AttributionInternal
+    | AttributionSession
 )
 """
 Who created a resource or authored bytes. Actors are opaque caller claims;

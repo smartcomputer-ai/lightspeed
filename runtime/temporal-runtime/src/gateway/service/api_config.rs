@@ -23,7 +23,8 @@ pub(crate) fn session_config_from_api(
         environment_use,
         workspaces,
         mcp_servers,
-        subagents,
+        agents,
+        universe,
         tools,
     } = config;
     let options = model.options.clone();
@@ -58,7 +59,6 @@ pub(crate) fn session_config_from_api(
             instructions: environment_use.instructions,
             skills: environment_use.skills,
             mcp_servers: environment_use.mcp_servers,
-            agents: environment_use.agents,
         }),
         workspaces: workspaces.map(|workspaces| harness::WorkspacesConfig {
             attached: workspaces
@@ -77,20 +77,23 @@ pub(crate) fn session_config_from_api(
             skills: workspaces.skills,
         }),
         mcp_servers,
-        subagents: subagents.map(|subagents| {
-            let defaults = harness::SubagentLimits::default();
-            harness::SubagentsConfig {
-                agents: subagents
-                    .agents
-                    .into_iter()
-                    .map(|agent| agent.as_str().to_owned())
-                    .collect(),
-                limits: harness::SubagentLimits {
-                    max_depth: subagents.max_depth.unwrap_or(defaults.max_depth),
-                    max_concurrent: subagents.max_concurrent.unwrap_or(defaults.max_concurrent),
-                    run_timeout_ms: subagents.run_timeout_ms,
-                },
+        agents: agents.map(|agents| {
+            let limits = agent_limits(&agents);
+            harness::AgentsConfig {
+                profiles: selection_from_api(agents.profiles),
+                installed: selection_from_api(agents.installed),
+                reach: agents
+                    .reach
+                    .map(|api::SelectAll::All| harness::SelectAll::All),
+                configure: agents.configure,
+                configure_self: agents.configure_self,
+                limits,
             }
+        }),
+        universe: universe.map(|universe| harness::UniverseConfig {
+            environments: selection_from_api(universe.environments),
+            mcp_servers: selection_from_api(universe.mcp_servers),
+            workspaces: selection_from_api(universe.workspaces),
         }),
         tools: harness::ToolsConfig {
             web_fetch: tools.web_fetch,
@@ -108,6 +111,13 @@ pub(crate) fn session_config_from_api(
             }),
         },
     })
+}
+
+fn selection_from_api(selection: api::Selection) -> harness::Selection {
+    match selection {
+        api::Selection::All(_) => harness::Selection::ALL,
+        api::Selection::Listed(ids) => harness::Selection::Listed(ids),
+    }
 }
 
 fn processing_tier_from_api(
@@ -179,6 +189,15 @@ pub(super) fn apply_run_start_config(
     run_config
         .validate_provider_compatibility(&session_config.model)
         .map_err(|error| AgentApiError::invalid_request(error.message()))
+}
+
+pub(super) fn agent_limits(agents: &api::Agents) -> harness::SubagentLimits {
+    let defaults = harness::SubagentLimits::default();
+    harness::SubagentLimits {
+        max_depth: agents.max_depth.unwrap_or(defaults.max_depth),
+        max_concurrent: agents.max_concurrent.unwrap_or(defaults.max_concurrent),
+        run_timeout_ms: agents.run_timeout_ms,
+    }
 }
 
 pub(super) fn apply_run_limits_config(run_config: &mut RunConfig, limits: RunLimitsConfig) {

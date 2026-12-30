@@ -1159,7 +1159,8 @@ pub(crate) fn tool_invocation_request(
             .unwrap_or_default(),
         environment: config.and_then(|config| config.environment.clone()),
         environment_use: config.and_then(|config| config.environment_use.clone()),
-        subagents_policy: config.and_then(|config| config.delegation()),
+        agents_policy: config.and_then(|config| config.agents.clone()),
+        universe_policy: config.and_then(|config| config.universe.clone()),
         code_mode_policy: config.and_then(|config| config.tools.code_mode),
         calls,
     })
@@ -3023,7 +3024,8 @@ mod tests {
         let access = environment_use(crate::EnvironmentAccess::Exec);
         session_config.environment = Some(machine("environment-a"));
         session_config.environment_use = Some(access.clone());
-        session_config.subagents = Some(test_subagents());
+        session_config.agents = Some(test_agents());
+        session_config.universe = Some(test_universe());
         session_config.tools.code_mode = Some(crate::CodeModeConfig::default());
         open_session_with_config(&mut drive, session_config);
         install_test_tool(&mut drive, "environment_read");
@@ -3035,7 +3037,8 @@ mod tests {
             request.machine(),
             Some((&machine("environment-a"), &access))
         );
-        assert_eq!(request.subagents_policy, Some(test_subagents()));
+        assert_eq!(request.agents_policy, Some(test_agents()));
+        assert_eq!(request.universe_policy, Some(test_universe()));
         assert_eq!(
             request.code_mode_policy,
             Some(crate::CodeModeConfig::default())
@@ -3227,13 +3230,19 @@ mod tests {
             instructions: false,
             skills: false,
             mcp_servers: false,
-            agents: false,
         }
     }
 
-    fn test_subagents() -> crate::SubagentsConfig {
-        crate::SubagentsConfig {
-            agents: vec!["reviewer".to_owned()],
+    fn test_agents() -> crate::AgentsConfig {
+        crate::AgentsConfig {
+            profiles: crate::Selection::Listed(vec!["reviewer".to_owned()]),
+            ..Default::default()
+        }
+    }
+
+    fn test_universe() -> crate::UniverseConfig {
+        crate::UniverseConfig {
+            environments: crate::Selection::ALL,
             ..Default::default()
         }
     }
@@ -11861,7 +11870,8 @@ mod tests {
             workspace_attachments: Vec::new(),
             environment: None,
             environment_use: None,
-            subagents_policy: None,
+            agents_policy: None,
+            universe_policy: None,
             code_mode_policy: None,
             calls: vec![
                 ToolInvocationRequest {

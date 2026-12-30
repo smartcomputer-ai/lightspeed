@@ -1,14 +1,14 @@
 use harness::{
     ToolInvocationCallRequest,
-    storage::{SessionEngine, SessionLifecycleStatus, SessionRecord, SubagentOriginAgent},
+    storage::{SessionEngine, SessionLifecycleStatus, SessionRecord},
 };
 use tools::agent_message::{AgentMessageDelivery, AgentMessageOutput};
 
 use super::*;
 
 impl GatewayAgentApi {
-    /// The admitted tool call supplies the sender and its pinned grant. The
-    /// store supplies the immutable relationship, independently of model input.
+    /// The admitted tool call supplies the sender and what it may reach. The store supplies
+    /// how both are related, independently of model input.
     pub(crate) async fn send_agent_message(
         &self,
         request: &ToolInvocationCallRequest,
@@ -22,24 +22,34 @@ impl GatewayAgentApi {
                 "only native Lightspeed sessions can send agent messages",
             ));
         }
-        let upward = to == "parent";
-        let recipient_id = if upward {
+        let recipient_id = if to == "parent" {
             sender
                 .origin
                 .as_ref()
-                .ok_or_else(outside_relationship)?
+                .ok_or_else(|| {
+                    AgentApiError::rejected("nobody started you, so you have no parent")
+                })?
                 .parent_session_id
                 .clone()
         } else {
-            SessionId::try_new(to).map_err(|_| outside_relationship())?
+            let mut id = to.to_owned();
+            crate::model_handles::resolve_session(Some(&self.store), &mut id).await?;
+            SessionId::try_new(id)
+                .map_err(|_| AgentApiError::rejected("to must be `parent` or a session ID"))?
         };
+        if recipient_id == sender.session_id {
+            return Err(AgentApiError::rejected(
+                "a message to yourself is not possible",
+            ));
+        }
+        // A parent is always there, and the others as far as the sender sees them.
+        let reaches_all = request
+            .agents_policy
+            .as_ref()
+            .is_some_and(|agents| agents.reach.is_some());
         let recipient = self
-            .store
-            .load_session(&recipient_id)
-            .await
-            .map_err(map_session_store_error)?
-            .ok_or_else(outside_relationship)?;
-        let owner = message_owner(&sender, &recipient, upward)?;
+            .visible_agent(&sender, reaches_all, &recipient_id)
+            .await?;
         let delivery = match recipient.engine {
             SessionEngine::Core => AgentMessageDelivery::NextModelStep,
             SessionEngine::External => AgentMessageDelivery::NextPrompt,
@@ -50,10 +60,20 @@ impl GatewayAgentApi {
         };
 
         let key = message_key(request);
-        let body = format!(
-            "Message from agent {} (run {}):\n{text}",
-            sender.session_id, request.run_id
-        );
+        let sender_handle = self
+            .store
+            .resource_handle(store_pg::HandleKind::Session, sender.session_id.as_str())
+            .await
+            .map_err(crate::model_handles::store_error)?;
+        let message = |from: &str| {
+            format!(
+                "Message from agent {from} (run {}):\n{text}",
+                request.run_id
+            )
+        };
+        let body = message(&sender_handle);
+        // A retry after an upgrade can find a receipt written with the full ID.
+        let previous = BlobRef::from_bytes(message(sender.session_id.as_str()).as_bytes());
         let mut entry = input::user_message_input(BlobRef::from_bytes(body.as_bytes()));
         entry.origin = Some(format!("agent:{}", sender.session_id));
 
@@ -64,7 +84,7 @@ impl GatewayAgentApi {
             .as_ref()
             .map_or(0, |position| position.seq.as_u64());
         if self
-            .agent_message_applied(&recipient_id, &key, &entry, 0)
+            .agent_message_applied(&recipient_id, &key, &entry, &previous, 0)
             .await?
         {
             return Ok(receipt);
@@ -77,55 +97,16 @@ impl GatewayAgentApi {
                 "agent message recipient is not open",
             ));
         }
-        let owner_record = if owner == &recipient_id {
-            recipient.clone()
-        } else if owner == &sender.session_id {
-            sender.clone()
-        } else {
-            self.load_session_record(owner).await?
-        };
-        let owner_state = self.load_core_state(owner_record).await?.state;
-        if owner_state.lifecycle.status != CoreAgentStatus::Open {
-            return Err(AgentApiError::rejected("agent message parent is not open"));
-        }
-        let owner_grant = owner_state
-            .lifecycle
-            .config
-            .as_ref()
-            .and_then(SessionConfig::delegation);
-        for child in [&sender, &recipient]
-            .into_iter()
-            .filter(|s| &s.session_id != owner)
-        {
-            let binding = &child
-                .origin
-                .as_ref()
-                .ok_or_else(outside_relationship)?
-                .agent;
-            require_binding(binding, owner_grant.as_ref(), owner_state.environment())?;
-            if owner == &sender.session_id {
-                require_binding(
-                    binding,
-                    request.subagents_policy.as_ref(),
-                    request.machine(),
-                )?;
-            }
-        }
-
         self.store
             .put_bytes(body.into_bytes())
             .await
             .map_err(map_blob_store_error)?;
-        let revision = if owner == &recipient_id {
-            owner_state.context.revision
-        } else {
-            self.message_revision(&recipient).await?
-        };
+        let revision = self.message_revision(&recipient).await?;
         if let Err(error) = self
-            .append_agent_message(&recipient_id, revision, &key, &entry, after_seq)
+            .append_agent_message(&recipient_id, revision, &key, &entry, &previous, after_seq)
             .await
             && !self
-                .agent_message_applied(&recipient_id, &key, &entry, after_seq)
+                .agent_message_applied(&recipient_id, &key, &entry, &previous, after_seq)
                 .await?
         {
             // A session can close between its commit and our workflow query.
@@ -155,6 +136,7 @@ impl GatewayAgentApi {
         session_id: &SessionId,
         key: &ContextEntryKey,
         entry: &ContextEntryInput,
+        previous: &BlobRef,
         after_seq: u64,
     ) -> Result<bool, AgentApiError> {
         match self
@@ -164,7 +146,9 @@ impl GatewayAgentApi {
             .map_err(map_session_store_error)?
         {
             None => Ok(false),
-            Some(content) if content == entry.content.content_ref => Ok(true),
+            Some(content) if content == entry.content.content_ref || &content == previous => {
+                Ok(true)
+            }
             Some(_) => Err(AgentApiError::conflict(
                 "agent message invocation already delivered different text",
             )),
@@ -177,6 +161,7 @@ impl GatewayAgentApi {
         mut revision: u64,
         key: &ContextEntryKey,
         entry: &ContextEntryInput,
+        previous: &BlobRef,
         after_seq: u64,
     ) -> Result<(), AgentApiError> {
         let mut changes = self.store.changes().subscribe(
@@ -188,7 +173,7 @@ impl GatewayAgentApi {
         let mut pending: Option<String> = None;
         loop {
             if self
-                .agent_message_applied(session_id, key, entry, after_seq)
+                .agent_message_applied(session_id, key, entry, previous, after_seq)
                 .await?
             {
                 return Ok(());
@@ -241,49 +226,6 @@ impl GatewayAgentApi {
             }
             store_pg::changes::wait_for_change(&mut changes, self.poll_interval).await;
         }
-    }
-}
-
-/// The parent that granted the relationship. Session IDs supplied by the model
-/// are addresses only. Both endpoints are checked against durable origins.
-fn message_owner<'a>(
-    sender: &'a SessionRecord,
-    recipient: &'a SessionRecord,
-    upward: bool,
-) -> Result<&'a SessionId, AgentApiError> {
-    if sender.session_id != recipient.session_id {
-        let sender_parent = sender.origin.as_ref().map(|o| &o.parent_session_id);
-        let recipient_parent = recipient.origin.as_ref().map(|o| &o.parent_session_id);
-        if upward && sender_parent == Some(&recipient.session_id) {
-            return Ok(&recipient.session_id);
-        }
-        if !upward
-            && let Some(parent) = recipient_parent
-            && (*parent == sender.session_id || sender_parent == Some(parent))
-        {
-            return Ok(parent);
-        }
-    }
-    Err(outside_relationship())
-}
-
-fn outside_relationship() -> AgentApiError {
-    AgentApiError::rejected(
-        "agent messages can only address parent or an open direct child or sibling by session ID",
-    )
-}
-
-fn require_binding(
-    binding: &SubagentOriginAgent,
-    grant: Option<&harness::SubagentsConfig>,
-    machine: Option<(&harness::SessionEnvironment, &harness::EnvironmentUse)>,
-) -> Result<(), AgentApiError> {
-    if grant.is_some_and(|grant| binding.permitted_by(grant, machine)) {
-        Ok(())
-    } else {
-        Err(AgentApiError::rejected(
-            "child's delegate binding is no longer granted",
-        ))
     }
 }
 

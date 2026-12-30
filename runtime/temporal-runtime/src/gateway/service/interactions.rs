@@ -733,12 +733,16 @@ mod tests {
         for id in [
             answer_submission_id(&interaction),
             harness::PromiseId::from_number(42).followup_submission_id(),
+            temporal_workflow::subagent_submission_id("execution_42"),
         ] {
             assert_eq!(
                 caller_submission_id(id.to_string()).unwrap_err().kind,
                 AgentApiErrorKind::InvalidRequest
             );
         }
+        let assigned = temporal_workflow::subagent_submission_id("execution_42").to_string();
+        assert!(run_submission_id(assigned.clone(), true).is_ok());
+        assert!(run_submission_id(assigned, false).is_err());
         assert!(caller_submission_id("answer-42".into()).is_ok());
         assert!(caller_submission_id("client:detached_promise_42".into()).is_ok());
     }

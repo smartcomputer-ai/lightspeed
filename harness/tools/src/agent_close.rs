@@ -4,20 +4,19 @@ use crate::{ToolError, ToolResult, definitions::output_schema_for, runtime::Func
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const AGENT_CLOSE_TOOL_ID: &str = "subagent.close";
+pub const AGENT_CLOSE_TOOL_ID: &str = "agent.close";
 pub const AGENT_CLOSE_TOOL_NAME: &str = "agent_close";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCloseArgs {
-    pub child_session_id: String,
+    pub session_id: String,
 }
 
 impl AgentCloseArgs {
     pub fn validate(&self) -> ToolResult<harness::SessionId> {
-        harness::SessionId::try_new(&self.child_session_id).map_err(|_| ToolError::InvalidRequest {
-            message: "child_session_id must be the session ID of one of your direct children"
-                .into(),
+        harness::SessionId::try_new(&self.session_id).map_err(|_| ToolError::InvalidRequest {
+            message: "session_id must be the ID of one of your children".into(),
         })
     }
 }
@@ -31,17 +30,17 @@ pub struct AgentCloseOutput {
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
         AGENT_CLOSE_TOOL_NAME,
-        "Retire a direct child and its descendants. Await or cancel outstanding assignments first. Closed conversations remain readable but cannot resume.",
+        "Close one of your children and all that it has started. Await or cancel its open work first. A closed conversation can still be read, but gets no more work.",
         json!({
             "type": "object",
             "properties": {
-                "child_session_id": {
+                "session_id": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Session ID of your direct child to close."
+                    "description": "Session handle such as @s12 or full ID of the child."
                 }
             },
-            "required": ["child_session_id"],
+            "required": ["session_id"],
             "additionalProperties": false
         }),
     )
@@ -53,19 +52,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn requires_exactly_a_valid_child_session_id() {
+    fn requires_exactly_a_valid_session_id() {
         let args: AgentCloseArgs =
-            serde_json::from_value(json!({ "child_session_id": "agent_child" })).expect("decode");
+            serde_json::from_value(json!({ "session_id": "agent_child" })).expect("decode");
         assert_eq!(args.validate().expect("valid").as_str(), "agent_child");
         let blank: AgentCloseArgs =
-            serde_json::from_value(json!({ "child_session_id": "" })).expect("decode");
+            serde_json::from_value(json!({ "session_id": "" })).expect("decode");
         assert!(matches!(
             blank.validate(),
             Err(ToolError::InvalidRequest { .. })
         ));
         assert!(
             serde_json::from_value::<AgentCloseArgs>(
-                json!({ "child_session_id": "agent_child", "force": true })
+                json!({ "session_id": "agent_child", "force": true })
             )
             .is_err()
         );
@@ -76,9 +75,6 @@ mod tests {
     fn definition_names_the_tool_and_requires_the_child() {
         let definition = definition();
         assert_eq!(definition.name.as_str(), AGENT_CLOSE_TOOL_NAME);
-        assert_eq!(
-            definition.input_schema["required"],
-            json!(["child_session_id"])
-        );
+        assert_eq!(definition.input_schema["required"], json!(["session_id"]));
     }
 }

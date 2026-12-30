@@ -3,9 +3,9 @@
 use std::collections::BTreeSet;
 
 use api::{
-    ActiveConfig, AgentConfig, AgentModel, CodeMode, EnvironmentAccess, EnvironmentUse,
-    ModelConfig, ModelOptions, SessionEnvironment, SessionProfile, Subagents, Tools, WebSearch,
-    WorkspaceAttachment,
+    ActiveConfig, AgentConfig, AgentModel, Agents, CodeMode, EnvironmentAccess, EnvironmentUse,
+    ModelConfig, ModelOptions, Selection, SessionEnvironment, SessionProfile, Tools,
+    UniverseLookup, WebSearch, WorkspaceAttachment,
 };
 use harness::{
     CODE_MODE_TIMEOUT_CEILING_MS, CodeModeConfig, SUBAGENT_DEFAULT_MAX_CONCURRENT,
@@ -60,13 +60,14 @@ pub fn resolve_config(
             environment_use: config.environment_use,
             workspaces: config.workspaces,
             mcp_servers: config.mcp_servers,
-            subagents: config.subagents.map(|subagents| Subagents {
-                max_depth: subagents.max_depth.or(Some(SUBAGENT_DEFAULT_MAX_DEPTH)),
-                max_concurrent: subagents
+            agents: config.agents.map(|agents| Agents {
+                max_depth: agents.max_depth.or(Some(SUBAGENT_DEFAULT_MAX_DEPTH)),
+                max_concurrent: agents
                     .max_concurrent
                     .or(Some(SUBAGENT_DEFAULT_MAX_CONCURRENT)),
-                ..subagents
+                ..agents
             }),
+            universe: config.universe,
             tools: Tools {
                 code_mode: config.tools.code_mode.map(|code_mode| {
                     let defaults = CodeModeConfig::default();
@@ -82,7 +83,9 @@ pub fn resolve_config(
     })
 }
 
-fn resolve_environment(
+/// Resolve the machine and directory for a configuration with `environmentUse`.
+/// The profile's directory applies only on the profile's machine.
+pub fn resolve_environment(
     profile: Option<&SessionEnvironment>,
     own: Option<&SessionEnvironment>,
 ) -> Option<SessionEnvironment> {
@@ -125,8 +128,18 @@ pub fn validate_config(config: &AgentConfig) -> Result<(), ProfileError> {
         validate_attached_workspaces(&workspaces.attached)?;
     }
     validate_unique("mcpServers", config.mcp_servers.iter().map(String::as_str))?;
-    if let Some(subagents) = &config.subagents {
-        validate_subagents(subagents)?;
+    if let Some(agents) = &config.agents {
+        validate_agents(agents)?;
+    }
+    if let Some(UniverseLookup {
+        environments,
+        mcp_servers,
+        workspaces,
+    }) = &config.universe
+    {
+        validate_selection("universe.environments", environments)?;
+        validate_selection("universe.mcpServers", mcp_servers)?;
+        validate_selection("universe.workspaces", workspaces)?;
     }
     validate_tools(&config.tools, config.model.as_ref())
 }
@@ -217,15 +230,8 @@ fn validate_model(model: &AgentModel) -> Result<(), ProfileError> {
 }
 
 fn validate_environment_use(environment_use: &EnvironmentUse) -> Result<(), ProfileError> {
-    for (name, granted) in [
-        ("mcpServers", environment_use.mcp_servers),
-        ("agents", environment_use.agents),
-    ] {
-        if granted && environment_use.access < EnvironmentAccess::Exec {
-            return Err(invalid(format!(
-                "environmentUse.{name} needs the access exec"
-            )));
-        }
+    if environment_use.mcp_servers && environment_use.access < EnvironmentAccess::Exec {
+        return Err(invalid("environmentUse.mcpServers needs the access exec"));
     }
     Ok(())
 }
@@ -265,20 +271,34 @@ fn contains_path(outer: &str, inner: &str) -> bool {
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn validate_subagents(subagents: &Subagents) -> Result<(), ProfileError> {
-    let Subagents {
-        agents,
+fn validate_agents(agents: &Agents) -> Result<(), ProfileError> {
+    let Agents {
+        profiles,
+        installed,
+        reach: _,
+        configure: _,
+        configure_self: _,
         max_depth,
         max_concurrent,
         run_timeout_ms,
-    } = subagents;
+    } = agents;
+    validate_selection("agents.profiles", profiles)?;
+    validate_selection("agents.installed", installed)?;
+    validate_positive("agents.maxDepth", max_depth.map(u64::from))?;
+    validate_positive("agents.maxConcurrent", max_concurrent.map(u64::from))?;
+    validate_positive("agents.runTimeoutMs", *run_timeout_ms)
+}
+
+/// The entries need not exist: a list outlives what it names.
+fn validate_selection(name: &str, selection: &Selection) -> Result<(), ProfileError> {
     validate_unique(
-        "subagents.agents",
-        agents.iter().map(api::ProfileId::as_str),
-    )?;
-    validate_positive("subagents.maxDepth", max_depth.map(u64::from))?;
-    validate_positive("subagents.maxConcurrent", max_concurrent.map(u64::from))?;
-    validate_positive("subagents.runTimeoutMs", *run_timeout_ms)
+        name,
+        selection
+            .listed()
+            .unwrap_or_default()
+            .iter()
+            .map(String::as_str),
+    )
 }
 
 fn validate_tools(tools: &Tools, model: Option<&AgentModel>) -> Result<(), ProfileError> {
@@ -412,9 +432,10 @@ mod tests {
                 "instructions": "Review the release.",
                 "model": {"providerId": "openai", "apiKind": "openai:responses", "model": "m",
                           "options": {"reasoningEffort": "high", "processingTier": "fast"}},
-                "environmentUse": {"access": "exec", "instructions": true, "mcpServers": true, "agents": true},
+                "environmentUse": {"access": "exec", "instructions": true, "mcpServers": true},
                 "mcpServers": ["linear", "notion"],
-                "subagents": {"agents": ["tester"], "maxDepth": 1},
+                "agents": {"profiles": ["tester"], "installed": "all", "maxDepth": 1},
+                "universe": {"environments": "all", "workspaces": ["notes"]},
                 "tools": {"webFetch": true, "webSearch": {"allowedDomains": ["a.com"], "blockedDomains": ["b.com"]},
                           "timers": true, "codeMode": {"timeoutMs": 600_000, "maxToolCalls": 1024}},
             }),
@@ -482,8 +503,8 @@ mod tests {
                 "environmentUse.mcpServers",
             ),
             (
-                json!({"environmentUse": {"access": "read", "agents": true}}),
-                "environmentUse.agents",
+                json!({"universe": {"workspaces": ["a", "a"]}}),
+                "universe.workspaces names a twice",
             ),
             (attached(&["notes"]), "absolute"),
             (attached(&[""]), "absolute"),
@@ -504,12 +525,12 @@ mod tests {
             ),
             (json!({"mcpServers": [""]}), "mcpServers"),
             (
-                json!({"subagents": {"agents": ["a", "a"]}}),
-                "subagents.agents names a twice",
+                json!({"agents": {"profiles": ["a", "a"]}}),
+                "agents.profiles names a twice",
             ),
-            (json!({"subagents": {"maxDepth": 0}}), "maxDepth"),
-            (json!({"subagents": {"maxConcurrent": 0}}), "maxConcurrent"),
-            (json!({"subagents": {"runTimeoutMs": 0}}), "runTimeoutMs"),
+            (json!({"agents": {"maxDepth": 0}}), "maxDepth"),
+            (json!({"agents": {"maxConcurrent": 0}}), "maxConcurrent"),
+            (json!({"agents": {"runTimeoutMs": 0}}), "runTimeoutMs"),
             (
                 json!({"tools": {"webSearch": {"blockedDomains": [" "]}}}),
                 "webSearch",
@@ -670,7 +691,7 @@ mod tests {
             &config(json!({
                 "instructions": "Review.",
                 "mcpServers": ["linear"],
-                "subagents": {"agents": ["tester"], "maxConcurrent": 3},
+                "agents": {"profiles": ["tester"], "maxConcurrent": 3},
                 "tools": {"timers": true, "codeMode": {"maxToolCalls": 5}},
             })),
             None,
@@ -684,7 +705,7 @@ mod tests {
             json!({
                 "model": {"providerId": "openai", "apiKind": "openai:responses", "model": "default"},
                 "mcpServers": ["linear"],
-                "subagents": {"agents": ["tester"], "maxDepth": 2, "maxConcurrent": 3},
+                "agents": {"profiles": ["tester"], "maxDepth": 2, "maxConcurrent": 3},
                 "tools": {"timers": true, "codeMode": {"timeoutMs": 60_000, "maxToolCalls": 5}},
             })
         );

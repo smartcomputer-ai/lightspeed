@@ -1,5 +1,5 @@
 //! One sub-agent delegation, supervised: started on call by the parent
-//! session's start-on-call `agent_run` / `agent_delegate` invocation;
+//! session's start-on-call `agent_start` / `agent_assign` invocation;
 //! it starts one assignment in a new or existing child session, waits for
 //! that run to finish, and resolves the parent's reply promise.
 //! Cancellation targets that assignment. A child's run has no time limit unless its grant sets one;
@@ -38,7 +38,8 @@ pub const SUBAGENT_SESSION_ID_PREFIX: &str = "agent_";
 /// The child run's submission, derived the same way so a retried start is one run.
 pub fn subagent_submission_id(execution_id: &str) -> harness::SubmissionId {
     harness::SubmissionId::new(format!(
-        "subagent_run_{}",
+        "{}{}",
+        harness::SUBAGENT_SUBMISSION_PREFIX,
         execution_digest_suffix(execution_id)
     ))
 }

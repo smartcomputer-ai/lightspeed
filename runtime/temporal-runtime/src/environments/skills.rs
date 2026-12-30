@@ -98,6 +98,7 @@ pub(crate) async fn refresh(
         }
     };
     catalog.discovery_scope = Some(scope);
+    catalog.handle = discovery.environment_handle.clone();
     let _timer = PhaseTimer::new("skills_publication");
     publish_environment_skill_catalog(blobs, current, &catalog).await
 }

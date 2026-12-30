@@ -78,10 +78,10 @@ fn a_profile_keeps_everything_that_has_a_place() {
                     "processingTier": "fast", "inputLimitTokens": 200000,
                     "compaction": {"mode": "providerStandalone", "compactThresholdTokens": 150000}}},
             "environmentUse": {"access": "exec", "instructions": true, "skills": true,
-                               "mcpServers": true, "agents": true},
+                               "mcpServers": true},
             "environment": {"environmentId": "build-box", "directory": "/srv/app"},
             "mcpServers": ["linear", "notion"],
-            "subagents": {"agents": ["tester"], "maxConcurrent": 3, "runTimeoutMs": 60000},
+            "agents": {"profiles": ["tester"], "installed": "all", "maxConcurrent": 3, "runTimeoutMs": 60000},
             "tools": {"webFetch": true, "webSearch": {"allowedDomains": ["example.com"]}, "timers": true,
                       "codeMode": {"timeoutMs": 120000}},
             "metadata": {"team": "docs"},
@@ -257,7 +257,7 @@ fn a_session_stays_on_its_active_machine() {
     let model = on_a.config.model.unwrap();
     assert_eq!(model.api_kind, "anthropic:messages");
     assert_eq!(on_a.config.tools.code_mode.unwrap().max_tool_calls, Some(5));
-    assert_eq!(on_a.config.subagents.unwrap().max_depth, None);
+    assert_eq!(on_a.config.agents.unwrap().max_depth, None);
 
     let on_b = convert(Some("b"));
     let place = on_b.environment.unwrap();
@@ -456,8 +456,8 @@ async fn convert_a_database(pool: &PgPool) {
     let log = recorded_log();
     for (session_id, events) in [("good", &log[..]), ("bad", &log[1..]), ("empty", &[])] {
         sqlx::query(
-            "INSERT INTO sessions (universe_id, session_id, retention_root_session_id, head_seq, created_at_ms, updated_at_ms)
-             VALUES ($1, $2, $2, $3, 1, 1)",
+            "INSERT INTO sessions (universe_id, session_id, retention_root_session_id, root_session_id, head_seq, created_at_ms, updated_at_ms)
+             VALUES ($1, $2, $2, $2, $3, 1, 1)",
         )
         .bind(universe_id)
         .bind(session_id)

@@ -156,8 +156,10 @@ pub async fn workflow_result_schema(
                 completion,
                 contract.starts_workflow,
             );
-            if tool_id.as_str() == crate::subagents::AGENT_DELEGATE_TOOL_ID
-                && let Some(schema) = &mut schema
+            if matches!(
+                tool_id.as_str(),
+                crate::agents::AGENT_START_TOOL_ID | crate::agents::AGENT_ASSIGN_TOOL_ID
+            ) && let Some(schema) = &mut schema
             {
                 schema["properties"]["session_id"] = serde_json::json!({ "type": "string" });
                 schema["required"]

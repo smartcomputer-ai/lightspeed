@@ -605,7 +605,6 @@ mod tests {
             instructions,
             skills,
             mcp_servers: false,
-            agents: false,
         };
         let machine = harness::SessionEnvironment {
             environment_id: environment_id.as_str().to_owned(),
@@ -617,6 +616,7 @@ mod tests {
                 Some(&gateway),
                 None,
                 Some((&machine, &granted)),
+                false,
             )
             .refresh(&blobs, &session_id, current)
             .await
@@ -820,7 +820,7 @@ mod tests {
             EnvironmentSkillAvailability::Available
         );
         // Without a machine, only this catalog key is removed.
-        let cleared = Discovery::new(Some(&resolver), Some(&gateway), None, None)
+        let cleared = Discovery::new(Some(&resolver), Some(&gateway), None, None, false)
             .refresh(&blobs, &session_id, Some(&empty))
             .await
             .unwrap();

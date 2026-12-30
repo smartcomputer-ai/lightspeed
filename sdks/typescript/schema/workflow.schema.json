@@ -127,6 +127,27 @@
             "cause"
           ],
           "type": "object"
+        },
+        {
+          "description": "An agent, with one of its tools: the session and the run that it asked in.",
+          "properties": {
+            "kind": {
+              "const": "session",
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "sessionId",
+            "runId"
+          ],
+          "type": "object"
         }
       ]
     },

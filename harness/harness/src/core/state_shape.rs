@@ -97,7 +97,6 @@ fn session_config() -> SessionConfig {
             instructions: true,
             skills: true,
             mcp_servers: true,
-            agents: true,
         }),
         workspaces: Some(WorkspacesConfig {
             attached: vec![WorkspaceAttachment {
@@ -109,8 +108,17 @@ fn session_config() -> SessionConfig {
             skills: true,
         }),
         mcp_servers: vec!["server".to_owned()],
-        subagents: Some(SubagentsConfig {
-            agents: vec!["researcher".to_owned()],
+        universe: Some(UniverseConfig {
+            environments: Selection::ALL,
+            mcp_servers: Selection::Listed(vec!["server".to_owned()]),
+            workspaces: Selection::ALL,
+        }),
+        agents: Some(AgentsConfig {
+            profiles: Selection::Listed(vec!["researcher".to_owned()]),
+            installed: Selection::ALL,
+            reach: Some(SelectAll::All),
+            configure: true,
+            configure_self: true,
             limits: SubagentLimits {
                 max_depth: 2,
                 max_concurrent: 3,

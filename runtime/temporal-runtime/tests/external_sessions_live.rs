@@ -161,9 +161,14 @@ async fn external_identity_updates_at_queued_prompt_start() -> anyhow::Result<()
             anyhow::bail!("{second:?}")
         };
         ensure!(first_input == "first" && second_input == "second");
-        ensure!(original.contains(id.as_str()) && original.contains("Visibility:"));
+        let handle = pg_store_from_env()
+            .await?
+            .resource_handle(store_pg::HandleKind::Session, id.as_str())
+            .await?;
+        let address = format!("Session ID: \"{handle}\"");
+        ensure!(original.contains(&address) && original.contains("Visibility:"));
         ensure!(!original.contains("Rollback review"));
-        ensure!(updated.contains(id.as_str()) && updated.contains("Rollback review"));
+        ensure!(updated.contains(&address) && updated.contains("Rollback review"));
         ensure!(third.as_slice() == ["third"]);
         Ok(())
     })

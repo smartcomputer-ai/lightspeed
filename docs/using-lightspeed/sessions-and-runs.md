@@ -204,8 +204,9 @@ or from a program, read the open requests from `pendingInteractions` in
 approval needs no values. `decline` rejects a call or dismisses a question, and
 `note` can give the reason.
 
-Sub-agents and the sessions of bots do not ask you questions. They report to the
-session or bot that owns them.
+A sub-agent can ask too. Answer in [its own
+session](subagents-and-federation.md#understand-the-child-boundary), not in that of its
+parent. The sessions of bots do not ask you questions. They report to the bot.
 
 ## Give the agent files, images, and documents
 

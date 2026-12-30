@@ -6,11 +6,11 @@ use crate::{ToolError, ToolResult, definitions::output_schema_for, runtime::Func
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub const SESSION_RENAME_TOOL_ID: &str = "session.rename";
-pub const SESSION_RENAME_TOOL_NAME: &str = "session_rename";
+pub const AGENT_RENAME_TOOL_ID: &str = "agent.rename";
+pub const AGENT_RENAME_TOOL_NAME: &str = "agent_rename";
 /// A session name shares the bound of a sub-agent label: both write the same
 /// display name.
-pub const MAX_SESSION_NAME_BYTES: usize = crate::subagents::MAX_SUBAGENT_LABEL_BYTES;
+pub const MAX_SESSION_NAME_BYTES: usize = crate::agents::MAX_SUBAGENT_LABEL_BYTES;
 
 /// Validate a session display name chosen by an agent, whether a parent's
 /// label for a child or a session naming itself. `field` names the argument
@@ -34,11 +34,11 @@ pub fn validate_session_name(field: &str, name: &str) -> ToolResult<()> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionRenameArgs {
+pub struct AgentRenameArgs {
     pub name: String,
 }
 
-impl SessionRenameArgs {
+impl AgentRenameArgs {
     pub fn validate(&self) -> ToolResult<&str> {
         validate_session_name("name", &self.name)?;
         Ok(&self.name)
@@ -46,7 +46,7 @@ impl SessionRenameArgs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
-pub struct SessionRenameOutput {
+pub struct AgentRenameOutput {
     /// This session's display name after the rename.
     pub name: String,
     /// Who chose the current name: `agent` after a self-rename.
@@ -55,7 +55,7 @@ pub struct SessionRenameOutput {
 
 pub(crate) fn definition() -> FunctionDefinition {
     FunctionDefinition::new(
-        SESSION_RENAME_TOOL_NAME,
+        AGENT_RENAME_TOOL_NAME,
         "Give this session a short, descriptive name. If it has no name, set one once its purpose is clear. Keep a user-assigned name unless there is a compelling reason to change it. The session ID and conversation stay the same.",
         json!({
             "type": "object",
@@ -70,14 +70,14 @@ pub(crate) fn definition() -> FunctionDefinition {
             "additionalProperties": false
         }),
     )
-    .with_output_schema(output_schema_for::<SessionRenameOutput>())
+    .with_output_schema(output_schema_for::<AgentRenameOutput>())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn decode(value: serde_json::Value) -> serde_json::Result<SessionRenameArgs> {
+    fn decode(value: serde_json::Value) -> serde_json::Result<AgentRenameArgs> {
         serde_json::from_value(value)
     }
 
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn definition_requires_only_the_name() {
         let definition = definition();
-        assert_eq!(definition.name.as_str(), SESSION_RENAME_TOOL_NAME);
+        assert_eq!(definition.name.as_str(), AGENT_RENAME_TOOL_NAME);
         assert_eq!(definition.input_schema["required"], json!(["name"]));
         assert_eq!(
             definition.input_schema["properties"]

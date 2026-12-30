@@ -124,6 +124,7 @@ impl GatewayAgentApi {
             actor,
             root: access.root,
             cause,
+            asked_by: None,
         })
     }
 
@@ -158,10 +159,11 @@ impl GatewayAgentApi {
     /// Authority of a delegated child over itself. The delegation service
     /// has already bound the child to its admitted parent invocation; this
     /// only confirms the session was created as a delegation, which only the
-    /// runtime does.
+    /// runtime does. `asked_by` is the parent's run, if its agent asked for this.
     pub(crate) async fn delegated_session_authority(
         &self,
         session: &SessionId,
+        asked_by: Option<(SessionId, RunId)>,
     ) -> Result<ControllerContext, AgentApiError> {
         let access = self
             .access_store()
@@ -175,6 +177,26 @@ impl GatewayAgentApi {
             cause: format!("delegated session {session}"),
             actor: access.resource,
             root: access.root,
+            asked_by,
+        })
+    }
+
+    /// Authority of a session whose agent calls a tool. It reads its own root and what is
+    /// shared, and controls itself and its children.
+    pub(super) async fn agent_authority(
+        &self,
+        session: &SessionId,
+        run_id: RunId,
+    ) -> Result<ControllerContext, AgentApiError> {
+        let context = self
+            .controller_context(
+                ResourceRef::Session(session.to_string()),
+                format!("agent of session {session}"),
+            )
+            .await?;
+        Ok(ControllerContext {
+            asked_by: Some((session.clone(), run_id)),
+            ..context
         })
     }
 
@@ -370,6 +392,13 @@ impl GatewayAgentApi {
     /// request, its actor, else its token, else the local caller.
     pub(super) fn attribution(&self) -> Result<Attribution, AgentApiError> {
         Ok(match self.current_controller() {
+            Some(ControllerContext {
+                asked_by: Some((session_id, run_id)),
+                ..
+            }) => Attribution::Session {
+                session_id: session_id.to_string(),
+                run_id: api_run_id(run_id),
+            },
             Some(controller) => Attribution::Internal {
                 component: controller.actor.kind().into(),
                 cause: controller.cause,
@@ -443,6 +472,9 @@ pub(super) fn recorded_attribution(attribution: Attribution) -> harness::Attribu
         Attribution::Internal { component, cause } => {
             harness::Attribution::Internal { component, cause }
         }
+        Attribution::Session { session_id, run_id } => {
+            harness::Attribution::Session { session_id, run_id }
+        }
     }
 }
 
@@ -507,6 +539,7 @@ mod tests {
                         root: actor.clone(),
                         actor,
                         cause: "test".into(),
+                        asked_by: None,
                     };
                     with_controller_authority(controller, async {
                         assert_eq!(session_name_source(name), Some(source));
@@ -534,6 +567,10 @@ mod tests {
             Attribution::Internal {
                 component: "controller".into(),
                 cause: "bot".into(),
+            },
+            Attribution::Session {
+                session_id: "parent".into(),
+                run_id: "run_1".into(),
             },
         ] {
             assert_eq!(

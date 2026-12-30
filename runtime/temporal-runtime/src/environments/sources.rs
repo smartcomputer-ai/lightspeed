@@ -38,6 +38,7 @@ const SOURCE_DISCOVERY_CLIENT: &str = "lightspeed-source-discovery";
 const MAX_SCAN_ROOTS: usize = 31;
 
 pub(crate) struct Discovery<'a> {
+    pub environment_handle: Option<String>,
     resolver: Option<&'a EnvironmentResolver>,
     gateway: Option<&'a EnvironmentGatewayClientConfig>,
     workspaces: Option<&'a dyn EnvironmentWorkspaceStore>,
@@ -45,6 +46,8 @@ pub(crate) struct Discovery<'a> {
     connection: Option<SourceConnection>,
     // A failed initial platform handshake applies to every source in this refresh.
     connection_error: Option<ObservationError>,
+    /// Whether the session may start agents that are installed on its machine.
+    observe_agents: bool,
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -181,8 +184,11 @@ impl<'a> Discovery<'a> {
         gateway: Option<&'a EnvironmentGatewayClientConfig>,
         workspaces: Option<&'a dyn EnvironmentWorkspaceStore>,
         machine: Option<(&'a SessionEnvironment, &'a EnvironmentUse)>,
+        observe_agents: bool,
     ) -> Self {
         Self {
+            environment_handle: None,
+            observe_agents,
             resolver,
             gateway,
             workspaces,
@@ -201,7 +207,7 @@ impl<'a> Discovery<'a> {
     ) -> Result<Publication, BlobStoreError> {
         let _total = PhaseTimer::new("total");
         let result = async {
-            let observe_agents = self.machine.is_some_and(|(_, granted)| granted.agents);
+            let observe_agents = self.observe_agents && self.machine.is_some();
             let has_sources = self
                 .machine
                 .is_some_and(|(_, granted)| granted.skills || granted.instructions);

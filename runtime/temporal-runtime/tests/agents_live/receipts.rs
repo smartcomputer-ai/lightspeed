@@ -1,5 +1,5 @@
 use super::*;
-use temporal_runtime::subagents::SubagentChildRuntime;
+use temporal_runtime::agents::SubagentChildRuntime;
 use temporalio_client::WorkflowSignalOptions;
 
 pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallRequest {
@@ -11,7 +11,8 @@ pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallR
         workspace_attachments: vec![],
         environment: None,
         environment_use: None,
-        subagents_policy: None,
+        agents_policy: None,
+        universe_policy: None,
         code_mode_policy: None,
         promise_id_base: 0,
         call: harness::ToolInvocationRequest {
@@ -37,15 +38,15 @@ pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallR
 async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     require_storage_live_env()?;
-    run_with_scripted_subagent_live_worker(|client, parent, api, _, sessions, model| async move {
+    run_with_scripted_agents(|client, parent, api, _, sessions, model| async move {
         let profile = create_child_profile(&api).await?;
-        let run = start_subagent_parent(
+        let run = start_parent(
             &api,
             &parent,
             &model,
             &profile,
             2,
-            &format!("AGENT_RUN {profile} 2"),
+            &format!("AGENT_START {profile} 2"),
         )
         .await?;
         let result = wait_for_terminal_run(&api, &parent, &run).await?;
@@ -85,13 +86,14 @@ async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Resul
             .await?
             .session;
         assert_eq!(peer_state.runs.len(), 1);
+        let sender_handle = session_handle(child).await?;
         assert!(
             peer_state
                 .active_context
                 .entries
                 .iter()
                 .any(|e| e.text.as_deref().is_some_and(
-                    |text| text.contains(child.as_str()) && text.ends_with("Check the index")
+                    |text| text.contains(&sender_handle) && text.ends_with("Check the index")
                 ))
         );
         assert_eq!(
@@ -171,12 +173,10 @@ async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Resul
             after,
             "a retry recreated a removed message"
         );
-        // Upward delivery uses the parent alias. Self-addresses and ungranted children are rejected.
+        // Nobody writes to themselves, and a root has no parent.
         for (call, to) in [
-            (&first, parent.as_str()),
             (&first, child.as_str()),
             (&call(&parent, "root-note"), "parent"),
-            (&call(&parent, "ungranted"), child.as_str()),
         ] {
             assert_eq!(
                 runtime
@@ -201,31 +201,20 @@ async fn concurrent_notes_and_lost_acknowledgements_land_once() -> anyhow::Resul
         // A change counts from the next run.
         let run = support::live::start_text_run(&api, &parent, "CHILD_TASK 9").await?;
         wait_for_terminal_run(&api, &parent, &run.id).await?;
-        let mut stale_grant = call(&parent, "old-grant");
-        stale_grant.subagents_policy = Some(harness::SubagentsConfig {
-            agents: vec![profile.to_string()],
-            ..Default::default()
-        });
+        // The own tree needs no permission.
         for (call, to) in [
-            (&stale_grant, child.as_str()),
-            (&call(child, "revoked"), "parent"),
-            (&call(child, "revoked-peer"), sibling.as_str()),
+            (&call(&parent, "without-agents"), child.as_str()),
+            (&call(child, "up"), "parent"),
+            (&call(child, "across"), sibling.as_str()),
         ] {
-            assert_eq!(
-                runtime
-                    .send_message(call, to, "Denied")
-                    .await
-                    .unwrap_err()
-                    .kind,
-                api::AgentApiErrorKind::Rejected
-            );
+            runtime.send_message(call, to, "Still here").await?;
         }
         assert_eq!(
             deliver(&first, "One").await?.session_id,
             parent.to_string(),
             "retry of a committed note only acknowledges the receipt"
         );
-        cleanup_subagent_test(
+        cleanup_agent_test(
             &client,
             &api,
             profile,

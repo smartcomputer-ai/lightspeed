@@ -87,7 +87,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
         store
             .reserve_subagent_assignment(
                 "spawn",
-                &harness::SubmissionId::new("spawn"),
+                &harness::SubmissionId::new("subagent_run_spawn"),
                 child.clone(),
                 SessionEngine::Core,
                 false,
@@ -106,7 +106,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
     }
     let late_run = CoreAgentEvent::Run(RunEvent::Accepted(harness::AcceptedRunEvent {
         run_id: RunId::new(1),
-        submission_id: Some(harness::SubmissionId::new("spawn")),
+        submission_id: Some(harness::SubmissionId::new("subagent_run_spawn")),
         source: harness::RunSource::Input { input: vec![] },
         run_config: Default::default(),
         model_facts: Default::default(),
@@ -338,7 +338,7 @@ async fn pg_live_reusable_assignments_share_one_root_concurrency_limit() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local PostgreSQL"]
-async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
+async fn pg_live_ended_work_frees_its_slot_without_its_execution() {
     use harness::storage::{SessionEngine, SessionOriginLimit};
 
     let store = live_store("subagent-slot-heal", 64).await;
@@ -380,7 +380,7 @@ async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
         store
             .reserve_subagent_assignment(
                 execution,
-                &harness::SubmissionId::new(execution),
+                &harness::SubmissionId::new(format!("subagent_run_{execution}")),
                 spec,
                 SessionEngine::Core,
                 false,
@@ -408,37 +408,73 @@ async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
         })
     ));
 
-    // Closing the child heals the slot for the tree, while the row itself
-    // still reads as unreleased until its execution releases it.
-    store
-        .append(AppendSessionEvents {
-            session_id: SessionId::new("orphan"),
-            expected_head: None,
-            events: vec![closed_event(10)],
-        })
+    // Closing the child releases it.
+    let append = async |session: &str, event: UncommittedStoredEvent| {
+        let session_id = SessionId::new(session);
+        store
+            .append(AppendSessionEvents {
+                expected_head: store.head(&session_id).await.unwrap(),
+                session_id,
+                events: vec![event],
+            })
+            .await
+    };
+    append("orphan", closed_event(10))
         .await
         .expect("close the orphaned child");
+    assert!(!active("orphan").await);
     assign("next", child("next"))
         .await
-        .expect("the closed child's unreleased slot no longer counts");
-    assert!(active("orphan").await);
-    assert!(active("next").await);
-    assert!(matches!(
-        assign("third", child("third")).await,
-        Err(SessionStoreError::OriginLimitExceeded {
-            limit: SessionOriginLimit::MaxConcurrent,
-            ..
-        })
-    ));
+        .expect("the closed child holds no slot");
 
+    // So does the end of the run, and only of this run.
+    let accepted = |run: u64, submission: &str| {
+        encoded_event(
+            11,
+            CoreAgentEvent::Run(RunEvent::Accepted(harness::AcceptedRunEvent {
+                run_id: RunId::new(run),
+                submission_id: Some(harness::SubmissionId::new(submission)),
+                source: harness::RunSource::Input { input: vec![] },
+                run_config: Default::default(),
+                model_facts: Default::default(),
+                prepare_at_start: false,
+                config_revision: 0,
+                notify_on_terminal: vec![],
+                requested_by: None,
+            })),
+        )
+    };
+    let ended = |run: u64| {
+        encoded_event(
+            12,
+            CoreAgentEvent::Run(RunEvent::QueuedCancelled {
+                run_id: RunId::new(run),
+                requested_by: None,
+            }),
+        )
+    };
+    append("next", accepted(1, "user-run")).await.unwrap();
+    append("next", accepted(2, "subagent_run_next"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        append("next", accepted(3, "subagent_run_unknown")).await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
+    append("next", ended(1)).await.unwrap();
+    assert!(active("next").await);
+    append("next", ended(2)).await.unwrap();
+    assert!(!active("next").await);
+
+    // A retry of the start, or a late release, still finds the child.
+    assign("next", child("next"))
+        .await
+        .expect("the work was accepted");
     assert_eq!(
-        store
-            .release_subagent_assignment("orphaned", &root)
-            .await
-            .unwrap(),
-        Some(SessionId::new("orphan"))
+        store.subagent_assignment_child("next").await.unwrap(),
+        Some(SessionId::new("next"))
     );
-    assert!(!active("orphan").await);
+    assert!(!active("next").await);
     assert_eq!(
         store
             .release_subagent_assignment("next", &root)
@@ -446,11 +482,23 @@ async fn pg_live_a_closed_child_frees_a_slot_its_assignment_never_released() {
             .unwrap(),
         Some(SessionId::new("next"))
     );
-    assert!(!active("next").await);
+
+    // A closed caller gives up what it has given. Both sides may close at once: the root
+    // also touches the rows of its tree, so neither may wait for the other.
     assign("third", child("third"))
         .await
-        .expect("a released slot frees capacity");
-    assert!(!active("root").await);
+        .expect("the slot is free");
+    let (closed_root, closed_child) = tokio::join!(
+        append("root", closed_event(20)),
+        append("third", closed_event(20))
+    );
+    closed_root.unwrap();
+    closed_child.unwrap();
+    assert!(!active("third").await);
+    assert!(matches!(
+        append("third", accepted(1, "subagent_run_third")).await,
+        Err(SessionStoreError::SubagentAssignmentConflict { .. })
+    ));
 }
 
 #[tokio::test(flavor = "current_thread")]

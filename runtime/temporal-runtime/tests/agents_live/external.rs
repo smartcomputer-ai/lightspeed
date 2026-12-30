@@ -15,9 +15,10 @@ use temporalio_sdk::interceptors::{
 use tokio::sync::{Notify, watch};
 
 const SIBLING_NOTE: &str = "Check rollback with an empty table.";
+const CONFIRM_READY: &str = "Reply with exactly READY. Use no tools.";
 
 pub(super) async fn generate_peer_exchange(
-    model: &SubagentScriptedLlm,
+    model: &ScriptedAgentLlm,
     request: &LlmGenerationRequest,
     brief: &str,
 ) -> Result<LlmGenerationResult, CoreAgentIoError> {
@@ -36,7 +37,10 @@ pub(super) async fn generate_peer_exchange(
         }
     }
     if let Some(input) = brief.strip_prefix("START_ENV_REVIEW ") {
-        if let Some(result) = outputs.first() {
+        if let Some(wait) = model.await_started(request).await? {
+            return Ok(wait);
+        }
+        if let Some(result) = outputs.last() {
             return model.final_result(request, result.clone()).await;
         }
         let name = environment_reviewer(model, request).await?;
@@ -44,13 +48,13 @@ pub(super) async fn generate_peer_exchange(
             .tool_calls_result(
                 request,
                 vec![(
-                    AGENT_RUN_TOOL_NAME,
-                    serde_json::json!({"environment_agent": name, "input": input}),
+                    AGENT_START_TOOL_NAME,
+                    serde_json::json!({"installed_agent": name, "input": input}),
                 )],
             )
             .await;
     }
-    if matches!(brief, "DELEGATE_ENV_HOLD" | "DETACH_ENV_HOLD") {
+    if matches!(brief, "AWAIT_ENV_HOLD" | "DETACH_ENV_HOLD") {
         return match outputs.as_slice() {
             [] => {
                 let name = environment_reviewer(model, request).await?;
@@ -58,8 +62,8 @@ pub(super) async fn generate_peer_exchange(
                     .tool_calls_result(
                         request,
                         vec![(
-                            AGENT_DELEGATE_TOOL_NAME,
-                            serde_json::json!({"environment_agent": name, "input": "HOLD_PROMPT"}),
+                            AGENT_START_TOOL_NAME,
+                            serde_json::json!({"installed_agent": name, "input": "HOLD_PROMPT"}),
                         )],
                     )
                     .await
@@ -84,16 +88,22 @@ pub(super) async fn generate_peer_exchange(
             _ => Err(io_error("unexpected extra tool call")),
         };
     }
-    if let Some(child) = brief.strip_prefix("USE_CHILD ") {
-        if let Some(result) = outputs.first() {
+    if let Some(task) = brief.strip_prefix("USE_CHILD ") {
+        let (child, input) = task
+            .split_once(' ')
+            .ok_or_else(|| io_error("missing brief"))?;
+        if let Some(wait) = model.await_started(request).await? {
+            return Ok(wait);
+        }
+        if let Some(result) = outputs.last() {
             return model.final_result(request, result.clone()).await;
         }
         return model
             .tool_calls_result(
                 request,
                 vec![(
-                    AGENT_RUN_TOOL_NAME,
-                    serde_json::json!({"child_session_id": child, "input": "Review again."}),
+                    AGENT_ASSIGN_TOOL_NAME,
+                    serde_json::json!({"session_id": child, "input": input}),
                 )],
             )
             .await;
@@ -102,16 +112,19 @@ pub(super) async fn generate_peer_exchange(
         let (agent, tester) = args
             .split_once(' ')
             .ok_or_else(|| io_error("missing tester"))?;
-        if let Some(result) = outputs.first() {
+        if let Some(wait) = model.await_started(request).await? {
+            return Ok(wait);
+        }
+        if let Some(result) = outputs.last() {
             return model.final_result(request, result.clone()).await;
         }
         return model
             .tool_calls_result(
                 request,
                 vec![(
-                    AGENT_RUN_TOOL_NAME,
+                    AGENT_START_TOOL_NAME,
                     serde_json::json!({
-                        "agent": agent, "input": format!("MESSAGE_TESTER {tester}")
+                        "profile": agent, "input": format!("MESSAGE_TESTER {tester}")
                     }),
                 )],
             )
@@ -124,7 +137,13 @@ pub(super) async fn generate_peer_exchange(
                 .tool_calls_result(request, vec![("agent_list", serde_json::json!({}))])
                 .await
         }
-        [directory] if directory.contains(tester) => {
+        [directory]
+            if serde_json::from_str::<serde_json::Value>(directory).is_ok_and(|page| {
+                page["agents"]
+                    .as_array()
+                    .is_some_and(|agents| agents.iter().any(|entry| entry["session_id"] == tester))
+            }) =>
+        {
             model
                 .tool_calls_result(
                     request,
@@ -142,9 +161,9 @@ pub(super) async fn generate_peer_exchange(
     }
 }
 
-/// The environment reviewer the sub-agent catalog advertises.
+/// The environment reviewer the agent catalog advertises.
 async fn environment_reviewer(
-    model: &SubagentScriptedLlm,
+    model: &ScriptedAgentLlm,
     request: &LlmGenerationRequest,
 ) -> Result<String, CoreAgentIoError> {
     let catalog = request
@@ -158,7 +177,7 @@ async fn environment_reviewer(
                 .as_ref()
                 .is_some_and(|key| key.as_str() == tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
         })
-        .ok_or_else(|| io_error("missing sub-agent catalog"))?;
+        .ok_or_else(|| io_error("missing agent catalog"))?;
     let menu = model
         .blobs
         .read_text(&catalog.content.content_ref)
@@ -166,7 +185,7 @@ async fn environment_reviewer(
         .map_err(io_error)?;
     let target = menu
         .lines()
-        .find_map(|line| line.strip_prefix("- environment_agent: "))
+        .find_map(|line| line.strip_prefix("- installed_agent on your environment: "))
         .ok_or_else(|| io_error(format!("missing environment reviewer in catalog: {menu}")))?;
     serde_json::from_str(target).map_err(io_error)
 }
@@ -190,14 +209,21 @@ async fn detached_result_survives_lost_external_terminal_notification() -> anyho
     reviewer_trial(None, Scenario::LostNotification).await
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal, PostgreSQL and python3"]
+async fn agent_read_counts_queued_external_runs_across_pages() -> anyhow::Result<()> {
+    reviewer_trial(None, Scenario::QueuedRuns).await
+}
+
 enum Scenario {
     LostNotification,
+    QueuedRuns,
     ReviewTwice,
     ForceCloseStoppedChild,
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires local Temporal, PostgreSQL and an authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes two model turns"]
+#[ignore = "requires local Temporal, PostgreSQL and an authenticated LIGHTSPEED_TEST_ACP_ARGV; consumes model turns"]
 async fn parent_discovers_and_reuses_an_installed_environment_reviewer() -> anyhow::Result<()> {
     let argv = serde_json::from_str(&std::env::var("LIGHTSPEED_TEST_ACP_ARGV")?)?;
     exercise_reviewer(Some(argv)).await
@@ -270,7 +296,7 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
             recovered: recovered.clone(),
         })
     });
-    let result = run_with_subagent_gateway(
+    let result = run_with_agent_gateway(
         wait,
         Some(gateway),
         hook,
@@ -295,29 +321,29 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                 .environment_id;
             let profile = create_child_profile(&api).await?;
             let scenario = async {
-                let mut config = subagents_config(&profile, 2);
+                let mut config = agents_config(&profile, 2);
                 if credentialed {
-                    config.subagents.as_mut().unwrap().agents.clear();
+                    config.agents.as_mut().unwrap().profiles = Default::default();
                 }
                 config.environment_use = Some(api::EnvironmentUse {
                     access: api::EnvironmentAccess::Exec,
                     instructions: false,
                     skills: false,
                     mcp_servers: false,
-                    agents: true,
+                });
+                config.agents.as_mut().unwrap().installed =
+                    api::Selection::Listed(vec!["reviewer".to_owned()]);
+                config.universe = Some(api::UniverseLookup {
+                    environments: api::Selection::Listed(vec![environment.clone()]),
+                    ..Default::default()
                 });
                 let place = api::SessionEnvironment {
                     environment_id: Some(environment.clone()),
                     // Relative, as a session may have it. The child works there, too.
                     directory: Some(".".to_owned()),
                 };
-                if let Scenario::LostNotification = scenario {
-                    let fault = TerminalFault {
-                        release,
-                        committed,
-                        recovered,
-                    };
-                    let run = start_subagent_parent_with_config(
+                if matches!(scenario, Scenario::LostNotification | Scenario::QueuedRuns) {
+                    let run = start_parent_with_config(
                         &api,
                         &parent,
                         &model,
@@ -326,6 +352,15 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                         "DETACH_ENV_HOLD",
                     )
                     .await?;
+                    if matches!(scenario, Scenario::QueuedRuns) {
+                        wait_for_terminal_run(&api, &parent, &run).await?;
+                        return check_queued_runs(&api, &sessions, &parent, &fixture_dir).await;
+                    }
+                    let fault = TerminalFault {
+                        release,
+                        committed,
+                        recovered,
+                    };
                     return Box::pin(fault.exercise(
                         &client,
                         &api,
@@ -362,7 +397,14 @@ async fn reviewer_trial(installed: Option<Vec<String>>, scenario: Scenario) -> a
                     check_sibling_notes(&api, &sessions, &parent, &child, &profile, &fixture_dir)
                         .await?;
                 }
-                verify_detached_child(&api, &parent, &child).await?;
+                check_work_after_the_parent_left_the_machine(
+                    &api,
+                    &parent,
+                    &child,
+                    &environment,
+                    credentialed,
+                )
+                .await?;
                 anyhow::Ok(())
             }
             .await;
@@ -422,7 +464,7 @@ async fn review_twice(
             "previous brief: CHILD_TASK 0",
         )
     };
-    let first = start_subagent_parent_with_config(
+    let first = start_parent_with_config(
         api,
         parent,
         model,
@@ -580,6 +622,53 @@ impl ActivityInboundInterceptor for LostTerminal {
     }
 }
 
+async fn check_queued_runs(
+    api: &GatewayAgentApi,
+    sessions: &Arc<dyn SessionStore>,
+    parent: &SessionId,
+    fixture_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    wait_until("delegated prompt", Duration::from_secs(30), async || {
+        Ok(fixture_dir.join("in-flight").exists())
+    })
+    .await?;
+    let children = list_children(sessions, parent).await?;
+    let [child] = children.as_slice() else {
+        anyhow::bail!("expected one external reviewer")
+    };
+    let id = &child.session_id;
+    // Submit together so the workflow can admit all the runs on its next poll.
+    let queued = futures::future::try_join_all(
+        (0..22).map(|_| support::live::start_text_run(api, id, "queued")),
+    )
+    .await?;
+    for run in queued {
+        anyhow::ensure!(run.status == api::RunStatus::Queued, "{run:?}");
+    }
+    // Cancel the newest run so counting only the first page, or subtracting
+    // run IDs, gives the wrong answer.
+    let session = support::live::read_session_view(api, id).await?;
+    let newest = session.runs.first().expect("queued run");
+    let active = session.active_run.expect("held prompt");
+    api.cancel_run(api::RunCancelParams {
+        session_id: id.to_string(),
+        run_id: newest.id.clone(),
+    })
+    .await?;
+    let read = session_tools::call_json(
+        api,
+        parent,
+        "agent_read",
+        serde_json::json!({"session_id": id}),
+    )
+    .await?;
+    anyhow::ensure!(
+        read["queued_runs"] == 21 && read["run"] == active.id,
+        "{read}"
+    );
+    Ok(())
+}
+
 struct TerminalFault {
     release: watch::Sender<bool>,
     committed: Arc<Notify>,
@@ -606,12 +695,8 @@ impl TerminalFault {
             .map(|call| call.tool_name.as_str())
             .collect();
         anyhow::ensure!(
-            calls
-                == [
-                    AGENT_DELEGATE_TOOL_NAME,
-                    tools::concurrency::DETACH_TOOL_NAME
-                ],
-            "expected delegate and detach: {initial:?}"
+            calls == [AGENT_START_TOOL_NAME, tools::concurrency::DETACH_TOOL_NAME],
+            "expected start and detach: {initial:?}"
         );
         wait_until("delegated prompt", Duration::from_secs(30), async || {
             Ok(fixture_dir.join("in-flight").exists())
@@ -671,16 +756,16 @@ impl TerminalFault {
             anyhow::bail!("expected one detached result: {aggregate:?}");
         };
         anyhow::ensure!(result.status == "resolved", "{result:?}");
-        let output: tools::subagents::SubagentResultEnvelope = serde_json::from_value(
+        let output: tools::agents::SubagentResultEnvelope = serde_json::from_value(
             result
                 .output
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("no child output: {result:?}"))?,
         )?;
         anyhow::ensure!(
-            output.session_id == child.as_str()
+            output.session_id == session_handle(child).await?
                 && output.run_id.as_deref() == Some("run_1")
-                && output.status == tools::subagents::SubagentResultStatus::Completed
+                && output.status == tools::agents::SubagentResultStatus::Completed
                 && output.output.as_deref() == Some("held prompt finished"),
             "wrong recovered result: {output:?}"
         );
@@ -736,15 +821,8 @@ async fn force_close_stopped_child(
     (config, place): (AgentConfig, api::SessionEnvironment),
     fixture_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let run = start_subagent_parent_with_config(
-        api,
-        parent,
-        model,
-        config,
-        Some(place),
-        "DELEGATE_ENV_HOLD",
-    )
-    .await?;
+    let run =
+        start_parent_with_config(api, parent, model, config, Some(place), "AWAIT_ENV_HOLD").await?;
     support::live::wait_until(
         "the external child's prompt to be in flight",
         Duration::from_secs(45),
@@ -789,7 +867,7 @@ async fn force_close_stopped_child(
         cancelled.status == api::RunStatus::Cancelled,
         "{cancelled:?}"
     );
-    // The sub-agent supervisor's own liveness check is minutes away; only the
+    // The agent supervisor's own liveness check is minutes away; only the
     // force close's terminal notification can end the await this soon.
     let answer = support::live::wait_for_terminal_run_with_timeout(
         api,
@@ -813,16 +891,18 @@ async fn force_close_stopped_child(
         awaited["outcome"] == "terminal"
             && result["status"] == "failed"
             && result["error"]["status"] == "cancelled"
-            && result["error"]["session_id"] == child.as_str(),
+            && result["error"]["session_id"] == session_handle(&child).await?,
         "unexpected await result: {awaited}"
     );
     Ok(())
 }
 
-async fn verify_detached_child(
+async fn check_work_after_the_parent_left_the_machine(
     api: &GatewayAgentApi,
     parent: &SessionId,
     child: &SessionId,
+    environment: &str,
+    credentialed: bool,
 ) -> anyhow::Result<()> {
     let read = |id: &SessionId| {
         api.read_session(SessionReadParams {
@@ -837,18 +917,103 @@ async fn verify_detached_child(
         expected_config_revision: None,
     })
     .await?;
-    let denied = support::live::start_text_run(api, parent, &format!("USE_CHILD {child}")).await?;
-    let denied = wait_for_terminal_run(api, parent, &denied.id).await?;
+    // Its own children take more work wherever the parent works now.
+    let input = if credentialed {
+        CONFIRM_READY
+    } else {
+        "CHECK_PRIOR_REVIEW"
+    };
+    let later =
+        support::live::start_text_run(api, parent, &format!("USE_CHILD {child} {input}")).await?;
+    let later = wait_for_terminal_run(api, parent, &later.id).await?;
     anyhow::ensure!(
-        denied
+        later
             .tool_batches
             .iter()
             .flat_map(|batch| &batch.calls)
-            .any(|call| call.tool_name == AGENT_RUN_TOOL_NAME
-                && call.status == api::ToolItemStatus::Failed),
-        "expected a rejected follow-up after detaching the environment: {denied:?}"
+            .any(|call| call.tool_name == AGENT_ASSIGN_TOOL_NAME
+                && call.status == api::ToolItemStatus::Succeeded),
+        "expected more work for the child after the parent left the machine: {later:?}"
     );
-    assert_eq!(read(child).await?.session.runs.len(), runs_before);
+    let runs = read(child).await?.session.runs;
+    assert_eq!(runs.len(), runs_before + 1);
+    anyhow::ensure!(runs[0].status == api::RunStatus::Completed, "{:?}", runs[0]);
+    // It can also name a machine that it does not work on itself.
+    let machines = session_tools::call_json(
+        api,
+        parent,
+        "universe_list",
+        serde_json::json!({"kind":"environment"}),
+    )
+    .await?;
+    let handle = &machines["entries"][0]["id"];
+    anyhow::ensure!(
+        handle.as_str().is_some_and(|id| id.starts_with("@e")),
+        "{machines}"
+    );
+    for id in [handle.clone(), serde_json::json!(environment)] {
+        let read = session_tools::call_json(
+            api,
+            parent,
+            "universe_read",
+            serde_json::json!({"kind":"environment","id":id}),
+        )
+        .await?;
+        assert_eq!(&read["id"], handle);
+    }
+    let answer = session_tools::call(
+        api,
+        parent,
+        "agent_start",
+        serde_json::json!({
+            "installed_agent": "reviewer", "environment": {"environment_id": handle}, "input": CONFIRM_READY
+        }),
+    )
+    .await?;
+    if !answer.contains("\"status\":\"completed\"") {
+        let started: serde_json::Value = serde_json::from_str(&answer)?;
+        let id = started["results"][0]["error"]["session_id"]
+            .as_str()
+            .unwrap_or_default();
+        let ids = pg_store_from_env()
+            .await?
+            .resolve_handles(store_pg::HandleKind::Session, &[id.to_owned()])
+            .await?;
+        let events = api
+            .read_session_events(SessionEventsReadParams {
+                session_id: ids
+                    .get(id)
+                    .ok_or_else(|| anyhow::anyhow!("no child for {answer}"))?
+                    .clone(),
+                limit: Some(100),
+                direction: Default::default(),
+                before: None,
+                after: None,
+                wait_ms: None,
+            })
+            .await?;
+        anyhow::bail!("{answer} {}", serde_json::to_string(&events.events)?);
+    }
+    let refused = session_tools::call(
+        api,
+        parent,
+        "agent_start",
+        serde_json::json!({
+            "installed_agent": "reviewer", "environment": {"environment_id": environment},
+            "options": {"mood": "sunny"}, "input": CONFIRM_READY
+        }),
+    )
+    .await?;
+    // Installed agents may offer settings even though the scripted peer has none.
+    let refused: serde_json::Value = serde_json::from_str(&refused)?;
+    let result = &refused["results"][0];
+    anyhow::ensure!(
+        result["status"] == "failed"
+            && result["error"]["error"]
+                .as_str()
+                .is_some_and(|reason| { reason.contains("mood") && reason.contains("It offers:") }),
+        "{refused}"
+    );
     Ok(())
 }
 
@@ -860,7 +1025,7 @@ async fn check_sibling_notes(
     profile: &ProfileId,
     fixture_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    use temporal_runtime::subagents::SubagentChildRuntime;
+    use temporal_runtime::agents::SubagentChildRuntime;
     let runtime = AgentApiSubagentRuntime::new(api.clone());
     let during = support::live::start_text_run(api, child, "HOLD_PROMPT").await?;
     support::live::wait_until(
@@ -869,8 +1034,9 @@ async fn check_sibling_notes(
         async || Ok(fixture_dir.join("in-flight").exists()),
     )
     .await?;
+    let handle = session_handle(child).await?;
     let sender_run =
-        support::live::start_text_run(api, parent, &format!("BRIEF_SIBLING {profile} {child}"))
+        support::live::start_text_run(api, parent, &format!("BRIEF_SIBLING {profile} {handle}"))
             .await?;
     let receipt = wait_for_terminal_run(api, parent, &sender_run.id).await?;
     std::fs::write(fixture_dir.join("release-prompt"), "")?;
@@ -923,7 +1089,10 @@ async fn check_sibling_notes(
             );
         }
         if expect_notes {
-            assert!(text.contains(sender.session_id.as_str()), "{text}");
+            assert!(
+                text.contains(&session_handle(&sender.session_id).await?),
+                "{text}"
+            );
         }
     }
     let record = api

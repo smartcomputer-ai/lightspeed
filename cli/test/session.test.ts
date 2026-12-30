@@ -113,10 +113,10 @@ describe("many sessions", () => {
 
 describe("one session", () => {
   it("is shown as a record or as JSON", async () => {
-    const { calls, run, json } = await commandRuntime(sessionCommand, { "session/read": () => ({ session: view({ profile: { profileId: "coder" }, activeConfig: { subagents: { maxDepth: 11 } } }), hasOlderRuns: false }) });
+    const { calls, run, json } = await commandRuntime(sessionCommand, { "session/read": () => ({ session: view({ profile: { profileId: "coder" }, activeConfig: { agents: { maxDepth: 11 } } }), hasOlderRuns: false }) });
     const record = await run("session", "read", "review");
     expect(record).toContain("Session id: s1\nDisplay name: —\nLifecycle status: open\nActivity: idle\n");
-    expect(record).toContain("Active config:\n  Subagents:\n    Max depth: 11\n");
+    expect(record).toContain("Active config:\n  Agents:\n    Max depth: 11\n");
     expect(await json("session", "read", "review")).toMatchObject({ id: "s1", activeContext: { revision: 3 } });
     expect(await json("session", "config", "read", "review")).toEqual({ configRevision: 7, profile: { profileId: "coder" } });
     expect(calls.every(({ params }) => params.sessionId === "review" && params.runLimit === "1")).toBe(true);

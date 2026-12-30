@@ -187,10 +187,9 @@ mod tests {
             instructions: false,
             skills: true,
             mcp_servers: false,
-            agents: false,
         };
         assert!(
-            Discovery::new(None, None, None, Some((&machine, &granted)))
+            Discovery::new(None, None, None, Some((&machine, &granted)), false)
                 .refresh(&blobs, &SessionId::new("session"), None)
                 .await
                 .unwrap()

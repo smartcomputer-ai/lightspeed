@@ -15,8 +15,24 @@ impl SessionPreparationService {
     pub(crate) fn session_toolset_config(session_config: &SessionConfig) -> ToolsetConfig {
         let own = &session_config.tools;
         let mut config = ToolsetConfig::empty();
-        config.agent_message = session_config.delegation().is_some();
-        config.agent_close = config.agent_message;
+        let agents = session_config.agents.as_ref();
+        config.agent_close = session_config.delegation().is_some();
+        config.agent_message =
+            config.agent_close || agents.is_some_and(|agents| agents.reach.is_some());
+        config.agent_configure =
+            agents.is_some_and(|agents| agents.configure || agents.configure_self);
+        // The catalog describes profiles that are listed, so they need no search.
+        config.universe = config.agent_configure
+            || agents.is_some_and(|agents| agents.profiles == harness::Selection::ALL)
+            || session_config.universe.as_ref().is_some_and(|universe| {
+                [
+                    &universe.environments,
+                    &universe.mcp_servers,
+                    &universe.workspaces,
+                ]
+                .into_iter()
+                .any(|selection| !selection.is_none())
+            });
         config.code_mode = own.code_mode.is_some();
         // Any attached workspace installs the read tools, one with edit the write tools.
         let workspaces = session_config.workspaces.as_ref();
@@ -50,7 +66,7 @@ impl SessionPreparationService {
         config.web.fetch = own.web_fetch;
         if own.timers {
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::timer();
-        } else if session_config.subagents.is_some() || config.agent_message {
+        } else if agents.is_some() {
             // An existing assignment's promise remains controllable after the
             // last delegate is disabled. Sleep stays behind the timers grant.
             config.concurrency = tools::concurrency::ConcurrencyToolsetConfig::enabled();
@@ -62,7 +78,7 @@ impl SessionPreparationService {
         &self,
     ) -> Result<Vec<WorkflowToolDeclaration>, AgentApiError> {
         let recipe_bytes = serde_json::to_vec(&temporal_workflow::WorkflowToolRecipeV1 {
-            workflow_type: tools::subagents::SUBAGENT_WORKFLOW_TYPE.to_owned(),
+            workflow_type: tools::agents::SUBAGENT_WORKFLOW_TYPE.to_owned(),
             task_queue: self.task_queue.clone(),
         })
         .map_err(|error| {
@@ -78,7 +94,7 @@ impl SessionPreparationService {
             .store
             .put_bytes(
                 serde_json::to_vec(&tools::definitions::output_schema_for::<
-                    tools::subagents::SubagentResultEnvelope,
+                    tools::agents::SubagentResultEnvelope,
                 >())
                 .map_err(|error| AgentApiError::internal(error.to_string()))?,
             )
@@ -88,26 +104,18 @@ impl SessionPreparationService {
         // per call and enforced inside the execution, so the immutable binding
         // never has to change with the grant. A dead execution is found by the
         // holder's recovery poll, and a dead child by the execution.
-        let definitions = [
-            (
-                tools::subagents::SubagentToolKind::Run,
-                WorkflowToolCompletion::Joined {
-                    reply_schema_ref: Some(reply_schema_ref.clone()),
-                    deadline_after_ms: None,
-                },
-            ),
-            (
-                tools::subagents::SubagentToolKind::Delegate,
-                WorkflowToolCompletion::Promises {
-                    reply_schema_ref: Some(reply_schema_ref.clone()),
-                    deadline_after_ms: None,
-                    max_promises: 1,
-                    key_source: WorkflowToolCompletionKeySource::Reply,
-                },
-            ),
+        let kinds = [
+            tools::agents::SubagentToolKind::Start,
+            tools::agents::SubagentToolKind::Assign,
         ];
-        let mut declarations = Vec::with_capacity(definitions.len());
-        for (kind, completion) in definitions {
+        let mut declarations = Vec::with_capacity(kinds.len());
+        for kind in kinds {
+            let completion = WorkflowToolCompletion::Promises {
+                reply_schema_ref: Some(reply_schema_ref.clone()),
+                deadline_after_ms: None,
+                max_promises: 1,
+                key_source: WorkflowToolCompletionKeySource::Reply,
+            };
             let tool = tools::definitions::register(
                 kind.builtin_tool_id(),
                 Default::default(),
@@ -263,17 +271,23 @@ impl SessionPreparationService {
                 record.engine == harness::storage::SessionEngine::Core && record.origin.is_some()
             });
         }
-        // Questions need someone to answer them. A child reports to its parent
-        // with agent_message, and a lifecycle controller such as a bot does not
-        // answer questions.
-        config.ask_user = record.as_ref().is_some_and(|record| {
-            record.engine == harness::storage::SessionEngine::Core
-                && record.origin.is_none()
-                && !record.lifecycle_controlled
-        });
-        // Every native session, root or child, can rename itself; delegation
-        // grants do not gate it. External drivers have no session-bound tools.
-        config.session_rename = record
+        // Questions need someone to answer them. People answer a child in its own
+        // session. A lifecycle controller such as a bot does not answer questions.
+        let root = match record.as_ref().and_then(|record| record.origin.as_ref()) {
+            Some(origin) => self
+                .store
+                .load_session(&origin.root_session_id)
+                .await
+                .map_err(map_session_store_error)?,
+            None => record.clone(),
+        };
+        config.ask_user = record
+            .as_ref()
+            .is_some_and(|record| record.engine == harness::storage::SessionEngine::Core)
+            && root.is_some_and(|root| !root.lifecycle_controlled);
+        // Every native session, root or child, can rename and read itself, whatever
+        // it is granted. External drivers have no session-bound tools.
+        config.agent_self = record
             .as_ref()
             .is_some_and(|record| record.engine == harness::storage::SessionEngine::Core);
         enable_concurrency_for_workflow_tools(&mut config, materialized.iter().copied());

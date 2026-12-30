@@ -77,7 +77,7 @@ and `:`, and starts with a letter or a digit.
 | `model` | The model as `providerId`, `apiKind`, and `model`, with `options` such as `reasoningEffort` and `maxOutputTokens`. Without it, a new session uses the [universe's default](models-and-credentials.md#choose-universe-defaults). |
 | `environment`, `environmentUse` | The [machine](../environments/using-environments.md) that the agent works on, and what it may do there. |
 | `workspaces` | The [workspaces](workspaces-and-skills.md) that the agent works in without a machine. |
-| `mcpServers`, `subagents`, `tools` | What else the agent may use. See [Give access](#give-access). |
+| `mcpServers`, `agents`, `universe`, `tools` | What else the agent may use. See [Give access](#give-access). |
 | `metadata` | Labels that new sessions get, such as `"project": "acorn"`. |
 | `lifecycle` | When closed sessions are removed. See [Set defaults for new sessions](#set-defaults-for-new-sessions). |
 
@@ -112,15 +112,23 @@ machine:
     "access": "exec",
     "instructions": true,
     "skills": true,
-    "mcpServers": true,
-    "agents": true
+    "mcpServers": true
   },
   "mcpServers": ["github", "wiki-read"],
-  "subagents": {
-    "agents": ["reviewer"],
+  "agents": {
+    "profiles": ["reviewer"],
+    "installed": "all",
+    "reach": "all",
+    "configure": true,
+    "configureSelf": true,
     "maxDepth": 2,
     "maxConcurrent": 4,
     "runTimeoutMs": 1800000
+  },
+  "universe": {
+    "environments": ["build", "devbox"],
+    "mcpServers": "all",
+    "workspaces": "all"
   },
   "tools": {
     "webFetch": true,
@@ -149,7 +157,8 @@ have them.
 | `environmentUse` | Work on a [machine](../environments/overview.md): files and commands. |
 | `workspaces` | Read and edit files in [workspaces](workspaces-and-skills.md). |
 | `mcpServers` | Call tools of [MCP servers](tools-and-mcp.md#register-an-mcp-server), named by their IDs. |
-| `subagents` | [Delegate tasks](subagents-and-federation.md) to other profiles. |
+| `agents` | [Start other agents](subagents-and-federation.md) and work with them. |
+| `universe` | [Look up](subagents-and-federation.md#let-an-agent-look-things-up) machines, MCP servers and workspaces, and choose from them for the agents that it starts. |
 | `tools.webFetch`, `tools.webSearch` | [Fetch pages and search the web](tools-and-mcp.md#add-web-access). |
 | `tools.codeMode` | Combine its tools in [JavaScript](code-mode.md). |
 | `tools.timers` | Wait for a time within a run. |
@@ -165,7 +174,9 @@ have no effect without `webSearch`.
 Files, machines, and MCP servers each have their own access setting. Give the
 smallest one that the job needs. If the agent may delegate, look at the other
 profiles too: a sub-agent uses the access of its own profile, not that of the
-agent that called it.
+agent that called it. With `agents.configure` or `agents.configureSelf`, an agent can give
+[anything in the universe](subagents-and-federation.md#let-an-agent-describe-other-agents) to
+its children or itself.
 
 ## Import local files with the profile
 

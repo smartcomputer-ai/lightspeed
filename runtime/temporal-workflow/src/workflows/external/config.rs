@@ -234,9 +234,7 @@ fn next_setting<'a>(
         if option.is_some_and(|o| o.accepts(value)) {
             available.get_or_insert((id, value));
         } else {
-            unavailable.get_or_insert_with(|| {
-                format!("external agent does not offer the requested option or value for '{id}'")
-            });
+            unavailable.get_or_insert_with(|| not_offered(descriptors, id));
         }
     }
     if available.is_none()
@@ -245,6 +243,31 @@ fn next_setting<'a>(
         return Err(reason);
     }
     Ok(available)
+}
+
+fn not_offered(offered: &[ConfigOption], id: &str) -> String {
+    // Somebody who chose without a list, such as another agent, can choose again from this.
+    const MAX_LISTED: usize = 4_000;
+    let mut listed = String::new();
+    for option in offered {
+        let option = option.to_string();
+        if listed.len() + option.len() > MAX_LISTED {
+            listed.push_str("; …");
+            break;
+        }
+        if !listed.is_empty() {
+            listed.push_str("; ");
+        }
+        listed.push_str(&option);
+    }
+    let listed = if listed.is_empty() {
+        "none".to_owned()
+    } else {
+        listed
+    };
+    format!(
+        "external agent does not offer the requested option or value for '{id}'. It offers: {listed}"
+    )
 }
 
 // The same effective values and available choices yield the same next setter.
@@ -398,7 +421,11 @@ mod tests {
             )
             .is_err()
         );
-        assert!(next_setting(&[option("profile", true)], &desired, last).is_err());
+        let missing = next_setting(&[option("profile", true)], &desired, last).unwrap_err();
+        assert!(
+            missing.contains("'fast'") && missing.contains("offers: profile ("),
+            "{missing}"
+        );
         assert_eq!(
             next_setting(
                 &[option("profile", true), option("fast", true)],

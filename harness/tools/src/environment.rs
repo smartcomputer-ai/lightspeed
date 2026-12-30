@@ -13,7 +13,6 @@ use crate::{
 pub mod attachments;
 pub(crate) mod catalog_text;
 pub mod control;
-pub mod handles;
 pub mod output;
 pub mod process;
 pub mod projection;

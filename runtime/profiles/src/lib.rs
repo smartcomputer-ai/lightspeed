@@ -14,8 +14,8 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 pub use config::{
-    ResolvedConfig, resolve_config, validate_config, validate_environment_choice,
-    validate_session_environment, validate_session_profile,
+    ResolvedConfig, resolve_config, resolve_environment, validate_config,
+    validate_environment_choice, validate_session_environment, validate_session_profile,
 };
 use config::{invalid, validate_text};
 pub use session_config::{

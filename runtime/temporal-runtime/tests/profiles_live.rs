@@ -344,7 +344,6 @@ fn on_a_machine(model: &harness::ModelSelection) -> AgentConfig {
             instructions: false,
             skills: false,
             mcp_servers: false,
-            agents: false,
         }),
         ..config_with_model(model)
     }

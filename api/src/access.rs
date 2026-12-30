@@ -279,6 +279,8 @@ pub enum Attribution {
     /// The runtime's own work: a bot, a delegated session, a registration,
     /// or host administration through the server CLI.
     Internal { component: String, cause: String },
+    /// An agent, with one of its tools: the session and the run that it asked in.
+    Session { session_id: String, run_id: String },
 }
 
 impl Attribution {

@@ -1,14 +1,16 @@
-//! Live coverage for joined and detached sub-agent execution.
+//! Live coverage for agent coordination, including joined and detached assignments.
 
-#[path = "subagents_live/close.rs"]
+#[path = "agents_live/close.rs"]
 mod close;
 #[cfg(unix)]
-#[path = "subagents_live/external.rs"]
+#[path = "agents_live/external.rs"]
 mod external;
-#[path = "subagents_live/messages.rs"]
+#[path = "agents_live/messages.rs"]
 mod messages;
-#[path = "subagents_live/receipts.rs"]
+#[path = "agents_live/receipts.rs"]
 mod receipts;
+#[path = "agents_live/tools.rs"]
+mod session_tools;
 mod support;
 
 use std::{future::Future, sync::Arc, time::Duration};
@@ -32,9 +34,9 @@ use support::live::{
     terminate_live_session, wait_for_terminal_run, wait_until,
 };
 use temporal_runtime::{
+    agents::AgentApiSubagentRuntime,
     gateway::GatewayAgentApi,
     pg_store_from_env,
-    subagents::AgentApiSubagentRuntime,
     worker::{ActivityState, SessionTools, WorkerActivities, sessions_worker, worker_runtime},
 };
 use temporal_workflow::{
@@ -42,77 +44,61 @@ use temporal_workflow::{
 };
 use temporalio_client::{Client, WorkflowQueryOptions};
 use tools::{
+    agents::{AGENT_ASSIGN_TOOL_NAME, AGENT_START_TOOL_NAME},
     concurrency::AWAIT_TOOL_NAME,
-    subagents::{AGENT_DELEGATE_TOOL_NAME, AGENT_RUN_TOOL_NAME},
 };
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_returns_child_result_inline() -> anyhow::Result<()> {
+async fn temporal_live_agent_start_returns_child_result_inline() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
-    run_with_scripted_subagent_live_worker(run_agent_run_inline_live_client).await
+    run_with_scripted_agents(run_agent_start_inline_live_client).await
 }
 
 /// A child that reads an image and links it by handle in its answer hands
-/// it up: the parent's `agent_run` result is followed by the image as a
+/// it up: the parent's `agent_start` result is followed by the image as a
 /// media entry, the run view attaches it to the call, and the envelope names
 /// it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_hands_up_media_the_child_linked() -> anyhow::Result<()> {
+async fn temporal_live_agent_start_hands_up_media_the_child_linked() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
-    run_with_scripted_subagent_live_worker(run_agent_run_media_live_client).await
+    run_with_scripted_agents(run_agent_start_media_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_hands_up_only_explicitly_linked_files() -> anyhow::Result<()> {
+async fn temporal_live_a_child_hands_up_only_linked_files_and_as_metadata() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
-    run_with_scripted_subagent_live_worker(|client, id, api, blobs, sessions, model| {
-        run_file_attachment_live_client(client, id, api, blobs, sessions, model, false)
-    })
-    .await
+    run_with_scripted_agents(run_file_attachment_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_delegate_await_hands_up_file_metadata_without_model_input()
--> anyhow::Result<()> {
+async fn temporal_live_agent_start_fans_out_three_children() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
-    run_with_scripted_subagent_live_worker(|client, id, api, blobs, sessions, model| {
-        run_file_attachment_live_client(client, id, api, blobs, sessions, model, true)
-    })
-    .await
+
+    run_with_scripted_agents(run_agent_start_fan_out_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_fans_out_three_children() -> anyhow::Result<()> {
+async fn temporal_live_agent_start_rejects_over_root_limit() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
-    run_with_scripted_subagent_live_worker(run_agent_run_fan_out_live_client).await
-}
-
-#[tokio::test(flavor = "current_thread")]
-#[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_rejects_over_root_limit() -> anyhow::Result<()> {
-    let _lock = LIVE_TEST_LOCK.lock().await;
-    let _ = dotenvy::dotenv();
-    require_storage_live_env()?;
-
-    run_with_scripted_subagent_live_worker(run_agent_run_limit_live_client).await
+    run_with_scripted_agents(run_agent_start_limit_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -125,7 +111,7 @@ async fn temporal_live_parent_cancel_cancels_the_spawned_assignment() -> anyhow:
     // Cancel while parked on a spawned child: the await resolves cancelled,
     // the run-scoped promise cascades to the execution, and the execution
     // cancels the child run.
-    run_with_scripted_subagent_live_worker(run_agent_delegate_cancel_live_client).await
+    run_with_scripted_agents(run_agent_start_cancel_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -136,13 +122,13 @@ async fn temporal_live_a_child_works_where_its_parent_does() -> anyhow::Result<(
     require_storage_live_env()?;
 
     // The child's profile may use a machine and names none.
-    run_with_scripted_subagent_live_worker(run_agent_run_same_environment_live_client).await
+    run_with_scripted_agents(run_agent_start_same_environment_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_run_deadline_fails_the_reply_and_keeps_the_child() -> anyhow::Result<()>
-{
+async fn temporal_live_agent_start_deadline_fails_the_reply_and_keeps_the_child()
+-> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -150,7 +136,7 @@ async fn temporal_live_agent_run_deadline_fails_the_reply_and_keeps_the_child() 
     // The grant's `runTimeoutMs` is enforced inside the execution: a child
     // run that outlives it is cancelled and the parent's joined call fails with a
     // `deadline` envelope.
-    run_with_scripted_subagent_live_worker(run_agent_run_deadline_live_client).await
+    run_with_scripted_agents(run_agent_start_deadline_live_client).await
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -162,7 +148,7 @@ async fn temporal_live_stopped_child_session_fails_the_delegation() -> anyhow::R
 
     // With no time limit set, the liveness check is all that frees the parent of a
     // child whose session workflow was terminated.
-    run_with_subagent_wait_policy(
+    run_with_agent_wait_policy(
         SubagentWaitPolicy {
             liveness_check_interval_ms: 500,
             ..SubagentWaitPolicy::default()
@@ -182,7 +168,7 @@ async fn temporal_live_set_deadline_holds_across_liveness_checks_and_rollovers()
 
     // Checks every 500 ms and rollovers would push a restarted 5 s timer past the
     // child's 12 s for good, so the deadline firing at all shows it did not move.
-    run_with_subagent_wait_policy(
+    run_with_agent_wait_policy(
         FAST_ROLLOVER_POLICY,
         run_deadline_across_rollovers_live_client,
     )
@@ -196,7 +182,7 @@ async fn temporal_live_child_result_reaches_the_parent_after_rollovers() -> anyh
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
 
-    run_with_subagent_wait_policy(
+    run_with_agent_wait_policy(
         FAST_ROLLOVER_POLICY,
         run_result_across_rollovers_live_client,
     )
@@ -212,7 +198,7 @@ async fn temporal_live_force_close_discards_a_session_that_never_opened() -> any
 
     // A row with no log and no workflow, as a delegation leaves when its child
     // fails before it opens, cannot be closed and blocks its tree's deletion.
-    run_with_scripted_subagent_live_worker(
+    run_with_scripted_agents(
         |_client, session_id, api, _blobs, sessions, _model| async move {
             sessions
                 .create_session(CreateSession {
@@ -241,18 +227,17 @@ async fn temporal_live_force_close_discards_a_session_that_never_opened() -> any
 }
 
 #[derive(Clone)]
-struct SubagentScriptedLlm {
+struct ScriptedAgentLlm {
     blobs: Arc<dyn BlobStore>,
     message_test_gate: Option<Arc<tokio::sync::Notify>>,
 }
 
-/// Scripted parent/child model for the sub-agent live scenarios. Parent
-/// scripts are user messages: `AGENT_RUN <profile> [<count>]` emits that many
-/// `agent_run` calls in one batch; `AGENT_RUN_SLOW <profile>` emits one
-/// joined `agent_run` of the slow child; `AGENT_DELEGATE_SLOW <profile>` emits one
-/// `agent_delegate` and then awaits its promise. Children answer their briefs:
+/// Scripted parent/child model for the agent coordination tests. Parent
+/// scripts are user messages: `AGENT_START <profile> [<count>]` emits that many
+/// `agent_start` calls in one batch; `AGENT_START_SLOW <profile>` starts the slow
+/// child, and `CALL <tool> <arguments>` calls any tool. The promises are awaited next. Children answer their briefs:
 /// `CHILD_TASK <n>` completes at once, `SLOW_CHILD` completes after 12 s.
-impl SubagentScriptedLlm {
+impl ScriptedAgentLlm {
     async fn latest_text_for_kind(
         &self,
         request: &LlmGenerationRequest,
@@ -283,7 +268,7 @@ impl SubagentScriptedLlm {
         for (index, (tool_name, arguments)) in calls.into_iter().enumerate() {
             if test_support::scripted_tool_id(request, tool_name).is_none() {
                 return Err(CoreAgentIoError::Failed {
-                    message: format!("scripted subagent test expected {tool_name} to be available"),
+                    message: format!("scripted agent test expected {tool_name} to be available"),
                 });
             }
             let arguments_ref = self
@@ -304,7 +289,7 @@ impl SubagentScriptedLlm {
                 content: harness::ContentRef {
                     content_ref: arguments_ref.clone(),
                     media_type: Some("application/json".to_owned()),
-                    provider_kind: Some("subagent-script".to_owned()),
+                    provider_kind: Some("agent-script".to_owned()),
                 },
                 preview: None,
                 origin: None,
@@ -315,7 +300,7 @@ impl SubagentScriptedLlm {
                 call_id,
                 target: test_support::scripted_tool_id(request, tool_name.as_str()).map(Into::into),
                 tool_name,
-                provider_kind: Some("subagent-script".to_owned()),
+                provider_kind: Some("agent-script".to_owned()),
                 arguments_ref,
                 native_call_ref: None,
             });
@@ -329,7 +314,7 @@ impl SubagentScriptedLlm {
             context_entries,
             facts: LlmGenerationFacts {
                 duration_ms: None,
-                provider_response_id: Some(format!("subagent-tools-{}", request.turn_id.as_u64())),
+                provider_response_id: Some(format!("agent-tools-{}", request.turn_id.as_u64())),
                 finish: LlmFinish::ToolCalls,
                 usage: None,
                 tool_calls,
@@ -337,6 +322,39 @@ impl SubagentScriptedLlm {
                 context_token_estimate: None,
             },
         })
+    }
+
+    /// Awaits what this run has started, once.
+    async fn await_started(
+        &self,
+        request: &LlmGenerationRequest,
+    ) -> Result<Option<LlmGenerationResult>, CoreAgentIoError> {
+        let mut promises = Vec::new();
+        for entry in &request.request.context.entries {
+            let ContextEntryKind::ToolResult { call_id, .. } = &entry.kind else {
+                continue;
+            };
+            if !matches!(entry.source, harness::ContextEntrySource::Tool { run_id, .. } if run_id == request.run_id)
+            {
+                continue;
+            }
+            if call_id.as_str().starts_with("await_call_") {
+                return Ok(None);
+            }
+            let text = self
+                .blobs
+                .read_text(&entry.content.content_ref)
+                .await
+                .map_err(io_error)?;
+            promises.extend(parse_reply_promise(&text));
+        }
+        if promises.is_empty() {
+            return Ok(None);
+        }
+        let wait = serde_json::json!({"promises": promises, "mode": "all", "timeout_ms": 120_000});
+        self.tool_calls_result(request, vec![(AWAIT_TOOL_NAME, wait)])
+            .await
+            .map(Some)
     }
 
     async fn final_result(
@@ -370,14 +388,14 @@ impl SubagentScriptedLlm {
                             .to_owned(),
                     ),
                 },
-                preview: Some("subagent scripted final".to_owned()),
+                preview: Some("scripted agent reply".to_owned()),
                 origin: None,
                 provenance_ref: None,
                 token_estimate: None,
             }],
             facts: LlmGenerationFacts {
                 duration_ms: None,
-                provider_response_id: Some(format!("subagent-final-{}", request.turn_id.as_u64())),
+                provider_response_id: Some(format!("agent-final-{}", request.turn_id.as_u64())),
                 finish: LlmFinish::Stop,
                 usage: None,
                 tool_calls: Vec::new(),
@@ -388,9 +406,9 @@ impl SubagentScriptedLlm {
     }
 }
 
-fn parse_agent_run_script(text: &str) -> Option<(&str, usize)> {
+fn parse_agent_start_script(text: &str) -> Option<(&str, usize)> {
     let mut parts = text.split_whitespace();
-    if parts.next()? != "AGENT_RUN" {
+    if parts.next()? != "AGENT_START" {
         return None;
     }
     let profile = parts.next()?;
@@ -408,7 +426,7 @@ fn parse_reply_promise(tool_result: &str) -> Option<String> {
 }
 
 #[async_trait]
-impl CoreAgentLlm for SubagentScriptedLlm {
+impl CoreAgentLlm for ScriptedAgentLlm {
     async fn generate(
         &self,
         request: LlmGenerationRequest,
@@ -436,9 +454,17 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             || user_text.starts_with("MESSAGE_TESTER ")
             || user_text.starts_with("START_ENV_REVIEW ")
             || user_text.starts_with("USE_CHILD ")
-            || matches!(user_text.as_str(), "DELEGATE_ENV_HOLD" | "DETACH_ENV_HOLD")
+            || matches!(user_text.as_str(), "AWAIT_ENV_HOLD" | "DETACH_ENV_HOLD")
         {
             return external::generate_peer_exchange(self, &request, &user_text).await;
+        }
+
+        if let Some(wait) = self.await_started(&request).await? {
+            return Ok(wait);
+        }
+
+        if let Some(call) = user_text.strip_prefix("CALL ") {
+            return session_tools::generate(self, &request, call).await;
         }
 
         if matches!(
@@ -496,7 +522,7 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 .filter_map(|line| line.strip_prefix("- "))
                 .filter_map(|line| line.split_once(": child ("))
                 .map(|(id, _)| id)
-                .find(|id| id.starts_with("agent_"))
+                .find(|id| id.starts_with("@s"))
                 .ok_or_else(|| io_error("missing reusable reviewer in catalog"))?;
             let briefs = if user_text == "BATCH_SAME_REVIEWER" {
                 vec!["QUEUE_REVIEW left", "QUEUE_REVIEW right"]
@@ -511,8 +537,8 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 .into_iter()
                 .map(|input| {
                     (
-                        AGENT_RUN_TOOL_NAME,
-                        serde_json::json!({"child_session_id":child, "input":input}),
+                        AGENT_ASSIGN_TOOL_NAME,
+                        serde_json::json!({"session_id":child, "input":input}),
                     )
                 })
                 .collect();
@@ -550,24 +576,6 @@ impl CoreAgentLlm for SubagentScriptedLlm {
             })
             .await?
         {
-            if (user_text.starts_with("AGENT_DELEGATE_SLOW")
-                || user_text.starts_with("AGENT_DELEGATE_FILES"))
-                && let Some(promise_id) = parse_reply_promise(&tool_result)
-            {
-                return self
-                    .tool_calls_result(
-                        &request,
-                        vec![(
-                            AWAIT_TOOL_NAME,
-                            serde_json::json!({
-                                "promises": [promise_id],
-                                "mode": "all",
-                                "timeout_ms": 60_000
-                            }),
-                        )],
-                    )
-                    .await;
-            }
             if user_text.starts_with("CHILD_FILES") {
                 for entry in &request.request.context.entries {
                     if matches!(entry.kind, ContextEntryKind::ToolResult { .. }) {
@@ -606,7 +614,7 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                     .await;
             }
             // Every tool result the parent sees ends its run, so the test
-            // can read the sub-agent envelopes straight from the final text.
+            // can read the child results straight from the final text.
             let results = request
                 .request
                 .context
@@ -643,16 +651,16 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 )
                 .await;
         }
-        if let Some(profile) = user_text
-            .strip_prefix("AGENT_RUN_FILES ")
-            .or_else(|| user_text.strip_prefix("AGENT_DELEGATE_FILES "))
-        {
-            let tool = if user_text.starts_with("AGENT_DELEGATE_FILES") {
-                AGENT_DELEGATE_TOOL_NAME
-            } else {
-                AGENT_RUN_TOOL_NAME
-            };
-            return self.tool_calls_result(&request, vec![(tool, serde_json::json!({"agent": profile.trim(), "input": "CHILD_FILES", "label": "file child"}))]).await;
+        if let Some(profile) = user_text.strip_prefix("AGENT_START_FILES ") {
+            return self
+                .tool_calls_result(
+                    &request,
+                    vec![(
+                        AGENT_START_TOOL_NAME,
+                        serde_json::json!({"profile": profile.trim(), "input": "CHILD_FILES", "label": "file child"}),
+                    )],
+                )
+                .await;
         }
         if user_text.starts_with("CHILD_FILES") {
             return self
@@ -671,14 +679,14 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 )
                 .await;
         }
-        if let Some(profile) = user_text.strip_prefix("AGENT_RUN_MEDIA ") {
+        if let Some(profile) = user_text.strip_prefix("AGENT_START_MEDIA ") {
             return self
                 .tool_calls_result(
                     &request,
                     vec![(
-                        AGENT_RUN_TOOL_NAME,
+                        AGENT_START_TOOL_NAME,
                         serde_json::json!({
-                            "agent": profile.trim(),
+                            "profile": profile.trim(),
                             "input": "CHILD_MEDIA",
                             "label": "media child"
                         }),
@@ -698,13 +706,13 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 .await;
         }
 
-        if let Some((profile, count)) = parse_agent_run_script(&user_text) {
+        if let Some((profile, count)) = parse_agent_start_script(&user_text) {
             let calls = (0..count)
                 .map(|index| {
                     (
-                        AGENT_RUN_TOOL_NAME,
+                        AGENT_START_TOOL_NAME,
                         serde_json::json!({
-                            "agent": profile,
+                            "profile": profile,
                             "input": format!("CHILD_TASK {index}"),
                             "label": format!("child {index}")
                         }),
@@ -713,29 +721,14 @@ impl CoreAgentLlm for SubagentScriptedLlm {
                 .collect();
             return self.tool_calls_result(&request, calls).await;
         }
-        if let Some(profile) = user_text.strip_prefix("AGENT_RUN_SLOW ") {
+        if let Some(profile) = user_text.strip_prefix("AGENT_START_SLOW ") {
             return self
                 .tool_calls_result(
                     &request,
                     vec![(
-                        AGENT_RUN_TOOL_NAME,
+                        AGENT_START_TOOL_NAME,
                         serde_json::json!({
-                            "agent": profile.trim(),
-                            "input": "SLOW_CHILD",
-                            "label": "slow child"
-                        }),
-                    )],
-                )
-                .await;
-        }
-        if let Some(profile) = user_text.strip_prefix("AGENT_DELEGATE_SLOW ") {
-            return self
-                .tool_calls_result(
-                    &request,
-                    vec![(
-                        AGENT_DELEGATE_TOOL_NAME,
-                        serde_json::json!({
-                            "agent": profile.trim(),
+                            "profile": profile.trim(),
                             "input": "SLOW_CHILD",
                             "label": "slow child"
                         }),
@@ -765,7 +758,7 @@ const FAST_ROLLOVER_POLICY: SubagentWaitPolicy = SubagentWaitPolicy {
     continue_as_new_history_threshold: 20,
 };
 
-async fn run_with_scripted_subagent_live_worker<F, Fut>(run_client: F) -> anyhow::Result<()>
+async fn run_with_scripted_agents<F, Fut>(run_client: F) -> anyhow::Result<()>
 where
     F: FnOnce(
         Client,
@@ -777,10 +770,10 @@ where
     ) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    run_with_subagent_wait_policy(SubagentWaitPolicy::default(), run_client).await
+    run_with_agent_wait_policy(SubagentWaitPolicy::default(), run_client).await
 }
 
-async fn run_with_subagent_wait_policy<F, Fut>(
+async fn run_with_agent_wait_policy<F, Fut>(
     wait: SubagentWaitPolicy,
     run_client: F,
 ) -> anyhow::Result<()>
@@ -795,7 +788,7 @@ where
     ) -> Fut,
     Fut: Future<Output = anyhow::Result<()>>,
 {
-    run_with_subagent_gateway(
+    run_with_agent_gateway(
         wait,
         None,
         None,
@@ -811,7 +804,7 @@ enum WorkerHook {
     LostTerminal(external::LostTerminal),
 }
 
-async fn run_with_subagent_gateway<F, Fut>(
+async fn run_with_agent_gateway<F, Fut>(
     wait: SubagentWaitPolicy,
     gateway: Option<temporal_runtime::environments::gateway::EnvironmentGatewayClientConfig>,
     hook: Option<WorkerHook>,
@@ -845,7 +838,7 @@ where
     let api = Arc::new(builder.build());
 
     let blobs_for_worker: Arc<dyn BlobStore> = store.clone();
-    let llm = Arc::new(SubagentScriptedLlm {
+    let llm = Arc::new(ScriptedAgentLlm {
         blobs: blobs_for_worker.clone(),
         message_test_gate: match &hook {
             Some(WorkerHook::Messages(gate)) => Some(gate.clone()),
@@ -899,18 +892,18 @@ where
     let client_result = tokio::select! {
         worker_result = worker_future.as_mut() => {
             return match worker_result {
-                Ok(()) => Err(anyhow::anyhow!("Temporal worker stopped before the live sub-agent test completed")),
+                Ok(()) => Err(anyhow::anyhow!("Temporal worker stopped before the live agent test completed")),
                 Err(error) => Err(error.context("Temporal worker failed")),
             };
         }
-        client_result = support::live::bounded_live_test("subagents_live", budget, client_future.as_mut()) => client_result,
+        client_result = support::live::bounded_live_test("agents_live", budget, client_future.as_mut()) => client_result,
     };
 
     shutdown_worker();
     // A cancelled slow child may still be inside its scripted 12 s LLM
     // sleep; the worker drains that activity before it stops.
     let shutdown_result = support::live::bounded_live_test(
-        "sub-agent worker shutdown",
+        "agent worker shutdown",
         Duration::from_secs(30),
         worker_future.as_mut(),
     )
@@ -925,21 +918,21 @@ fn io_error(error: impl std::fmt::Display) -> CoreAgentIoError {
 }
 
 /// A configuration that may delegate to exactly one profile.
-fn subagents_config(profile_id: &ProfileId, max_concurrent: u32) -> AgentConfig {
-    subagents_config_with_deadline(profile_id, max_concurrent, None)
+fn agents_config(profile_id: &ProfileId, max_concurrent: u32) -> AgentConfig {
+    agents_config_with_deadline(profile_id, max_concurrent, None)
 }
 
-fn subagents_config_with_deadline(
+fn agents_config_with_deadline(
     profile_id: &ProfileId,
     max_concurrent: u32,
     run_timeout_ms: Option<u64>,
 ) -> AgentConfig {
     AgentConfig {
-        subagents: Some(api::Subagents {
-            agents: vec![profile_id.clone()],
-            max_depth: None,
+        agents: Some(api::Agents {
+            profiles: api::Selection::Listed(vec![profile_id.to_string()]),
             max_concurrent: Some(max_concurrent),
             run_timeout_ms,
+            ..Default::default()
         }),
         ..AgentConfig::default()
     }
@@ -955,7 +948,7 @@ async fn create_child_profile_with_config(
     config: AgentConfig,
 ) -> anyhow::Result<ProfileId> {
     let profile_id = ProfileId::new(format!(
-        "live_subagent_child_{}",
+        "live_agent_child_{}",
         uuid::Uuid::new_v4().simple()
     ));
     api.create_profile(ProfileCreateParams {
@@ -965,7 +958,7 @@ async fn create_child_profile_with_config(
             description: Some("Answers CHILD_TASK briefs".to_owned()),
             document: ProfileDocument {
                 config: AgentConfig {
-                    instructions: Some("You are a scripted live sub-agent.".to_owned()),
+                    instructions: Some("You are a scripted live agent.".to_owned()),
                     ..config
                 },
                 ..Default::default()
@@ -976,7 +969,7 @@ async fn create_child_profile_with_config(
     Ok(profile_id)
 }
 
-async fn start_subagent_parent(
+async fn start_parent(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     model: &ModelSelection,
@@ -984,18 +977,18 @@ async fn start_subagent_parent(
     max_concurrent: u32,
     script: &str,
 ) -> anyhow::Result<String> {
-    start_subagent_parent_with_config(
+    start_parent_with_config(
         api,
         session_id,
         model,
-        subagents_config(profile_id, max_concurrent),
+        agents_config(profile_id, max_concurrent),
         None,
         script,
     )
     .await
 }
 
-async fn start_subagent_parent_with_config(
+async fn start_parent_with_config(
     api: &GatewayAgentApi,
     session_id: &SessionId,
     model: &ModelSelection,
@@ -1036,6 +1029,15 @@ async fn start_subagent_parent_with_config(
     Ok(run.run.id)
 }
 
+async fn session_handle(id: &SessionId) -> anyhow::Result<String> {
+    let handle = pg_store_from_env()
+        .await?
+        .resource_handle(store_pg::HandleKind::Session, id.as_str())
+        .await?;
+    anyhow::ensure!(handle.starts_with("@s"));
+    Ok(handle)
+}
+
 async fn list_children(
     sessions: &Arc<dyn SessionStore>,
     parent: &SessionId,
@@ -1057,7 +1059,7 @@ async fn wait_for_reusable_children(
 ) -> anyhow::Result<Vec<harness::storage::SessionRecord>> {
     let mut children = Vec::new();
     wait_until(
-        "sub-agent children to become available",
+        "children to become available",
         Duration::from_secs(60),
         async || {
             children = list_children(sessions, parent).await?;
@@ -1071,7 +1073,7 @@ async fn wait_for_reusable_children(
     Ok(children)
 }
 
-async fn cleanup_subagent_test(
+async fn cleanup_agent_test(
     client: &Client,
     api: &GatewayAgentApi,
     profile_id: ProfileId,
@@ -1079,11 +1081,11 @@ async fn cleanup_subagent_test(
 ) {
     let _ = api.delete_profile(ProfileDeleteParams { profile_id }).await;
     for id in sessions {
-        terminate_live_session(client, id, "subagent live test cleanup").await;
+        terminate_live_session(client, id, "agent live test cleanup").await;
     }
 }
 
-async fn run_agent_run_media_live_client(
+async fn run_agent_start_media_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1093,7 +1095,7 @@ async fn run_agent_run_media_live_client(
 ) -> anyhow::Result<()> {
     // A workspace holding one PNG, linked read-only into the child's profile.
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-    png.extend_from_slice(b"live-subagent-render");
+    png.extend_from_slice(b"live-agent-render");
     let handle = harness::media::media_handle(&harness::BlobRef::from_bytes(&png));
     let snapshot = support::live::upload_snapshot(
         api.as_ref(),
@@ -1115,13 +1117,13 @@ async fn run_agent_run_media_live_client(
         }]}
     }))?;
     let profile_id = create_child_profile_with_config(api.as_ref(), child_config).await?;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         4,
-        &format!("AGENT_RUN_MEDIA {profile_id}"),
+        &format!("AGENT_START_MEDIA {profile_id}"),
     )
     .await?;
 
@@ -1152,8 +1154,8 @@ async fn run_agent_run_media_live_client(
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .find(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
-        .expect("agent_run call");
+        .find(|call| call.tool_name == AWAIT_TOOL_NAME)
+        .expect("await call");
     assert_eq!(agent_call.status, api::ToolItemStatus::Succeeded);
     assert_eq!(
         agent_call
@@ -1184,7 +1186,7 @@ async fn run_agent_run_media_live_client(
 
     api.delete_profile(ProfileDeleteParams { profile_id })
         .await?;
-    terminate_live_session(&client, &session_id, "sub-agent media live cleanup").await;
+    terminate_live_session(&client, &session_id, "agent media live cleanup").await;
     Ok(())
 }
 
@@ -1195,7 +1197,6 @@ async fn run_file_attachment_live_client(
     blobs: Arc<dyn BlobStore>,
     _sessions: Arc<dyn SessionStore>,
     model: ModelSelection,
-    spawned: bool,
 ) -> anyhow::Result<()> {
     let bytes = b"# Final report\n";
     let reference = harness::FileAttachment::new(
@@ -1223,32 +1224,22 @@ async fn run_file_attachment_live_client(
         "path":"/workspace", "workspaceId":workspace.workspace_id, "access":"read"
     }]}}))?;
     let profile_id = create_child_profile_with_config(api.as_ref(), child_config).await?;
-    let script = if spawned {
-        "AGENT_DELEGATE_FILES"
-    } else {
-        "AGENT_RUN_FILES"
-    };
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         4,
-        &format!("{script} {profile_id}"),
+        &format!("AGENT_START_FILES {profile_id}"),
     )
     .await?;
     let run = wait_for_terminal_run(api.as_ref(), &session_id, &run_id).await?;
     assert_eq!(run.status, api::RunStatus::Completed, "{run:?}");
-    let call_name = if spawned {
-        AWAIT_TOOL_NAME
-    } else {
-        AGENT_RUN_TOOL_NAME
-    };
     let call = run
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .find(|call| call.tool_name == call_name)
+        .find(|call| call.tool_name == AWAIT_TOOL_NAME)
         .expect("receiving tool call");
     assert_eq!(call.attachments.len(), 1, "only the linked report travels");
     let attachment = &call.attachments[0];
@@ -1289,7 +1280,7 @@ async fn run_file_attachment_live_client(
     Ok(())
 }
 
-async fn run_agent_run_inline_live_client(
+async fn run_agent_start_inline_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1305,13 +1296,13 @@ async fn run_agent_run_inline_live_client(
         })
         .await?
         .profile;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         16,
-        &format!("AGENT_RUN {profile_id}"),
+        &format!("AGENT_START {profile_id}"),
     )
     .await?;
 
@@ -1359,10 +1350,10 @@ async fn run_agent_run_inline_live_client(
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .filter(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
+        .filter(|call| call.tool_name == AGENT_START_TOOL_NAME)
         .collect::<Vec<_>>();
-    assert_eq!(agent_calls.len(), 1, "expected one joined agent_run call");
-    assert_eq!(agent_calls[0].tool_id.as_deref(), Some("subagent.run"));
+    assert_eq!(agent_calls.len(), 1, "expected one agent_start call");
+    assert_eq!(agent_calls[0].tool_id.as_deref(), Some("agent.start"));
     assert_eq!(agent_calls[0].status, api::ToolItemStatus::Succeeded);
 
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
@@ -1411,7 +1402,7 @@ async fn run_agent_run_inline_live_client(
         })
         .await?;
     assert!(parent_view.session.origin.is_none());
-    // The grant publishes the sub-agent catalog as a context entry; the model
+    // The grant publishes the agent catalog as a context entry; the model
     // reads the menu from there, not from the schema.
     assert!(
         parent_view
@@ -1422,7 +1413,7 @@ async fn run_agent_run_inline_live_client(
             .any(|entry| entry.key.as_deref()
                 == Some(tools::catalog::SUBAGENT_CATALOG_CONTEXT_KEY)
                 && matches!(entry.kind, ContextEntryKindView::Catalog { .. })),
-        "expected a sub-agent catalog context entry on the parent"
+        "expected a agent catalog context entry on the parent"
     );
 
     let check =
@@ -1481,11 +1472,11 @@ async fn run_agent_run_inline_live_client(
         .collect::<Vec<_>>();
     let mut all = vec![session_id];
     all.extend(child_ids);
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
-async fn run_agent_run_fan_out_live_client(
+async fn run_agent_start_fan_out_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1494,13 +1485,13 @@ async fn run_agent_run_fan_out_live_client(
     model: ModelSelection,
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         16,
-        &format!("AGENT_RUN {profile_id} 3"),
+        &format!("AGENT_START {profile_id} 3"),
     )
     .await?;
 
@@ -1521,13 +1512,9 @@ async fn run_agent_run_fan_out_live_client(
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .filter(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
+        .filter(|call| call.tool_name == AGENT_START_TOOL_NAME)
         .collect::<Vec<_>>();
-    assert_eq!(
-        agent_calls.len(),
-        3,
-        "expected three joined agent_run calls"
-    );
+    assert_eq!(agent_calls.len(), 3, "expected three agent_start calls");
     assert!(
         agent_calls
             .iter()
@@ -1543,11 +1530,11 @@ async fn run_agent_run_fan_out_live_client(
 
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
-async fn run_agent_run_limit_live_client(
+async fn run_agent_start_limit_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1557,14 +1544,14 @@ async fn run_agent_run_limit_live_client(
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
     // maxConcurrent = 1: the second of two parallel calls must be refused at the
-    // reservation and surface as a failed call, not as a worker error.
-    let run_id = start_subagent_parent(
+    // reservation and fail its promise, not the worker.
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         1,
-        &format!("AGENT_RUN {profile_id} 2"),
+        &format!("AGENT_START {profile_id} 2"),
     )
     .await?;
 
@@ -1574,36 +1561,21 @@ async fn run_agent_run_limit_live_client(
         api::RunStatus::Completed,
         "parent run: {parent_run:?}"
     );
-    let agent_calls = parent_run
-        .tool_batches
-        .iter()
-        .flat_map(|batch| &batch.calls)
-        .filter(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
-        .collect::<Vec<_>>();
-    assert_eq!(agent_calls.len(), 2);
-    let succeeded = agent_calls
-        .iter()
-        .filter(|call| call.status == api::ToolItemStatus::Succeeded)
-        .count();
-    let failed = agent_calls
-        .iter()
-        .filter(|call| call.status == api::ToolItemStatus::Failed)
-        .count();
-    assert_eq!((succeeded, failed), (1, 1), "one child, one refusal");
     let parent_output = final_assistant_text(&parent_run).expect("parent assistant output");
     assert!(
-        parent_output.contains("maxConcurrent"),
-        "expected the refusal to name the limit, got: {parent_output}"
+        parent_output.contains("maxConcurrent")
+            && parent_output.matches("\"status\":\"completed\"").count() == 1,
+        "expected one result, and a refusal that names the limit, got: {parent_output}"
     );
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
 
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
-async fn run_agent_run_deadline_live_client(
+async fn run_agent_start_deadline_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1613,13 +1585,13 @@ async fn run_agent_run_deadline_live_client(
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
     // The slow child takes 12 s; a 3 s grant deadline must cut it off.
-    let run_id = start_subagent_parent_with_config(
+    let run_id = start_parent_with_config(
         api.as_ref(),
         &session_id,
         &model,
-        subagents_config_with_deadline(&profile_id, 16, Some(3_000)),
+        agents_config_with_deadline(&profile_id, 16, Some(3_000)),
         None,
-        &format!("AGENT_RUN_SLOW {profile_id}"),
+        &format!("AGENT_START_SLOW {profile_id}"),
     )
     .await?;
 
@@ -1633,13 +1605,13 @@ async fn run_agent_run_deadline_live_client(
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .filter(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
+        .filter(|call| call.tool_name == AGENT_START_TOOL_NAME)
         .collect::<Vec<_>>();
-    assert_eq!(agent_calls.len(), 1, "expected one joined agent_run call");
+    assert_eq!(agent_calls.len(), 1, "expected one agent_start call");
     assert_eq!(
         agent_calls[0].status,
-        api::ToolItemStatus::Failed,
-        "a deadline resolves the joined call as failed"
+        api::ToolItemStatus::Succeeded,
+        "the deadline fails the promise, not the call"
     );
     let parent_output = final_assistant_text(&parent_run).expect("parent assistant output");
     assert!(
@@ -1654,7 +1626,7 @@ async fn run_agent_run_deadline_live_client(
 
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
@@ -1667,13 +1639,13 @@ async fn run_stopped_child_live_client(
     model: ModelSelection,
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         16,
-        &format!("AGENT_RUN_SLOW {profile_id}"),
+        &format!("AGENT_START_SLOW {profile_id}"),
     )
     .await?;
 
@@ -1713,10 +1685,10 @@ async fn run_stopped_child_live_client(
         .tool_batches
         .iter()
         .flat_map(|batch| &batch.calls)
-        .filter(|call| call.tool_name == AGENT_RUN_TOOL_NAME)
+        .filter(|call| call.tool_name == AGENT_START_TOOL_NAME)
         .collect::<Vec<_>>();
-    assert_eq!(agent_calls.len(), 1, "expected one joined agent_run call");
-    assert_eq!(agent_calls[0].status, api::ToolItemStatus::Failed);
+    assert_eq!(agent_calls.len(), 1, "expected one agent_start call");
+    assert_eq!(agent_calls[0].status, api::ToolItemStatus::Succeeded);
     let parent_output = final_assistant_text(&parent_run).expect("parent assistant output");
     assert!(
         parent_output.contains("\"status\":\"failed\"")
@@ -1729,7 +1701,7 @@ async fn run_stopped_child_live_client(
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
@@ -1763,13 +1735,13 @@ async fn run_deadline_across_rollovers_live_client(
 ) -> anyhow::Result<()> {
     let rolled_over_before = rolled_over_executions(&client).await?;
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent_with_config(
+    let run_id = start_parent_with_config(
         api.as_ref(),
         &session_id,
         &model,
-        subagents_config_with_deadline(&profile_id, 16, Some(5_000)),
+        agents_config_with_deadline(&profile_id, 16, Some(5_000)),
         None,
-        &format!("AGENT_RUN_SLOW {profile_id}"),
+        &format!("AGENT_START_SLOW {profile_id}"),
     )
     .await?;
 
@@ -1790,7 +1762,7 @@ async fn run_deadline_across_rollovers_live_client(
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
@@ -1804,13 +1776,13 @@ async fn run_result_across_rollovers_live_client(
 ) -> anyhow::Result<()> {
     let rolled_over_before = rolled_over_executions(&client).await?;
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         16,
-        &format!("AGENT_RUN_SLOW {profile_id}"),
+        &format!("AGENT_START_SLOW {profile_id}"),
     )
     .await?;
 
@@ -1830,11 +1802,11 @@ async fn run_result_across_rollovers_live_client(
     let children = wait_for_reusable_children(&sessions, &session_id, 1).await?;
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &all).await;
     Ok(())
 }
 
-async fn run_agent_run_same_environment_live_client(
+async fn run_agent_start_same_environment_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1844,6 +1816,7 @@ async fn run_agent_run_same_environment_live_client(
 ) -> anyhow::Result<()> {
     use std::collections::BTreeMap;
 
+    use serde_json::json;
     use temporal_runtime::environments::fake_controller::FakeController;
 
     let store = pg_store_from_env().await?;
@@ -1858,7 +1831,6 @@ async fn run_agent_run_same_environment_live_client(
         instructions: false,
         skills: false,
         mcp_servers: false,
-        agents: false,
     };
     let child_profile_id = create_child_profile_with_config(
         &api,
@@ -1888,16 +1860,16 @@ async fn run_agent_run_same_environment_live_client(
         environment_id: Some(independent_environment.environment_id.clone()),
         directory: Some("shop".to_owned()),
     };
-    let run_id = start_subagent_parent_with_config(
+    let mut parent = agents_config(&child_profile_id, 16);
+    parent.environment_use = Some(environment_use.clone());
+    parent.agents.as_mut().unwrap().configure = true;
+    let run_id = start_parent_with_config(
         &api,
         &session_id,
         &model,
-        AgentConfig {
-            environment_use: Some(environment_use),
-            ..subagents_config(&child_profile_id, 16)
-        },
+        parent,
         Some(place.clone()),
-        &format!("AGENT_RUN {child_profile_id}"),
+        &format!("AGENT_START {child_profile_id}"),
     )
     .await?;
     let parent_run = wait_for_terminal_run(api.as_ref(), &session_id, &run_id).await?;
@@ -1917,10 +1889,117 @@ async fn run_agent_run_same_environment_live_client(
         .await?
         .session;
     let config = child.active_config.expect("an active configuration");
-    assert_eq!(config.environment, Some(place));
+    assert_eq!(config.environment, Some(place.clone()));
     let profile = child.profile.expect("profile");
     assert_eq!(profile.profile_id, child_profile_id);
     assert_eq!((profile.revision, profile.follow), (Some(1), false));
+
+    // Two edits can land before the child runs again. The second edit keeps
+    // the directory chosen by the first, even while its old one is active.
+    let id = &children[0].session_id;
+    let call = |tool, args| session_tools::call_json(&api, &session_id, tool, args);
+    let own_environment = call("environment_read", json!({})).await?;
+    let machine = &own_environment["environment_id"];
+    assert!(
+        machine.as_str().is_some_and(|id| id.starts_with("@e")),
+        "{own_environment}"
+    );
+    let first = call(
+        "agent_configure",
+        json!({
+            "session_id": id, "profile": child_profile_id,
+            "config_revision": child.config_revision,
+            "environment": {"environment_id":machine, "directory": "inventory"}
+        }),
+    )
+    .await?;
+    let current = call("agent_read", json!({"session_id": id})).await?;
+    assert_eq!(current["config_revision"], first["config_revision"]);
+    assert_eq!(current["environment"]["directory"], "inventory");
+    assert_eq!(&current["environment"]["environment_id"], machine);
+    // Use a profile as a template, with no revision precondition.
+    let template = call(
+        "universe_read",
+        json!({"kind": "profile", "id": child_profile_id}),
+    )
+    .await?;
+    let mut replacement = template["value"]["config"].clone();
+    assert_eq!(replacement["environmentUse"]["access"], "exec");
+    replacement["instructions"] = json!("Check the inventory.");
+    let second = call(
+        "agent_configure",
+        json!({
+            "session_id": id,
+            "config": replacement
+        }),
+    )
+    .await?;
+    let saved = support::live::read_session_view(&api, id).await?;
+    assert_eq!(
+        saved
+            .config
+            .as_ref()
+            .and_then(|config| config.instructions.as_deref()),
+        Some("Check the inventory.")
+    );
+    assert_eq!(second["config_revision"], saved.config_revision);
+    assert_eq!(saved.config_revision, child.config_revision + 2);
+    assert_eq!(
+        saved.environment,
+        Some(api::SessionEnvironment {
+            environment_id: Some(independent_environment.environment_id.clone()),
+            directory: Some("inventory".to_owned()),
+        })
+    );
+
+    // Clearing the choice must not bring back the machine of the previous run.
+    api.put_session_environment(api::SessionEnvironmentPutParams {
+        session_id: id.to_string(),
+        environment: None,
+        expected_config_revision: Some(saved.config_revision),
+    })
+    .await?;
+    let cleared = call("agent_read", json!({"session_id": id})).await?;
+    assert!(cleared.get("environment").is_none(), "{cleared}");
+
+    // With no machine chosen, a directory can override the new profile's default.
+    api.put_profile(api::ProfilePutParams {
+        profile: AgentProfileInput {
+            profile_id: child_profile_id.clone(),
+            display_name: None,
+            description: None,
+            document: ProfileDocument {
+                environment: Some(place),
+                config: AgentConfig {
+                    environment_use: Some(environment_use),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+        expected_revision: Some(1),
+    })
+    .await?;
+    call(
+        "agent_configure",
+        json!({
+            "session_id": id, "profile": child_profile_id,
+            "environment": {"directory": "inventory"}
+        }),
+    )
+    .await?;
+    let profile_read = call(
+        "universe_read",
+        json!({"kind":"profile", "id": child_profile_id}),
+    )
+    .await?;
+    assert_eq!(
+        &profile_read["value"]["environment"]["environment_id"],
+        machine
+    );
+    let inherited = call("agent_read", json!({"session_id": id})).await?;
+    assert_eq!(inherited["environment"], current["environment"]);
+
     // The child never closes the environment.
     let environment = api
         .read_environment(api::EnvironmentReadParams {
@@ -1939,7 +2018,7 @@ async fn run_agent_run_same_environment_live_client(
 
     let mut all = vec![session_id];
     all.extend(children.iter().map(|child| child.session_id.clone()));
-    cleanup_subagent_test(&client, api.as_ref(), child_profile_id, &all).await;
+    cleanup_agent_test(&client, api.as_ref(), child_profile_id, &all).await;
     api.close_environment(api::EnvironmentCloseParams {
         environment_id: independent_environment.environment_id,
     })
@@ -1986,7 +2065,7 @@ async fn register_fake_provider(
     Ok(())
 }
 
-async fn run_agent_delegate_cancel_live_client(
+async fn run_agent_start_cancel_live_client(
     client: Client,
     session_id: SessionId,
     api: Arc<GatewayAgentApi>,
@@ -1995,13 +2074,13 @@ async fn run_agent_delegate_cancel_live_client(
     model: ModelSelection,
 ) -> anyhow::Result<()> {
     let profile_id = create_child_profile(api.as_ref()).await?;
-    let run_id = start_subagent_parent(
+    let run_id = start_parent(
         api.as_ref(),
         &session_id,
         &model,
         &profile_id,
         16,
-        &format!("AGENT_DELEGATE_SLOW {profile_id}"),
+        &format!("AGENT_START_SLOW {profile_id}"),
     )
     .await?;
 
@@ -2145,6 +2224,6 @@ async fn run_agent_delegate_cancel_live_client(
     let child_run = wait_for_terminal_run(&api, &child_id, &active_child_run.unwrap()).await?;
     assert_eq!(child_run.status, api::RunStatus::Cancelled);
 
-    cleanup_subagent_test(&client, api.as_ref(), profile_id, &[session_id, child_id]).await;
+    cleanup_agent_test(&client, api.as_ref(), profile_id, &[session_id, child_id]).await;
     Ok(())
 }

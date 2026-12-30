@@ -18,6 +18,8 @@ mod deployment;
 mod drafts;
 mod environment;
 mod environment_registration;
+mod handles;
+pub use handles::HandleKind;
 mod mcp;
 mod migrations;
 mod model_defaults;

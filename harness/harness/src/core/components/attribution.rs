@@ -24,6 +24,18 @@ pub enum Attribution {
         component: String,
         cause: String,
     },
+    /// The agent of a session, in one of its runs.
+    Session {
+        session_id: String,
+        run_id: String,
+    },
+}
+
+impl Attribution {
+    /// Whether the runtime itself or an agent asked, and no caller of the API.
+    pub fn is_own_work(&self) -> bool {
+        matches!(self, Self::Internal { .. } | Self::Session { .. })
+    }
 }
 
 #[cfg(test)]

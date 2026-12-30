@@ -364,7 +364,7 @@ fn environment_provider_put_params_redact_credential_in_debug_output() {
 #[test]
 fn public_workflow_tool_input_rejects_runtime_builtin_definitions() {
     let input = json!({
-        "name": "subagent.run",
+        "name": "agent.start",
         "kind": { "type": "builtin", "settings": {} }
     });
     let error = serde_json::from_value::<WorkflowToolSpecInput>(input.clone())
@@ -1482,15 +1482,23 @@ fn full_profile() -> Value {
             "access": "exec",
             "instructions": true,
             "skills": true,
-            "mcpServers": true,
-            "agents": true
+            "mcpServers": true
         },
         "mcpServers": ["github", "wiki-read"],
-        "subagents": {
-            "agents": ["reviewer"],
+        "agents": {
+            "profiles": ["reviewer"],
+            "installed": "all",
+            "reach": "all",
+            "configure": true,
+            "configureSelf": true,
             "maxDepth": 2,
             "maxConcurrent": 4,
             "runTimeoutMs": 1800000
+        },
+        "universe": {
+            "environments": ["build"],
+            "mcpServers": "all",
+            "workspaces": "all"
         },
         "tools": {
             "webFetch": true,
@@ -1530,7 +1538,9 @@ fn a_profile_refuses_settings_that_it_does_not_know() {
             "/model/options",
             json!({ "toolChoice": { "type": "auto" } }),
         ),
-        ("/environmentUse", json!({ "roots": [] })),
+        ("/environmentUse", json!({ "agents": true })),
+        ("/agents", json!({ "agents": [] })),
+        ("/universe", json!({ "profiles": "all" })),
         ("/environment", json!({ "access": "exec" })),
         ("/tools", json!({ "shell": true })),
         ("/tools/codeMode", json!({ "allowedTools": [] })),

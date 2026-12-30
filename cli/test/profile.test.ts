@@ -53,7 +53,7 @@ describe("a profile document", () => {
     for (const [document, message] of [
       ["{", "is not valid JSON"], ["3", "The profile is not valid: must be an object."], ["[]", "holds no profile"], ['{"displayName":"x"}', "profileId is missing"], ['{"profileId":"-x"}', 'Invalid profile ID "-x"'],
       ['[{"profileId":"a"},{"profileId":"a"}]', "has profile a twice"], ['[{"profileId":"a"},{"profileId":"b","tools":{"webSerch":{}}}]', "Profile 2 is not valid: tools.webSerch is not a known field."],
-      ['{"profileId":"a","subagents":{"maxDepth":"3"}}', "subagents.maxDepth must be a whole number"], ['{"profileId":"a","instructions":{"type":"text","text":"x"}}', "instructions must be text"],
+      ['{"profileId":"a","agents":{"maxDepth":"3"}}', "agents.maxDepth must be a whole number"], ['{"profileId":"a","instructions":{"type":"text","text":"x"}}', "instructions must be text"],
       ['{"profileId":"a","config":{}}', "config is not a known field"], ['{"profileId":"a","environmentUse":{}}', "environmentUse.access is missing"],
       ['{"profileId":"a","provision":{"workspaces":[{"path":"x"}]}}', "The profile's provision is not valid: workspaces.0.linkPath is missing."], ['{"profileId":"a","provision":{"vfs":[]}}', "vfs is not a known field"],
     ] as const) {

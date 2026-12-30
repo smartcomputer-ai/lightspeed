@@ -1346,7 +1346,6 @@ mod tests {
             instructions: false,
             skills: false,
             mcp_servers: false,
-            agents: false,
         });
         assert_eq!(bot_environment(&profile), profile.document.environment);
         let metadata = bot_session_metadata(&bots::BotId::new("triage"), &profile);

@@ -65,7 +65,7 @@ async fn exercise(pool: &sqlx::PgPool) {
     store_pg::create_universe_with_handle(pool, id, Some("reusable"))
         .await
         .unwrap();
-    sqlx::query("INSERT INTO sessions (universe_id, session_id, retention_root_session_id, created_at_ms, updated_at_ms) VALUES ($1, 'a', 'a', 1, 1), ($1, 'b', 'b', 1, 1)")
+    sqlx::query("INSERT INTO sessions (universe_id, session_id, retention_root_session_id, root_session_id, created_at_ms, updated_at_ms) VALUES ($1, 'a', 'a', 'a', 1, 1), ($1, 'b', 'b', 'b', 1, 1)")
         .bind(id)
         .execute(pool)
         .await

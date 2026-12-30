@@ -586,7 +586,8 @@ mod tests {
             workspace_attachments: Vec::new(),
             environment: None,
             environment_use: None,
-            subagents_policy: None,
+            agents_policy: None,
+            universe_policy: None,
             code_mode_policy: None,
             calls,
         }

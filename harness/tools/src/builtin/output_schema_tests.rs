@@ -307,10 +307,12 @@ async fn process_schema_requires_one_typed_encoding_per_stream() {
 
 #[test]
 fn agent_results_preserve_their_exact_serialized_names() {
-    use crate::subagents::{SubagentResultEnvelope, SubagentResultStatus, SubagentToolKind};
+    use crate::agents::{SubagentResultEnvelope, SubagentResultStatus};
 
-    let definition = crate::subagents::subagent_tool_definition(SubagentToolKind::Run).unwrap();
-    let schema = jsonschema::validator_for(&definition.output_schema.unwrap()).unwrap();
+    let schema = jsonschema::validator_for(&crate::definitions::output_schema_for::<
+        SubagentResultEnvelope,
+    >())
+    .unwrap();
     let result = SubagentResultEnvelope {
         agent: "reviewer".into(),
         session_id: "child".into(),

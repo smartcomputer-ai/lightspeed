@@ -902,7 +902,6 @@ fn agent_session_args_with_close_on_terminal(close_on_terminal: bool) -> AgentSe
         workflow_tools: None,
         continue_as_new_history_threshold: None,
         close_on_terminal,
-        auto_reject_approvals: false,
         restart: false,
         continuation_state: None,
     }
@@ -2612,7 +2611,6 @@ fn published_sources_follow_the_configuration() {
                 instructions,
                 skills,
                 mcp_servers: false,
-                agents: false,
             },
         )
     };

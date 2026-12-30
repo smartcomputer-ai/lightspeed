@@ -89,11 +89,9 @@ impl SessionLifecycleIo for GatewayAgentApi {
             AgentApiError::internal(format!("session {session_id} has no configuration"))
         })?;
         // The row exists, so the store ignores name, metadata and retention, and the
-        // log holds the config and integration. Only a sub-agent's row says what the
-        // caller would have passed: it has nobody to ask for approvals.
+        // log holds the config and integration.
         let origin = loaded.state.lifecycle.origin.clone().unwrap_or_default();
         let mut args = self.workflow_args(session_id.clone(), session_config, origin);
-        args.auto_reject_approvals = loaded.record.origin.is_some();
         args.restart = true;
         let started = self
             .client
@@ -414,7 +412,6 @@ impl GatewayAgentApi {
             workflow_tools: None,
             continue_as_new_history_threshold: self.continue_as_new_history_threshold,
             close_on_terminal: false,
-            auto_reject_approvals: false,
             restart: false,
             continuation_state: None,
         }
@@ -442,7 +439,6 @@ impl GatewayAgentApi {
                 integration: None,
             },
             false,
-            true,
             None,
             StoppedExecution::Report,
         )
@@ -457,6 +453,7 @@ impl GatewayAgentApi {
         session_id: &SessionId,
         target: &harness::SubagentExternalConfig,
         working_directory: Option<&str>,
+        options: BTreeMap<String, api::ExternalOptionValue>,
     ) -> Result<(), AgentApiError> {
         self.authorize_method(METHOD_SESSION_EXTERNAL_START, None)
             .await?;
@@ -488,6 +485,7 @@ impl GatewayAgentApi {
             target.agent_id.clone(),
             working_directory.map(str::to_owned),
         );
+        args.options = external::parse_options(options)?;
         if record.head.is_some() {
             self.retry_external_session(
                 &record,
@@ -497,7 +495,6 @@ impl GatewayAgentApi {
             )
             .await?;
         } else {
-            self.require_current_delegation_grant(origin).await?;
             args.parent_session_id = Some(origin.parent_session_id.clone());
             self.create_external_session(args, None, StoppedExecution::Report)
                 .await?;
@@ -602,7 +599,6 @@ impl GatewayAgentApi {
                 integration: None,
             },
             close_on_terminal,
-            false,
             Some(workflow_tools),
             StoppedExecution::Report,
         )
@@ -673,7 +669,6 @@ impl GatewayAgentApi {
         &self,
         params: SessionStartParams,
         close_on_terminal: bool,
-        auto_reject_approvals: bool,
         trusted_workflow_tools: Option<DeclaredSessionWorkflowTools>,
         stopped_execution: StoppedExecution,
     ) -> Result<SessionStartResponse, AgentApiError> {
@@ -795,7 +790,6 @@ impl GatewayAgentApi {
         args.chosen_config = Some(chosen);
         args.workflow_tools = workflow_tools;
         args.close_on_terminal = close_on_terminal;
-        args.auto_reject_approvals = auto_reject_approvals;
         self.refresh_input_blob_grace(&args).await?;
         let started = self
             .client
@@ -885,7 +879,7 @@ impl GatewayAgentApi {
         let materialized_bindings = &admitted.bindings;
 
         let mut config = Self::session_toolset_config(session_config);
-        config.session_rename = true;
+        config.agent_self = true;
         enable_concurrency_for_workflow_tools(&mut config, materialized_bindings);
         let mut toolset = register_toolset(&config).map_err(|error| {
             AgentApiError::invalid_request(format!("build session tools: {error}"))

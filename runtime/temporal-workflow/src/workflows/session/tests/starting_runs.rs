@@ -369,7 +369,6 @@ fn a_session_can_leave_its_machine_with_its_next_run() {
         instructions: false,
         skills: false,
         mcp_servers: false,
-        agents: false,
     });
     session.admit(CoreAgentCommand::ReplaceSessionConfig {
         expected_revision: None,

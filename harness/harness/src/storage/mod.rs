@@ -20,15 +20,16 @@ pub use blobs::{
     ensure_harness_blobs, harness_blob_refs, record_contains_edges,
 };
 pub use session::{
-    AdvanceSessionCheckpoint, AppendSessionEvents, AppendSessionEventsResult, CreateClonedSession,
-    CreateForkedSession, CreateSession, DeleteClosedSessions, DeleteClosedSessionsResult,
-    DisplayNameSource, InMemorySessionStore, ListSessions, ReadRunRecordEntries,
-    ReadSessionEventRange, ReadSessionEvents, RetentionRootCursor, SessionActivity,
-    SessionCheckpoint, SessionEngine, SessionLifecycleStatus, SessionListCursor, SessionListPage,
-    SessionOrigin, SessionOriginKind, SessionOriginLimit, SessionPage, SessionRecord, SessionStore,
-    SessionStoreError, SubagentOriginAgent, accepted_submission, apply_lifecycle_projection,
-    check_origin_limits, is_terminal_run_entry, largest_safe_fork_seq,
-    largest_safe_fork_seq_from_state, lifecycle_at_fork, metadata_matches, validate_fork_point,
+    AdvanceSessionCheckpoint, AppendSessionEvents, AppendSessionEventsResult, AssignmentEvent,
+    CreateClonedSession, CreateForkedSession, CreateSession, DeleteClosedSessions,
+    DeleteClosedSessionsResult, DisplayNameSource, InMemorySessionStore, ListSessions,
+    ReadRunRecordEntries, ReadSessionEventRange, ReadSessionEvents, RetentionRootCursor,
+    SessionActivity, SessionCheckpoint, SessionEngine, SessionLifecycleStatus, SessionListCursor,
+    SessionListPage, SessionOrigin, SessionOriginKind, SessionOriginLimit, SessionPage,
+    SessionRecord, SessionStore, SessionStoreError, SubagentOriginAgent,
+    apply_lifecycle_projection, assignment_event, check_origin_limits, is_terminal_run_entry,
+    largest_safe_fork_seq, largest_safe_fork_seq_from_state, lifecycle_at_fork, metadata_matches,
+    validate_fork_point,
 };
 
 mod drafts;

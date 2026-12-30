@@ -16552,6 +16552,17 @@
             "additionalProperties": false,
             "description": "A reusable configuration, and what a session gets from it when it starts.",
             "properties": {
+              "agents": {
+                "anyOf": [
+                  {
+                    "$ref": "#/schemas/Agents"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Which agents it can start and reach."
+              },
               "description": {
                 "type": [
                   "string",
@@ -16629,20 +16640,20 @@
                 ],
                 "description": "Omitted, the session keeps the universe's default model from its start."
               },
-              "subagents": {
+              "tools": {
+                "$ref": "#/schemas/Tools",
+                "description": "What Lightspeed itself brings."
+              },
+              "universe": {
                 "anyOf": [
                   {
-                    "$ref": "#/schemas/Subagents"
+                    "$ref": "#/schemas/UniverseLookup"
                   },
                   {
                     "type": "null"
                   }
                 ],
-                "description": "Profiles that the agent can delegate work to."
-              },
-              "tools": {
-                "$ref": "#/schemas/Tools",
-                "description": "What Lightspeed itself brings."
+                "description": "What it can look up in its universe."
               },
               "workspaces": {
                 "anyOf": [
@@ -34282,6 +34293,16 @@
       "additionalProperties": false,
       "description": "The configuration that the runs of a session use: what its profile or its own\ncomes to, with defaults filled in. It is only read. Change it with `session/config/put` and\n`session/environment/put`. The instructions are in the session's context.",
       "properties": {
+        "agents": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/Agents"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "environment": {
           "anyOf": [
             {
@@ -34312,18 +34333,18 @@
         "model": {
           "$ref": "#/schemas/AgentModel"
         },
-        "subagents": {
+        "tools": {
+          "$ref": "#/schemas/Tools"
+        },
+        "universe": {
           "anyOf": [
             {
-              "$ref": "#/schemas/Subagents"
+              "$ref": "#/schemas/UniverseLookup"
             },
             {
               "type": "null"
             }
           ]
-        },
-        "tools": {
-          "$ref": "#/schemas/Tools"
         },
         "workspaces": {
           "anyOf": [
@@ -34450,6 +34471,17 @@
       "additionalProperties": false,
       "description": "The settings of an agent: the reusable part of a profile, or all of a session that has\nno profile. Everything may be left out. What is stored is what somebody wrote; defaults\nare filled in for the session's configuration.",
       "properties": {
+        "agents": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/Agents"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which agents it can start and reach."
+        },
         "environmentUse": {
           "anyOf": [
             {
@@ -34486,20 +34518,20 @@
           ],
           "description": "Omitted, the session keeps the universe's default model from its start."
         },
-        "subagents": {
+        "tools": {
+          "$ref": "#/schemas/Tools",
+          "description": "What Lightspeed itself brings."
+        },
+        "universe": {
           "anyOf": [
             {
-              "$ref": "#/schemas/Subagents"
+              "$ref": "#/schemas/UniverseLookup"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Profiles that the agent can delegate work to."
-        },
-        "tools": {
-          "$ref": "#/schemas/Tools",
-          "description": "What Lightspeed itself brings."
+          "description": "What it can look up in its universe."
         },
         "workspaces": {
           "anyOf": [
@@ -34773,6 +34805,17 @@
       "additionalProperties": false,
       "description": "A reusable configuration, and what a session gets from it when it starts.",
       "properties": {
+        "agents": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/Agents"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which agents it can start and reach."
+        },
         "createdAtMs": {
           "format": "int64",
           "type": "integer"
@@ -34862,20 +34905,20 @@
           "minimum": 0,
           "type": "integer"
         },
-        "subagents": {
+        "tools": {
+          "$ref": "#/schemas/Tools",
+          "description": "What Lightspeed itself brings."
+        },
+        "universe": {
           "anyOf": [
             {
-              "$ref": "#/schemas/Subagents"
+              "$ref": "#/schemas/UniverseLookup"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Profiles that the agent can delegate work to."
-        },
-        "tools": {
-          "$ref": "#/schemas/Tools",
-          "description": "What Lightspeed itself brings."
+          "description": "What it can look up in its universe."
         },
         "updatedAtMs": {
           "format": "int64",
@@ -34905,6 +34948,17 @@
       "additionalProperties": false,
       "description": "A reusable configuration, and what a session gets from it when it starts.",
       "properties": {
+        "agents": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/Agents"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which agents it can start and reach."
+        },
         "description": {
           "type": [
             "string",
@@ -34985,20 +35039,20 @@
         "profileId": {
           "$ref": "#/schemas/ProfileId"
         },
-        "subagents": {
+        "tools": {
+          "$ref": "#/schemas/Tools",
+          "description": "What Lightspeed itself brings."
+        },
+        "universe": {
           "anyOf": [
             {
-              "$ref": "#/schemas/Subagents"
+              "$ref": "#/schemas/UniverseLookup"
             },
             {
               "type": "null"
             }
           ],
-          "description": "Profiles that the agent can delegate work to."
-        },
-        "tools": {
-          "$ref": "#/schemas/Tools",
-          "description": "What Lightspeed itself brings."
+          "description": "What it can look up in its universe."
         },
         "workspaces": {
           "anyOf": [
@@ -35082,6 +35136,67 @@
         "revision",
         "updatedAtMs"
       ],
+      "type": "object"
+    },
+    "Agents": {
+      "additionalProperties": false,
+      "description": "The agents that an agent can start and reach. Those that it starts are its children: they\nclose with it, and it can give them more work. Every open assignment counts against the\nlimit of the root session. A child can't have higher limits than its parent.",
+      "properties": {
+        "configure": {
+          "description": "Lets it write the configuration of its children, with anything that the universe has.",
+          "type": "boolean"
+        },
+        "configureSelf": {
+          "description": "Lets it change its own configuration, from its next run.",
+          "type": "boolean"
+        },
+        "installed": {
+          "$ref": "#/schemas/Selection",
+          "description": "Agents that are installed on machines, by their names, such as `codex`. It can start\nthem on its own machine and on those in `universe.environments`."
+        },
+        "maxConcurrent": {
+          "description": "Outstanding assignments across the delegation tree. 8 unless given.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxDepth": {
+          "description": "A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "profiles": {
+          "$ref": "#/schemas/Selection",
+          "description": "Profiles that it can start."
+        },
+        "reach": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/SelectAll"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`\"all\"`: it can also list, read and message sessions beyond its own tree that are\nshared with the universe. Private sessions stay hidden."
+        },
+        "runTimeoutMs": {
+          "description": "Deadline for each run of a child in milliseconds. No limit unless given.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "AttachmentSourceView": {
@@ -35177,6 +35292,28 @@
             "kind",
             "component",
             "cause"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "An agent, with one of its tools: the session and the run that it asked in.",
+          "properties": {
+            "kind": {
+              "const": "session",
+              "type": "string"
+            },
+            "runId": {
+              "type": "string"
+            },
+            "sessionId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "sessionId",
+            "runId"
           ],
           "type": "object"
         }
@@ -43692,10 +43829,6 @@
         "access": {
           "$ref": "#/schemas/EnvironmentAccess"
         },
-        "agents": {
-          "description": "Offer the agents that are installed on the machine as sub-agents. Needs `exec`.",
-          "type": "boolean"
-        },
         "instructions": {
           "description": "Load instructions from `.agents/prompts` and `.lightspeed/prompts` in the session's\ndirectory, the home folder on the machine, and every connected workspace.",
           "type": "boolean"
@@ -48903,6 +49036,26 @@
       ],
       "type": "string"
     },
+    "SelectAll": {
+      "enum": [
+        "all"
+      ],
+      "type": "string"
+    },
+    "Selection": {
+      "anyOf": [
+        {
+          "$ref": "#/schemas/SelectAll"
+        },
+        {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Entries of one kind: `\"all\"`, or a list of IDs. An ID that doesn't exist is no error,\nbecause a list outlives what it names."
+    },
     "ServerInfo": {
       "additionalProperties": false,
       "properties": {
@@ -52629,6 +52782,22 @@
             "external"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Its parent wrote the configuration.",
+          "properties": {
+            "configRevision": {
+              "description": "The revision of the configuration that it started with.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "configRevision"
+          ],
+          "type": "object"
         }
       ],
       "description": "The delegate selected when the child was created. Native children pin a\nprofile revision. External children pin the named environment agent."
@@ -52677,47 +52846,6 @@
         "maxDepth",
         "maxConcurrent"
       ],
-      "type": "object"
-    },
-    "Subagents": {
-      "additionalProperties": false,
-      "description": "Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all\ndelegated work, also that of agents on the machine. Every outstanding assignment counts\nagainst the root session's limit. Nested grants can only narrow the limits.",
-      "properties": {
-        "agents": {
-          "description": "IDs of profiles.",
-          "items": {
-            "$ref": "#/schemas/ProfileId"
-          },
-          "type": "array"
-        },
-        "maxConcurrent": {
-          "description": "Outstanding assignments across the delegation tree. 8 unless given.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "maxDepth": {
-          "description": "A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.",
-          "format": "uint32",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "runTimeoutMs": {
-          "description": "Deadline for each run of a child in milliseconds. No limit unless given.",
-          "format": "uint64",
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
-        }
-      },
       "type": "object"
     },
     "TokenEndpointAuthMethod": {
@@ -53575,6 +53703,23 @@
         "storage"
       ],
       "type": "string"
+    },
+    "UniverseLookup": {
+      "additionalProperties": false,
+      "description": "What an agent can find with `universe_list` and `universe_read`. Profiles follow from\n`agents.profiles`.",
+      "properties": {
+        "environments": {
+          "$ref": "#/schemas/Selection",
+          "description": "Environments that it can find and choose for its children. Its own always counts."
+        },
+        "mcpServers": {
+          "$ref": "#/schemas/Selection"
+        },
+        "workspaces": {
+          "$ref": "#/schemas/Selection"
+        }
+      },
+      "type": "object"
     },
     "UniverseVaultListParams": {
       "additionalProperties": false,

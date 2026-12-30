@@ -1756,11 +1756,14 @@ fn every_setting_reaches_the_configuration_and_can_be_read_back() {
             }
         },
         "environmentUse": {
-            "access": "exec", "instructions": true, "skills": true, "mcpServers": true,
-            "agents": true
+            "access": "exec", "instructions": true, "skills": true, "mcpServers": true
         },
+        "universe": {"workspaces": "all", "mcpServers": ["crm"]},
         "mcpServers": ["crm"],
-        "subagents": {"agents": ["reviewer"], "maxDepth": 1},
+        "agents": {
+            "profiles": ["reviewer"], "installed": "all", "reach": "all",
+            "configure": true, "configureSelf": true, "maxDepth": 1
+        },
         "tools": {
             "webFetch": true, "webSearch": {"allowedDomains": ["docs.example.com"]},
             "timers": true, "codeMode": {"timeoutMs": 45}
@@ -1780,7 +1783,7 @@ fn every_setting_reaches_the_configuration_and_can_be_read_back() {
     assert_eq!(environment.environment_id, "env_a");
     assert_eq!(environment.directory.as_deref(), Some("srv"));
     assert_eq!(environment_use.access, harness::EnvironmentAccess::Exec);
-    assert_eq!(config.subagents.as_ref().unwrap().limits.max_concurrent, 8);
+    assert_eq!(config.agents.as_ref().unwrap().limits.max_concurrent, 8);
     assert_eq!(config.tools.code_mode.unwrap().max_tool_calls, 128);
 
     // Reading it shows everything that was set, and the defaults.
@@ -1789,7 +1792,7 @@ fn every_setting_reaches_the_configuration_and_can_be_read_back() {
         contains(&read[section], value, section);
     }
     assert_eq!(read["environment"]["environmentId"], "env_a");
-    assert_eq!(read["subagents"]["maxConcurrent"], 8);
+    assert_eq!(read["agents"]["maxConcurrent"], 8);
 }
 
 fn contains(read: &serde_json::Value, set: &serde_json::Value, path: &str) {
@@ -3647,7 +3650,6 @@ async fn skill_list_reads_latest_structured_provenance() {
             instructions: false,
             skills: true,
             mcp_servers: false,
-            agents: false,
         });
     };
     let response = super::skills::skill_list_from_context(&blobs, &state)
@@ -4048,7 +4050,7 @@ fn prepared_toolsets_refuse_what_every_turn_would_refuse() {
 #[test]
 fn only_timers_install_sleep() {
     let delegating = installed(&configured(
-        serde_json::json!({"subagents": {"agents": ["writer"]}}),
+        serde_json::json!({"agents": {"profiles": ["writer"]}}),
     ));
     for tool in [
         harness::AWAIT_TOOL_ID,
@@ -4061,7 +4063,7 @@ fn only_timers_install_sleep() {
     assert!(!delegating.contains_key(&sleep));
     for config in [
         serde_json::json!({"tools": {"timers": true}}),
-        serde_json::json!({"tools": {"timers": true}, "subagents": {"agents": ["writer"]}}),
+        serde_json::json!({"tools": {"timers": true}, "agents": {"profiles": ["writer"]}}),
     ] {
         assert!(installed(&configured(config)).contains_key(&sleep));
     }
@@ -4072,12 +4074,12 @@ fn a_root_can_list_and_message_native_or_external_delegates() {
     let messages =
         |config| GatewayAgentApi::session_toolset_config(&configured(config)).agent_message;
     assert!(!messages(serde_json::json!({})));
-    assert!(!messages(serde_json::json!({"subagents": {}})));
+    assert!(!messages(serde_json::json!({"agents": {}})));
     assert!(messages(
-        serde_json::json!({"environmentUse": {"access": "exec", "agents": true}})
+        serde_json::json!({"environmentUse": {"access": "exec"}, "agents": {"installed": "all"}})
     ));
     assert!(messages(
-        serde_json::json!({"subagents": {"agents": ["writer"]}})
+        serde_json::json!({"agents": {"profiles": ["writer"]}})
     ));
 }
 

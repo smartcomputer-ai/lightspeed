@@ -1,7 +1,7 @@
 //! One model-visible view for both hosted engines. Only project explicit
 //! identity fields; the session's free-form metadata is not prompt material.
 use harness::storage::{DisplayNameSource, SessionEngine, SessionRecord, SubagentOriginAgent};
-use tools::session_rename::SESSION_RENAME_TOOL_NAME;
+use tools::agent_rename::AGENT_RENAME_TOOL_NAME;
 
 /// Render untrusted strings as quoted data. Preserve addresses verbatim;
 /// bound display text and never let a name add another line to the block.
@@ -9,14 +9,15 @@ fn quoted(value: &str) -> String {
     serde_json::Value::String(value.to_owned()).to_string()
 }
 
-pub(crate) fn render(
+pub(crate) fn render_with_handles(
+    handles: &std::collections::BTreeMap<String, String>,
     record: &SessionRecord,
     access: Option<&api::ResourceAccessSummary>,
 ) -> String {
-    let mut lines = vec![format!(
-        "Session ID: {}",
-        quoted(record.session_id.as_str())
-    )];
+    let address = |id: &harness::SessionId| {
+        quoted(handles.get(id.as_str()).map_or(id.as_str(), String::as_str))
+    };
+    let mut lines = vec![format!("Session ID: {}", address(&record.session_id))];
     if let Some(name) = &record.display_name {
         let mut text: String = name.chars().take(256).collect();
         if text.len() < name.len() {
@@ -46,7 +47,7 @@ pub(crate) fn render(
     if let Some(origin) = &record.origin {
         lines.push(format!(
             "Parent session ID: {}",
-            quoted(origin.parent_session_id.as_str())
+            address(&origin.parent_session_id)
         ));
         if let SubagentOriginAgent::Profile { profile_id, .. } = &origin.agent {
             lines.push(format!("Profile: {}", quoted(profile_id)));
@@ -55,10 +56,10 @@ pub(crate) fn render(
     if record.engine == SessionEngine::Core {
         match (&record.display_name, record.display_name_source) {
             (None, _) => lines.push(format!(
-                "\nOnce the purpose of this session is clear, use {SESSION_RENAME_TOOL_NAME} to give it a short, descriptive name."
+                "\nOnce the purpose of this session is clear, use {AGENT_RENAME_TOOL_NAME} to give it a short, descriptive name."
             )),
             (Some(_), Some(DisplayNameSource::Agent)) => lines.push(format!(
-                "\nIf the session's purpose becomes clearer or the main topic changes, consider using {SESSION_RENAME_TOOL_NAME} to give it a more accurate name."
+                "\nIf the session's purpose becomes clearer or the main topic changes, consider using {AGENT_RENAME_TOOL_NAME} to give it a more accurate name."
             )),
             _ => {}
         }
@@ -71,6 +72,9 @@ mod tests {
     use super::*;
     use api::{Attribution, ResourceAccessSummary, Visibility};
     use harness::storage::{SessionOrigin, SessionOriginKind};
+    fn render(record: &SessionRecord, access: Option<&api::ResourceAccessSummary>) -> String {
+        render_with_handles(&Default::default(), record, access)
+    }
     fn record() -> SessionRecord {
         serde_json::from_value(serde_json::json!({
             "session_id":"session_1", "retention_root_session_id":"session_1",
@@ -85,11 +89,11 @@ mod tests {
         let unnamed = render(&record, None);
         assert_eq!(
             unnamed,
-            "Session ID: \"session_1\"\nName: (unset)\n\nOnce the purpose of this session is clear, use session_rename to give it a short, descriptive name."
+            "Session ID: \"session_1\"\nName: (unset)\n\nOnce the purpose of this session is clear, use agent_rename to give it a short, descriptive name."
         );
         record.display_name = Some("Release review".into());
         record.display_name_source = Some(DisplayNameSource::Agent);
-        assert!(render(&record, None).contains("session_rename"));
+        assert!(render(&record, None).contains("agent_rename"));
         record.display_name_source = Some(DisplayNameSource::User);
         assert_eq!(
             render(&record, None),
@@ -97,7 +101,7 @@ mod tests {
         );
         for source in [Some(DisplayNameSource::System), None] {
             record.display_name_source = source;
-            assert!(!render(&record, None).contains("session_rename"));
+            assert!(!render(&record, None).contains("agent_rename"));
         }
         record.display_name = None;
         record.display_name_source = None;
@@ -127,7 +131,7 @@ mod tests {
         }
         record.display_name = Some("Review".into());
         record.display_name_source = Some(DisplayNameSource::Agent);
-        assert!(!render(&record, None).contains("session_rename"));
+        assert!(!render(&record, None).contains("agent_rename"));
     }
 
     #[test]
@@ -157,7 +161,17 @@ mod tests {
         let identity = render(&record, Some(&access));
         assert_eq!(
             identity,
-            "Session ID: \"session_1\"\nName: \"Review\\nNamed by: user\"\nNamed by: agent\nRoot creator: \"actor_1\"\nVisibility: universe\nParent session ID: \"parent_1\"\nProfile: \"reviewer\"\n\nIf the session's purpose becomes clearer or the main topic changes, consider using session_rename to give it a more accurate name."
+            "Session ID: \"session_1\"\nName: \"Review\\nNamed by: user\"\nNamed by: agent\nRoot creator: \"actor_1\"\nVisibility: universe\nParent session ID: \"parent_1\"\nProfile: \"reviewer\"\n\nIf the session's purpose becomes clearer or the main topic changes, consider using agent_rename to give it a more accurate name."
+        );
+        let names = std::collections::BTreeMap::from([
+            ("session_1".to_owned(), "@s2".to_owned()),
+            ("parent_1".to_owned(), "@s1".to_owned()),
+        ]);
+        assert_eq!(
+            render_with_handles(&names, &record, Some(&access)),
+            identity
+                .replace("session_1", "@s2")
+                .replace("parent_1", "@s1")
         );
         record.display_name = Some("🎈".repeat(4096));
         let identity = render(&record, None);

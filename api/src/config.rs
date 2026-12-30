@@ -26,9 +26,12 @@ pub struct AgentConfig {
     /// of the runs, and the model is told.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
-    /// Profiles that the agent can delegate work to.
+    /// Which agents it can start and reach.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<Subagents>,
+    pub agents: Option<Agents>,
+    /// What it can look up in its universe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe: Option<UniverseLookup>,
     /// What Lightspeed itself brings.
     #[serde(default, skip_serializing_if = "Tools::is_default")]
     pub tools: Tools,
@@ -141,9 +144,6 @@ pub struct EnvironmentUse {
     /// open browser page, until it has been unused for a while.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp_servers: bool,
-    /// Offer the agents that are installed on the machine as sub-agents. Needs `exec`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub agents: bool,
 }
 
 /// What an agent may do on its machine, an ordered ladder: `edit` adds file editing to
@@ -193,15 +193,67 @@ pub enum WorkspaceAccess {
     Edit,
 }
 
-/// Grants `agent_run` and `agent_delegate` over the listed profiles, and limits all
-/// delegated work, also that of agents on the machine. Every outstanding assignment counts
-/// against the root session's limit. Nested grants can only narrow the limits.
+/// Entries of one kind: `"all"`, or a list of IDs. An ID that doesn't exist is no error,
+/// because a list outlives what it names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Selection {
+    All(SelectAll),
+    Listed(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SelectAll {
+    All,
+}
+
+impl Selection {
+    pub const ALL: Self = Self::All(SelectAll::All);
+
+    /// Whether nothing is selected.
+    pub fn is_none(&self) -> bool {
+        self.listed().is_some_and(<[String]>::is_empty)
+    }
+
+    /// The IDs, unless everything is selected.
+    pub fn listed(&self) -> Option<&[String]> {
+        match self {
+            Self::All(_) => None,
+            Self::Listed(ids) => Some(ids),
+        }
+    }
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Self::Listed(Vec::new())
+    }
+}
+
+/// The agents that an agent can start and reach. Those that it starts are its children: they
+/// close with it, and it can give them more work. Every open assignment counts against the
+/// limit of the root session. A child can't have higher limits than its parent.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Subagents {
-    /// IDs of profiles.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub agents: Vec<ProfileId>,
+pub struct Agents {
+    /// Profiles that it can start.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub profiles: Selection,
+    /// Agents that are installed on machines, by their names, such as `codex`. It can start
+    /// them on its own machine and on those in `universe.environments`.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub installed: Selection,
+    /// `"all"`: it can also list, read and message sessions beyond its own tree that are
+    /// shared with the universe. Private sessions stay hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<SelectAll>,
+    /// Lets it write the configuration of its children, with anything that the universe has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configure: bool,
+    /// Lets it change its own configuration, from its next run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configure_self: bool,
     /// A child at depth `d` may spawn only while `d + 1 <= maxDepth`. 2 unless given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_depth: Option<u32>,
@@ -211,6 +263,20 @@ pub struct Subagents {
     /// Deadline for each run of a child in milliseconds. No limit unless given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_timeout_ms: Option<u64>,
+}
+
+/// What an agent can find with `universe_list` and `universe_read`. Profiles follow from
+/// `agents.profiles`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UniverseLookup {
+    /// Environments that it can find and choose for its children. Its own always counts.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub environments: Selection,
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub mcp_servers: Selection,
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub workspaces: Selection,
 }
 
 /// What Lightspeed itself brings. Each is off unless named.
@@ -275,7 +341,9 @@ pub struct ActiveConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_servers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagents: Option<Subagents>,
+    pub agents: Option<Agents>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe: Option<UniverseLookup>,
     #[serde(default, skip_serializing_if = "Tools::is_default")]
     pub tools: Tools,
 }

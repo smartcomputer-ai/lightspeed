@@ -193,7 +193,6 @@ impl SessionPreparationService {
             self.validate_chosen_machine(&environment.id()).await?;
         }
         self.validate_attached_workspaces(config).await?;
-        self.validate_subagent_profiles(config, held).await?;
         // Also finds servers that can't be used together.
         let inventory = self.mcp_inventory(config).await?;
         let refused = inventory.unavailable.into_iter().find(|server| {
@@ -222,35 +221,6 @@ impl SessionPreparationService {
                 }
                 _ => error,
             })
-    }
-
-    /// The list says whom the agent may delegate to, so an unknown profile is a mistake in
-    /// it. One that the session has already may have been deleted since.
-    async fn validate_subagent_profiles(
-        &self,
-        config: &SessionConfig,
-        held: Option<&SessionConfig>,
-    ) -> Result<(), AgentApiError> {
-        fn agents(config: &SessionConfig) -> impl Iterator<Item = &String> {
-            config.subagents.iter().flat_map(|grant| &grant.agents)
-        }
-        for agent in agents(config)
-            .filter(|agent| !held.is_some_and(|held| agents(held).any(|held| held == *agent)))
-        {
-            let profile_id = api::ProfileId::try_new(agent.clone())
-                .map_err(|error| AgentApiError::invalid_request(error.to_string()))?;
-            self.store
-                .read_agent_profile(&profile_id)
-                .await
-                .map_err(profiles::map_profile_error)
-                .map_err(|error| match error.kind {
-                    AgentApiErrorKind::NotFound => AgentApiError::invalid_request(format!(
-                        "the profile of a sub-agent does not exist: {agent}"
-                    )),
-                    _ => error,
-                })?;
-        }
-        Ok(())
     }
 
     /// What a run that starts finds newer than what its session has. Without a change, this
@@ -615,6 +585,56 @@ impl GatewayAgentApi {
             .await
             .map_err(map_session_config_error)?;
         Ok(record.and_then(|record| record.source.session_profile()))
+    }
+
+    /// The place chosen for the next run, including any defaults from the chosen
+    /// profile. A missing choice can mean that the active machine was cleared.
+    pub(super) async fn chosen_agent_environment(
+        &self,
+        session_id: &SessionId,
+        expected_revision: Option<u64>,
+    ) -> Result<(u64, Option<api::SessionEnvironment>), AgentApiError> {
+        let record = self
+            .store
+            .read_session_config(session_id)
+            .await
+            .map_err(map_session_config_error)?
+            .ok_or_else(|| {
+                AgentApiError::not_found(format!("no config for session {session_id}"))
+            })?;
+        if let Some(expected) = expected_revision
+            && expected != record.revision
+        {
+            return Err(map_session_config_error(
+                SessionConfigError::RevisionConflict {
+                    session_id: session_id.clone(),
+                    expected,
+                    actual: record.revision,
+                },
+            ));
+        }
+        let followed = match &record.source {
+            // Even a deleted profile has a last revision for its followers.
+            SessionSource::Profile { revision: None, .. } => self
+                .store
+                .wanted_revisions(session_id)
+                .await
+                .map_err(map_session_config_error)?
+                .filter(|wanted| wanted.config_revision == record.revision)
+                .and_then(|wanted| wanted.profile_revision),
+            _ => None,
+        };
+        let document = self
+            .preparation_service()
+            .config_document(&record.source, followed)
+            .await?;
+        let environment = document.config.environment_use.and_then(|_| {
+            ::profiles::resolve_environment(
+                document.environment.as_ref(),
+                record.environment.as_ref(),
+            )
+        });
+        Ok((record.revision, environment))
     }
 
     /// The revision of the session's own row.

@@ -39,7 +39,7 @@ async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Resu
     run_with_live_worker(activities, |client, task_queue, session_id| async move {
         let store = pg_store_from_env().await?;
         support::live::seed_agent_default(&store, &openai_live_model()).await?;
-        let api = GatewayAgentApi::builder(client, store)
+        let api = GatewayAgentApi::builder(client, store.clone())
             .with_task_queue(task_queue)
             .build();
         let mut context = RequestContext::local(api::AccessScope::Universe {
@@ -66,6 +66,10 @@ async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Resu
                 integration: None,
             })
             .await?;
+            let allocated: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM resource_handles WHERE universe_id = $1 AND kind = 's' AND resource_id = $2)"
+            ).bind(store.config().universe_id).bind(&id).fetch_one(store.pool()).await?;
+            assert!(!allocated, "API creation alone does not allocate a handle");
             let mut first = None;
             for step in 0..4 {
                 if step == 2 {
@@ -104,8 +108,11 @@ async fn temporal_live_session_identity_appends_only_on_change() -> anyhow::Resu
                     .text
                     .as_deref()
                     .expect("identity catalog");
+                let handle = store.resource_handle(store_pg::HandleKind::Session, &id).await?;
+                assert_eq!(view.id, id);
                 assert!(
-                    text.contains(&id) && text.contains("Named by: user") && text.contains("alice"),
+                    text.contains(&format!("Session ID: \"{handle}\"")) && !text.contains(&id)
+                    && text.contains("Named by: user") && text.contains("alice"),
                     "{text}"
                 );
                 assert_eq!(text.contains("New review"), step >= 2);

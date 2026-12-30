@@ -33,7 +33,9 @@ fn config(case: &str, api: &ProviderApiKind, code_mode: bool) -> ToolsetConfig {
         }
         "workflow" => {
             config.agent_message = true;
-            config.session_rename = true;
+            config.agent_self = true;
+            config.agent_configure = true;
+            config.universe = true;
             config.agent_close = true;
             config.concurrency.enabled = true;
             config.concurrency.timer = true;
@@ -48,7 +50,7 @@ fn registered(case: &str, api: &ProviderApiKind, code_mode: bool) -> Vec<ToolSpe
     let mut registered =
         tools::toolset::register_toolset(&config(case, api, code_mode)).expect("registrations");
     if case == "workflow" {
-        for id in ["subagent.run", "subagent.delegate"] {
+        for id in ["agent.start", "agent.assign"] {
             let tool = tools::definitions::register(
                 id,
                 Default::default(),
@@ -172,7 +174,7 @@ async fn anthropic_builtin_inputs_avoid_top_level_combinators_with_and_without_c
                 }
                 if matches!(
                     tool["name"].as_str(),
-                    Some("blob_put" | "Write" | "write_file")
+                    Some("blob_put" | "Write" | "write_file" | "agent_start" | "agent_configure")
                 ) {
                     assert!(
                         tool["description"]

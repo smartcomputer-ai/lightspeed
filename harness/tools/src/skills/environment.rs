@@ -37,6 +37,8 @@ pub struct EnvironmentSkill {
 pub struct EnvironmentSkillCatalog {
     pub catalog_id: String,
     pub environment_id: String,
+    #[serde(skip)]
+    pub handle: Option<String>,
     pub availability: EnvironmentSkillAvailability,
     pub skills: Vec<EnvironmentSkill>,
     /// Stable per-file parsing diagnostics; scan accounting is kept outside this snapshot.
@@ -60,6 +62,7 @@ impl EnvironmentSkillCatalog {
         Self {
             catalog_id: "environment".into(),
             environment_id: environment_id.into(),
+            handle: None,
             availability: EnvironmentSkillAvailability::Unavailable,
             skills: vec![],
             warnings: vec![],
@@ -230,7 +233,7 @@ pub async fn publish_environment_skill_catalog(
         .await?;
     let mut text = format!(
         "Skills discovered on {}. Read SKILL.md with environment file tools; run bundled scripts with process tools on this environment. Paths reflect the last discovery; file tools read their current contents.\n",
-        crate::environment::handles::environment_handle(&catalog.environment_id)
+        catalog.handle.as_deref().unwrap_or(&catalog.environment_id)
     );
     if catalog.skills.is_empty() {
         text.push_str("No skills have been discovered.\n");

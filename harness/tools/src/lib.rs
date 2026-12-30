@@ -4,9 +4,14 @@
 //! and protocol/runtime adapters. The deterministic `harness` core stays
 //! independent from this crate.
 
+mod agent_catalog_text;
 pub mod agent_close;
+pub mod agent_configure;
 pub mod agent_list;
 pub mod agent_message;
+pub mod agent_read;
+pub mod agent_rename;
+pub mod agents;
 pub mod arguments;
 pub mod ask_user;
 pub mod attachments;
@@ -26,13 +31,15 @@ pub mod fs;
 pub mod limits;
 pub mod prompts;
 pub mod runtime;
-pub mod session_rename;
 pub mod skills;
-mod subagent_catalog_text;
-pub mod subagents;
 pub mod toolset;
+pub mod universe;
 pub mod untrusted;
 pub mod web;
 pub mod workflow_tool;
 
 pub use error::{ToolError, ToolResult};
+
+// Keep existing Rust imports working.
+#[doc(hidden)]
+pub use agents as subagents;

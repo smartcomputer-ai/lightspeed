@@ -1,4 +1,4 @@
-//! Exercise passive delivery and user steering while a parent is joining its child.
+//! Exercise passive delivery and user steering while a parent awaits its child.
 use super::*;
 use harness::ContextEntrySource;
 use serde_json::json;
@@ -9,7 +9,7 @@ const STEERING: &str = "Keep the release date private and tell the reviewer to c
 const FORWARDED: &str = "Please check the indexes.";
 
 pub(super) async fn generate(
-    llm: &SubagentScriptedLlm,
+    llm: &ScriptedAgentLlm,
     request: &LlmGenerationRequest,
     gate: &Notify,
 ) -> Result<LlmGenerationResult, CoreAgentIoError> {
@@ -39,13 +39,24 @@ pub(super) async fn generate(
         }
     }
 
+    if brief == "HOLD_QUEUE" {
+        gate.notified().await;
+        return llm.final_result(request, "released".into()).await;
+    }
+    if let Some(call) = brief.strip_prefix("CALL ") {
+        return session_tools::generate(llm, request, call).await;
+    }
     let call = if let Some(profile) = brief.strip_prefix("REVIEW_WITH_NOTES ") {
         match results.as_slice() {
             [] => (
-                AGENT_RUN_TOOL_NAME,
-                json!({"agent":profile, "input":"REPORT_FINDING"}),
+                AGENT_START_TOOL_NAME,
+                json!({"profile":profile, "input":"REPORT_FINDING"}),
             ),
-            [review] => {
+            [started] => {
+                let promise = parse_reply_promise(started).ok_or_else(|| io_error(started))?;
+                (AWAIT_TOOL_NAME, json!({"promises":[promise], "mode":"all"}))
+            }
+            [started, _] => {
                 if !steering.iter().any(|text| text == STEERING)
                     || !notes.iter().any(|text| text.contains(FINDING))
                 {
@@ -53,13 +64,13 @@ pub(super) async fn generate(
                         "parent must receive both user steering and the child's note",
                     ));
                 }
-                let result: serde_json::Value = serde_json::from_str(review).map_err(io_error)?;
+                let result: serde_json::Value = serde_json::from_str(started).map_err(io_error)?;
                 let child = result["session_id"]
                     .as_str()
-                    .ok_or_else(|| io_error(review))?;
+                    .ok_or_else(|| io_error(started))?;
                 ("agent_message", json!({"to":child,"text":FORWARDED}))
             }
-            [_, receipt] => return llm.final_result(request, receipt.clone()).await,
+            [_, _, receipt] => return llm.final_result(request, receipt.clone()).await,
             _ => return Err(io_error("unexpected extra parent tool call")),
         }
     } else if brief == "REPORT_FINDING" {
@@ -94,14 +105,14 @@ async fn parent_and_child_exchange_notes_without_waking_or_forwarding_steering()
     let _lock = LIVE_TEST_LOCK.lock().await;
     require_storage_live_env()?;
     let gate = Arc::new(Notify::new());
-    run_with_subagent_gateway(
+    run_with_agent_gateway(
         SubagentWaitPolicy::default(),
         None,
         Some(WorkerHook::Messages(gate.clone())),
         support::live::LIVE_TEST_BUDGET,
         move |client, parent, api, _, sessions, model| async move {
             let profile = create_child_profile(&api).await?;
-            let first = start_subagent_parent(
+            let first = start_parent(
                 &api,
                 &parent,
                 &model,
@@ -120,7 +131,7 @@ async fn parent_and_child_exchange_notes_without_waking_or_forwarding_steering()
             .await?;
             let mut cleanup = vec![parent];
             cleanup.extend(ids.into_iter().map(|c| c.session_id));
-            cleanup_subagent_test(&client, &api, profile, &cleanup).await;
+            cleanup_agent_test(&client, &api, profile, &cleanup).await;
             scenario
         },
     )
@@ -155,7 +166,7 @@ async fn check_message_exchange(
         .await?;
     anyhow::ensure!(
         steered.run.status == api::RunStatus::Parked,
-        "joined parent woke before its child completed"
+        "awaiting parent woke before its child completed"
     );
     gate.notify_one();
     let answer = wait_for_terminal_run(api, parent, first).await?;
@@ -165,7 +176,10 @@ async fn check_message_exchange(
         anyhow::bail!("expected one child")
     };
     let child = &child.session_id;
-    let receipt = format!("Message recorded in {child} for the next model step.");
+    let receipt = format!(
+        "Message recorded in {} for the next model step.",
+        session_handle(child).await?
+    );
     anyhow::ensure!(
         final_assistant_text(&answer) == Some(receipt.as_str()),
         "{answer:?}"

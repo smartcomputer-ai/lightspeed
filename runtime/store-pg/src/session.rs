@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use harness::storage::{DisplayNameSource, SessionActivity, SessionEngine};
+use harness::storage::{AssignmentEvent, DisplayNameSource, SessionActivity, SessionEngine};
 use harness::{
     BlobRef, event_kind,
     session::{
@@ -15,8 +15,8 @@ use harness::{
         DeleteClosedSessionsResult, ListSessions, ReadRunRecordEntries, ReadSessionEventRange,
         ReadSessionEvents, RetentionRootCursor, SessionCheckpoint, SessionLifecycleStatus,
         SessionListCursor, SessionListPage, SessionOrigin, SessionPage, SessionRecord,
-        SessionStore, SessionStoreError, check_origin_limits, event_blob_roots,
-        largest_safe_fork_seq, lifecycle_at_fork, validate_fork_point,
+        SessionStore, SessionStoreError, assignment_event, check_origin_limits, event_blob_roots,
+        is_terminal_run_entry, largest_safe_fork_seq, lifecycle_at_fork, validate_fork_point,
     },
 };
 use profiles::NewSessionConfig;
@@ -50,7 +50,7 @@ const SESSION_COLUMNS: &str = r#"
     source_session_id,
     source_seq,
     origin_json,
-    origin_root_session_id,
+    root_session_id,
     origin_parent_session_id,
     created_at_ms,
     updated_at_ms
@@ -178,11 +178,20 @@ impl PgStore {
         let (record, committed) =
             append_events_in_tx(tx, self.config.universe_id, record, request.events).await?;
 
-        let descendants = if closed_before != record.closed_at_ms {
+        let closed = closed_before != record.closed_at_ms;
+        let descendants = if closed {
             bump_retention_descendants(tx, self.config.universe_id, &record).await?
         } else {
             Vec::new()
         };
+        release_ended_assignments(
+            tx,
+            self.config.universe_id,
+            &record.session_id,
+            &committed,
+            closed,
+        )
+        .await?;
         let bot_id = if bot_activity_before != (record.activity, record.lifecycle_status) {
             session_bot_in_tx(tx, self.config.universe_id, &record.session_id).await?
         } else {
@@ -535,7 +544,7 @@ impl PgStore {
               {access_predicate}
               AND ($9::boolean IS NULL OR COALESCE(r.lifecycle_controlled, s.lifecycle_controlled) = $9)
               AND (cardinality($10::text[]) = 0
-                   OR COALESCE(s.origin_root_session_id, s.session_id) = ANY($10))
+                   OR s.root_session_id = ANY($10))
               {metadata_predicate}
               {profile_predicate}
             ORDER BY s.updated_at_ms DESC, s.session_id DESC
@@ -706,7 +715,7 @@ impl PgStore {
                 session_id,
                 display_name,
                 origin_json,
-                origin_root_session_id,
+                root_session_id,
                 origin_parent_session_id,
                 retention_root_session_id,
                 delete_after_close_ms,
@@ -724,7 +733,13 @@ impl PgStore {
             .bind(request.session_id.as_str())
             .bind(request.display_name.as_deref())
             .bind(origin_columns.json)
-            .bind(origin_columns.root_session_id)
+            .bind(
+                request
+                    .origin
+                    .as_ref()
+                    .map_or(&request.session_id, |origin| &origin.root_session_id)
+                    .as_str(),
+            )
             .bind(origin_columns.parent_session_id)
             .bind(retention_root_session_id.as_str())
             .bind(optional_u64_to_i64(
@@ -799,7 +814,8 @@ impl PgStore {
             session_id: child_id.clone(),
         };
         let replay = sqlx::query(
-            "SELECT parent_session_id, child_session_id, submission_id, released FROM session_subagent_delegations
+            "SELECT caller_session_id, target_session_id, submission_id, released AND run_id IS NULL AS given_up
+             FROM session_assignments
              WHERE universe_id = $1 AND execution_id = $2",
         )
         .bind(self.config.universe_id)
@@ -808,11 +824,12 @@ impl PgStore {
         .await
         .map_err(|error| session_sql_error("read assignment claim", error))?;
         if replay.as_ref().is_some_and(|row| {
-            row.get::<bool, _>("released")
+            // Accepted work cannot start twice, so its retry only finds the child again.
+            row.get::<bool, _>("given_up")
                 || row.get::<Option<String>, _>("submission_id").as_deref()
                     != Some(claim.submission_id.as_str())
-                || row.get::<String, _>("parent_session_id") != origin.parent_session_id.as_str()
-                || row.get::<Option<String>, _>("child_session_id").as_deref()
+                || row.get::<String, _>("caller_session_id") != origin.parent_session_id.as_str()
+                || row.get::<Option<String>, _>("target_session_id").as_deref()
                     != Some(child_id.as_str())
         }) {
             return Err(denied());
@@ -856,14 +873,16 @@ impl PgStore {
             active_assignments_in_tx(tx, self.config.universe_id, &origin.root_session_id).await?;
         check_origin_limits(origin, Some(busy))?;
         let inserted = sqlx::query(
-            "INSERT INTO session_subagent_delegations (universe_id, execution_id, parent_session_id, child_session_id, submission_id)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING"
+            "INSERT INTO session_assignments
+                 (universe_id, execution_id, caller_session_id, target_session_id, submission_id, caller_root_session_id)
+             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
         )
         .bind(self.config.universe_id)
         .bind(claim.execution_id)
         .bind(origin.parent_session_id.as_str())
         .bind(child_id.as_str())
         .bind(claim.submission_id.as_str())
+        .bind(origin.root_session_id.as_str())
         .execute(&mut **tx)
         .await
         .map_err(|error| session_sql_error("claim subagent assignment", error))?;
@@ -913,8 +932,9 @@ impl SessionStore for PgStore {
         execution_id: &str,
     ) -> Result<Option<SessionId>, SessionStoreError> {
         let id: Option<String> = sqlx::query_scalar(
-            "SELECT child_session_id FROM session_subagent_delegations
-             WHERE universe_id = $1 AND execution_id = $2 AND NOT released",
+            "SELECT target_session_id FROM session_assignments
+             WHERE universe_id = $1 AND execution_id = $2 AND (NOT released OR run_id IS NOT NULL)
+               AND target_session_id IS NOT NULL",
         )
         .bind(self.config.universe_id)
         .bind(execution_id)
@@ -929,8 +949,8 @@ impl SessionStore for PgStore {
         child_session_id: &SessionId,
     ) -> Result<bool, SessionStoreError> {
         sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM session_subagent_delegations
-             WHERE universe_id = $1 AND child_session_id = $2 AND NOT released)",
+            "SELECT EXISTS(SELECT 1 FROM session_assignments
+             WHERE universe_id = $1 AND target_session_id = $2 AND NOT released)",
         )
         .bind(self.config.universe_id)
         .bind(child_session_id.as_str())
@@ -949,29 +969,32 @@ impl SessionStore for PgStore {
             .begin()
             .await
             .map_err(|e| session_sql_error("begin assignment release", e))?;
-        match lock_session_catalog(
-            &mut tx,
-            self.config.universe_id,
-            parent_session_id,
-            "lock assignment owner",
+        // Wait for a claim in progress, which locks its caller before it writes the row. A
+        // deleted caller still has a row until it is purged, and with it go its assignments.
+        let root_session_id: Option<String> = sqlx::query_scalar(
+            "SELECT root_session_id FROM sessions WHERE universe_id = $1 AND session_id = $2
+             FOR KEY SHARE",
         )
+        .bind(self.config.universe_id)
+        .bind(parent_session_id.as_str())
+        .fetch_optional(&mut *tx)
         .await
-        {
-            Err(SessionStoreError::SessionNotFound { .. }) => return Ok(None),
-            other => {
-                other?;
-            }
-        }
+        .map_err(|error| session_sql_error("lock assignment owner", error))?;
+        let Some(root_session_id) = root_session_id else {
+            return Ok(None);
+        };
         let id: Option<Option<String>> = sqlx::query_scalar(
-            "INSERT INTO session_subagent_delegations (universe_id, execution_id, parent_session_id, released)
-             VALUES ($1, $2, $3, true)
+            "INSERT INTO session_assignments
+                 (universe_id, execution_id, caller_session_id, caller_root_session_id, released)
+             VALUES ($1, $2, $3, $4, true)
              ON CONFLICT (universe_id, execution_id) DO UPDATE SET released = true
-             WHERE session_subagent_delegations.parent_session_id = EXCLUDED.parent_session_id
-             RETURNING child_session_id"
+             WHERE session_assignments.caller_session_id = EXCLUDED.caller_session_id
+             RETURNING target_session_id",
         )
         .bind(self.config.universe_id)
         .bind(execution_id)
         .bind(parent_session_id.as_str())
+        .bind(root_session_id)
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| session_sql_error("release assignment", error))?;
@@ -1298,8 +1321,8 @@ impl SessionStore for PgStore {
         let bot_id = session_bot_in_tx(&mut tx, self.config.universe_id, session_id).await?;
         // Preserve the fence for a late prepare if its unopened child is discarded.
         sqlx::query(
-            "UPDATE session_subagent_delegations SET child_session_id = NULL, released = true
-             WHERE universe_id = $1 AND child_session_id = $2",
+            "UPDATE session_assignments SET target_session_id = NULL, released = true
+             WHERE universe_id = $1 AND target_session_id = $2",
         )
         .bind(self.config.universe_id)
         .bind(session_id.as_str())
@@ -1362,10 +1385,11 @@ impl SessionStore for PgStore {
                 source_session_id,
                 source_seq,
                 retention_root_session_id,
+                root_session_id,
                 created_at_ms,
                 updated_at_ms
             )
-            VALUES ($1, $2, $3, NULL, $2, $4, $4)
+            VALUES ($1, $2, $3, NULL, $2, $2, $4, $4)
             ON CONFLICT (universe_id, session_id) DO NOTHING
             RETURNING {SESSION_COLUMNS}, {SESSION_SUMMARY}
             "#,
@@ -1499,9 +1523,10 @@ impl SessionStore for PgStore {
                 source_session_id,
                 source_seq,
                 created_at_ms,
-                updated_at_ms
+                updated_at_ms,
+                root_session_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11, $2)
             ON CONFLICT (universe_id, session_id) DO NOTHING
             RETURNING {SESSION_COLUMNS}, {SESSION_SUMMARY}
             "#,
@@ -2194,7 +2219,6 @@ fn session_origin_from_row(
 /// two denormalized keys the queries need; all `None` for a root.
 struct OriginColumns {
     json: Option<serde_json::Value>,
-    root_session_id: Option<String>,
     parent_session_id: Option<String>,
 }
 
@@ -2203,7 +2227,6 @@ impl OriginColumns {
         let Some(origin) = origin else {
             return Ok(Self {
                 json: None,
-                root_session_id: None,
                 parent_session_id: None,
             });
         };
@@ -2213,33 +2236,97 @@ impl OriginColumns {
                     message: format!("encode session origin: {error}"),
                 })?,
             ),
-            root_session_id: Some(origin.root_session_id.as_str().to_owned()),
             parent_session_id: Some(origin.parent_session_id.as_str().to_owned()),
         })
     }
 }
 
-/// Slots held in the tree. A closed child runs nothing, so a slot its execution
-/// never released (one terminated with its workflow) heals when the child closes.
+/// Slots held in the tree that gave the work.
 async fn active_assignments_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     universe_id: Uuid,
     root_session_id: &SessionId,
 ) -> Result<u64, SessionStoreError> {
     let busy: i64 = sqlx::query_scalar(
-        r#"
-        SELECT count(*) FROM session_subagent_delegations a
-        JOIN sessions s ON s.universe_id = a.universe_id AND s.session_id = a.child_session_id
-        WHERE s.universe_id = $1 AND s.origin_root_session_id = $2 AND s.deleted_at_ms IS NULL
-          AND s.lifecycle_status <> 'closed' AND NOT a.released
-        "#,
+        "SELECT count(*) FROM session_assignments
+         WHERE universe_id = $1 AND caller_root_session_id = $2 AND NOT released",
     )
     .bind(universe_id)
     .bind(root_session_id.as_str())
     .fetch_one(&mut **tx)
     .await
-    .map_err(|error| session_sql_error("count outstanding subagent assignments", error))?;
+    .map_err(|error| session_sql_error("count outstanding assignments", error))?;
     Ok(u64::try_from(busy).unwrap_or(u64::MAX))
+}
+
+/// Take claimed work. If the claim was given up first, the work must not start. If this
+/// wins, whoever gives it up afterwards finds the accepted run.
+async fn accept_assignment(
+    tx: &mut Transaction<'_, Postgres>,
+    universe_id: Uuid,
+    session_id: &SessionId,
+    submission_id: &harness::SubmissionId,
+    run_id: u64,
+) -> Result<(), SessionStoreError> {
+    let accepted = sqlx::query(
+        "UPDATE session_assignments SET run_id = $4
+         WHERE universe_id = $1 AND target_session_id = $2 AND submission_id = $3 AND NOT released",
+    )
+    .bind(universe_id)
+    .bind(session_id.as_str())
+    .bind(submission_id.as_str())
+    .bind(u64_to_i64(run_id, "assignment run ID")?)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| session_sql_error("accept assignment", error))?;
+    if accepted.rows_affected() == 0 {
+        return Err(SessionStoreError::SubagentAssignmentConflict {
+            session_id: session_id.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// Ended runs release their assignments, and a closed session all that it gave or got.
+/// Both sides can close at once, so rows are locked in one order. Any session row that the
+/// transaction still needs has to be locked before.
+async fn release_ended_assignments(
+    tx: &mut Transaction<'_, Postgres>,
+    universe_id: Uuid,
+    session_id: &SessionId,
+    committed: &[StoredSessionEntry],
+    closed: bool,
+) -> Result<(), SessionStoreError> {
+    let mut ended_runs = Vec::new();
+    for entry in committed {
+        if is_terminal_run_entry(entry)
+            && let Some(AssignmentEvent::Ended { run_id }) = assignment_event(&entry.event)?
+        {
+            ended_runs.push(u64_to_i64(run_id, "ended run ID")?);
+        }
+    }
+    if ended_runs.is_empty() && !closed {
+        return Ok(());
+    }
+    sqlx::query(
+        "WITH ended AS (
+             SELECT execution_id FROM session_assignments
+             WHERE universe_id = $1 AND NOT released
+               AND ((target_session_id = $2 AND ($4 OR run_id = ANY($3)))
+                 OR ($4 AND caller_session_id = $2))
+             ORDER BY execution_id FOR UPDATE
+         )
+         UPDATE session_assignments a SET released = true FROM ended
+         WHERE a.universe_id = $1 AND a.execution_id = ended.execution_id",
+    )
+    .bind(universe_id)
+    .bind(session_id.as_str())
+    .bind(&ended_runs)
+    .bind(closed)
+    .execute(&mut **tx)
+    .await
+    .map_err(|error| session_sql_error("release ended assignments", error))?;
+    Ok(())
 }
 
 fn session_lifecycle_status_str(status: SessionLifecycleStatus) -> &'static str {
@@ -2416,26 +2503,12 @@ async fn append_events_in_tx(
                 message: "duplicate native submission ID".into(),
             });
         }
-        if record.origin.is_some()
-            && let Some(id) = harness::storage::accepted_submission(&event.event)?
+        if let Some(AssignmentEvent::Accepted {
+            run_id,
+            submission_id,
+        }) = assignment_event(&event.event)?
         {
-            // Take the lock even when the assignment is still active. If admission
-            // wins, a concurrent cancellation observes its committed run afterwards.
-            let released: Option<bool> = sqlx::query_scalar(
-                "SELECT released FROM session_subagent_delegations
-                 WHERE universe_id = $1 AND child_session_id = $2 AND submission_id = $3 FOR UPDATE"
-            )
-            .bind(universe_id)
-            .bind(record.session_id.as_str())
-            .bind(id.as_str())
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|error| session_sql_error("fence subagent run admission", error))?;
-            if released == Some(true) {
-                return Err(SessionStoreError::SubagentAssignmentConflict {
-                    session_id: record.session_id.clone(),
-                });
-            }
+            accept_assignment(tx, universe_id, &record.session_id, &submission_id, run_id).await?;
         }
         let next_seq = EventSeq::new(
             record
@@ -2818,7 +2891,7 @@ impl PgStore {
         let bot_ids: Vec<String> = sqlx::query_scalar(
             "SELECT DISTINCT owner.bot_id FROM sessions s
              JOIN bot_sessions owner ON owner.universe_id = s.universe_id
-               AND owner.root_session_id = COALESCE(s.origin_root_session_id, s.session_id)
+               AND owner.root_session_id = s.root_session_id
              WHERE s.universe_id = $1 AND s.session_id = ANY($2)",
         )
         .bind(self.config.universe_id)
@@ -2956,7 +3029,7 @@ async fn session_bot_in_tx(
     sqlx::query_scalar(
         "SELECT owner.bot_id FROM sessions s
          LEFT JOIN bot_sessions owner ON owner.universe_id = s.universe_id
-           AND owner.root_session_id = COALESCE(s.origin_root_session_id, s.session_id)
+           AND owner.root_session_id = s.root_session_id
          WHERE s.universe_id = $1 AND s.session_id = $2",
     )
     .bind(universe_id)

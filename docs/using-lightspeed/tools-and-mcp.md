@@ -17,7 +17,8 @@ Each group of tools has an entry in the profile:
 | `workspaces` | Read and edit files in [workspaces](workspaces-and-skills.md), in a session without a machine. |
 | `environmentUse` | Work on a [machine](../environments/overview.md). Commands need `exec` access. |
 | `mcpServers` | Call tools of external MCP servers. |
-| `subagents` | [Delegate tasks](subagents-and-federation.md) to other profiles. |
+| `agents` | [Start other agents](subagents-and-federation.md) and work with them. |
+| `universe` | [Look up](subagents-and-federation.md#let-an-agent-look-things-up) machines, MCP servers and workspaces. |
 | `tools.webFetch`, `tools.webSearch` | Fetch pages and search the web. |
 | `tools.codeMode` | Combine tools in [JavaScript](code-mode.md), with loops and parallel calls. |
 | `tools.timers` | Wait for a time within a run. For repeated work, use a [bot's schedule](bots-and-triggers.md). |

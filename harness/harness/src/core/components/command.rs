@@ -10,6 +10,9 @@ use crate::{
     WorkflowToolDeclaration, WorkflowToolInvocationId,
 };
 
+/// Marks the run of an assignment. A store accepts it only while the assignment is
+/// claimed, so nothing else may use the prefix.
+pub const SUBAGENT_SUBMISSION_PREFIX: &str = "subagent_run_";
 pub const QUEUED_STEERING_SUBMISSION_PREFIX: &str = "internal:queued-steer:";
 
 /// A queued run can be converted only once, regardless of which target wins.

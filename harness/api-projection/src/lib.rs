@@ -2144,6 +2144,9 @@ fn attribution(value: Option<&harness::Attribution>) -> Option<api::Attribution>
         harness::Attribution::Internal { component, cause } => {
             api::Attribution::Internal { component, cause }
         }
+        harness::Attribution::Session { session_id, run_id } => {
+            api::Attribution::Session { session_id, run_id }
+        }
     })
 }
 
@@ -2518,7 +2521,6 @@ pub fn active_config_to_api(config: &SessionConfig) -> api::ActiveConfig {
                 instructions: environment_use.instructions,
                 skills: environment_use.skills,
                 mcp_servers: environment_use.mcp_servers,
-                agents: environment_use.agents,
             }
         }),
         workspaces: config
@@ -2541,16 +2543,26 @@ pub fn active_config_to_api(config: &SessionConfig) -> api::ActiveConfig {
                 skills: workspaces.skills,
             }),
         mcp_servers: config.mcp_servers.clone(),
-        subagents: config.subagents.as_ref().map(|subagents| api::Subagents {
-            agents: subagents
-                .agents
-                .iter()
-                .filter_map(|id| api::ProfileId::try_new(id.clone()).ok())
-                .collect(),
-            max_depth: Some(subagents.limits.max_depth),
-            max_concurrent: Some(subagents.limits.max_concurrent),
-            run_timeout_ms: subagents.limits.run_timeout_ms,
+        agents: config.agents.as_ref().map(|agents| api::Agents {
+            profiles: selection_to_api(&agents.profiles),
+            installed: selection_to_api(&agents.installed),
+            reach: agents
+                .reach
+                .map(|harness::SelectAll::All| api::SelectAll::All),
+            configure: agents.configure,
+            configure_self: agents.configure_self,
+            max_depth: Some(agents.limits.max_depth),
+            max_concurrent: Some(agents.limits.max_concurrent),
+            run_timeout_ms: agents.limits.run_timeout_ms,
         }),
+        universe: config
+            .universe
+            .as_ref()
+            .map(|universe| api::UniverseLookup {
+                environments: selection_to_api(&universe.environments),
+                mcp_servers: selection_to_api(&universe.mcp_servers),
+                workspaces: selection_to_api(&universe.workspaces),
+            }),
         tools: api::Tools {
             web_fetch: tools.web_fetch,
             web_search: tools.web_search.as_ref().map(|search| api::WebSearch {
@@ -2563,6 +2575,13 @@ pub fn active_config_to_api(config: &SessionConfig) -> api::ActiveConfig {
                 max_tool_calls: Some(code_mode.max_tool_calls),
             }),
         },
+    }
+}
+
+fn selection_to_api(selection: &harness::Selection) -> api::Selection {
+    match selection {
+        harness::Selection::All(_) => api::Selection::ALL,
+        harness::Selection::Listed(ids) => api::Selection::Listed(ids.clone()),
     }
 }
 
@@ -2634,6 +2653,11 @@ pub fn session_origin_to_api(
                         agent_id: external.agent_id.clone(),
                         environment_id: external.environment_id.clone(),
                     },
+                }
+            }
+            harness::storage::SubagentOriginAgent::Config { config_revision } => {
+                api::SubagentAgentPin::Config {
+                    config_revision: *config_revision,
                 }
             }
         },
@@ -3328,12 +3352,22 @@ fn tool_call_display(
                 .and_then(|json| first_string(json, &["shell_id", "handle", "id"])),
             detail: None,
         },
-        "agent_run" | "agent_delegate" => ToolCallDisplayView {
+        // Logs of older sessions still have agent_run, agent_delegate and session_rename.
+        "agent_start" | "agent_assign" | "agent_run" | "agent_delegate" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
             verb: "Delegate".to_owned(),
-            target: json
-                .as_ref()
-                .and_then(|json| first_string(json, &["agent", "child_session_id"])),
+            target: json.as_ref().and_then(|json| {
+                first_string(
+                    json,
+                    &[
+                        "profile",
+                        "installed_agent",
+                        "session_id",
+                        "agent",
+                        "child_session_id",
+                    ],
+                )
+            }),
             detail: json.as_ref().and_then(|json| {
                 first_string(json, &["label"])
                     .or_else(|| first_string(json, &["input"]).map(|input| summary_line(&input)))
@@ -3348,7 +3382,48 @@ fn tool_call_display(
                 .and_then(|json| first_string(json, &["text"]))
                 .map(|text| summary_line(&text)),
         },
-        "session_rename" => ToolCallDisplayView {
+        "agent_list" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "List agents".to_owned(),
+            target: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["query"])),
+            detail: None,
+        },
+        "agent_read" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "Read agent".to_owned(),
+            target: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["session_id"])),
+            detail: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["query", "run"])),
+        },
+        "agent_configure" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Agent,
+            verb: "Configure".to_owned(),
+            target: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["session_id"])),
+            detail: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["profile"])),
+        },
+        "universe_list" | "universe_read" => ToolCallDisplayView {
+            group: ToolCallDisplayGroup::Explore,
+            verb: if normalized == "universe_list" {
+                "Look up"
+            } else {
+                "Read"
+            }
+            .to_owned(),
+            target: json.as_ref().and_then(|json| first_string(json, &["kind"])),
+            detail: json
+                .as_ref()
+                .and_then(|json| first_string(json, &["id", "query"])),
+        },
+        "agent_rename" | "session_rename" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
             verb: "Rename session".to_owned(),
             target: json.as_ref().and_then(|json| first_string(json, &["name"])),
@@ -3359,7 +3434,7 @@ fn tool_call_display(
             verb: "Close".to_owned(),
             target: json
                 .as_ref()
-                .and_then(|json| first_string(json, &["child_session_id"])),
+                .and_then(|json| first_string(json, &["session_id", "child_session_id"])),
             detail: None,
         },
         "await" | "cancel" | "detach" => ToolCallDisplayView {
@@ -3719,6 +3794,16 @@ mod tests {
                 api::Attribution::Internal {
                     component: "controller".into(),
                     cause: "bot".into(),
+                },
+            ),
+            (
+                harness::Attribution::Session {
+                    session_id: "parent".into(),
+                    run_id: "run_1".into(),
+                },
+                api::Attribution::Session {
+                    session_id: "parent".into(),
+                    run_id: "run_1".into(),
                 },
             ),
         ] {
@@ -4250,8 +4335,8 @@ mod tests {
     fn subagent_calls_display_the_profile_and_the_brief() {
         let display = tool_call_display(
             None,
-            "agent_run",
-            r#"{"agent":"reviewer","input":"Review the diff on skills2.\n\nFocus on tests."}"#,
+            "agent_start",
+            r#"{"profile":"reviewer","input":"Review the diff on skills2.\n\nFocus on tests."}"#,
         )
         .expect("display");
         assert_eq!(display.group, ToolCallDisplayGroup::Agent);
@@ -4264,8 +4349,8 @@ mod tests {
 
         let display = tool_call_display(
             None,
-            "agent_delegate",
-            r#"{"child_session_id":"reviewer-child","input":"Check the updated diff"}"#,
+            "agent_assign",
+            r#"{"session_id":"reviewer-child","input":"Check the updated diff"}"#,
         )
         .expect("display");
         assert_eq!(display.group, ToolCallDisplayGroup::Agent);
@@ -4291,12 +4376,8 @@ mod tests {
         assert_eq!(display.target.as_deref(), Some("parent"));
         assert_eq!(display.detail.as_deref(), Some("Found the issue."));
 
-        let display = tool_call_display(
-            None,
-            "agent_close",
-            r#"{"child_session_id":"reviewer-child"}"#,
-        )
-        .expect("display");
+        let display = tool_call_display(None, "agent_close", r#"{"session_id":"reviewer-child"}"#)
+            .expect("display");
         assert_eq!(display.group, ToolCallDisplayGroup::Agent);
         assert_eq!(display.verb, "Close");
         assert_eq!(display.target.as_deref(), Some("reviewer-child"));
@@ -4727,9 +4808,9 @@ mod tests {
         )
         .expect("joined binding");
         let mut system_definition = binding.definition.clone();
-        system_definition.workflow_tool_id = harness::WorkflowToolId::new("subagent-run");
-        system_definition.semantic_type = "lightspeed.subagent.run.v1".to_owned();
-        system_definition.tool.id = harness::ToolId::new("subagent.run");
+        system_definition.workflow_tool_id = harness::WorkflowToolId::new("agent-start");
+        system_definition.semantic_type = "lightspeed.agent.start.v1".to_owned();
+        system_definition.tool.id = harness::ToolId::new("agent.start");
         system_definition.tool.kind = ToolKind::Builtin(Default::default());
         let system_binding = harness::WorkflowToolBinding::admit(
             universe_id,
@@ -6083,11 +6164,14 @@ mod tests {
                 instructions: true,
                 skills: false,
                 mcp_servers: true,
-                agents: false,
             }),
             mcp_servers: vec!["linear".to_owned()],
-            subagents: Some(harness::SubagentsConfig {
-                agents: vec!["researcher".to_owned()],
+            agents: Some(harness::AgentsConfig {
+                profiles: harness::Selection::Listed(vec!["researcher".to_owned()]),
+                ..Default::default()
+            }),
+            universe: Some(harness::UniverseConfig {
+                environments: harness::Selection::ALL,
                 ..Default::default()
             }),
             tools: harness::ToolsConfig {
@@ -6116,7 +6200,8 @@ mod tests {
                 "environment": { "environmentId": "env_1", "directory": "shop" },
                 "environmentUse": { "access": "exec", "instructions": true, "mcpServers": true },
                 "mcpServers": ["linear"],
-                "subagents": { "agents": ["researcher"], "maxDepth": 2, "maxConcurrent": 8 },
+                "universe": { "environments": "all" },
+                "agents": { "profiles": ["researcher"], "maxDepth": 2, "maxConcurrent": 8 },
                 "tools": {
                     "webFetch": true,
                     "webSearch": { "allowedDomains": ["example.com"] },
