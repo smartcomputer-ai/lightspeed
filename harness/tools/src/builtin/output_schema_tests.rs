@@ -45,10 +45,7 @@ async fn filesystem_outputs_match_each_surface_and_claude_edit_creation() {
             Arc::new(InMemoryFileSystem::default()),
             Arc::new(InMemoryBlobStore::new()),
         );
-        let ctx = BuiltinToolContext::Vfs {
-            filesystem: &fs,
-            attachments: &[],
-        };
+        let ctx = BuiltinToolContext::Vfs(&fs);
         let claude = surface == BuiltinToolSurface::ClaudeCodeLike;
         for (operation, args) in [
             (
@@ -320,15 +317,10 @@ fn agent_results_preserve_their_exact_serialized_names() {
         status: SubagentResultStatus::Completed,
         output: Some("done".into()),
         error: None,
-        attachments: vec![harness::Attachment::File(harness::FileAttachment::new(
-            harness::BlobRef::from_bytes(b"result"),
-            "report.txt".into(),
-            Some("text/plain".into()),
-        ))],
     };
     schema
         .validate(&serialized(&result))
-        .expect("joined subagent and attachment");
+        .expect("the result of a child");
     let mut invalid = serialized(&result);
     invalid["status"] = json!("succeeded");
     assert!(

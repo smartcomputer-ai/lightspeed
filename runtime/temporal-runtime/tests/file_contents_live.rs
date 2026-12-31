@@ -611,11 +611,11 @@ async fn run_content_case(
             }
             let output_ref = result.output_ref.expect("successful content output");
             let output: Value = serde_json::from_slice(&store.read_bytes(&output_ref).await?)?;
-            assert_eq!(output["content_ref"], content_ref.as_str());
+            assert_eq!(
+                output["ref"],
+                harness::content_refs::written_ref(&content_ref, Some(&name), None)
+            );
             assert_eq!(output["byte_len"], FILE_SIZE);
-            assert_eq!(output["name"], name);
-            assert_eq!(output["source"]["kind"], "environment");
-            assert_eq!(output["source"]["id"], environment);
             if result.call_id.as_str() == "content-1" {
                 assert_eq!(
                     output["bytes"],
@@ -727,13 +727,13 @@ impl ContentsLlm {
         }
         if step == 1 {
             let visible = self.visible_result(request, 0).await?;
-            let handle = visible
+            let reference = visible
                 .lines()
                 .find_map(|line| line.strip_prefix("Reference: "))
-                .expect("environment reference announces a file handle");
+                .expect("environment reference names the file");
             return Ok((
                 "blob_read",
-                json!({"ref":handle,"format":"bytes","offset":FILE_SIZE-11,"max_bytes":4}),
+                json!({"ref":reference,"format":"bytes","offset":FILE_SIZE-11,"max_bytes":4}),
             ));
         }
         let read: Value =
@@ -753,7 +753,7 @@ impl ContentsLlm {
         if step == 2 {
             arguments["content"] = json!("changed after capture");
         } else {
-            arguments["content_ref"] = read["content_ref"].clone();
+            arguments["ref"] = read["ref"].clone();
         }
         Ok((name, arguments))
     }

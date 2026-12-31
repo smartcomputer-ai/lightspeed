@@ -3,19 +3,6 @@
  * Do not edit by hand.
  */
 
-export type Attachment =
-  | {
-      data: MediaDescriptor;
-      kind: "media";
-    }
-  | {
-      data: FileAttachment;
-      kind: "file";
-    };
-/**
- * What a media entry is to the providers: an image block or a document block.
- */
-export type MediaKind = "image" | "document";
 /**
  * Who created a resource or authored bytes. Actors are opaque caller claims;
  * the runtime records them without resolving caller permissions.
@@ -88,6 +75,10 @@ export type CodeExecutionTerminal =
       result?: CodeRunActivityResult | null;
     };
 export type ToolCallId = string;
+/**
+ * What a media entry is to the providers: an image block or a document block.
+ */
+export type MediaKind = "image" | "document";
 export type CodeToolCallOutcomeStatus =
   "pending" | "waiting" | "succeeded" | "failed" | "cancelled" | "unavailable";
 export type CodeToolRejectionKind =
@@ -194,36 +185,6 @@ export interface LightspeedWorkflowContract {
   [k: string]: unknown;
 }
 /**
- * A media asset named for a consumer that did not see it enter context: the
- * parent of a sub-agent, an awaited promise's holder. Carries everything
- * needed to append a media entry without reading the bytes.
- */
-export interface MediaDescriptor {
-  content_ref: string;
-  /**
-   * `media:` plus the first twelve hex characters of `content_ref`.
-   */
-  handle: string;
-  kind: MediaKind;
-  media_type: string;
-  name?: string | null;
-}
-export interface FileAttachment {
-  content_ref: string;
-  handle: string;
-  media_type?: string | null;
-  name: string;
-  source?: AttachmentSource | null;
-}
-/**
- * Descriptive origin only; never an authority for resolving attachment bytes.
- */
-export interface AttachmentSource {
-  id: string;
-  kind: string;
-  path: string;
-}
-/**
  * Close admission immediately and cancel admitted work. Closing a scope does
  * not roll back any completed effects.
  */
@@ -238,6 +199,10 @@ export interface CloseCodeToolScopeRequest {
  * or admitting an execution; deserialization alone is not validation.
  */
 export interface CodeExecutionDescriptor {
+  /**
+   * The JSON value that the source reads as `args`. Without it, that is `{}`.
+   */
+  args_ref?: string | null;
   /**
    * Immutable matched callable specifications and bindings in the same CAS.
    * This catalog is metadata, not an independent authorization database.
@@ -324,12 +289,26 @@ export interface CodeRunActivityResult {
  * activity configuration remain private to the owning session.
  */
 export interface CodeToolCallOutcome {
-  attachments?: Attachment[];
   call_id: ToolCallId;
   error_ref?: string | null;
+  /**
+   * Images and PDFs that the call loaded, which the script can show.
+   */
+  media?: MediaDescriptor[];
   output_ref?: string | null;
   request_id: string;
   status: CodeToolCallOutcomeStatus;
+}
+/**
+ * A media asset for a consumer that did not see it enter context, such as a script that
+ * shows it to its agent. Carries everything needed to append a media entry without
+ * reading the bytes.
+ */
+export interface MediaDescriptor {
+  content_ref: string;
+  kind: MediaKind;
+  media_type: string;
+  name?: string | null;
 }
 /**
  * Admission failures are successful protocol replies, distinct from transport

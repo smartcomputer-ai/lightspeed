@@ -533,10 +533,6 @@ pub struct ToolCallView {
     pub status: ToolItemStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ToolEffectView>,
-    /// Files the call linked, which the model does not get as input. Media it supplied
-    /// is in `media`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<ToolAttachmentView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<ToolCallDisplayView>,
     /// When the call was dispatched for execution, from the committed
@@ -563,9 +559,6 @@ pub struct ToolCallView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCallMediaView {
-    /// `media:` plus the first twelve hex characters of `blobRef`; what the
-    /// model calls this item.
-    pub handle: String,
     pub blob_ref: String,
     pub mime: String,
     pub kind: MediaKind,
@@ -927,29 +920,4 @@ pub enum ToolItemStatus {
     Failed,
     Cancelled,
     Unavailable,
-}
-
-/// A file a completed tool call supplied, linked by name rather than shown to the
-/// model. Media a call supplied is in `media` on the call and in context entries.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ToolAttachmentView {
-    /// Model-facing alias, resolved against recorded attachments.
-    pub handle: String,
-    /// Full immutable blob identity; read through the universe-scoped blob API.
-    pub blob_ref: String,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<AttachmentSourceView>,
-}
-
-/// Descriptive source, independent of the attachment's immutable content identity.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct AttachmentSourceView {
-    pub kind: String,
-    pub id: String,
-    pub path: String,
 }

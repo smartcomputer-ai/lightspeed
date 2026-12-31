@@ -154,23 +154,21 @@ impl CoreAgentLlm for MatrixScriptedLlm {
                 // position and handle, and follow the result as media
                 // entries the model can see; the audio clip is dropped with
                 // a note.
-                let png_handle =
-                    harness::media::media_handle(&harness::BlobRef::from_bytes(RICH_PNG_BYTES));
-                let pdf_handle =
-                    harness::media::media_handle(&harness::BlobRef::from_bytes(RICH_PDF_BYTES));
+                let png = harness::content_refs::written_ref(
+                    &harness::BlobRef::from_bytes(RICH_PNG_BYTES),
+                    None,
+                    Some("image/png"),
+                );
+                let pdf = support::live::named(RICH_PDF_BYTES, "brief.pdf");
+                require_contains(&result, &format!("[image 1 · {png} · image/png"), &call_id)?;
                 require_contains(
                     &result,
-                    &format!("[image 1 · {png_handle} · image/png"),
+                    &format!("[document 1 · {pdf} · application/pdf · brief.pdf"),
                     &call_id,
                 )?;
                 require_contains(
                     &result,
-                    &format!("[document 1 · {pdf_handle} · application/pdf · brief.pdf"),
-                    &call_id,
-                )?;
-                require_contains(
-                    &result,
-                    "[audio 1 omitted: audio/wav is not supported]",
+                    "[audio 1 omitted: audio/wav is not supported · ref:",
                     &call_id,
                 )?;
                 let media = request
@@ -184,7 +182,7 @@ impl CoreAgentLlm for MatrixScriptedLlm {
                     })
                     .map(|entry| {
                         (
-                            harness::media::media_handle(&entry.content.content_ref),
+                            entry.content.content_ref.clone(),
                             entry.content.media_type.clone().unwrap_or_default(),
                             entry.preview.clone().unwrap_or_default(),
                         )
@@ -192,9 +190,13 @@ impl CoreAgentLlm for MatrixScriptedLlm {
                     .collect::<Vec<_>>();
                 if media
                     != vec![
-                        (png_handle, "image/png".to_owned(), "[image]".to_owned()),
                         (
-                            pdf_handle,
+                            harness::BlobRef::from_bytes(RICH_PNG_BYTES),
+                            "image/png".to_owned(),
+                            "[image]".to_owned(),
+                        ),
+                        (
+                            harness::BlobRef::from_bytes(RICH_PDF_BYTES),
                             "application/pdf".to_owned(),
                             "[document: brief.pdf]".to_owned(),
                         ),
@@ -569,39 +571,39 @@ async fn run_matrix_client(
         Some("runtime MCP matrix complete")
     );
     // The run view attaches the media the rich call handed the model to that
-    // call, by handle, and the session's context carries the entries with
-    // their handles for clients to resolve `media:` links against.
+    // call, and the session's context carries the entries.
     let rich_call = terminal
         .tool_batches
         .iter()
         .flat_map(|batch| batch.calls.iter())
         .find(|call| call.call_id == "matrix_inject_rich")
         .expect("rich call in run view");
-    let png_handle = harness::media::media_handle(&harness::BlobRef::from_bytes(RICH_PNG_BYTES));
-    let pdf_handle = harness::media::media_handle(&harness::BlobRef::from_bytes(RICH_PDF_BYTES));
+    let png = harness::BlobRef::from_bytes(RICH_PNG_BYTES).to_string();
+    let pdf = harness::BlobRef::from_bytes(RICH_PDF_BYTES).to_string();
     assert_eq!(
         rich_call
             .media
             .iter()
-            .map(|item| (item.handle.clone(), item.mime.clone(), item.name.clone()))
+            .map(|item| (item.blob_ref.clone(), item.mime.clone(), item.name.clone()))
             .collect::<Vec<_>>(),
         vec![
-            (png_handle.clone(), "image/png".to_owned(), None),
+            (png.clone(), "image/png".to_owned(), None),
             (
-                pdf_handle.clone(),
+                pdf.clone(),
                 "application/pdf".to_owned(),
                 Some("brief.pdf".to_owned())
             ),
         ]
     );
     let session_view = read_session_view(&api, &session_id).await?;
-    let handles = session_view
+    let shown = session_view
         .active_context
         .entries
         .iter()
-        .filter_map(|entry| entry.content.media_handle.clone())
+        .filter(|entry| entry.content.media_ref.is_some())
+        .map(|entry| entry.content.blob_ref.clone())
         .collect::<Vec<_>>();
-    assert_eq!(handles, vec![png_handle, pdf_handle]);
+    assert_eq!(shown, vec![png, pdf]);
 
     for server_id in [&ids.small, &ids.large, &ids.selected] {
         api.delete_mcp_server(McpServerDeleteParams {

@@ -101,6 +101,7 @@ async fn javascript_parses_text_and_handles_binary_process_output_across_polls()
             };
         "#
         .into(),
+        args: serde_json::json!({}),
         bindings: [("exec_command", "run"), ("write_stdin", "poll")]
             .into_iter()
             .map(|(name, binding_id)| codemode::ToolBinding {

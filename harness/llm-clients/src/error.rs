@@ -25,6 +25,10 @@ impl ConfigurationError {
 pub struct TransportError {
     pub message: String,
     pub retryable: bool,
+    /// The request was sent, and its answer took longer than the client waits. The
+    /// provider may have done the work, and may take as long again.
+    #[serde(default)]
+    pub answer_timed_out: bool,
 }
 
 impl TransportError {
@@ -32,6 +36,7 @@ impl TransportError {
         Self {
             message: message.into(),
             retryable,
+            answer_timed_out: false,
         }
     }
 }
@@ -169,6 +174,37 @@ impl ProviderHttpError {
             raw_text: None,
             headers,
         }
+    }
+
+    /// An `error` object inside an answer whose own status is a success. Its code takes the
+    /// place of the status. Without one, nothing says that the call would go better again.
+    /// `raw_text` stays empty.
+    pub fn reported(api_kind: impl Into<String>, error: &Value) -> Self {
+        let code = &error["code"];
+        let is_transient = crate::openai::is_transient_error_code(code);
+        let number = code
+            .as_u64()
+            .or_else(|| code.as_str()?.parse().ok())
+            .and_then(|code| u16::try_from(code).ok())
+            .filter(|status| (400..600).contains(status));
+        let word = code.as_str().filter(|_| number.is_none());
+        let status = match number.map(reqwest::StatusCode::from_u16) {
+            Some(Ok(status)) => status,
+            _ if word.is_some() && !is_transient => reqwest::StatusCode::BAD_REQUEST,
+            _ => reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        };
+        let text = |name: &str| error[name].as_str().map(str::to_owned);
+        let message = text("message").unwrap_or_else(|| "no reason was given".to_owned());
+        let mut reported = Self::new(api_kind, status, message.clone(), HeaderSnapshot::default())
+            .with_provider_details(
+                word.map(str::to_owned),
+                text("type"),
+                Some(message),
+                Some(serde_json::json!({ "error": error })),
+                None,
+            );
+        reported.retryable &= is_transient;
+        reported
     }
 
     pub fn with_provider_details(

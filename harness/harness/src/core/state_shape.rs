@@ -113,6 +113,7 @@ fn session_config() -> SessionConfig {
             mcp_servers: Selection::Listed(vec!["server".to_owned()]),
             workspaces: Selection::ALL,
         }),
+        models: Selection::Listed(vec!["openai/openai:decisions/router".to_owned()]),
         agents: Some(AgentsConfig {
             profiles: Selection::Listed(vec!["researcher".to_owned()]),
             installed: Selection::ALL,
@@ -278,27 +279,13 @@ fn turn_state(turn_id: u64, outcome: TurnOutcome) -> (TurnId, TurnState) {
     (turn_id, state)
 }
 
-fn attachments() -> Vec<Attachment> {
-    vec![
-        Attachment::Media(media::MediaDescriptor {
-            handle: "media:0123456789ab".to_owned(),
-            content_ref: blob("image"),
-            media_type: "image/png".to_owned(),
-            kind: media::MediaKind::Image,
-            name: Some("chart.png".to_owned()),
-        }),
-        Attachment::File(FileAttachment {
-            handle: "file:0123456789ab".to_owned(),
-            content_ref: blob("file"),
-            name: "notes.md".to_owned(),
-            media_type: Some("text/markdown".to_owned()),
-            source: Some(AttachmentSource {
-                kind: "environment".to_owned(),
-                id: "env".to_owned(),
-                path: "/home/notes.md".to_owned(),
-            }),
-        }),
-    ]
+fn shown_media() -> Vec<media::MediaDescriptor> {
+    vec![media::MediaDescriptor {
+        content_ref: blob("image"),
+        media_type: "image/png".to_owned(),
+        kind: media::MediaKind::Image,
+        name: Some("chart.png".to_owned()),
+    }]
 }
 
 fn tool_result(call_id: &str) -> ToolCallResult {
@@ -313,7 +300,6 @@ fn tool_result(call_id: &str) -> ToolCallResult {
             data: BTreeMap::from([("key".to_owned(), "value".to_owned())]),
             refs: BTreeMap::from([("ref".to_owned(), blob("effect"))]),
         }],
-        attachments: attachments(),
         duration_ms: Some(12),
         output_bytes: Some(34),
         truncated: true,
@@ -909,7 +895,7 @@ fn code_tool_state() -> CodeToolState {
                     status: ToolCallStatus::Failed,
                     output_ref: Some(blob("code output")),
                     error_ref: Some(blob("code error")),
-                    attachments: attachments(),
+                    media: shown_media(),
                     duration_ms: Some(12),
                     output_bytes: Some(34),
                     truncated: true,

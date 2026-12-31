@@ -129,6 +129,10 @@ pub struct HttpProblem {
     /// else changed. Absent if the workspace's revision is another one than expected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_conflicts: Option<Vec<crate::VfsWorkspaceFileConflict>>,
+    /// Present for modelAnswerRefused, modelAnswerTruncated and modelAnswerInvalid if the
+    /// model wrote some text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<Box<str>>,
 }
 impl HttpProblem {
     pub fn from_error(error: AgentApiError, status: u16, title: impl Into<String>) -> Self {
@@ -143,6 +147,7 @@ impl HttpProblem {
             deleted_universe: error.deleted_universe,
             model_refusal: error.model_refusal,
             file_conflicts: error.file_conflicts,
+            partial_text: error.partial_text,
         }
     }
 }

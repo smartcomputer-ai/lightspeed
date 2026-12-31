@@ -5,12 +5,51 @@ use super::*;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelListParams {
-    /// Omit models the catalog marks hidden. Models that cannot be used
-    /// (denied, outside their provider's allow list or inside its deny list,
-    /// and on agent API kinds those without tool support) are omitted from
-    /// every listing.
+    /// List the models that can be called for this operation. Without it, the list has
+    /// what a session configuration or a model default can name: models that run agents,
+    /// and models that transcribe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation: Option<ModelOperation>,
+    /// Omit models the catalog marks hidden, also with an `operation`. Otherwise they are
+    /// listed with their `visibility`. Models that cannot be used are
+    /// omitted from every listing: those that are denied, outside their
+    /// provider's allow list or inside its deny list, and, unless `operation`
+    /// is given, those without tool support that would have to run an agent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub selectable_only: bool,
+}
+
+/// What a direct call asks of a model. Each API kind serves one operation.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ModelOperation {
+    /// Text, or JSON that satisfies a schema.
+    Generate,
+    /// Bounded questions, answered with probabilities.
+    Decide,
+    /// Making and editing images.
+    Image,
+    /// Speech to text.
+    Transcribe,
+}
+
+/// Names one model of `models/list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelReadParams {
+    pub provider_id: String,
+    pub api_kind: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelReadResponse {
+    pub model: ModelView,
+    /// JSON Schema of the `options` that a direct call of this model takes.
+    pub options_schema: serde_json::Value,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -44,6 +83,9 @@ pub struct ModelView {
     pub provider_id: String,
     /// Canonical Lightspeed provider API kind, e.g. `openai:responses`.
     pub api_kind: String,
+    /// What a direct call through this API kind does. Models that `generate`
+    /// also run agents, unless `tools` is false.
+    pub operation: ModelOperation,
     pub model: String,
     pub display_name: String,
     pub capabilities: ModelCapabilitiesView,
@@ -55,14 +97,14 @@ pub struct ModelView {
     /// listed models and never adds one.
     pub source: ModelSource,
     pub fetched_at_ms: i64,
-    /// Input types the model accepts, in the order text, image, pdf. Omitted
-    /// when unknown, which is not the same as text only: media for such a
-    /// model is sent as its API kind's defaults allow.
+    /// Input types the model accepts through this API kind, in the order text,
+    /// image, pdf, audio. Omitted when unknown, which is not the same as text
+    /// only: media for such a model is sent as its API kind's defaults allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_types: Option<Vec<ModelInputType>>,
     /// Whether the model supports tool calling. Omitted when unknown, which
-    /// counts as supported. Never false on an agent API kind: such models are
-    /// not listed there.
+    /// counts as supported. A model without it can't run an agent, and is only
+    /// listed for an `operation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<bool>,
     /// Release date (`YYYY-MM-DD`), for sorting and display, from the
@@ -74,8 +116,8 @@ pub struct ModelView {
     /// or charged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ModelPricing>,
-    /// `hidden` models appear only in listings without `selectableOnly`; a
-    /// hidden model can still be named.
+    /// `hidden` models are not recommended, such as older ones. They appear
+    /// only in listings without `selectableOnly`, and can still be named.
     #[serde(default, skip_serializing_if = "ModelVisibility::is_shown")]
     pub visibility: ModelVisibility,
     /// The operator's reason for the visibility, when given.
@@ -99,6 +141,7 @@ pub enum ModelInputType {
     Text,
     Image,
     Pdf,
+    Audio,
 }
 
 /// Whether pickers offer a model. Denied models are never listed, so they
@@ -265,6 +308,7 @@ mod tests {
         serde_json::json!({
             "providerId": "openai",
             "apiKind": "openai:responses",
+            "operation": "generate",
             "model": "gpt-6-sol",
             "displayName": "gpt-6-sol",
             "capabilities": {"maxInputTokens": 200000},

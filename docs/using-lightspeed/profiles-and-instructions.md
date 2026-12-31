@@ -130,6 +130,7 @@ machine:
     "mcpServers": "all",
     "workspaces": "all"
   },
+  "models": ["openai/openai:decisions/gpt-6-luna"],
   "tools": {
     "webFetch": true,
     "webSearch": { "allowedDomains": ["docs.example.com"] },
@@ -159,6 +160,7 @@ have them.
 | `mcpServers` | Call tools of [MCP servers](tools-and-mcp.md#register-an-mcp-server), named by their IDs. |
 | `agents` | [Start other agents](subagents-and-federation.md) and work with them. |
 | `universe` | [Look up](subagents-and-federation.md#let-an-agent-look-things-up) machines, MCP servers and workspaces, and choose from them for the agents that it starts. |
+| `models` | [Ask other models](model-calls.md): `"all"` or a list. |
 | `tools.webFetch`, `tools.webSearch` | [Fetch pages and search the web](tools-and-mcp.md#add-web-access). |
 | `tools.codeMode` | Combine its tools in [JavaScript](code-mode.md). |
 | `tools.timers` | Wait for a time within a run. |

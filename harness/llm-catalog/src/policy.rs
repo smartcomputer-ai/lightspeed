@@ -1,24 +1,56 @@
-//! Allow and deny lists, the use an API kind puts a model to, and refusals.
+//! What models are used for, allow and deny lists, and refusals.
 
-use crate::format::TRANSCRIPTION_API_KIND;
+use crate::format::InputType;
 use crate::pattern::ModelPattern;
 use std::fmt;
 
-/// What a model is used for, from the API kind it is called through.
+/// What a model is used for: running an agent, or one operation of a direct call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ModelUse {
     /// An agent run, which needs tool calling.
     Agent,
+    /// One answer as text or JSON.
+    Generate,
+    /// Bounded questions, answered with probabilities.
+    Decide,
+    /// Making and editing images.
+    Image,
     /// Speech to text.
-    Transcription,
+    Transcribe,
 }
 
 impl ModelUse {
-    pub fn for_api_kind(api_kind: &str) -> Self {
-        if api_kind == TRANSCRIPTION_API_KIND {
-            Self::Transcription
-        } else {
-            Self::Agent
+    /// What a direct call can do.
+    pub const CALLS: [Self; 4] = [Self::Generate, Self::Decide, Self::Image, Self::Transcribe];
+
+    /// The API kinds that serve this use. Agents run on those of `Generate`; no other
+    /// kind serves two uses.
+    pub fn api_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Agent | Self::Generate => &[
+                "openai:responses",
+                "openai:completions",
+                "anthropic:messages",
+            ],
+            Self::Decide => &["openai:decisions", "openrouter:decisions"],
+            Self::Image => &["openai:images", "openrouter:images"],
+            Self::Transcribe => &["openai:audio-transcriptions"],
+        }
+    }
+
+    /// What a direct call through `api_kind` does.
+    pub fn of_call(api_kind: &str) -> Option<Self> {
+        Self::CALLS
+            .into_iter()
+            .find(|usage| usage.api_kinds().contains(&api_kind))
+    }
+
+    /// The input types its requests have a place for, whatever else a model reads.
+    pub fn input_types(self) -> &'static [InputType] {
+        match self {
+            Self::Agent | Self::Generate => &[InputType::Text, InputType::Image, InputType::Pdf],
+            Self::Decide | Self::Image => &[InputType::Text, InputType::Image],
+            Self::Transcribe => &[InputType::Text, InputType::Audio],
         }
     }
 }

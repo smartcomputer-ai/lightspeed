@@ -60,7 +60,7 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> ToolResult<S
             ));
         }
         (BuiltinToolOperation::WriteFile, _) => {
-            "Writes a complete file using exactly one of content (UTF-8 text) or content_ref (a full blob reference, recorded handle, or descriptor). Reference writes preserve exact binary bytes."
+            "Writes a complete file using exactly one of content (UTF-8 text) or ref (stored content of any kind, written byte for byte)."
         }
         (BuiltinToolOperation::EditFile, _) => "Performs exact string replacements in a file.",
         (BuiltinToolOperation::Grep, _) => "Searches file contents with a regular expression.",
@@ -305,7 +305,7 @@ pub(super) async fn invoke_json(
             let args: ClaudeCodeReadArgs = decode_args(arguments)?;
             let fs_ctx = ctx.filesystem()?;
             let result = invoke_read_file(fs_ctx, args.try_into_read_file_args()?).await?;
-            let media = result.media_outputs();
+            let media = result.shown.iter().cloned().collect();
             encode_output(&result, result.line_numbered_text.clone())
                 .map(|output| output.with_media(media))
         }
@@ -317,7 +317,7 @@ pub(super) async fn invoke_json(
                 "Wrote {} bytes to {}",
                 result.bytes_written, result.resolved_path
             );
-            encode_output(&result, visible)
+            Ok(encode_output(&result, visible)?.keeping(result.source))
         }
         (BuiltinToolOperation::EditFile, _) => {
             let args: ClaudeCodeEditArgs = decode_args(arguments)?;
@@ -461,9 +461,10 @@ struct ClaudeCodeWriteArgs {
     content: Option<String>,
     #[serde(
         default,
+        rename = "ref",
         deserialize_with = "crate::fs::tools::write_file::present_value"
     )]
-    content_ref: Option<crate::content::ContentReference>,
+    reference: Option<crate::content::ContentReference>,
 }
 
 impl ClaudeCodeWriteArgs {
@@ -471,7 +472,7 @@ impl ClaudeCodeWriteArgs {
         Ok(WriteFileArgs {
             path: parse_fs_path(self.file_path)?,
             content: self.content,
-            content_ref: self.content_ref,
+            reference: self.reference,
         })
     }
 }
@@ -498,7 +499,7 @@ impl ClaudeCodeEditArgs {
         Ok(WriteFileArgs {
             path: parse_fs_path(self.file_path)?,
             content: Some(self.new_string),
-            content_ref: None,
+            reference: None,
         })
     }
 }

@@ -1161,6 +1161,9 @@ pub(crate) fn tool_invocation_request(
         environment_use: config.and_then(|config| config.environment_use.clone()),
         agents_policy: config.and_then(|config| config.agents.clone()),
         universe_policy: config.and_then(|config| config.universe.clone()),
+        models_policy: config
+            .map(|config| config.models.clone())
+            .unwrap_or_default(),
         code_mode_policy: config.and_then(|config| config.tools.code_mode),
         calls,
     })
@@ -1510,18 +1513,11 @@ pub fn unpark_tool_batch_proposals(
                 result_ref,
                 visible_ref,
                 additional_context,
-                attachments,
                 delivered: shown,
             },
         ) => {
             delivered = crate::core::components::running_command::newly_delivered(state, &shown);
-            await_unpark_result(
-                state,
-                result_ref,
-                visible_ref,
-                additional_context,
-                attachments,
-            )?
+            await_unpark_result(state, result_ref, visible_ref, additional_context)?
         }
         (
             ToolBatchSuspension::JoinedWorkflowCalls { .. },
@@ -1685,7 +1681,6 @@ fn await_unpark_result(
     result_ref: BlobRef,
     visible_ref: Option<BlobRef>,
     additional_context: Vec<ContextEntryInput>,
-    attachments: Vec<crate::Attachment>,
 ) -> Result<ToolInvocationBatchResult, DomainError> {
     validate_supplemental_entries(&additional_context, &"await")?;
     let active_run = state
@@ -1729,7 +1724,6 @@ fn await_unpark_result(
             output_ref: Some(result_ref),
             model_visible_context_entries,
             error_ref: None,
-            attachments,
         }],
     })
 }
@@ -1803,19 +1797,12 @@ fn joined_workflow_unpark_result(
                 status,
                 content_ref,
             )];
-        let mut attachments = Vec::new();
         if status == ToolCallStatus::Succeeded {
             model_visible_context_entries.extend(
                 additional_context
                     .iter()
                     .filter(|item| item.promise_id == joined.promise_id)
                     .flat_map(|item| item.entries.iter().cloned()),
-            );
-            attachments.extend(
-                additional_context
-                    .iter()
-                    .filter(|item| item.promise_id == joined.promise_id)
-                    .flat_map(|item| item.attachments.iter().cloned()),
             );
         }
         results.push(ToolInvocationResult {
@@ -1828,7 +1815,6 @@ fn joined_workflow_unpark_result(
             output_ref,
             model_visible_context_entries,
             error_ref,
-            attachments,
         });
     }
     Ok(ToolInvocationBatchResult {
@@ -1899,7 +1885,6 @@ fn validate_minted_promise_id(
 /// it arrived in cannot proceed.
 fn rejected_tool_result(call_id: ToolCallId, error_ref: BlobRef) -> ToolInvocationResult {
     ToolInvocationResult {
-        attachments: Vec::new(),
         duration_ms: None,
         output_bytes: None,
         truncated: false,
@@ -2478,7 +2463,6 @@ fn validate_result_matches_active_tool_batch(
 
 fn invocation_result_to_call_result(result: ToolInvocationResult) -> ToolCallResult {
     ToolCallResult {
-        attachments: result.attachments,
         call_id: result.call_id,
         status: result.status,
         output_ref: result.output_ref,
@@ -3026,6 +3010,7 @@ mod tests {
         session_config.environment_use = Some(access.clone());
         session_config.agents = Some(test_agents());
         session_config.universe = Some(test_universe());
+        session_config.models = crate::Selection::ALL;
         session_config.tools.code_mode = Some(crate::CodeModeConfig::default());
         open_session_with_config(&mut drive, session_config);
         install_test_tool(&mut drive, "environment_read");
@@ -3039,6 +3024,7 @@ mod tests {
         );
         assert_eq!(request.agents_policy, Some(test_agents()));
         assert_eq!(request.universe_policy, Some(test_universe()));
+        assert_eq!(request.models_policy, crate::Selection::ALL);
         assert_eq!(
             request.code_mode_policy,
             Some(crate::CodeModeConfig::default())
@@ -3253,7 +3239,6 @@ mod tests {
             turn_id: request.turn_id,
             batch_id: request.batch_id,
             results: vec![ToolInvocationResult {
-                attachments: Vec::new(),
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,
@@ -3352,7 +3337,6 @@ mod tests {
             output: ToolBatchUnparkOutput::AwaitTool {
                 result_ref: BlobRef::from_bytes(b"await output"),
                 additional_context: Vec::new(),
-                attachments: Vec::new(),
                 delivered: Vec::new(),
                 visible_ref: None,
             },
@@ -9055,19 +9039,7 @@ mod tests {
         commit_action(&mut drive, parked);
 
         assert_eq!(await_wake(drive.state(), 91), Some(AwaitOutcome::Terminal));
-        let metadata = crate::Attachment::File(crate::FileAttachment::new(
-            BlobRef::from_bytes(b"asset"),
-            "asset.txt".into(),
-            None,
-        ));
-        let mut command = unpark_tool_batch_command_with_claim(&request, AwaitOutcome::Terminal);
-        if let CoreAgentCommand::UnparkToolBatch(UnparkToolBatchCommand {
-            output: ToolBatchUnparkOutput::AwaitTool { attachments, .. },
-            ..
-        }) = &mut command
-        {
-            attachments.push(metadata.clone());
-        }
+        let command = unpark_tool_batch_command_with_claim(&request, AwaitOutcome::Terminal);
         let mut replayed =
             CoreAgentDrive::from_replayed(drive.session_id().clone(), drive.state().clone());
         let resumed = drive
@@ -9086,7 +9058,6 @@ mod tests {
                 _ => None,
             })
             .expect("await call completion");
-        assert_eq!(result.attachments, vec![metadata]);
         assert_eq!(result.output_ref.as_ref(), Some(&result_ref));
         assert_eq!(result.model_visible_context_entries.len(), 1);
         assert!(matches!(
@@ -10196,7 +10167,6 @@ mod tests {
                 turn_id: request.turn_id,
                 batch_id: request.batch_id,
                 results: vec![ToolInvocationResult {
-                    attachments: Vec::new(),
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
@@ -10284,11 +10254,6 @@ mod tests {
             Some("render.png"),
         )
         .expect("admitted descriptor");
-        let metadata = crate::Attachment::File(crate::FileAttachment::new(
-            BlobRef::from_bytes(b"asset"),
-            "asset.txt".into(),
-            None,
-        ));
         let mut replayed =
             CoreAgentDrive::from_replayed(drive.session_id().clone(), drive.state().clone());
         let resumed = drive
@@ -10300,7 +10265,6 @@ mod tests {
                     claim_observed_at_ms: 100,
                     output: ToolBatchUnparkOutput::JoinedWorkflowCalls {
                         additional_context: vec![crate::PromiseContextEntries {
-                            attachments: vec![metadata.clone()],
                             promise_id: promise_id.clone(),
                             entries: vec![handed_over.context_entry()],
                         }],
@@ -10318,7 +10282,6 @@ mod tests {
         else {
             panic!("expected original call completion");
         };
-        assert_eq!(result.attachments, vec![metadata]);
         assert_eq!(result.call_id, call.call_id);
         assert_eq!(result.status, ToolCallStatus::Succeeded);
         assert_eq!(result.output_ref.as_ref(), Some(&payload_ref));
@@ -10450,7 +10413,6 @@ mod tests {
             if call.tool_name.as_str() == "local_echo" {
                 let content_ref = BlobRef::from_bytes(b"echo complete");
                 results.push(ToolInvocationResult {
-                    attachments: Vec::new(),
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
@@ -10500,7 +10462,6 @@ mod tests {
             };
             joined_ids.push((call.call_id.clone(), promise_id));
             results.push(ToolInvocationResult {
-                attachments: Vec::new(),
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,
@@ -10721,7 +10682,6 @@ mod tests {
             )])),
         };
         let completed_results = vec![ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,
@@ -11665,7 +11625,6 @@ mod tests {
                 .map(|(index, effect)| {
                     let call_id = &request.calls[index].call_id;
                     ToolInvocationResult {
-                        attachments: Vec::new(),
                         duration_ms: None,
                         output_bytes: None,
                         truncated: false,
@@ -11872,6 +11831,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             calls: vec![
                 ToolInvocationRequest {
@@ -12078,7 +12038,6 @@ mod tests {
     ) -> ToolInvocationResult {
         let content_ref = BlobRef::from_bytes(call_id.as_str().as_bytes());
         ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,
@@ -13056,12 +13015,15 @@ mod tests {
         result.effects[0]
             .data
             .insert("diagnostic".into(), "effect".repeat(100_000));
-        let attachment_ref = BlobRef::from_bytes(b"code tool attachment");
-        result.attachments = vec![crate::Attachment::File(crate::FileAttachment::new(
-            attachment_ref.clone(),
-            "result.txt".into(),
-            Some("text/plain".into()),
-        ))];
+        let shown = crate::media::MediaDescriptor::new(
+            BlobRef::from_bytes(b"chart"),
+            "image/png",
+            Some("chart.png"),
+        )
+        .unwrap();
+        result
+            .model_visible_context_entries
+            .push(shown.context_entry());
         result.duration_ms = Some(21);
         result.output_bytes = Some(7_000);
         result.truncated = true;
@@ -13081,7 +13043,7 @@ mod tests {
         assert_eq!(durable["output_bytes"], 7_000);
         assert_eq!(durable["truncated"], true);
         assert!(serde_json::to_vec(&stored).unwrap().len() < 2_000);
-        assert!(crate::storage::collect_blob_refs(durable).contains(&attachment_ref));
+        assert_eq!(durable["media"], serde_json::json!([shown]));
         assert!(completion.iter().any(|entry| matches!(
             &entry.event,
             CoreAgentEvent::Promise(PromiseEvent::Created { promise })
@@ -13274,7 +13236,6 @@ mod tests {
             error_ref: None,
             model_visible_context_entries: Vec::new(),
             effects: Vec::new(),
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,

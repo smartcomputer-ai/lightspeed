@@ -372,9 +372,10 @@ The daemon has settings of its own, on the machine where it runs. See the
 ## Describe models
 
 The runtime has a catalog of what it knows about models: token limits, whether a model
-reads text, images, or PDFs, tool support, reasoning efforts, and prices. Sessions use
-it to compact a conversation before it is too long and to send only media that the
-model can read. `lightspeed model list` uses it to hide models.
+reads text, images, PDFs, or audio, which APIs serve it, tool support, reasoning efforts,
+and prices. Sessions use it to compact a conversation before it is too long and to send
+only media that the model can read. `lightspeed model list` uses it to show each model for
+what it can do, and to leave out models that are not recommended.
 
 The catalog has three layers. Each one overrides the one before:
 
@@ -402,6 +403,11 @@ providers:
         limits: { context: 128000, output: 32000 }
       claude-opus-5-6:
         input: [text, image]   # this proxy drops PDFs
+      studio-image-2:
+        apiKinds: ["openai:images"]
+        input: [text, image]
+      text-embedder:
+        apiKinds: []           # nothing that Lightspeed can call
   openrouter:
     deny: ["*:free"]
 ```
@@ -412,9 +418,33 @@ providers:
   `match` list adds more IDs.
 - An entry under a provider wins over a general one, and an exact ID wins over one with
   `*`. Prices are allowed only under a provider.
-- `visibility: hidden` leaves a model out of lists, but it still works by name.
-  `visibility: denied` and the lists `deny` and `allow` refuse it.
-- A model with `tools: false` cannot run agents.
+- `apiKinds` says which [APIs of the provider](../using-lightspeed/models-and-credentials.md#connect-an-openai-compatible-provider)
+  serve a model, and so whether it writes text, decides, makes images, or transcribes.
+  Without it, the model is listed under every API of its provider. An empty list keeps it
+  out of all lists. It is allowed only under a provider, and [replaces the built-in
+  list](#restrict-the-apis-of-models).
+- `visibility: hidden` says that a model is not recommended, such as an old one. It is left
+  out of lists, but still works by name. `visibility: denied` and the lists `deny` and
+  `allow` refuse it.
+- A model with `tools: false` cannot run agents, but can still be asked directly.
+
+### Restrict the APIs of models
+
+An entry in your file wins over the built-in data, even if its key is less exact. With
+`apiKinds` under `"*"`, you replace the API kinds of every model of the provider. Its image,
+decision, and transcription models are then no longer found for these operations.
+
+To restrict only models that run agents, name them:
+
+```yaml
+version: 1
+providers:
+  openai:
+    models:
+      "gpt-5*": { apiKinds: ["openai:responses"] }
+```
+
+### Load and check the files
 
 `LIGHTSPEED_MODEL_CATALOG_FILES` takes files and folders, separated by commas. From a
 folder, the runtime reads the `*.yaml` files in the order of their names. An invalid

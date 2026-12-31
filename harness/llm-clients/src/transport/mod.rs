@@ -1,5 +1,6 @@
 //! Shared transport substrate for provider-native clients.
 
+pub(crate) mod bearer;
 pub mod headers;
 pub mod http;
 pub mod sse;

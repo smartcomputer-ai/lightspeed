@@ -55,7 +55,6 @@ async fn transcription_live_transcodable_audio_is_prepared_outside_session() -> 
     let transcoder = Arc::new(RecordingAudioTranscoder::new(
         transcoded_bytes.clone(),
         "audio/wav",
-        "voice-note.wav",
     ));
     let activities =
         fake_worker_activities_with_audio_processing(transcriber.clone(), Some(transcoder.clone()))
@@ -172,7 +171,6 @@ async fn run_audio_transcription_live_client(
     let requests = transcriber.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].mime.as_str(), "audio/ogg");
-    assert_eq!(requests[0].name.as_str(), "voice-note.ogg");
     assert_eq!(requests[0].bytes.as_slice(), AUDIO_BYTES);
 
     let handle = live_workflow_handle(&client, &session_id)?;
@@ -285,7 +283,6 @@ async fn run_transcodable_audio_transcription_live_client(
     let transcode_requests = transcoder.requests();
     assert_eq!(transcode_requests.len(), 1);
     assert_eq!(transcode_requests[0].mime.as_str(), "audio/aac");
-    assert_eq!(transcode_requests[0].name.as_str(), "voice-note.aac");
     assert_eq!(
         transcode_requests[0].bytes.as_slice(),
         TRANSCODABLE_AUDIO_BYTES
@@ -294,7 +291,6 @@ async fn run_transcodable_audio_transcription_live_client(
     let transcription_requests = transcriber.requests();
     assert_eq!(transcription_requests.len(), 1);
     assert_eq!(transcription_requests[0].mime.as_str(), "audio/wav");
-    assert_eq!(transcription_requests[0].name.as_str(), "voice-note.wav");
     assert_eq!(transcription_requests[0].bytes, transcoded_bytes);
 
     let handle = live_workflow_handle(&client, &session_id)?;
@@ -341,6 +337,7 @@ impl AudioTranscriber for RecordingAudioTranscriber {
             .push(request);
         Ok(AudioTranscription {
             text: self.text.clone(),
+            usage: None,
         })
     }
 }
@@ -348,16 +345,14 @@ impl AudioTranscriber for RecordingAudioTranscriber {
 struct RecordingAudioTranscoder {
     bytes: Vec<u8>,
     mime: String,
-    name: String,
     requests: Mutex<Vec<AudioTranscodeRequest>>,
 }
 
 impl RecordingAudioTranscoder {
-    fn new(bytes: Vec<u8>, mime: impl Into<String>, name: impl Into<String>) -> Self {
+    fn new(bytes: Vec<u8>, mime: impl Into<String>) -> Self {
         Self {
             bytes,
             mime: mime.into(),
-            name: name.into(),
             requests: Mutex::new(Vec::new()),
         }
     }
@@ -383,7 +378,6 @@ impl AudioTranscoder for RecordingAudioTranscoder {
         Ok(AudioTranscodeOutput {
             bytes: self.bytes.clone(),
             mime: self.mime.clone(),
-            name: self.name.clone(),
         })
     }
 }
@@ -535,13 +529,19 @@ impl AudioTranscriber for ControlledTranscriber {
         }
         if attempt == 0 {
             return Err(AudioTranscriptionError {
-                message: "temporary failure".into(),
-                retryable: true,
+                failure: llm_runtime::calls::ModelCallError {
+                    retryable: true,
+                    ..llm_runtime::calls::ModelCallError::new(
+                        tools::model_call::ModelCallErrorKind::Unavailable,
+                        "temporary failure",
+                    )
+                },
                 configuration: false,
             });
         }
         Ok(AudioTranscription {
             text: self.text.clone(),
+            usage: None,
         })
     }
 }

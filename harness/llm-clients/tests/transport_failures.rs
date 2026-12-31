@@ -155,6 +155,10 @@ async fn a_deadline_hit_after_the_headers_is_retryable_on_every_client() {
             error.to_string().contains("timed out after 200ms"),
             "{client}: {error}"
         );
+        assert!(
+            matches!(&error, LlmApiError::Transport(error) if error.answer_timed_out),
+            "{client}: {error}"
+        );
     }
 }
 

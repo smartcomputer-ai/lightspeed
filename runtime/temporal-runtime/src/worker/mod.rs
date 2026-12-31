@@ -1,7 +1,7 @@
 //! Temporal worker process support and activity implementations.
 
 mod activities;
-pub(crate) use activities::run_model_facts;
+pub(crate) use activities::{input_type, run_model_facts};
 mod agent_directory;
 mod bots;
 mod code;
@@ -10,7 +10,6 @@ pub(crate) mod mcp;
 pub(crate) mod mcp_environment;
 mod reaper;
 mod secrets;
-mod session_content;
 mod session_tools;
 mod universes;
 

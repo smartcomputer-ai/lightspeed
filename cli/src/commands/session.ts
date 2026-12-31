@@ -274,17 +274,17 @@ export function contextLine({ id, kind, content, preview, text }: ContextEntryVi
     : kind.type === "toolCall" ? `tool_call ${kind.name} ${kind.callId}`
     : kind.type === "toolResult" ? `tool_result ${kind.callId}` : kind.type;
   const start = [...(preview ?? text ?? "").replaceAll("\n", " ")].slice(0, 80).join("");
-  return `${id}  ${name}${content.mediaHandle ? ` ${content.mediaHandle}` : ""}  ${start}`;
+  return `${id}  ${name}${content.mediaRef ? ` ${content.mediaRef}` : ""}  ${start}`;
 }
 
 const REMOVED_MESSAGE = "[message removed by operator]";
 
-/** Undefined where nothing may be removed. Media keeps its handle, so that the model can tell what is gone. */
+/** Undefined where nothing may be removed. Media keeps its reference, so that the model can tell what is gone. */
 export function redaction({ kind, content, preview }: ContextEntryView): string | undefined {
   if (kind.type === "toolResult") return "[tool result removed by operator]";
   if (kind.type !== "message" || kind.role !== "user") return undefined;
-  if (!content.mediaHandle) return REMOVED_MESSAGE;
-  return `[${/^\[(.*)\]$/s.exec(preview ?? "")?.[1] ?? "media"} · ${content.mediaHandle} · removed by operator]`;
+  if (!content.mediaRef) return REMOVED_MESSAGE;
+  return `[${/^\[(.*)\]$/s.exec(preview ?? "")?.[1] ?? "media"} · ${content.mediaRef} · removed by operator]`;
 }
 
 function replacement(entryId: string, text: string): ContextReplaceEntry {

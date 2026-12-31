@@ -1128,16 +1128,46 @@ Sets or explicitly clears one purpose slot; once cleared, a session naming no mo
 
 **Discover available models**
 
-Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
+Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.
 
 - HTTP: `GET /api/v1/universes/{universe}/models`
 - Success: `200`
 - Transfer: `json`
-- Query: `selectableOnly`
+- Query: `operation`, `selectableOnly`
 - Request body: none
 - Access: `{"action":"read","kind":"universe"}`
 - Group: `models`
 - Role: `viewer`
+
+### `models/read`
+
+**Read a model**
+
+Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.
+
+- HTTP: `GET /api/v1/universes/{universe}/models/details`
+- Success: `200`
+- Transfer: `json`
+- Query: `apiKind`, `model`, `providerId`
+- Request body: none
+- Access: `{"action":"read","kind":"universe"}`
+- Group: `models`
+- Role: `viewer`
+
+### `models/call`
+
+**Ask a model**
+
+Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.
+
+- HTTP: `POST /api/v1/universes/{universe}/models/call`
+- Success: `200`
+- Transfer: `json`
+- Query: none
+- Request body: JSON object: `input`, `model`, `operation`, `options`
+- Access: `{"action":"useResource","kind":"universe"}`
+- Group: `models`
+- Role: `contributor`
 
 ### `profiles/create`
 

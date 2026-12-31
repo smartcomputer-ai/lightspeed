@@ -1,12 +1,10 @@
 //! The model catalog's facts about a run's model, as the run records them.
 
-use std::collections::BTreeSet;
-
 use harness::{
     CompactionPolicy, ModelInputType, ModelSelection, ModelSettingDefaults, RunModelFacts,
     SessionConfig,
 };
-use llm_catalog::{CompactionDefault, InputType, ResolvedModel};
+use llm_catalog::{CompactionDefault, InputType, ModelUse, ResolvedModel};
 
 /// What run preparation records about `model`, the run's model, in a
 /// session configured by `config`.
@@ -29,7 +27,9 @@ pub(crate) fn run_model_facts(
         } else {
             resolved.input_limit_tokens()
         },
-        input_types: facts.input.as_ref().map(input_types),
+        input_types: resolved
+            .input_types(ModelUse::Agent)
+            .map(|types| types.into_iter().map(input_type).collect()),
         model_defaults: ModelSettingDefaults {
             reasoning_effort: facts
                 .defaults
@@ -56,17 +56,13 @@ pub(crate) fn run_model_facts(
     }
 }
 
-/// A described model reads text, whatever else it reads.
-fn input_types(input: &BTreeSet<InputType>) -> BTreeSet<ModelInputType> {
-    input
-        .iter()
-        .map(|input| match input {
-            InputType::Text => ModelInputType::Text,
-            InputType::Image => ModelInputType::Image,
-            InputType::Pdf => ModelInputType::Pdf,
-        })
-        .chain([ModelInputType::Text])
-        .collect()
+pub(crate) fn input_type(input: InputType) -> ModelInputType {
+    match input {
+        InputType::Text => ModelInputType::Text,
+        InputType::Image => ModelInputType::Image,
+        InputType::Pdf => ModelInputType::Pdf,
+        InputType::Audio => ModelInputType::Audio,
+    }
 }
 
 fn usable_effort(model: &ModelSelection, effort: &str, model_efforts: Option<&[String]>) -> bool {
@@ -120,7 +116,7 @@ fn compaction_policy(policy: CompactionDefault) -> CompactionPolicy {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeSet, sync::Arc};
 
     use harness::ProviderApiKind;
     use llm_catalog::{CatalogSource, ModelCatalog};

@@ -29,7 +29,7 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> String {
     };
     let text = match tool.operation() {
         BuiltinToolOperation::Reference => {
-            "Get a reference to a file as it is now, without showing you its content. Works for binary files and for files of any size, not for directories. Use [label](file:handle) to link the file for the user, or ![description](file:handle) to display an image inline, using the returned handle. Pass the handle as content_ref to write the same content to another file. Subagents can also include the link in their final answer to pass the file to their parent."
+            "Get a reference to a file as it is now, without showing you its content. Works for binary files and for files of any size, not for directories. The ref:... that you get works in all tools, scripts and links, and for every other agent that you give it to. In an answer, [label](ref:...) links the file and ![description](ref:...) displays an image."
         }
         BuiltinToolOperation::ReadFile => {
             return format!(
@@ -37,7 +37,7 @@ pub(super) fn description(tool: BuiltinTool, scoped_paths: bool) -> String {
             );
         }
         BuiltinToolOperation::WriteFile => {
-            "Write a complete file, creating parent directories when needed. Provide exactly one of content (UTF-8 text) or content_ref (a full blob reference, recorded handle, or content descriptor). References preserve exact binary bytes."
+            "Write a complete file, creating parent directories when needed. Provide exactly one of content (UTF-8 text) or ref (stored content of any kind, written byte for byte)."
         }
         BuiltinToolOperation::EditFile => {
             "Replace exact text in a UTF-8 file. Multiple matches require replace_all=true."
@@ -185,12 +185,12 @@ pub(super) async fn invoke_json(
 ) -> ToolResult<ToolInvocationOutput> {
     match tool.operation() {
         BuiltinToolOperation::Reference => {
-            crate::attachments::invoke_reference(ctx, arguments).await
+            crate::file_reference::invoke_reference(ctx, arguments).await
         }
         BuiltinToolOperation::ReadFile => {
             let fs_ctx = ctx.filesystem()?;
             let result = invoke_read_file(fs_ctx, decode_args(arguments)?).await?;
-            let media = result.media_outputs();
+            let media = result.shown.iter().cloned().collect();
             encode_output(&result, result.line_numbered_text.clone())
                 .map(|output| output.with_media(media))
         }
@@ -200,7 +200,7 @@ pub(super) async fn invoke_json(
                 "Wrote {} bytes to {}",
                 result.bytes_written, result.resolved_path
             );
-            encode_output(&result, visible)
+            Ok(encode_output(&result, visible)?.keeping(result.source))
         }
         BuiltinToolOperation::EditFile => {
             let fs_ctx = ctx.filesystem()?;
@@ -266,9 +266,9 @@ pub(super) fn write_file_schema(path_field: &'static str) -> Value {
             (path_field, string("File path to write.")),
             (
                 "content",
-                string("Full UTF-8 file content; mutually exclusive with content_ref."),
+                string("Full UTF-8 file content; mutually exclusive with ref."),
             ),
-            ("content_ref", crate::blobs::reference_schema()),
+            ("ref", crate::blobs::reference_schema()),
         ],
         [path_field],
     )

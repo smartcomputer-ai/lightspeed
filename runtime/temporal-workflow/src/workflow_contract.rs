@@ -301,7 +301,8 @@ fn code_execution_vectors() -> Value {
     let descriptor = crate::CodeExecutionDescriptor {
         execution_id: "wte:code-vector".to_owned(),
         session_workflow_id: format!("{VECTOR_UNIVERSE}/{VECTOR_SESSION}"),
-        source_ref: BlobRef::from_bytes(b"return 42;"),
+        source_ref: BlobRef::from_bytes(b"return args.answer;"),
+        args_ref: Some(BlobRef::from_bytes(b"{\"answer\":42}")),
         catalog_ref: BlobRef::from_bytes(b"{\"version\":1,\"bindings\":[]}"),
         limits: crate::CodeExecutionLimits {
             timeout_ms: 30_000,
@@ -352,7 +353,7 @@ fn code_tool_vectors() -> Value {
         status: CodeToolCallOutcomeStatus::Succeeded,
         output_ref: Some(BlobRef::from_bytes(b"{\"text\":\"done\"}")),
         error_ref: None,
-        attachments: Vec::new(),
+        media: Vec::new(),
     };
     json!({
         "openRequest": OpenCodeToolScopeRequest {
@@ -485,7 +486,7 @@ cancels admitted operations, without undoing completed effects. Dropping an
 Update client wait does not cancel the operation.
 Read `{scope_report}` with `CodeToolScopeReportRequest` for a fresh authoritative
 snapshot, including results that finish after scope closure. Reports contain
-result references and attachments, never raw session effects or model context.
+result references and loaded media, never raw session effects or model context.
 A scope leaves the session's state after its parent invocation finishes. From then
 on the query rejects it as unknown, and closing it returns it closed with no calls.
 

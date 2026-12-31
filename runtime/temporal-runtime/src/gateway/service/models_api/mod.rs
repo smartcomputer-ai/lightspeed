@@ -9,9 +9,16 @@ use std::{
 };
 
 use futures_util::future::join_all;
-use llm_catalog::{ModelCatalog, ModelFacts, ResolvedModel};
-use llm_clients::{LlmApiError, anthropic::messages as anthropic, openai::responses as openai};
-use llm_runtime::provider_keys::{ProviderKeyError, ResolvedModelProvider};
+use llm_catalog::{ModelCatalog, ModelFacts, ModelUse, ResolvedModel, UsdPerMillion};
+use llm_clients::{
+    EndpointOverride, LlmApiError,
+    anthropic::messages as anthropic,
+    openai::{model_facts::image_parameters, responses as openai},
+};
+use llm_runtime::{
+    calls::{ModelCallFacts, ModelRoute},
+    provider_keys::{ProviderKeyError, ResolvedModelProvider},
+};
 use uuid::Uuid;
 
 use super::*;
@@ -22,16 +29,20 @@ pub(crate) mod views;
 
 const OPENAI_PROVIDER_ID: &str = "openai";
 const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
-const OPENAI_RESPONSES_API_KIND: &str = "openai:responses";
-const OPENAI_COMPLETIONS_API_KIND: &str = "openai:completions";
-const OPENAI_AUDIO_API_KIND: &str = "openai:audio-transcriptions";
 const ANTHROPIC_MESSAGES_API_KIND: &str = "anthropic:messages";
 const OPENAI_API_KINDS: &[&str] = &[
-    OPENAI_RESPONSES_API_KIND,
-    OPENAI_COMPLETIONS_API_KIND,
-    OPENAI_AUDIO_API_KIND,
+    "openai:responses",
+    "openai:completions",
+    "openai:decisions",
+    "openai:images",
+    "openai:audio-transcriptions",
 ];
+/// What a session configuration or a model default can name a model for: the uses of a list
+/// without an operation.
+const CONFIGURED_USES: [ModelUse; 2] = [ModelUse::Agent, ModelUse::Transcribe];
 const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Shorter, so that a listing never fails for want of what images take.
+const IMAGE_PARAMETERS_TIMEOUT: Duration = Duration::from_secs(8);
 /// How old a listing pickers are shown.
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(10);
 /// How old a listing run preparation reads model facts from. Longer than the
@@ -89,6 +100,11 @@ pub(crate) struct ListedModel {
     /// What the provider's list says about the model; empty for providers
     /// whose list reports nothing beyond identity.
     reported: ModelFacts,
+    /// What an image model on OpenRouter takes, in OpenRouter's words.
+    image_parameters: Option<serde_json::Value>,
+    /// What a million tokens of images cost that the model makes, if that is another price
+    /// than for its text.
+    image_price: Option<UsdPerMillion>,
 }
 
 impl ProviderListing {
@@ -99,6 +115,11 @@ impl ProviderListing {
             models: Vec::new(),
             status,
         }
+    }
+
+    /// By exact id.
+    fn model(&self, id: &str) -> Option<&ListedModel> {
+        self.models.iter().find(|listed| listed.id == id)
     }
 
     fn is_failure(&self) -> bool {
@@ -274,33 +295,94 @@ impl ModelDiscoveryService {
         model: &ModelSelection,
         lookup: FactsLookup,
     ) -> Result<ResolvedModel, AgentApiError> {
-        self.resolve_route(
-            &model.provider_id,
-            api_projection::api_kind_to_str(&model.api_kind),
-            &model.model,
-            lookup,
-        )
-        .await
+        let route = ModelRoute {
+            provider_id: model.provider_id.clone(),
+            api_kind: api_projection::api_kind_to_str(&model.api_kind).to_owned(),
+            model: model.model.clone(),
+        };
+        self.resolve_route(ModelUse::Agent, &route, lookup)
+            .await
+            .map(|(resolved, _)| resolved)
     }
 
-    /// [`Self::model_facts`] for a route named by its API kind string, which
-    /// may be the transcription kind: refusal there is the provider's allow
-    /// and deny lists and `denied`, never tool support.
+    /// [`Self::model_facts`] for any use, with the entry of the provider's list where that
+    /// reports facts.
     pub(crate) async fn resolve_route(
         &self,
-        provider_id: &str,
-        api_kind: &str,
-        model: &str,
+        usage: ModelUse,
+        route: &ModelRoute,
         lookup: FactsLookup,
-    ) -> Result<ResolvedModel, AgentApiError> {
-        let resolved = self.catalog.resolve(provider_id, model, None);
-        refuse(&resolved, provider_id, api_kind, model)?;
-        let Some(reported) = self.reported_facts(provider_id, model, lookup).await else {
-            return Ok(resolved);
+    ) -> Result<(ResolvedModel, Option<ListedModel>), AgentApiError> {
+        let resolved = self.catalog.resolve(&route.provider_id, &route.model, None);
+        refuse(&resolved, usage, route)?;
+        let Some(listed) = self
+            .reported(&route.provider_id, &route.model, lookup)
+            .await
+        else {
+            return Ok((resolved, None));
         };
-        let resolved = self.catalog.resolve(provider_id, model, Some(&reported));
-        refuse(&resolved, provider_id, api_kind, model)?;
-        Ok(resolved)
+        let resolved =
+            self.catalog
+                .resolve(&route.provider_id, &route.model, Some(&listed.reported));
+        refuse(&resolved, usage, route)?;
+        Ok((resolved, Some(listed)))
+    }
+
+    /// What a direct call has to know about its model, from every layer. An API
+    /// kind without an operation and a model that the catalog refuses for it are
+    /// errors. A provider that lists nothing, or not this model, leaves facts
+    /// unknown.
+    pub(crate) async fn call_facts(
+        &self,
+        route: &ModelRoute,
+    ) -> Result<ModelCallFacts, AgentApiError> {
+        let usage = call_use(&route.api_kind)?;
+        let (resolved, listed) = self.resolve_route(usage, route, FactsLookup::Fetch).await?;
+        Ok(call_facts_of(usage, &resolved, listed.as_ref()))
+    }
+
+    /// One listed model with the options that a call of it takes.
+    pub(super) async fn read(
+        &self,
+        route: &ModelRoute,
+    ) -> Result<api::ModelReadResponse, AgentApiError> {
+        let usage = call_use(&route.api_kind)?;
+        let not_found = |why: &str| {
+            AgentApiError::not_found(format!(
+                "model {} of {} not found for {}: {why}",
+                route.model, route.provider_id, route.api_kind
+            ))
+        };
+        let listing = self
+            .provider_listing(&route.provider_id, MODEL_FACTS_MAX_AGE)
+            .await
+            .ok_or_else(|| not_found("the universe has no such provider"))?;
+        if let Some(error) = &listing.status.error {
+            return Err(AgentApiError::new(
+                AgentApiErrorKind::ModelUnavailable,
+                format!("{}: {error}", route.provider_id),
+            ));
+        }
+        let listed = listing
+            .model(&route.model)
+            .ok_or_else(|| not_found("its provider doesn't list it"))?;
+        let resolved =
+            self.catalog
+                .resolve(&route.provider_id, &route.model, Some(&listed.reported));
+        if !resolved
+            .listed_under(&listing.api_kinds)
+            .contains(&route.api_kind)
+        {
+            return Err(not_found("it isn't available through this API kind"));
+        }
+        refuse(&resolved, usage, route)?;
+        Ok(api::ModelReadResponse {
+            model: views::model_view(&listing, &route.api_kind, usage, listed, &resolved),
+            options_schema: llm_runtime::calls::options_schema(
+                route,
+                &call_facts_of(usage, &resolved, Some(listed)),
+            ),
+        })
     }
 
     /// Every layer's facts about a model, whether or not the catalog allows
@@ -311,8 +393,12 @@ impl ModelDiscoveryService {
         model: &str,
         lookup: FactsLookup,
     ) -> ResolvedModel {
-        let reported = self.reported_facts(provider_id, model, lookup).await;
-        self.catalog.resolve(provider_id, model, reported.as_ref())
+        let listed = self.reported(provider_id, model, lookup).await;
+        self.catalog.resolve(
+            provider_id,
+            model,
+            listed.as_ref().map(|listed| &listed.reported),
+        )
     }
 
     /// The input limit of `model`, from every layer; unknown when nothing
@@ -325,12 +411,13 @@ impl ModelDiscoveryService {
             .and_then(|resolved| resolved.input_limit_tokens())
     }
 
-    async fn reported_facts(
+    /// The entry of a provider's list whose facts say more than the id.
+    async fn reported(
         &self,
         provider_id: &str,
         model: &str,
         lookup: FactsLookup,
-    ) -> Option<ModelFacts> {
+    ) -> Option<ListedModel> {
         if !reported::reports_facts(provider_id) {
             return None;
         }
@@ -341,7 +428,7 @@ impl ModelDiscoveryService {
             }
             FactsLookup::CachedOnly => self.cached_listing(provider_id).await?,
         };
-        reported_for(&listing, model)
+        listing.model(model).cloned()
     }
 
     /// The listing of one provider through the vault that serves it, fetched
@@ -352,21 +439,22 @@ impl ModelDiscoveryService {
         provider_id: &str,
         max_age: Duration,
     ) -> Option<ProviderListing> {
-        if provider_id == ANTHROPIC_PROVIDER_ID {
+        if [OPENAI_PROVIDER_ID, ANTHROPIC_PROVIDER_ID].contains(&provider_id) {
             let BuiltinSource::Vault(vault_id) = self.builtin_source(provider_id).await else {
                 return None;
             };
             let source = self.source_for(vault_id);
             return Some(
                 self.cache
-                    .get_or_fetch(vault_id, provider_id, max_age, || {
-                        self.list_anthropic_uncached(vault_id, source)
+                    .get_or_fetch(vault_id, provider_id, max_age, || async move {
+                        if provider_id == OPENAI_PROVIDER_ID {
+                            self.list_openai_uncached(vault_id, source).await
+                        } else {
+                            self.list_anthropic_uncached(vault_id, source).await
+                        }
                     })
                     .await,
             );
-        }
-        if provider_id == OPENAI_PROVIDER_ID {
-            return None;
         }
         let vault_id = self.providers.provider_vault(provider_id).await.ok()??;
         let (api_kinds, anonymous) = self.custom_endpoint(vault_id, provider_id).await?;
@@ -415,7 +503,11 @@ impl ModelDiscoveryService {
         ))
     }
 
-    pub(super) async fn list(&self, selectable_only: bool) -> ModelListResponse {
+    pub(super) async fn list(&self, params: &ModelListParams) -> ModelListResponse {
+        let operation = params
+            .operation
+            .map(|operation| [views::operation_use(operation)]);
+        let uses = operation.as_ref().map_or(&CONFIGURED_USES[..], |one| one);
         let (openai, anthropic, custom) = tokio::join!(
             self.list_openai(),
             self.list_anthropic(),
@@ -426,7 +518,7 @@ impl ModelDiscoveryService {
         let mut models = Vec::new();
         let mut providers = Vec::with_capacity(listings.len());
         for listing in listings {
-            models.extend(self.views(&listing, selectable_only));
+            models.extend(self.views(&listing, uses, params.selectable_only));
             providers.push(listing.status);
         }
         models.sort_by(|left, right| {
@@ -450,11 +542,15 @@ impl ModelDiscoveryService {
         }
     }
 
-    /// The models of one listing as the catalog presents them: each under
-    /// the provider's API kinds the catalog lists it for, without those it
-    /// refuses there, and without hidden ones when `selectable_only`.
-    fn views(&self, listing: &ProviderListing, selectable_only: bool) -> Vec<ModelView> {
-        let fetched_at_ms = listing.status.fetched_at_ms.unwrap_or_default();
+    /// The models of one listing that the catalog allows for one of `uses`,
+    /// under each of the provider's API kinds that serve it, and without
+    /// hidden ones when `selectable_only`.
+    fn views(
+        &self,
+        listing: &ProviderListing,
+        uses: &[ModelUse],
+        selectable_only: bool,
+    ) -> Vec<ModelView> {
         let mut views = Vec::new();
         for listed in &listing.models {
             let resolved =
@@ -464,16 +560,18 @@ impl ModelDiscoveryService {
                 continue;
             }
             for api_kind in resolved.listed_under(&listing.api_kinds) {
-                if resolved.refusal(&api_kind).is_some() {
+                let Some(usage) = uses
+                    .iter()
+                    .copied()
+                    .find(|usage| usage.api_kinds().contains(&api_kind.as_str()))
+                else {
                     continue;
+                };
+                if resolved.refusal(usage).is_none() {
+                    views.push(views::model_view(
+                        listing, &api_kind, usage, listed, &resolved,
+                    ));
                 }
-                views.push(views::model_view(
-                    &listing.provider_id,
-                    &api_kind,
-                    listed,
-                    &resolved,
-                    fetched_at_ms,
-                ));
             }
         }
         views
@@ -579,8 +677,12 @@ impl ModelDiscoveryService {
         source: ModelProviderCredentialSource,
     ) -> ProviderListing {
         let mut credential = ModelProviderCredentialStatus::Configured;
+        let mut api_kinds = OPENAI_API_KINDS.to_vec();
         let result = tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, async {
             let provider = self.resolve_in_vault(vault_id, OPENAI_PROVIDER_ID).await?;
+            if let Some(endpoint) = &provider.endpoint {
+                api_kinds.retain(|kind| endpoint.supports(kind));
+            }
             if provider.auth.is_none() {
                 credential = ModelProviderCredentialStatus::NotRequired;
             }
@@ -599,36 +701,30 @@ impl ModelDiscoveryService {
         .map_err(|_| DiscoveryError::Timeout)
         .and_then(|result| result);
         match result {
-            Ok(response) => {
-                let fetched_at_ms = discovery_now_ms();
-                ProviderListing {
-                    provider_id: OPENAI_PROVIDER_ID.to_owned(),
-                    api_kinds: OPENAI_API_KINDS
-                        .iter()
-                        .map(|kind| (*kind).to_owned())
-                        .collect(),
-                    models: response
-                        .parsed
-                        .data
-                        .iter()
-                        .map(|model| reported::openai_listed_model(OPENAI_PROVIDER_ID, model))
-                        .collect(),
-                    status: provider_success(
-                        OPENAI_PROVIDER_ID,
-                        OPENAI_API_KINDS,
-                        fetched_at_ms,
-                        source,
-                        credential,
-                        vault_id,
-                    ),
-                }
-            }
+            Ok(response) => ProviderListing {
+                provider_id: OPENAI_PROVIDER_ID.to_owned(),
+                api_kinds: api_kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+                models: response
+                    .parsed
+                    .data
+                    .iter()
+                    .map(|model| reported::openai_listed_model(OPENAI_PROVIDER_ID, model))
+                    .collect(),
+                status: provider_success(
+                    OPENAI_PROVIDER_ID,
+                    &api_kinds,
+                    discovery_now_ms(),
+                    source,
+                    credential,
+                    vault_id,
+                ),
+            },
             Err(error) => ProviderListing::failed(
                 OPENAI_PROVIDER_ID,
-                OPENAI_API_KINDS,
+                &api_kinds,
                 provider_failure(
                     OPENAI_PROVIDER_ID,
-                    OPENAI_API_KINDS,
+                    &api_kinds,
                     &error,
                     source,
                     Some(vault_id),
@@ -787,6 +883,50 @@ impl ModelDiscoveryService {
             .await
     }
 
+    /// OpenRouter's models of every kind. What its image models take is a list of its own,
+    /// and without that list their options stay unknown.
+    async fn list_openrouter(
+        &self,
+        provider: &ResolvedModelProvider,
+        endpoint: &EndpointOverride,
+        api_kinds: &[String],
+    ) -> Result<Vec<ListedModel>, DiscoveryError> {
+        let images = async {
+            if !api_kinds.iter().any(|kind| kind == "openrouter:images") {
+                return None;
+            }
+            let request = self
+                .openai
+                .list_openrouter_image_models(Some(provider.as_request_auth()), endpoint);
+            match tokio::time::timeout(IMAGE_PARAMETERS_TIMEOUT, request).await {
+                Ok(Ok(images)) => Some(images.parsed),
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "read what the image models of OpenRouter take");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!("reading what the image models of OpenRouter take timed out");
+                    None
+                }
+            }
+        };
+        let models = self
+            .openai
+            .list_openrouter_models(Some(provider.as_request_auth()), endpoint);
+        let (models, images) = tokio::join!(models, images);
+        let mut models: Vec<ListedModel> = models
+            .map_err(DiscoveryError::Provider)?
+            .parsed
+            .data
+            .iter()
+            .map(|model| reported::openai_listed_model(reported::OPENROUTER_PROVIDER_ID, model))
+            .collect();
+        if let Some(images) = images {
+            with_image_parameters(&mut models, &images);
+        }
+        Ok(models)
+    }
+
     async fn list_custom_provider_uncached(
         &self,
         vault_id: Uuid,
@@ -803,26 +943,33 @@ impl ModelDiscoveryService {
                     message: "custom provider has no endpoint".to_owned(),
                 })
             })?;
-            self.openai
+            if provider_id == reported::OPENROUTER_PROVIDER_ID {
+                return self
+                    .list_openrouter(&provider, &endpoint.transport, &api_kinds)
+                    .await;
+            }
+            let response = self
+                .openai
                 .list_models_with_transport(
                     Some(provider.as_request_auth()),
                     Some(&endpoint.transport),
                 )
                 .await
-                .map_err(DiscoveryError::Provider)
+                .map_err(DiscoveryError::Provider)?;
+            Ok(response
+                .parsed
+                .data
+                .iter()
+                .map(|model| reported::openai_listed_model(&provider_id, model))
+                .collect())
         })
         .await
         .map_err(|_| DiscoveryError::Timeout)
         .and_then(|result| result);
         let kinds = api_kinds.iter().map(String::as_str).collect::<Vec<_>>();
         match result {
-            Ok(response) => ProviderListing {
-                models: response
-                    .parsed
-                    .data
-                    .iter()
-                    .map(|model| reported::openai_listed_model(&provider_id, model))
-                    .collect(),
+            Ok(models) => ProviderListing {
+                models,
                 status: provider_success(
                     &provider_id,
                     &kinds,
@@ -847,27 +994,53 @@ impl ModelDiscoveryService {
     }
 }
 
-/// What a listing reports about one model, by exact id.
-fn reported_for(listing: &ProviderListing, model: &str) -> Option<ModelFacts> {
-    listing
-        .models
+/// Adds what images take to the models of that list.
+fn with_image_parameters(models: &mut [ListedModel], images: &openai::ModelList) {
+    let parameters: HashMap<&str, serde_json::Value> = images
+        .data
         .iter()
-        .find(|listed| listed.id == model)
-        .map(|listed| listed.reported.clone())
+        .filter_map(|image| Some((image.id.as_str(), image_parameters(image)?)))
+        .collect();
+    for model in models {
+        model.image_parameters = parameters.get(model.id.as_str()).cloned();
+    }
+}
+
+/// What a direct call through `api_kind` does.
+fn call_use(api_kind: &str) -> Result<ModelUse, AgentApiError> {
+    ModelUse::of_call(api_kind).ok_or_else(|| {
+        AgentApiError::invalid_request(format!("models can't be called through {api_kind:?}"))
+    })
+}
+
+fn call_facts_of(
+    usage: ModelUse,
+    resolved: &ResolvedModel,
+    listed: Option<&ListedModel>,
+) -> ModelCallFacts {
+    ModelCallFacts {
+        input_types: resolved
+            .input_types(usage)
+            .map(|types| types.into_iter().map(crate::worker::input_type).collect()),
+        max_output_tokens: resolved.facts.limits.output,
+        reasoning_efforts: resolved.facts.reasoning_efforts.clone(),
+        parameters: listed
+            .filter(|_| usage == ModelUse::Image)
+            .and_then(|listed| listed.image_parameters.clone()),
+    }
 }
 
 /// The catalog's refusal of a resolved model as a typed error.
 fn refuse(
     resolved: &ResolvedModel,
-    provider_id: &str,
-    api_kind: &str,
-    model: &str,
+    usage: ModelUse,
+    route: &ModelRoute,
 ) -> Result<(), AgentApiError> {
-    match resolved.refusal(api_kind) {
+    match resolved.refusal(usage) {
         Some(refusal) => Err(AgentApiError::model_not_allowed(views::refusal_view(
-            provider_id,
-            api_kind,
-            model,
+            &route.provider_id,
+            &route.api_kind,
+            &route.model,
             refusal,
         ))),
         None => Ok(()),
@@ -1033,6 +1206,10 @@ mod tests {
 
     const UNIVERSE: Uuid = Uuid::from_u128(1);
     const SHARED: Uuid = Uuid::from_u128(10);
+    const SELECTABLE: ModelListParams = ModelListParams {
+        operation: None,
+        selectable_only: true,
+    };
 
     /// Discovery for `UNIVERSE` over `vaults`, with clients that send no key
     /// of their own and reach nothing unless an endpoint says where.
@@ -1094,11 +1271,11 @@ mod tests {
     fn cached_discovery(provider_id: &str, error: Option<&str>) -> ProviderListing {
         ProviderListing {
             provider_id: provider_id.to_owned(),
-            api_kinds: vec![OPENAI_RESPONSES_API_KIND.to_owned()],
+            api_kinds: vec!["openai:responses".to_owned()],
             models: Vec::new(),
             status: ModelProviderDiscoveryView {
                 provider_id: provider_id.to_owned(),
-                api_kinds: vec![OPENAI_RESPONSES_API_KIND.to_owned()],
+                api_kinds: vec!["openai:responses".to_owned()],
                 fetched_at_ms: error.is_none().then_some(1),
                 error: error.map(str::to_owned),
                 credential: ModelProviderCredentialStatus::Configured,
@@ -1124,6 +1301,8 @@ mod tests {
                     display_name: None,
                     created_at_ms: Some(1_000),
                     reported: reported.clone(),
+                    image_parameters: None,
+                    image_price: None,
                 })
                 .collect(),
             status: provider_success(
@@ -1144,7 +1323,7 @@ mod tests {
     ) -> (Vec<ModelView>, Vec<ModelProviderDiscoveryView>) {
         let models = listings
             .iter()
-            .flat_map(|listing| service.views(listing, false))
+            .flat_map(|listing| service.views(listing, &CONFIGURED_USES, false))
             .collect();
         (
             models,
@@ -1443,7 +1622,7 @@ mod tests {
             ],
         );
 
-        let views = service.views(&listing, true);
+        let views = service.views(&listing, &CONFIGURED_USES, true);
 
         // GPT-6 runs agents through Responses only; a model the catalog does
         // not describe is offered through both agent API kinds.
@@ -1452,18 +1631,9 @@ mod tests {
         assert_eq!(
             routes,
             [
-                (
-                    "gpt-6.1-terra".to_owned(),
-                    OPENAI_RESPONSES_API_KIND.to_owned()
-                ),
-                (
-                    "gpt-7-preview".to_owned(),
-                    OPENAI_COMPLETIONS_API_KIND.to_owned()
-                ),
-                (
-                    "gpt-7-preview".to_owned(),
-                    OPENAI_RESPONSES_API_KIND.to_owned()
-                ),
+                ("gpt-6.1-terra".to_owned(), "openai:responses".to_owned()),
+                ("gpt-7-preview".to_owned(), "openai:completions".to_owned()),
+                ("gpt-7-preview".to_owned(), "openai:responses".to_owned()),
             ]
         );
         for view in &views {
@@ -1499,18 +1669,18 @@ mod tests {
 
         // Pickers offer gpt-transcribe; the superseded models are listed,
         // hidden, on the audio route only.
-        let offered = service.views(&speech, true);
+        let offered = service.views(&speech, &CONFIGURED_USES, true);
         assert_eq!(
             routes(&offered),
             [(
                 "gpt-transcribe".to_owned(),
-                OPENAI_AUDIO_API_KIND.to_owned()
+                "openai:audio-transcriptions".to_owned()
             )]
         );
-        let views = service.views(&speech, false);
+        let views = service.views(&speech, &CONFIGURED_USES, false);
         assert_eq!(
             routes(&views),
-            ids.map(|id| (id.to_owned(), OPENAI_AUDIO_API_KIND.to_owned()))
+            ids.map(|id| (id.to_owned(), "openai:audio-transcriptions".to_owned()))
         );
         for view in &views {
             assert_eq!(view.capabilities.reasoning_efforts, None, "{}", view.model);
@@ -1527,12 +1697,13 @@ mod tests {
         .map(|id| (id, ModelFacts::default()));
         let views = service.views(
             &listing(OPENAI_PROVIDER_ID, OPENAI_API_KINDS, &others),
+            &CONFIGURED_USES,
             false,
         );
         assert!(
             views
                 .iter()
-                .all(|view| view.api_kind != OPENAI_AUDIO_API_KIND)
+                .all(|view| view.api_kind != "openai:audio-transcriptions")
         );
     }
 
@@ -1546,6 +1717,7 @@ mod tests {
                 OPENAI_API_KINDS,
                 &[("gpt-6.2-sol", ModelFacts::default())],
             ),
+            &CONFIGURED_USES,
             true,
         );
 
@@ -1573,28 +1745,26 @@ mod tests {
             OPENAI_API_KINDS,
             &[
                 ("gpt-6.2-sol", ModelFacts::default()),
-                ("computer-use-preview", ModelFacts::default()),
                 ("gpt-4o", ModelFacts::default()),
-                // Hidden, and without tool calling: never an agent route.
+                // Nothing can call it.
                 ("text-embedding-3-large", ModelFacts::default()),
             ],
         );
 
-        let selectable = service.views(&listing, true);
-        let all = service.views(&listing, false);
+        let selectable = service.views(&listing, &CONFIGURED_USES, true);
+        let all = service.views(&listing, &CONFIGURED_USES, false);
 
         assert!(!selectable.is_empty());
         assert!(selectable.iter().all(|view| view.model == "gpt-6.2-sol"));
-        let preview = all
+        let older = all
             .iter()
-            .find(|view| view.model == "computer-use-preview")
+            .find(|view| view.model == "gpt-4o")
             .expect("hidden models are listed without selectableOnly");
-        assert_eq!(preview.visibility, api::ModelVisibility::Hidden);
+        assert_eq!(older.visibility, api::ModelVisibility::Hidden);
         assert_eq!(
-            preview.visibility_reason.as_deref(),
-            Some("Not a text-generation model.")
+            older.visibility_reason.as_deref(),
+            Some("Legacy model family.")
         );
-        assert!(all.iter().any(|view| view.model == "gpt-4o"));
         assert!(
             all.iter()
                 .all(|view| view.model != "text-embedding-3-large")
@@ -1630,6 +1800,7 @@ providers:
                         ("gpt-6-luna", ModelFacts::default()),
                     ],
                 ),
+                &CONFIGURED_USES,
                 selectable_only,
             );
             assert!(openai.iter().all(|view| view.model == "gpt-6-luna"));
@@ -1637,20 +1808,18 @@ providers:
             let custom = service.views(
                 &listing(
                     "litellm",
-                    &[OPENAI_COMPLETIONS_API_KIND],
+                    &["openai:completions"],
                     &[
                         ("acme-large", ModelFacts::default()),
                         ("other", ModelFacts::default()),
                     ],
                 ),
+                &CONFIGURED_USES,
                 selectable_only,
             );
             assert_eq!(
                 routes(&custom),
-                [(
-                    "acme-large".to_owned(),
-                    OPENAI_COMPLETIONS_API_KIND.to_owned()
-                )]
+                [("acme-large".to_owned(), "openai:completions".to_owned())]
             );
         }
     }
@@ -1673,21 +1842,25 @@ providers:
         let views = service.views(
             &listing(
                 "gateway",
-                &[OPENAI_COMPLETIONS_API_KIND, OPENAI_AUDIO_API_KIND],
+                &["openai:completions", "openai:audio-transcriptions"],
                 &[
                     ("text-embed", ModelFacts::default()),
                     ("chat", ModelFacts::default()),
                 ],
             ),
+            &CONFIGURED_USES,
             false,
         );
 
         assert_eq!(
             routes(&views),
             [
-                ("text-embed".to_owned(), OPENAI_AUDIO_API_KIND.to_owned()),
-                ("chat".to_owned(), OPENAI_COMPLETIONS_API_KIND.to_owned()),
-                ("chat".to_owned(), OPENAI_AUDIO_API_KIND.to_owned()),
+                (
+                    "text-embed".to_owned(),
+                    "openai:audio-transcriptions".to_owned()
+                ),
+                ("chat".to_owned(), "openai:completions".to_owned()),
+                ("chat".to_owned(), "openai:audio-transcriptions".to_owned()),
             ]
         );
     }
@@ -1718,11 +1891,11 @@ providers:
         );
         let listing = listing(
             "openrouter",
-            &[OPENAI_COMPLETIONS_API_KIND],
+            &["openai:completions"],
             &[("openai/gpt-6.2-sol", reported)],
         );
 
-        let view = &builtin_only.views(&listing, true)[0];
+        let view = &builtin_only.views(&listing, &CONFIGURED_USES, true)[0];
         assert_eq!(view.display_name, "Router: GPT-6.2 Sol");
         // The provider's window less its output, capped at a quarter.
         assert_eq!(view.capabilities.max_input_tokens, Some(300_000));
@@ -1737,7 +1910,7 @@ providers:
             ]
         );
 
-        let view = &with_file.views(&listing, true)[0];
+        let view = &with_file.views(&listing, &CONFIGURED_USES, true)[0];
         assert_eq!(view.display_name, "Site name");
         assert_eq!(
             view.fact_sources,
@@ -1763,7 +1936,7 @@ providers:
             ModelEndpointConfig {
                 base_url,
                 headers: BTreeMap::new(),
-                api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+                api_kinds: vec!["openai:completions".to_owned()],
             },
         )
         .await;
@@ -1782,7 +1955,7 @@ providers:
             ),
         );
 
-        let listed = service.list(true).await;
+        let listed = service.list(&SELECTABLE).await;
 
         let view = listed
             .models
@@ -1799,8 +1972,8 @@ providers:
                 .map(|kind| kind.api_kind.as_str())
                 .collect::<Vec<_>>(),
             [
-                OPENAI_RESPONSES_API_KIND,
-                OPENAI_COMPLETIONS_API_KIND,
+                "openai:responses",
+                "openai:completions",
                 ANTHROPIC_MESSAGES_API_KIND
             ]
         );
@@ -1826,7 +1999,7 @@ providers:
             ModelEndpointConfig {
                 base_url,
                 headers: BTreeMap::new(),
-                api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+                api_kinds: vec!["openai:completions".to_owned()],
             },
         )
         .await;
@@ -1846,7 +2019,7 @@ providers:
         let (base_url, _requests) = counting_model_list_server(OPENROUTER_LIST).await;
         let service = openrouter_service(base_url, ModelCatalog::builtin()).await;
 
-        let listed = service.list(true).await;
+        let listed = service.list(&SELECTABLE).await;
 
         let models = listed
             .models
@@ -1898,7 +2071,7 @@ providers:
         let refusal = error.model_refusal.expect("refusal");
         assert_eq!(refusal.cause, api::ModelRefusalCause::InDenyList);
         assert_eq!(refusal.reason.as_deref(), Some("vendor/*"));
-        assert_eq!(refusal.api_kind, OPENAI_COMPLETIONS_API_KIND);
+        assert_eq!(refusal.api_kind, "openai:completions");
         assert_eq!(requests.load(Ordering::SeqCst), 0);
     }
 
@@ -2042,7 +2215,7 @@ providers:
                     },
                 ),
             ]),
-            api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+            api_kinds: vec!["openai:completions".to_owned()],
         };
         let vaults = Arc::new(MemoryVaults::new());
         vaults.attach(UNIVERSE, &[]);
@@ -2089,7 +2262,7 @@ providers:
 
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].provider_id, "ollama");
-        assert_eq!(models[0].api_kind, OPENAI_COMPLETIONS_API_KIND);
+        assert_eq!(models[0].api_kind, "openai:completions");
         assert_eq!(models[0].model, "local-model");
         assert_eq!(statuses.len(), 1);
         assert_eq!(
@@ -2121,7 +2294,7 @@ providers:
                 Some(ModelEndpointConfig {
                     base_url: "http://127.0.0.1:9/v1".to_owned(),
                     headers: BTreeMap::new(),
-                    api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+                    api_kinds: vec!["openai:completions".to_owned()],
                 }),
             ),
             ("model:openai", None),
@@ -2172,7 +2345,7 @@ providers:
         vaults.attach(UNIVERSE, &[]);
         let service = discovery_service(vaults);
 
-        let listed = service.list(true).await;
+        let listed = service.list(&SELECTABLE).await;
 
         assert!(listed.models.is_empty());
         let ids: Vec<_> = listed
@@ -2229,7 +2402,7 @@ providers:
         let endpoint = |base_url: &str| ModelEndpointConfig {
             base_url: base_url.to_owned(),
             headers: BTreeMap::new(),
-            api_kinds: vec![OPENAI_COMPLETIONS_API_KIND.to_owned()],
+            api_kinds: vec!["openai:completions".to_owned()],
         };
         let vaults = Arc::new(MemoryVaults::new());
         declare_endpoint(&vaults.memory(UNIVERSE), "model:router", endpoint(&own_url)).await;
@@ -2274,5 +2447,426 @@ providers:
         assert_eq!(models.len(), 2);
         own_server.await.expect("own endpoint contacted");
         shared_server.await.expect("shared endpoint contacted");
+    }
+
+    /// OpenRouter's two lists; the one of image models can fail.
+    async fn openrouter_server(
+        images: Option<&'static str>,
+    ) -> (String, Arc<StdMutex<Vec<String>>>) {
+        const MODELS: &str = r#"{"data":[
+            {"id":"lab/chat","endpoints":["/api/v1/chat/completions","/api/v1/responses"],"supported_parameters":["tools"],"architecture":{"input_modalities":["text","audio","file"]}},
+            {"id":"lab/writer","endpoints":["/api/v1/chat/completions"],"supported_parameters":["temperature"]},
+            {"id":"lab/router","endpoints":["/api/v1/decisions"],"supported_parameters":[],"architecture":{"input_modalities":["text","image","file"]},"pricing":{"prompt":"0.0000001","completion":"0"}},
+            {"id":"lab/painter","endpoints":["/api/v1/images","/api/v1/chat/completions"],"supported_parameters":[],"pricing":{"prompt":"0.000008","completion":"0.000008","image_output":"0.00003"}},
+            {"id":"lab/ears","endpoints":["/api/v1/audio/transcriptions"],"architecture":{"input_modalities":["audio"]},"pricing":{"prompt":"0.000075","completion":"0"}},
+            {"id":"lab/embed","endpoints":["/api/v1/embeddings"]}
+        ]}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(stream.read_u8().await.expect("read"));
+                }
+                let request = String::from_utf8(bytes).expect("request");
+                let line = request.lines().next().unwrap_or_default().to_owned();
+                let (status, body) = if line.contains("/images/models") {
+                    images.map_or((500, "{}"), |body| (200, body))
+                } else {
+                    (200, MODELS)
+                };
+                seen.lock().unwrap().push(line);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write");
+            }
+        });
+        (format!("http://{address}/v1"), requests)
+    }
+
+    const IMAGE_MODELS: &str = r#"{"data":[{"id":"lab/painter","supported_parameters":{"n":{"type":"range","min":1,"max":4}}}]}"#;
+    const OPENROUTER_API_KINDS: [&str; 5] = [
+        "openai:completions",
+        "openai:responses",
+        "openrouter:decisions",
+        "openrouter:images",
+        "openai:audio-transcriptions",
+    ];
+
+    async fn service_for(
+        provider_id: &str,
+        base_url: String,
+        api_kinds: &[&str],
+        catalog: Arc<ModelCatalog>,
+    ) -> ModelDiscoveryService {
+        let vaults = Arc::new(MemoryVaults::new());
+        vaults.attach(UNIVERSE, &[]);
+        declare_endpoint(
+            &vaults.memory(UNIVERSE),
+            &format!("model:{provider_id}"),
+            ModelEndpointConfig {
+                base_url,
+                headers: BTreeMap::new(),
+                api_kinds: api_kinds.iter().map(|kind| (*kind).to_owned()).collect(),
+            },
+        )
+        .await;
+        discovery_service_with(vaults, catalog)
+    }
+
+    fn call_route(provider_id: &str, api_kind: &str, model: &str) -> ModelRoute {
+        ModelRoute {
+            provider_id: provider_id.to_owned(),
+            api_kind: api_kind.to_owned(),
+            model: model.to_owned(),
+        }
+    }
+
+    async fn offered(
+        service: &ModelDiscoveryService,
+        operation: Option<api::ModelOperation>,
+    ) -> Vec<(String, String)> {
+        let params = ModelListParams {
+            operation,
+            selectable_only: true,
+        };
+        routes(&service.list(&params).await.models)
+    }
+
+    fn pairs(routes: &[(&str, &str)]) -> Vec<(String, String)> {
+        routes
+            .iter()
+            .map(|(model, kind)| ((*model).to_owned(), (*kind).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn every_api_kind_means_the_same_everywhere() {
+        for usage in ModelUse::CALLS {
+            for kind in usage.api_kinds() {
+                let operation = llm_runtime::calls::operation_for(kind).expect(kind);
+                assert_eq!(format!("{operation:?}"), format!("{usage:?}"), "{kind}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn openrouter_models_are_found_by_what_serves_them() {
+        use api::ModelOperation::{Decide, Generate, Image, Transcribe};
+        let (base_url, requests) = openrouter_server(Some(IMAGE_MODELS)).await;
+        let service = service_for(
+            "openrouter",
+            base_url,
+            &OPENROUTER_API_KINDS,
+            ModelCatalog::builtin(),
+        )
+        .await;
+
+        let ears = ("lab/ears", "openai:audio-transcriptions");
+        let chat = ("lab/chat", "openai:completions");
+        let chat_responses = ("lab/chat", "openai:responses");
+        for (operation, expected) in [
+            (None, vec![ears, chat, chat_responses]),
+            (
+                Some(Generate),
+                vec![
+                    chat,
+                    ("lab/painter", "openai:completions"),
+                    ("lab/writer", "openai:completions"),
+                    chat_responses,
+                ],
+            ),
+            (Some(Decide), vec![("lab/router", "openrouter:decisions")]),
+            (Some(Image), vec![("lab/painter", "openrouter:images")]),
+            (Some(Transcribe), vec![ears]),
+        ] {
+            assert_eq!(
+                offered(&service, operation).await,
+                pairs(&expected),
+                "{operation:?}"
+            );
+        }
+        let mut requests = requests.lock().unwrap().clone();
+        requests.sort();
+        assert_eq!(
+            requests,
+            [
+                "GET /v1/images/models HTTP/1.1",
+                "GET /v1/models?output_modalities=all HTTP/1.1"
+            ]
+        );
+
+        let read = service
+            .read(&call_route(
+                "openrouter",
+                "openrouter:decisions",
+                "lab/router",
+            ))
+            .await
+            .expect("listed");
+        assert_eq!(read.model.operation, Decide);
+        // The model reads files as well, but a decision has no place for them.
+        assert_eq!(
+            read.model.input_types,
+            Some(vec![api::ModelInputType::Text, api::ModelInputType::Image])
+        );
+        assert_eq!(read.options_schema["type"], "object");
+        let painter = call_route("openrouter", "openrouter:images", "lab/painter");
+        let read = service.read(&painter).await.expect("listed");
+        let pricing = read.model.pricing.expect("prices");
+        assert_eq!(pricing.output.as_deref(), Some("30"));
+        let writes = call_route("openrouter", "openai:completions", "lab/painter");
+        let read = service.read(&writes).await.expect("listed");
+        let pricing = read.model.pricing.expect("prices");
+        assert_eq!(pricing.output.as_deref(), Some("8"));
+        assert_eq!(
+            service
+                .call_facts(&painter)
+                .await
+                .expect("facts")
+                .parameters,
+            Some(serde_json::json!({ "n": { "type": "range", "min": 1, "max": 4 } }))
+        );
+        // A price by the second is none by the token.
+        let ears = call_route("openrouter", ears.1, ears.0);
+        assert_eq!(
+            service.read(&ears).await.expect("listed").model.pricing,
+            None
+        );
+
+        for (route, kind) in [
+            (
+                call_route("openrouter", "openrouter:images", "lab/chat"),
+                api::AgentApiErrorKind::NotFound,
+            ),
+            (
+                call_route("openrouter", "openrouter:images", "lab/missing"),
+                api::AgentApiErrorKind::NotFound,
+            ),
+            (
+                call_route("elsewhere", "openrouter:images", "lab/painter"),
+                api::AgentApiErrorKind::NotFound,
+            ),
+            (
+                call_route("openrouter", "openai:embeddings", "lab/embed"),
+                api::AgentApiErrorKind::InvalidRequest,
+            ),
+        ] {
+            assert_eq!(
+                service.read(&route).await.unwrap_err().kind,
+                kind,
+                "{route:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn openrouter_is_listed_without_what_its_images_take() {
+        let (base_url, _) = openrouter_server(None).await;
+        let service = service_for(
+            "openrouter",
+            base_url,
+            &OPENROUTER_API_KINDS,
+            ModelCatalog::builtin(),
+        )
+        .await;
+        let painter = call_route("openrouter", "openrouter:images", "lab/painter");
+        assert_eq!(
+            service.read(&painter).await.expect("listed").model.model,
+            "lab/painter"
+        );
+        assert_eq!(
+            service
+                .call_facts(&painter)
+                .await
+                .expect("facts")
+                .parameters,
+            None
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_declared_api_kinds_of_openrouter_count() {
+        let (base_url, requests) = openrouter_server(Some(IMAGE_MODELS)).await;
+        let service = service_for(
+            "openrouter",
+            base_url,
+            &["openai:completions"],
+            ModelCatalog::builtin(),
+        )
+        .await;
+        assert_eq!(
+            offered(&service, Some(api::ModelOperation::Image)).await,
+            []
+        );
+        assert_eq!(
+            offered(&service, None).await,
+            pairs(&[("lab/chat", "openai:completions")])
+        );
+        // Nobody asked for images.
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_model_without_tools_is_called_but_runs_no_agent() {
+        let (base_url, _) = openrouter_server(None).await;
+        let service = service_for(
+            "openrouter",
+            base_url,
+            &OPENROUTER_API_KINDS,
+            ModelCatalog::builtin(),
+        )
+        .await;
+        let writer = call_route("openrouter", "openai:completions", "lab/writer");
+        service.call_facts(&writer).await.expect("a direct call");
+        let error = service
+            .model_facts(&openrouter_model("lab/writer"), FactsLookup::Fetch)
+            .await
+            .expect_err("no agent");
+        assert_eq!(
+            error.model_refusal.expect("refusal").cause,
+            api::ModelRefusalCause::NoToolSupport
+        );
+        let chat = call_route("openrouter", "openai:completions", "lab/chat");
+        assert_eq!(
+            service.call_facts(&chat).await.expect("facts").input_types,
+            Some(vec![
+                harness::ModelInputType::Text,
+                harness::ModelInputType::Pdf
+            ])
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_call_is_refused_by_the_catalog_and_needs_no_listing() {
+        let service = service_for(
+            "lab",
+            "http://127.0.0.1:9/v1".to_owned(),
+            &["openai:decisions"],
+            catalog_with("version: 1\nproviders:\n  lab:\n    deny: [\"old-*\"]\n"),
+        )
+        .await;
+        assert_eq!(
+            service
+                .call_facts(&call_route("lab", "openai:decisions", "router"))
+                .await
+                .expect("nothing speaks against it"),
+            ModelCallFacts::default()
+        );
+        for (route, kind) in [
+            (
+                call_route("lab", "openai:decisions", "old-router"),
+                api::AgentApiErrorKind::ModelNotAllowed,
+            ),
+            (
+                call_route("lab", "openai:embeddings", "router"),
+                api::AgentApiErrorKind::InvalidRequest,
+            ),
+        ] {
+            assert_eq!(service.call_facts(&route).await.unwrap_err().kind, kind);
+        }
+        let error = service
+            .read(&call_route("lab", "openai:decisions", "router"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, api::AgentApiErrorKind::ModelUnavailable);
+    }
+
+    #[test]
+    fn openai_models_are_found_by_operation() {
+        use api::ModelOperation::{Decide, Generate, Image, Transcribe};
+        let service = discovery_service(Arc::new(MemoryVaults::new()));
+        let ids = [
+            "gpt-6-luna",
+            "gpt-image-2.6-flare",
+            "gpt-image-2",
+            "gpt-transcribe",
+            "text-embedding-3-large",
+            "gpt-realtime-2.1",
+        ];
+        let models = ids.map(|id| (id, ModelFacts::default()));
+        let listing = listing(OPENAI_PROVIDER_ID, OPENAI_API_KINDS, &models);
+        let luna = ("gpt-6-luna", "openai:responses");
+        let speech = ("gpt-transcribe", "openai:audio-transcriptions");
+        for (operation, expected) in [
+            (Generate, vec![luna]),
+            (Decide, vec![("gpt-6-luna", "openai:decisions")]),
+            (Image, vec![("gpt-image-2.6-flare", "openai:images")]),
+            (Transcribe, vec![speech]),
+        ] {
+            let views = service.views(&listing, &[views::operation_use(operation)], true);
+            assert_eq!(routes(&views), pairs(&expected), "{operation:?}");
+            assert!(views.iter().all(|view| view.operation == operation));
+        }
+        for selectable_only in [true, false] {
+            assert_eq!(
+                routes(&service.views(&listing, &CONFIGURED_USES, selectable_only)),
+                pairs(&[luna, speech])
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_operation_lists_hidden_models_unless_asked_for_selectable_ones() {
+        let (base_url, _requests) = counting_model_list_server(
+            r#"{"data":[{"id":"gpt-image-2.6-flare"},{"id":"gpt-image-2"},{"id":"gpt-image-2.5-flare"}]}"#,
+        )
+        .await;
+        let service = service_for(
+            "openai",
+            base_url,
+            &["openai:images"],
+            catalog_with("version: 1\nproviders:\n  openai:\n    deny: [\"gpt-image-2.5-*\"]\n"),
+        )
+        .await;
+        let list = async |selectable_only| {
+            let params = ModelListParams {
+                operation: Some(api::ModelOperation::Image),
+                selectable_only,
+            };
+            service.list(&params).await.models
+        };
+        assert_eq!(
+            routes(&list(true).await),
+            pairs(&[("gpt-image-2.6-flare", "openai:images")])
+        );
+        let all = list(false).await;
+        assert_eq!(all.len(), 2, "the denied one stays out: {all:?}");
+        let hidden = all.iter().find(|view| view.model == "gpt-image-2").unwrap();
+        assert_eq!(hidden.visibility, api::ModelVisibility::Hidden);
+        assert!(hidden.visibility_reason.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_openai_endpoint_offers_only_what_it_declares() {
+        let (base_url, _requests) = counting_model_list_server(
+            r#"{"data":[{"id":"gpt-6-luna"},{"id":"gpt-image-2.6-flare"}]}"#,
+        )
+        .await;
+        let service = service_for(
+            "openai",
+            base_url,
+            &["openai:responses"],
+            ModelCatalog::builtin(),
+        )
+        .await;
+        assert_eq!(
+            offered(&service, Some(api::ModelOperation::Image)).await,
+            []
+        );
+        assert_eq!(
+            offered(&service, Some(api::ModelOperation::Decide)).await,
+            []
+        );
+        assert_eq!(
+            offered(&service, None).await,
+            pairs(&[("gpt-6-luna", "openai:responses")])
+        );
     }
 }

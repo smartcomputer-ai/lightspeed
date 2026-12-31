@@ -332,7 +332,7 @@ pub trait FileSystem: Send + Sync {
     async fn write_file_ref(
         &self,
         _path: &FsPath,
-        _content: &crate::content::ContentDescriptor,
+        _content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         Err(FsError::Unsupported {
             message: "filesystem does not support writing content references".into(),
@@ -456,7 +456,6 @@ pub struct FsToolContext {
     pub blobs: Arc<dyn BlobStore>,
     pub limits: ToolLimits,
     pub fs_cwd: Option<FsPath>,
-    pub content_resolver: crate::content::ContentResolver,
     /// Absent if no folder of `fs` can have revisions.
     pub revisions: Option<Arc<dyn FileRevisions>>,
 }
@@ -465,17 +464,11 @@ impl FsToolContext {
     pub fn new(fs: Arc<dyn FileSystem>, blobs: Arc<dyn BlobStore>) -> Self {
         Self {
             fs,
-            content_resolver: crate::content::ContentResolver::new(blobs.clone()),
             blobs,
             limits: ToolLimits::default(),
             fs_cwd: None,
             revisions: None,
         }
-    }
-
-    pub fn with_content_resolver(mut self, resolver: crate::content::ContentResolver) -> Self {
-        self.content_resolver = resolver;
-        self
     }
 
     pub fn with_limits(mut self, limits: ToolLimits) -> Self {

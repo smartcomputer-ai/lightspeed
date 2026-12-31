@@ -6,7 +6,9 @@
 
 use std::collections::BTreeSet;
 
-use llm_catalog::{InputType, LimitFacts, ModelFacts, Pricing, ReleaseDate, UsdPerMillion};
+use llm_catalog::{
+    InputType, LimitFacts, ModelFacts, ModelUse, Pricing, ReleaseDate, UsdPerMillion,
+};
 use llm_clients::{
     anthropic::messages as anthropic,
     openai::{
@@ -33,13 +35,21 @@ pub(super) fn reports_facts(provider_id: &str) -> bool {
 /// An entry of an OpenAI-compatible model list (OpenAI's own or a custom
 /// provider's).
 pub(super) fn openai_listed_model(provider_id: &str, model: &openai::Model) -> ListedModel {
-    let reported = match provider_id {
-        OPENROUTER_PROVIDER_ID => openrouter_facts(&OpenRouterModel::from_model(model)),
-        DEEPSEEK_PROVIDER_ID => deepseek_facts(&DeepSeekModel::from_model(model)),
-        _ => ModelFacts::default(),
+    let (reported, image_price) = match provider_id {
+        OPENROUTER_PROVIDER_ID => {
+            let model = OpenRouterModel::from_model(model);
+            (
+                openrouter_facts(&model),
+                per_million(&model.pricing.image_output),
+            )
+        }
+        DEEPSEEK_PROVIDER_ID => (deepseek_facts(&DeepSeekModel::from_model(model)), None),
+        _ => (ModelFacts::default(), None),
     };
     ListedModel {
         id: model.id.clone(),
+        image_parameters: None,
+        image_price,
         display_name: None,
         // OpenRouter's `created` is when it listed the model, not a release
         // date, so it is never `released`.
@@ -81,6 +91,8 @@ pub(super) fn anthropic_listed_model(model: anthropic::ModelInfo) -> ListedModel
     ListedModel {
         created_at_ms: created_at.and_then(rfc3339_millis),
         display_name: model.display_name,
+        image_parameters: None,
+        image_price: None,
         id: model.id,
         reported,
     }
@@ -111,6 +123,33 @@ pub(super) fn anthropic_reasoning_efforts(
     )
 }
 
+/// The API kinds that serve a model of OpenRouter, from the paths it reports. An entry
+/// without paths is one that writes text, as OpenRouter's plain list has.
+fn openrouter_api_kinds(endpoints: Option<&[String]>) -> Vec<String> {
+    [
+        ("openai:responses", "/api/v1/responses"),
+        ("openai:completions", "/api/v1/chat/completions"),
+        ("openrouter:decisions", "/api/v1/decisions"),
+        ("openrouter:images", "/api/v1/images"),
+        (
+            "openai:audio-transcriptions",
+            "/api/v1/audio/transcriptions",
+        ),
+    ]
+    .into_iter()
+    .filter(|(kind, path)| match endpoints {
+        Some(endpoints) => endpoints.iter().any(|endpoint| endpoint == path),
+        None => ModelUse::Generate.api_kinds().contains(kind),
+    })
+    .map(|(kind, _)| kind.to_owned())
+    .collect()
+}
+
+fn per_million(per_token: &Option<String>) -> Option<UsdPerMillion> {
+    let price = llm_clients::openai::model_facts::usd_per_million_tokens(per_token.as_deref()?)?;
+    UsdPerMillion::parse(&price).ok()
+}
+
 fn openrouter_facts(model: &OpenRouterModel) -> ModelFacts {
     let input = model.input_modalities.as_ref().map(|modalities| {
         // A described model reads text, whatever else it lists.
@@ -123,17 +162,29 @@ fn openrouter_facts(model: &OpenRouterModel) -> ModelFacts {
                 "file" => {
                     input.insert(InputType::Pdf);
                 }
+                "audio" => {
+                    input.insert(InputType::Audio);
+                }
                 _ => {}
             }
         }
         input
     });
     let parameters = model.supported_parameters.as_ref();
-    let price = |value: &Option<String>| {
-        value
-            .as_deref()
-            .and_then(llm_clients::openai::model_facts::usd_per_million_tokens)
-            .and_then(|price| UsdPerMillion::parse(&price).ok())
+    let api_kinds = openrouter_api_kinds(model.endpoints.as_deref());
+    let transcribes = api_kinds
+        .iter()
+        .any(|kind| ModelUse::of_call(kind) == Some(ModelUse::Transcribe));
+    let pricing = if transcribes {
+        // Priced by the second, not by the token.
+        Pricing::default()
+    } else {
+        Pricing {
+            input: per_million(&model.pricing.prompt),
+            output: per_million(&model.pricing.completion),
+            cache_read: per_million(&model.pricing.input_cache_read),
+            cache_write: per_million(&model.pricing.input_cache_write),
+        }
     };
     ModelFacts {
         name: model.name.clone(),
@@ -149,12 +200,8 @@ fn openrouter_facts(model: &OpenRouterModel) -> ModelFacts {
             .is_some_and(|parameters| parameters.iter().any(|name| name == "parallel_tool_calls"))
             .then_some(true),
         reasoning_efforts: model.supported_efforts.clone().map(lowest_first),
-        pricing: Pricing {
-            input: price(&model.pricing.prompt),
-            output: price(&model.pricing.completion),
-            cache_read: price(&model.pricing.input_cache_read),
-            cache_write: price(&model.pricing.input_cache_write),
-        },
+        api_kinds: Some(api_kinds),
+        pricing,
         ..ModelFacts::default()
     }
 }
@@ -331,8 +378,18 @@ mod tests {
             Some(BTreeSet::from([
                 InputType::Text,
                 InputType::Image,
-                InputType::Pdf
+                InputType::Pdf,
+                InputType::Audio
             ]))
+        );
+        // Without paths, it is an entry of the list of models that write text.
+        assert_eq!(
+            facts.api_kinds,
+            Some(
+                ["openai:responses", "openai:completions"]
+                    .map(str::to_owned)
+                    .to_vec()
+            )
         );
         assert_eq!(facts.tools, Some(true));
         assert_eq!(facts.parallel_tool_calls, Some(true));

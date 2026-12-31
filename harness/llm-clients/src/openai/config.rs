@@ -1,7 +1,66 @@
 //! Configuration policy shared by the native OpenAI clients.
 
-use crate::error::ConfigurationError;
+use crate::error::{ConfigurationError, LlmApiError};
+use crate::transport::HttpClientConfig;
+use crate::transport::bearer::BearerApi;
 use reqwest::header::{HeaderMap, HeaderValue};
+
+const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// Configuration of the APIs that answer in one piece, such as decisions and images.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Default API key for every request. `None` builds a client that can only send
+    /// requests carrying a per-request key.
+    pub api_key: Option<String>,
+    pub base_url: String,
+    pub organization: Option<String>,
+    pub project: Option<String>,
+    pub http: HttpClientConfig,
+}
+
+impl Config {
+    pub fn new(api_key: impl Into<String>) -> Self {
+        let mut config = Self::without_api_key();
+        config.api_key = Some(api_key.into());
+        config
+    }
+
+    pub fn without_api_key() -> Self {
+        Self {
+            api_key: None,
+            base_url: DEFAULT_BASE_URL.to_owned(),
+            organization: None,
+            project: None,
+            http: HttpClientConfig::default(),
+        }
+    }
+
+    /// A keyless config with the process transport overrides applied
+    /// (`OPENAI_BASE_URL`, `OPENAI_ORG_ID`, `OPENAI_PROJECT_ID`). It never
+    /// reads an API key: every request must carry its own.
+    pub fn from_env_transport() -> Self {
+        let mut config = Self::without_api_key();
+        apply_env_overrides(
+            &mut config.base_url,
+            &mut config.organization,
+            &mut config.project,
+            |name| std::env::var(name).ok(),
+        );
+        config
+    }
+
+    pub(super) fn api(self, api_kind: &'static str) -> Result<BearerApi, LlmApiError> {
+        let headers = default_headers(self.organization.as_deref(), self.project.as_deref())?;
+        BearerApi::new(
+            api_kind,
+            &self.base_url,
+            self.api_key.as_deref(),
+            headers,
+            self.http,
+        )
+    }
+}
 
 pub(super) fn apply_env_overrides(
     base_url: &mut String,

@@ -127,7 +127,6 @@ impl SessionTools {
                     payload_ref.clone(),
                     summary,
                 )],
-                attachments: Vec::new(),
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,

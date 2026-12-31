@@ -51,7 +51,7 @@ may already have been withdrawn.
 
 Provider adapters can also transform media for a particular request without
 changing active entries. Image normalization sends a bounded copy; request
-media budgeting replaces older items with handle-bearing omission notes. On a
+media budgeting replaces older items with notes that keep their references. On a
 route known to accept text only, images and PDFs that the current run did not
 bring are replaced with the same kind of note, and media the current run brought
 is refused before any provider call.
@@ -382,8 +382,8 @@ The collector can remove an old blob only when no durable holder or incoming
 edge protects it. Removing a parent can release its children for a later pass.
 
 An elected collector runs hourly with bounded scanning. The default grace is
-seven days since the last put or API admission of an existing reference;
-reading content does not renew that grace. Permanent session deletion releases
+seven days since the last put, or since an API request or an agent's tool last used the
+content; a download does not renew that grace. Permanent session deletion releases
 its roots; soft deletion retains them. Compaction also leaves roots intact
 because session history still records the original content. Reducing a model window and reclaiming disk
 space are therefore separate operations.
@@ -448,23 +448,23 @@ remain bounded, and the original bytes remain available through blob reads.
 An output can describe media without inventing a text representation for it.
 
 Images and PDFs use content descriptors too, whether they arrive as user
-input, a tool result, or a sub-agent result. The model sees a stable `media:`
-handle it can use to refer to the attachment; clients resolve that handle
-against the descriptors exposed by the API.
+input or a tool result.
 
-Explicit references to files use a separate `file:` handle and typed file
-descriptor. `file_reference` resolves an immutable version of a workspace file, or
-stores a file of the machine as it is then. Reads and writes do not
-implicitly publish file attachments. The descriptor travels
-with a sub-agent result only when its successful final answer cites that
-known attachment. The receiving session records the descriptor and retains
-the bytes, without needing the child's workspace or session.
+**Models and people name stored content by one reference**, such as
+`ref:3f9a2c1d4e7b5a60/report.pdf`. The characters are the start of the content's hash, and the
+store finds it by a range of its primary key. So a reference needs no registration, works in
+every session, script and message of the universe, and stays the same in every model request.
+What follows the slash is a label: it gives a download its name, and a type to content whose
+bytes don't show one. Two contents whose hashes start the same are both refused.
 
-Clients resolve these handles against recorded attachments, including those
-from historical completion pages. Unknown or ambiguous handles are
-unavailable. A source workspace and path provide optional navigation; they
-do not determine which bytes the attachment opens. Short handles grant no
-access, and a hash in prose alone is not a retention root.
+A tool that creates or uses content records its full hash as a child of the call's result.
+That keeps the content for the session, whichever session created it. **A reference in prose
+keeps nothing.** If no session has used the content and the one that made it is deleted,
+the reference stops working after the grace period.
+
+`blobs/read` takes references, so that clients can follow the links in an answer. Everything
+else in the API takes and returns full hashes: what is stored must not depend on whether a
+short form is still unique.
 
 Together, these views let the model work with a manageable context while
 people inspect retained history and the runtime reconstructs execution state.

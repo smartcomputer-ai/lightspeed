@@ -1,6 +1,8 @@
+//! Speech to text: which recordings are accepted, how others are converted, and the provider.
+
 use std::{
     env,
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -8,21 +10,30 @@ use std::{
 };
 
 use async_trait::async_trait;
+use harness::{
+    BlobRef,
+    storage::{BlobStore, BlobStoreError},
+};
 use llm_clients::{LlmApiError, openai::audio as oai};
-use llm_runtime::ModelProviderResolver;
+use llm_runtime::{
+    ModelProviderResolver,
+    calls::{ModelCallError, ModelRoute, provider_failure},
+};
+use tools::model_call::ModelCallErrorKind;
 
-pub(super) const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
-pub(super) const MAX_AUDIO_DURATION_MS: u64 = 10 * 60 * 1000;
-pub(super) const PROVIDER_ACCEPTED_AUDIO_MIMES: &[&str] = &[
+pub(crate) const MAX_AUDIO_BYTES: u64 = 25 * 1024 * 1024;
+pub(crate) const MAX_AUDIO_DURATION_MS: u64 = 10 * 60 * 1000;
+pub(crate) const PROVIDER_ACCEPTED_AUDIO_MIMES: &[&str] = &[
     "audio/mpeg",
     "audio/mp4",
     "audio/wav",
     "audio/webm",
     "audio/ogg",
 ];
-pub(super) const TRANSCODABLE_AUDIO_MIMES: &[&str] =
+pub(crate) const TRANSCODABLE_AUDIO_MIMES: &[&str] =
     &["audio/aac", "audio/amr", "audio/3gpp", "audio/3gpp2"];
 const TRANSCODED_AUDIO_MIME: &str = "audio/wav";
+const MAX_TRANSCRIPT_BYTES: usize = 1024 * 1024;
 const DEFAULT_FFMPEG_PATH: &str = "ffmpeg";
 const DEFAULT_TRANSCODE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -30,7 +41,6 @@ const DEFAULT_TRANSCODE_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct AudioTranscriptionRequest {
     pub bytes: Vec<u8>,
     pub mime: String,
-    pub name: String,
     pub model: api::ModelConfig,
     pub language: Option<String>,
     pub prompt: Option<String>,
@@ -39,14 +49,25 @@ pub struct AudioTranscriptionRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioTranscription {
     pub text: String,
+    /// As the provider reports it.
+    pub usage: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("audio transcription failed: {message}")]
+#[error("audio transcription failed: {failure}")]
 pub struct AudioTranscriptionError {
-    pub message: String,
-    pub retryable: bool,
+    pub failure: ModelCallError,
+    /// The provider or the model has to be set up before any request can work.
     pub configuration: bool,
+}
+
+impl AudioTranscriptionError {
+    fn configuration(message: impl Into<String>) -> Self {
+        Self {
+            failure: ModelCallError::new(ModelCallErrorKind::Unavailable, message),
+            configuration: true,
+        }
+    }
 }
 
 #[async_trait]
@@ -61,14 +82,12 @@ pub trait AudioTranscriber: Send + Sync {
 pub struct AudioTranscodeRequest {
     pub bytes: Vec<u8>,
     pub mime: String,
-    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioTranscodeOutput {
     pub bytes: Vec<u8>,
     pub mime: String,
-    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -93,11 +112,9 @@ impl AudioTranscriber for UnavailableAudioTranscriber {
         &self,
         _request: AudioTranscriptionRequest,
     ) -> Result<AudioTranscription, AudioTranscriptionError> {
-        Err(AudioTranscriptionError {
-            message: "audio transcriber is not configured".to_owned(),
-            retryable: false,
-            configuration: true,
-        })
+        Err(AudioTranscriptionError::configuration(
+            "audio transcriber is not configured",
+        ))
     }
 }
 
@@ -206,7 +223,6 @@ impl AudioTranscoder for FfmpegAudioTranscoder {
         Ok(AudioTranscodeOutput {
             bytes,
             mime: TRANSCODED_AUDIO_MIME.to_owned(),
-            name: transcoded_audio_filename(&request.name),
         })
     }
 }
@@ -233,11 +249,7 @@ impl AudioTranscriber for OpenAiAudioTranscriber {
     ) -> Result<AudioTranscription, AudioTranscriptionError> {
         api::ModelDefaultSlot::SpeechToText
             .validate_model(&request.model)
-            .map_err(|error| AudioTranscriptionError {
-                message: error.to_string(),
-                retryable: false,
-                configuration: true,
-            })?;
+            .map_err(|error| AudioTranscriptionError::configuration(error.to_string()))?;
         let provider = llm_runtime::resolve_provider_route(
             self.provider_keys.as_ref(),
             &request.model.provider_id,
@@ -247,26 +259,26 @@ impl AudioTranscriber for OpenAiAudioTranscriber {
         .map_err(|error| match error {
             // Name the provider and where to set it up; holds no secret.
             llm_runtime::ProviderKeyError::NotConfigured { message, .. }
-            | llm_runtime::ProviderKeyError::KeyNotSet { message, .. } => AudioTranscriptionError {
-                message,
-                retryable: false,
-                configuration: true,
-            },
+            | llm_runtime::ProviderKeyError::KeyNotSet { message, .. } => {
+                AudioTranscriptionError::configuration(message)
+            }
             error => {
                 let retryable = matches!(error, llm_runtime::ProviderKeyError::Backend { .. });
-                AudioTranscriptionError {
-                    message: "Transcription provider configuration is missing or unusable.".into(),
-                    retryable,
-                    configuration: !retryable,
-                }
+                let mut error = AudioTranscriptionError::configuration(
+                    "Transcription provider configuration is missing or unusable.",
+                );
+                error.failure.retryable = retryable;
+                error.configuration = !retryable;
+                error
             }
         })?;
         let mut input = oai::CreateTranscriptionRequest::new(oai::AudioFile {
             bytes: request.bytes,
-            filename: request.name,
+            // The provider goes by the extension rather than by the type.
+            filename: format!("audio.{}", extension_for_mime(&request.mime)),
             mime: request.mime,
         });
-        input.model = request.model.model;
+        input.model = request.model.model.clone();
         input.language = request.language;
         input.prompt = request.prompt;
         let response = self
@@ -280,15 +292,155 @@ impl AudioTranscriber for OpenAiAudioTranscriber {
                     .map(|endpoint| &endpoint.transport),
             )
             .await
-            .map_err(map_openai_error)?;
+            .map_err(|error| {
+                let route = ModelRoute {
+                    provider_id: request.model.provider_id,
+                    api_kind: request.model.api_kind,
+                    model: request.model.model,
+                };
+                AudioTranscriptionError {
+                    configuration: matches!(error, LlmApiError::Configuration(_)),
+                    failure: provider_failure(&route, &provider, error),
+                }
+            })?;
         Ok(AudioTranscription {
             text: response.parsed.text,
+            usage: response.parsed.usage,
         })
     }
 }
 
+/// A stored recording to transcribe.
+pub(crate) struct Recording<'a> {
+    pub blob_ref: &'a BlobRef,
+    pub mime: &'a str,
+}
+
 #[derive(Debug, thiserror::Error)]
-pub(super) enum AudioPreparationError {
+pub(crate) enum SpeechToTextError {
+    #[error("{0}")]
+    InvalidAudio(String),
+    /// The same request may work a moment later.
+    #[error("Transcription content storage is unavailable.")]
+    Storage,
+    #[error("{}", .0.failure)]
+    Transcription(AudioTranscriptionError),
+}
+
+impl From<BlobStoreError> for SpeechToTextError {
+    fn from(error: BlobStoreError) -> Self {
+        if matches!(error, BlobStoreError::NotFound { .. }) {
+            Self::InvalidAudio("Audio is unavailable; upload it again.".into())
+        } else {
+            Self::Storage
+        }
+    }
+}
+
+/// Checks a recording, converts it where needed and makes one request.
+#[derive(Clone)]
+pub struct SpeechToText {
+    pub(crate) transcriber: Arc<dyn AudioTranscriber>,
+    pub(crate) transcoder: Option<Arc<dyn AudioTranscoder>>,
+}
+
+impl SpeechToText {
+    pub(crate) async fn transcribe(
+        &self,
+        blobs: &dyn BlobStore,
+        recording: Recording<'_>,
+        model: api::ModelConfig,
+        language: Option<String>,
+        prompt: Option<String>,
+    ) -> Result<AudioTranscription, SpeechToTextError> {
+        let mime = normalized_mime(Some(recording.mime));
+        if !PROVIDER_ACCEPTED_AUDIO_MIMES.contains(&mime.as_str())
+            && !TRANSCODABLE_AUDIO_MIMES.contains(&mime.as_str())
+        {
+            return Err(SpeechToTextError::InvalidAudio(
+                "Unsupported audio MIME type.".into(),
+            ));
+        }
+        if blobs.stat_blob(recording.blob_ref).await?.byte_len > MAX_AUDIO_BYTES {
+            return Err(SpeechToTextError::InvalidAudio(
+                "Audio exceeds the 25 MiB limit.".into(),
+            ));
+        }
+        let bytes = blobs.read_bytes(recording.blob_ref).await?;
+        // What the bytes show counts more than what somebody called them.
+        let mime = sniff_audio_mime(&bytes).map_or(mime, str::to_owned);
+        check_duration(&mime, &bytes)?;
+        let prepared = prepare_audio_for_transcription(bytes, &mime, self.transcoder.as_deref())
+            .await
+            .map_err(|error| SpeechToTextError::InvalidAudio(error.to_string()))?;
+        check_duration(&prepared.mime, &prepared.bytes)?;
+        let mut transcription = self
+            .transcriber
+            .transcribe(AudioTranscriptionRequest {
+                bytes: prepared.bytes,
+                mime: prepared.mime,
+                model,
+                language,
+                prompt,
+            })
+            .await
+            .map_err(SpeechToTextError::Transcription)?;
+        if transcription.text.len() > MAX_TRANSCRIPT_BYTES {
+            return Err(SpeechToTextError::Transcription(AudioTranscriptionError {
+                failure: ModelCallError::new(
+                    ModelCallErrorKind::InvalidOutput,
+                    "Transcript exceeds the 1 MiB limit.",
+                ),
+                configuration: false,
+            }));
+        }
+        transcription.text = transcription.text.trim().to_owned();
+        Ok(transcription)
+    }
+}
+
+fn check_duration(mime: &str, bytes: &[u8]) -> Result<(), SpeechToTextError> {
+    if audio_duration_ms(mime, bytes).is_some_and(|duration| duration > MAX_AUDIO_DURATION_MS) {
+        return Err(SpeechToTextError::InvalidAudio(
+            "Audio exceeds the ten-minute duration limit.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The audio type that the first bytes of a file show.
+pub(crate) fn sniff_audio_mime(header: &[u8]) -> Option<&'static str> {
+    Some(match header {
+        [b'O', b'g', b'g', b'S', ..] => "audio/ogg",
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'A',
+            b'V',
+            b'E',
+            ..,
+        ] => "audio/wav",
+        [b'I', b'D', b'3', ..] => "audio/mpeg",
+        [0x1a, 0x45, 0xdf, 0xa3, ..] => "audio/webm",
+        [_, _, _, _, b'f', b't', b'y', b'p', b'3', b'g', ..] => "audio/3gpp",
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] => "audio/mp4",
+        [b'#', b'!', b'A', b'M', b'R', ..] => "audio/amr",
+        // Both start with a frame, and only the layer bits tell them apart.
+        [0xff, second, ..] if second & 0xf6 == 0xf0 => "audio/aac",
+        [0xff, second, ..] if second & 0xe0 == 0xe0 => "audio/mpeg",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AudioPreparationError {
     #[error("Audio requires a transcoder, but none is configured.")]
     TranscoderUnavailable,
     #[error(transparent)]
@@ -300,23 +452,20 @@ pub(super) enum AudioPreparationError {
 }
 
 #[derive(Debug)]
-pub(super) struct PreparedAudio {
+pub(crate) struct PreparedAudio {
     pub bytes: Vec<u8>,
     pub mime: String,
-    pub name: String,
 }
 
-pub(super) async fn prepare_audio_for_transcription(
+pub(crate) async fn prepare_audio_for_transcription(
     bytes: Vec<u8>,
     mime: &str,
-    name: &str,
     transcoder: Option<&dyn AudioTranscoder>,
 ) -> Result<PreparedAudio, AudioPreparationError> {
     if PROVIDER_ACCEPTED_AUDIO_MIMES.contains(&mime) {
         return Ok(PreparedAudio {
             bytes,
             mime: mime.to_owned(),
-            name: audio_filename(name),
         });
     }
     let Some(transcoder) = transcoder else {
@@ -326,7 +475,6 @@ pub(super) async fn prepare_audio_for_transcription(
         .transcode(AudioTranscodeRequest {
             bytes,
             mime: mime.to_owned(),
-            name: audio_filename(name),
         })
         .await
         .map_err(AudioPreparationError::Transcode)?;
@@ -339,11 +487,10 @@ pub(super) async fn prepare_audio_for_transcription(
     Ok(PreparedAudio {
         bytes: output.bytes,
         mime: output.mime,
-        name: output.name,
     })
 }
 
-pub(super) fn normalized_mime(mime: Option<&str>) -> String {
+pub(crate) fn normalized_mime(mime: Option<&str>) -> String {
     let mime = mime
         .unwrap_or_default()
         .split(';')
@@ -362,25 +509,6 @@ pub(super) fn normalized_mime(mime: Option<&str>) -> String {
         other => other,
     }
     .to_owned()
-}
-
-fn audio_filename(label: &str) -> String {
-    let trimmed = label.trim();
-    if trimmed.is_empty() || trimmed == "audio" {
-        "audio.ogg".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn transcoded_audio_filename(label: &str) -> String {
-    let filename = audio_filename(label);
-    let stem = Path::new(&filename)
-        .file_stem()
-        .and_then(OsStr::to_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("audio");
-    format!("{stem}.wav")
 }
 
 fn extension_for_mime(mime: &str) -> &'static str {
@@ -432,7 +560,7 @@ fn ffmpeg_failure_message(stderr: &[u8]) -> String {
     }
 }
 
-pub(super) fn audio_duration_ms(mime: &str, bytes: &[u8]) -> Option<u64> {
+pub(crate) fn audio_duration_ms(mime: &str, bytes: &[u8]) -> Option<u64> {
     // Cheap duration enforcement is intentionally narrow for the first cut:
     // OGG/Opus and WAV are covered; MP3/M4A/WebM rely on the byte cap unless
     // a non-provider container is transcoded to WAV.
@@ -503,22 +631,7 @@ fn wav_duration_ms(bytes: &[u8]) -> Option<u64> {
     Some(data_len?.saturating_mul(1000) / byte_rate)
 }
 
-fn map_openai_error(error: LlmApiError) -> AudioTranscriptionError {
-    let retryable = error.retryable();
-    let configuration = matches!(error, LlmApiError::Configuration(_));
-    AudioTranscriptionError {
-        message: if configuration {
-            "Transcription provider is not configured."
-        } else {
-            "Transcription provider request failed."
-        }
-        .into(),
-        retryable,
-        configuration,
-    }
-}
-
-pub(super) fn default_openai_audio_transcriber(
+pub(crate) fn default_openai_audio_transcriber(
     provider_keys: Arc<dyn ModelProviderResolver>,
 ) -> Result<Arc<dyn AudioTranscriber>, anyhow::Error> {
     let client = oai::Client::new(oai::Config::from_env_transport())
@@ -549,6 +662,42 @@ pub fn default_audio_transcoder_from_env() -> anyhow::Result<Option<Arc<dyn Audi
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn duration_limit_is_enforced_before_provider_call() {
+        // One complete Ogg page with a one-byte body and a 48 kHz granule clock.
+        let mut page = b"OggS".to_vec();
+        page.resize(29, 0);
+        page[26] = 1;
+        page[27] = 1;
+        page[6..14].copy_from_slice(&(600_u64 * 48_000).to_le_bytes());
+        assert!(check_duration("audio/ogg", &page).is_ok());
+        page[6..14].copy_from_slice(&(601_u64 * 48_000).to_le_bytes());
+        assert!(matches!(
+            check_duration("audio/ogg", &page),
+            Err(SpeechToTextError::InvalidAudio(_))
+        ));
+    }
+
+    #[test]
+    fn recordings_are_recognized_by_their_first_bytes() {
+        for (header, mime) in [
+            (&b"OggS\0\x02"[..], Some("audio/ogg")),
+            (b"RIFF\0\0\0\0WAVEfmt ", Some("audio/wav")),
+            (b"RIFF\0\0\0\0WEBPVP8 ", None),
+            (b"ID3\x04", Some("audio/mpeg")),
+            (b"\xff\xfb\x90", Some("audio/mpeg")),
+            (b"\xff\xf1\x50", Some("audio/aac")),
+            (b"\x1a\x45\xdf\xa3", Some("audio/webm")),
+            (b"\0\0\0\x18ftypM4A ", Some("audio/mp4")),
+            (b"\0\0\0\x18ftyp3gp4", Some("audio/3gpp")),
+            (b"\xff\xd8\xff\xe0", None),
+            (b"\x89PNG", None),
+            (b"", None),
+        ] {
+            assert_eq!(sniff_audio_mime(header), mime, "{header:?}");
+        }
+    }
 
     struct StaticTranscoder {
         result: Result<AudioTranscodeOutput, AudioTranscodeError>,
@@ -614,7 +763,6 @@ mod tests {
             .transcribe(AudioTranscriptionRequest {
                 bytes: tiny_wav_bytes(),
                 mime: "audio/wav".to_owned(),
-                name: "clip.wav".to_owned(),
                 model: api::ModelConfig {
                     provider_id: "anthropic".to_owned(),
                     api_kind: "openai:audio-transcriptions".to_owned(),
@@ -625,7 +773,7 @@ mod tests {
             })
             .await
             .expect_err("an Anthropic record has no transcription service");
-        assert!(error.configuration && !error.retryable, "{error:?}");
+        assert!(error.configuration && !error.failure.retryable, "{error:?}");
         tokio::task::yield_now().await;
         assert_eq!(
             connections.load(std::sync::atomic::Ordering::SeqCst),
@@ -640,23 +788,18 @@ mod tests {
         let transcoder = StaticTranscoder::new(Err(AudioTranscodeError {
             message: "must not run".into(),
         }));
-        let audio = prepare_audio_for_transcription(
-            b"audio".to_vec(),
-            "audio/ogg",
-            "voice.ogg",
-            Some(&transcoder),
-        )
-        .await
-        .unwrap();
+        let audio =
+            prepare_audio_for_transcription(b"audio".to_vec(), "audio/ogg", Some(&transcoder))
+                .await
+                .unwrap();
         assert_eq!(audio.bytes, b"audio");
         assert_eq!(audio.mime, "audio/ogg");
-        assert_eq!(audio.name, "voice.ogg");
         assert!(transcoder.requests().is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn transcodable_audio_requires_transcoder() {
-        let error = prepare_audio_for_transcription(vec![], "audio/aac", "voice.aac", None)
+        let error = prepare_audio_for_transcription(vec![], "audio/aac", None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -670,25 +813,18 @@ mod tests {
         let transcoder = StaticTranscoder::new(Ok(AudioTranscodeOutput {
             bytes: tiny_wav_bytes(),
             mime: "audio/wav".into(),
-            name: "voice.wav".into(),
         }));
-        let audio = prepare_audio_for_transcription(
-            b"aac fake".to_vec(),
-            "audio/aac",
-            "voice.aac",
-            Some(&transcoder),
-        )
-        .await
-        .unwrap();
+        let audio =
+            prepare_audio_for_transcription(b"aac fake".to_vec(), "audio/aac", Some(&transcoder))
+                .await
+                .unwrap();
         assert_eq!(audio.bytes, tiny_wav_bytes());
         assert_eq!(audio.mime, "audio/wav");
-        assert_eq!(audio.name, "voice.wav");
         assert_eq!(
             transcoder.requests(),
             vec![AudioTranscodeRequest {
                 bytes: b"aac fake".to_vec(),
                 mime: "audio/aac".into(),
-                name: "voice.aac".into(),
             }]
         );
     }
@@ -700,7 +836,6 @@ mod tests {
                 AudioTranscodeOutput {
                     bytes: vec![0; MAX_AUDIO_BYTES as usize + 1],
                     mime: "audio/wav".into(),
-                    name: "voice.wav".into(),
                 },
                 true,
             ),
@@ -708,20 +843,14 @@ mod tests {
                 AudioTranscodeOutput {
                     bytes: vec![],
                     mime: "audio/aac".into(),
-                    name: "voice.aac".into(),
                 },
                 false,
             ),
         ] {
             let transcoder = StaticTranscoder::new(Ok(output));
-            let error = prepare_audio_for_transcription(
-                vec![],
-                "audio/aac",
-                "voice.aac",
-                Some(&transcoder),
-            )
-            .await
-            .unwrap_err();
+            let error = prepare_audio_for_transcription(vec![], "audio/aac", Some(&transcoder))
+                .await
+                .unwrap_err();
             if too_large {
                 assert!(matches!(error, AudioPreparationError::OutputTooLarge));
             } else {
@@ -738,10 +867,9 @@ mod tests {
         let transcoder = StaticTranscoder::new(Err(AudioTranscodeError {
             message: "unsupported codec".into(),
         }));
-        let error =
-            prepare_audio_for_transcription(vec![], "audio/aac", "voice.aac", Some(&transcoder))
-                .await
-                .unwrap_err();
+        let error = prepare_audio_for_transcription(vec![], "audio/aac", Some(&transcoder))
+            .await
+            .unwrap_err();
         assert!(matches!(error, AudioPreparationError::Transcode(_)));
     }
 
@@ -798,13 +926,11 @@ mod tests {
             .transcode(AudioTranscodeRequest {
                 bytes: tiny_wav_bytes(),
                 mime: "audio/wav".to_owned(),
-                name: "voice.wav".to_owned(),
             })
             .await
             .expect("ffmpeg should transcode tiny wav input");
 
         assert_eq!(output.mime, "audio/wav");
-        assert_eq!(output.name, "voice.wav");
         assert!(output.bytes.starts_with(b"RIFF"));
         assert_eq!(audio_duration_ms(&output.mime, &output.bytes), Some(1000));
     }

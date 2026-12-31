@@ -5388,6 +5388,44 @@ async fn pg_live_retain_blobs_returns_lengths_in_order_and_refreshes_grace() {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires Postgres + MinIO"]
+async fn pg_live_references_find_one_blob_of_their_universe() {
+    use harness::content_refs::RefStart;
+
+    let store = live_store("find-blobs", 1024).await;
+    let other = live_store("find-blobs-other", 1024).await;
+    let blob_ref = put_blob(&store, "a report").await;
+    put_blob(&store, "something else").await;
+    let elsewhere = put_blob(&other, "only in the other universe").await;
+    let start = RefStart::of(&blob_ref);
+    let found = store.blobs_starting_with(&start).await.expect("find");
+    assert_eq!(found, vec![blob_ref.clone()]);
+    for unknown in [&elsewhere, &BlobRef::from_bytes(b"stored nowhere")] {
+        let found = store.blobs_starting_with(&RefStart::of(unknown)).await;
+        assert!(found.expect("find").is_empty());
+    }
+
+    // Nobody can make such pairs by accident, so the rows are made up.
+    for end in ["0", "f"] {
+        sqlx::query(
+            "INSERT INTO cas_blobs (universe_id, digest, byte_len, storage_kind, inline_bytes,
+                 created_at_ms, touched_at_ms)
+             SELECT universe_id, $3, byte_len, storage_kind, inline_bytes, created_at_ms,
+                 touched_at_ms
+             FROM cas_blobs WHERE universe_id = $1 AND digest = $2",
+        )
+        .bind(store.config().universe_id)
+        .bind(digest(&blob_ref))
+        .bind(format!("{}{}", start.as_str(), end.repeat(48)))
+        .execute(store.pool())
+        .await
+        .expect("another hash that starts the same");
+    }
+    let found = store.blobs_starting_with(&start).await.expect("find");
+    assert_eq!(found.len(), 2, "the first and the last possible hash count");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires Postgres + MinIO"]
 async fn pg_live_concurrent_deletion_rolls_back_session_attachment() {
     let store = live_store("attach-race", 1024).await;
     let blob_ref = put_blob(&store, "attachment racing a delete").await;

@@ -10,6 +10,10 @@ sessions.
 | `openai::responses` | OpenAI Responses (`openai:responses`) | Create, stream, retrieve, cancel, delete, compact, list input items, count input tokens, list models |
 | `openai::completions` | OpenAI Chat Completions (`openai:completions`) | Create, stream, list models |
 | `openai::audio` | OpenAI Audio Transcriptions (`openai:audio-transcriptions`) | Transcribe |
+| `openai::decisions` | OpenAI Decisions (`openai:decisions`) | Decide |
+| `openai::images` | OpenAI Images (`openai:images`) | Generate, edit |
+| `openrouter::decisions` | OpenRouter Decisions (`openrouter:decisions`) | Decide |
+| `openrouter::images` | OpenRouter Images (`openrouter:images`) | Generate, also from reference images |
 | `anthropic::messages` | Anthropic Messages (`anthropic:messages`) | Create, stream, count tokens, list models |
 
 `transport` holds what they share: the HTTP client, headers, `Retry-After`, and

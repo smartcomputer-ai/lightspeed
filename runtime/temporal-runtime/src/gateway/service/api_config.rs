@@ -25,6 +25,7 @@ pub(crate) fn session_config_from_api(
         mcp_servers,
         agents,
         universe,
+        models,
         tools,
     } = config;
     let options = model.options.clone();
@@ -95,6 +96,7 @@ pub(crate) fn session_config_from_api(
             mcp_servers: selection_from_api(universe.mcp_servers),
             workspaces: selection_from_api(universe.workspaces),
         }),
+        models: selection_from_api(models),
         tools: harness::ToolsConfig {
             web_fetch: tools.web_fetch,
             web_search: tools.web_search.map(|search| harness::WebSearchConfig {

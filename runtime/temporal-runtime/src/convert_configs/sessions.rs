@@ -224,6 +224,7 @@ fn translate(
         mcp_servers,
         agents,
         universe,
+        models,
         tools,
     } = config.clone();
     let mut model = model.ok_or("the configuration names no model")?;
@@ -238,6 +239,7 @@ fn translate(
         mcp_servers,
         agents,
         universe,
+        models,
         tools,
     })
     .map_err(|error| error.message)?;
@@ -259,6 +261,7 @@ fn config_of(active_config: &SessionConfig) -> (AgentConfig, Option<SessionEnvir
         mcp_servers,
         agents,
         universe,
+        models,
         tools,
     } = api_projection::active_config_to_api(active_config);
     let config = AgentConfig {
@@ -269,6 +272,7 @@ fn config_of(active_config: &SessionConfig) -> (AgentConfig, Option<SessionEnvir
         mcp_servers,
         agents,
         universe,
+        models,
         tools,
     };
     (config, environment)

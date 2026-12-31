@@ -1,13 +1,9 @@
-//! Model-facing media: handles, admission, labels, and companion entries.
+//! Model-facing media: admission, labels, and companion entries.
 //!
-//! Media the model has seen is named by a *handle* derived from its
-//! content-addressed reference, `media:` plus the first twelve hex characters
-//! of the SHA-256. The handle is a pure function of the bytes, so the same
-//! image carries the same name in every session and no registry or counter is
-//! needed. Every media context entry announces its handle in the visible text
-//! that introduces it, and the model references media by writing the handle as
-//! a URL (`![caption](media:3f9a2c1d4e7b)`), which consumers resolve against
-//! the media entries of the session they render.
+//! Media the model has seen is named by its [reference](crate::content_refs), like all
+//! stored content. Every media context entry announces it in the visible text that
+//! introduces the entry, and the model writes it as a URL
+//! (`![caption](ref:3f9a2c1d4e7b5a60/photo.png)`).
 //!
 //! Media produced by tools (MCP results, file reads, sub-agent hand-offs) is
 //! admitted by the rules here and appended to the tool result as ordinary
@@ -19,11 +15,9 @@ use thiserror::Error;
 
 use crate::{
     BlobRef, ContentRef,
+    content_refs::written_ref,
     core::{ContextEntryInput, ContextEntryKind, ContextMessageRole},
 };
-
-pub const MEDIA_HANDLE_PREFIX: &str = "media:";
-pub const MEDIA_HANDLE_HEX_LEN: usize = 12;
 
 /// Largest single asset a tool may hand the model; mirrors run-input admission.
 pub const MAX_TOOL_MEDIA_BYTES: u64 = 10 * 1024 * 1024;
@@ -33,43 +27,6 @@ pub const MAX_TOOL_MEDIA_ITEMS: usize = 8;
 /// Image media types every supported provider accepts natively.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/jpeg", "image/png", "image/webp", "image/gif"];
 pub const PDF_MEDIA_TYPE: &str = "application/pdf";
-
-/// The model-facing name of a blob: `media:` + the first twelve hex characters
-/// of its SHA-256.
-pub fn media_handle(blob_ref: &BlobRef) -> String {
-    let hex = blob_ref.as_str().rsplit(':').next().unwrap_or_default();
-    format!(
-        "{MEDIA_HANDLE_PREFIX}{}",
-        &hex[..hex.len().min(MEDIA_HANDLE_HEX_LEN)]
-    )
-}
-
-/// Every distinct media handle written in `text`, in first-seen order. A
-/// handle is `media:` followed by exactly twelve lowercase hex characters
-/// and not followed by another hex character.
-pub fn find_media_handles(text: &str) -> Vec<String> {
-    let mut found: Vec<String> = Vec::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(MEDIA_HANDLE_PREFIX) {
-        let after = &rest[at + MEDIA_HANDLE_PREFIX.len()..];
-        let hex_len = after
-            .bytes()
-            .take_while(|byte| byte.is_ascii_hexdigit())
-            .count();
-        if hex_len == MEDIA_HANDLE_HEX_LEN
-            && after[..hex_len]
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            let handle = format!("{MEDIA_HANDLE_PREFIX}{}", &after[..hex_len]);
-            if !found.contains(&handle) {
-                found.push(handle);
-            }
-        }
-        rest = &after[hex_len.min(after.len())..];
-    }
-    found
-}
 
 /// What a media entry is to the providers: an image block or a document block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,8 +157,8 @@ pub fn media_preview_name(preview: Option<&str>) -> Option<String> {
 }
 
 /// The text that announces a media entry to the model, written immediately
-/// before the provider-native block: `[image · media:3f9a2c1d4e7b · image/png]`
-/// or `[document: report.pdf · media:9b21e04c77a1 · application/pdf]`.
+/// before the provider-native block: `[image · ref:3f9a2c1d4e7b5a60/image.png · image/png]`
+/// or `[document: report.pdf · ref:9b21e04c77a10d3f/report.pdf · application/pdf]`.
 pub fn media_announcement(content: &ContentRef, preview: Option<&str>) -> String {
     let media_type = content
         .media_type
@@ -209,18 +166,18 @@ pub fn media_announcement(content: &ContentRef, preview: Option<&str>) -> String
         .unwrap_or("application/octet-stream");
     let kind = media_kind(media_type).map_or("media", MediaKind::label);
     let name = media_preview_name(preview);
-    let head = match name {
+    let head = match &name {
         Some(name) => format!("{kind}: {name}"),
         None => kind.to_owned(),
     };
     format!(
         "[{head} · {} · {media_type}]",
-        media_handle(&content.content_ref)
+        written_ref(&content.content_ref, name.as_deref(), Some(media_type))
     )
 }
 
 /// One line a tool writes into its visible text for an admitted asset:
-/// `[image 1 · media:3f9a2c1d4e7b · image/png · 38 KiB]`.
+/// `[image 1 · ref:3f9a2c1d4e7b5a60/image.png · image/png · 38 KiB]`.
 pub fn tool_media_line(
     kind: MediaKind,
     index: usize,
@@ -232,7 +189,7 @@ pub fn tool_media_line(
     let mut line = format!(
         "[{} {index} · {} · {media_type}",
         kind.label(),
-        media_handle(blob_ref)
+        written_ref(blob_ref, name, Some(media_type))
     );
     if let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) {
         line.push_str(" · ");
@@ -242,10 +199,16 @@ pub fn tool_media_line(
     line
 }
 
-/// One line a tool writes for an asset it dropped:
-/// `[image 2 omitted: image/svg+xml is not supported]`.
-pub fn tool_media_omitted_line(label: &str, index: usize, rejection: &MediaRejection) -> String {
-    format!("[{label} {index} omitted: {rejection}]")
+/// One line a tool writes for an asset the model doesn't see. It can still save it or give
+/// it to another tool:
+/// `[image 2 omitted: image/svg+xml is not supported · ref:3f9a2c1d4e7b5a60/image.svg]`.
+pub fn tool_media_omitted_line(
+    label: &str,
+    index: usize,
+    rejection: &MediaRejection,
+    reference: &str,
+) -> String {
+    format!("[{label} {index} omitted: {rejection} · {reference}]")
 }
 
 pub fn format_bytes(byte_len: u64) -> String {
@@ -284,14 +247,12 @@ pub fn media_context_entry(
     }
 }
 
-/// A media asset named for a consumer that did not see it enter context: the
-/// parent of a sub-agent, an awaited promise's holder. Carries everything
-/// needed to append a media entry without reading the bytes.
+/// A media asset for a consumer that did not see it enter context, such as a script that
+/// shows it to its agent. Carries everything needed to append a media entry without
+/// reading the bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "contract", derive(schemars::JsonSchema))]
 pub struct MediaDescriptor {
-    /// `media:` plus the first twelve hex characters of `content_ref`.
-    pub handle: String,
     pub content_ref: BlobRef,
     pub media_type: String,
     pub kind: MediaKind,
@@ -305,7 +266,6 @@ impl MediaDescriptor {
     pub fn new(content_ref: BlobRef, media_type: &str, name: Option<&str>) -> Option<Self> {
         let kind = media_kind(media_type)?;
         Some(Self {
-            handle: media_handle(&content_ref),
             content_ref,
             media_type: normalized_media_type(media_type),
             kind,
@@ -314,6 +274,16 @@ impl MediaDescriptor {
                 .filter(|name| !name.is_empty())
                 .map(str::to_owned),
         })
+    }
+
+    /// The media that an entry carries, if it does.
+    pub fn of_entry(entry: &ContextEntryInput) -> Option<Self> {
+        input_media_kind(entry)?;
+        Self::new(
+            entry.content.content_ref.clone(),
+            entry.content.media_type.as_deref()?,
+            media_preview_name(entry.preview.as_deref()).as_deref(),
+        )
     }
 
     pub fn context_entry(&self) -> ContextEntryInput {
@@ -376,33 +346,6 @@ mod tests {
         );
     }
 
-    /// True when `handle` names `blob_ref`, with or without its `media:` prefix.
-    fn blob_ref_matches_handle(blob_ref: &BlobRef, handle: &str) -> bool {
-        let hex = handle.strip_prefix(MEDIA_HANDLE_PREFIX).unwrap_or(handle);
-        hex.len() == MEDIA_HANDLE_HEX_LEN && media_handle(blob_ref).ends_with(hex)
-    }
-
-    #[test]
-    fn handle_is_the_first_twelve_hex_characters() {
-        let blob_ref = BlobRef::from_bytes(b"payload");
-        assert_eq!(media_handle(&blob_ref), "media:239f59ed55e7");
-        assert!(blob_ref_matches_handle(&blob_ref, "media:239f59ed55e7"));
-        assert!(blob_ref_matches_handle(&blob_ref, "239f59ed55e7"));
-        assert!(!blob_ref_matches_handle(&blob_ref, "media:239f59ed55e"));
-        assert!(!blob_ref_matches_handle(&blob_ref, "media:000000000000"));
-    }
-
-    #[test]
-    fn handles_are_found_in_prose_once_each_and_only_when_exact() {
-        let text = "See ![a](media:239f59ed55e7) and [b](media:aaaaaaaaaaaa) again \
-                    media:239f59ed55e7; not media:239f59ed55e7f (too long) nor media:ABCDEFABCDEF";
-        assert_eq!(
-            find_media_handles(text),
-            vec!["media:239f59ed55e7", "media:aaaaaaaaaaaa"]
-        );
-        assert!(find_media_handles("media:").is_empty());
-    }
-
     #[test]
     fn admission_mirrors_run_input_rules() {
         assert_eq!(
@@ -457,11 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn labels_carry_handle_type_name_and_size() {
+    fn labels_carry_reference_type_name_and_size() {
         let blob_ref = BlobRef::from_bytes(b"payload");
         assert_eq!(
             tool_media_line(MediaKind::Image, 1, &blob_ref, "image/png", None, 38_000),
-            "[image 1 · media:239f59ed55e7 · image/png · 38 KiB]"
+            "[image 1 · ref:239f59ed55e737c7/image.png · image/png · 38 KiB]"
         );
         assert_eq!(
             tool_media_line(
@@ -472,7 +415,7 @@ mod tests {
                 Some("report.pdf"),
                 3 * 1024 * 1024
             ),
-            "[document 2 · media:239f59ed55e7 · application/pdf · report.pdf · 3.0 MiB]"
+            "[document 2 · ref:239f59ed55e737c7/report.pdf · application/pdf · report.pdf · 3.0 MiB]"
         );
         assert_eq!(
             tool_media_omitted_line(
@@ -480,13 +423,19 @@ mod tests {
                 3,
                 &MediaRejection::UnsupportedMediaType {
                     media_type: "image/svg+xml".into()
-                }
+                },
+                "ref:239f59ed55e737c7/image.svg"
             ),
-            "[image 3 omitted: image/svg+xml is not supported]"
+            "[image 3 omitted: image/svg+xml is not supported · ref:239f59ed55e737c7/image.svg]"
         );
         assert_eq!(
-            tool_media_omitted_line("audio", 1, &MediaRejection::TooMany { limit: 8 }),
-            "[audio 1 omitted: at most 8 media items per result]"
+            tool_media_omitted_line(
+                "audio",
+                1,
+                &MediaRejection::TooMany { limit: 8 },
+                "ref:239f59ed55e737c7"
+            ),
+            "[audio 1 omitted: at most 8 media items per result · ref:239f59ed55e737c7]"
         );
     }
 
@@ -502,7 +451,7 @@ mod tests {
         assert_eq!(entry.content.media_type.as_deref(), Some("image/png"));
         assert_eq!(
             media_announcement(&entry.content, entry.preview.as_deref()),
-            "[image: photo.png · media:239f59ed55e7 · image/png]"
+            "[image: photo.png · ref:239f59ed55e737c7/photo.png · image/png]"
         );
         let unnamed = media_context_entry(
             BlobRef::from_bytes(b"payload"),
@@ -512,7 +461,7 @@ mod tests {
         );
         assert_eq!(
             media_announcement(&unnamed.content, unnamed.preview.as_deref()),
-            "[document · media:239f59ed55e7 · application/pdf]"
+            "[document · ref:239f59ed55e737c7/document.pdf · application/pdf]"
         );
         assert!(is_media_content(&entry.content));
         assert!(!is_media_content(&ContentRef::text(BlobRef::from_bytes(

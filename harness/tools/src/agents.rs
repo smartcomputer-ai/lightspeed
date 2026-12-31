@@ -286,10 +286,6 @@ pub struct SubagentResultEnvelope {
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Recorded attachments explicitly referenced by the child's final answer.
-    /// Only media becomes native model input; file references remain metadata.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachments::Attachment>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

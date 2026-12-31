@@ -997,7 +997,6 @@ fn pending_unpark(batch_id: u64) -> PendingToolBatchUnpark {
             output: harness::ToolBatchUnparkOutput::AwaitTool {
                 result_ref: harness::BlobRef::from_bytes(b"await output"),
                 additional_context: Vec::new(),
-                attachments: Vec::new(),
                 delivered: Vec::new(),
                 visible_ref: None,
             },

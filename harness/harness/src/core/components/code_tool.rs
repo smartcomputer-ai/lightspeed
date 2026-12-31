@@ -59,7 +59,6 @@ pub(crate) fn interrupt_code_tools_for_run(state: &mut CoreAgentState, run_id: c
                     error_ref: Some(code_tool_interrupted_ref()),
                     model_visible_context_entries: Vec::new(),
                     effects: Vec::new(),
-                    attachments: Vec::new(),
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
@@ -117,8 +116,9 @@ pub struct CodeToolCallResult {
     pub status: ToolCallStatus,
     pub output_ref: Option<BlobRef>,
     pub error_ref: Option<BlobRef>,
+    /// Images and PDFs that the call loaded. A script can show them to the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::Attachment>,
+    pub media: Vec<crate::media::MediaDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,12 +129,17 @@ pub struct CodeToolCallResult {
 
 impl From<ToolInvocationResult> for CodeToolCallResult {
     fn from(result: ToolInvocationResult) -> Self {
+        let media = result
+            .model_visible_context_entries
+            .iter()
+            .filter_map(crate::media::MediaDescriptor::of_entry)
+            .collect();
         Self {
             call_id: result.call_id,
             status: result.status,
             output_ref: result.output_ref,
             error_ref: result.error_ref,
-            attachments: result.attachments,
+            media,
             duration_ms: result.duration_ms,
             output_bytes: result.output_bytes,
             truncated: result.truncated,
@@ -664,7 +669,6 @@ pub fn code_tool_joined_result(
         error_ref,
         model_visible_context_entries: Vec::new(),
         effects: Vec::new(),
-        attachments: Vec::new(),
         duration_ms: None,
         output_bytes: None,
         truncated: false,

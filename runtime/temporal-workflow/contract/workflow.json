@@ -85,6 +85,7 @@
   "vectors": {
     "codeExecution": {
       "descriptor": {
+        "args_ref": "sha256:ecf59a2696ca44a417e20e2a7eabb1b26e82c779f8546bea354a2cc80e8e1eed",
         "catalog_ref": "sha256:37205a7f23ed067993395414b26457d7eb603bf78e181254ac6d2a74ea2918d9",
         "execution_id": "wte:code-vector",
         "limits": {
@@ -100,7 +101,7 @@
           "timeout_ms": 30000
         },
         "session_workflow_id": "6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/bot:v1:triage",
-        "source_ref": "sha256:6a98d35093f15c84a9ccc34b0265e824ea49910551c181a250b362448204a253"
+        "source_ref": "sha256:8430a4ab0e4354b86aeb1a73f009f5433560979523f0eaa1b6f23dd75789b6d0"
       },
       "result": {
         "report_ref": "sha256:825bada798e50a4ea4f128bfcd6ff0371f292bcf43e7ef700eac8ba1a54a3db8",
@@ -108,6 +109,7 @@
       },
       "snapshot": {
         "descriptor": {
+          "args_ref": "sha256:ecf59a2696ca44a417e20e2a7eabb1b26e82c779f8546bea354a2cc80e8e1eed",
           "catalog_ref": "sha256:37205a7f23ed067993395414b26457d7eb603bf78e181254ac6d2a74ea2918d9",
           "execution_id": "wte:code-vector",
           "limits": {
@@ -123,7 +125,7 @@
             "timeout_ms": 30000
           },
           "session_workflow_id": "6f3a1a52-58c1-4f0e-9c2d-1a2b3c4d5e6f/bot:v1:triage",
-          "source_ref": "sha256:6a98d35093f15c84a9ccc34b0265e824ea49910551c181a250b362448204a253"
+          "source_ref": "sha256:8430a4ab0e4354b86aeb1a73f009f5433560979523f0eaa1b6f23dd75789b6d0"
         },
         "phase": "resolved",
         "resolution": {

@@ -12,6 +12,7 @@ pub async fn bounded<T>(scenario: impl Future<Output = T>) -> T {
 pub fn input(source: &str, bindings: &[(&str, &str)]) -> ExecutionInput {
     ExecutionInput {
         source: source.into(),
+        args: serde_json::json!({}),
         bindings: bindings
             .iter()
             .map(|(name, id)| ToolBinding {

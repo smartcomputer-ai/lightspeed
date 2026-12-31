@@ -279,7 +279,13 @@ fn validate_model_endpoint(endpoint: &ModelEndpointConfig) -> Result<(), Credent
     for kind in &endpoint.api_kinds {
         if !matches!(
             kind.as_str(),
-            "openai:responses" | "openai:completions" | "openai:audio-transcriptions"
+            "openai:responses"
+                | "openai:completions"
+                | "openai:decisions"
+                | "openai:images"
+                | "openai:audio-transcriptions"
+                | "openrouter:decisions"
+                | "openrouter:images"
         ) {
             return Err(CredentialRegistryError::InvalidInput {
                 message: format!("model endpoint API kind {kind:?} is not supported"),
@@ -979,10 +985,20 @@ mod tests {
     }
 
     #[test]
-    fn speech_endpoints_declare_the_audio_protocol() {
-        let mut speech = endpoint("http://localhost:9000/v1");
-        speech.api_kinds = vec!["openai:audio-transcriptions".into()];
-        validate_model_endpoint(&speech).expect("speech endpoint");
+    fn endpoints_declare_any_kind_that_can_be_called() {
+        let mut models = endpoint("http://localhost:9000/v1");
+        models.api_kinds = [
+            "openai:audio-transcriptions",
+            "openai:decisions",
+            "openai:images",
+            "openrouter:decisions",
+            "openrouter:images",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        validate_model_endpoint(&models).expect("each kind alone or with others");
+        models.api_kinds = vec!["openai:embeddings".to_owned()];
+        assert!(validate_model_endpoint(&models).is_err());
     }
 
     #[test]

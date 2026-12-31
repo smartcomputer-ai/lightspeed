@@ -29,7 +29,24 @@ lightspeed model list
 ```
 
 `model list` asks each provider for its models and prints the three values of
-each route. Set one of them as the [universe
+each route. It has the models that run agents and those that transcribe speech.
+For other models, name what you need:
+
+```bash
+lightspeed model list --operation image
+```
+
+| Operation | Models that |
+| --- | --- |
+| `generate` | Write text or JSON, also those that can't run an agent. |
+| `decide` | Answer bounded questions with probabilities. |
+| `image` | Make and edit images. |
+| `transcribe` | Turn speech into text. |
+
+Both lists leave out models that are not recommended, such as older ones. Add
+`--all` to see them too.
+
+Set one of the first list as the [universe
 default](#choose-universe-defaults), or name it when you start a chat:
 
 ```bash
@@ -57,13 +74,17 @@ listed, and runs that use it fail until you set one.
 ## Connect an OpenAI-compatible provider
 
 Lightspeed works with services that implement OpenAI's Chat Completions,
-Responses, or Audio Transcriptions API. Give the service an ID, its address, and
-the APIs that it serves:
+Responses, Decisions, Images, or Audio Transcriptions API, and with OpenRouter's
+own APIs for decisions and images. Give the service an ID, its address, and the
+APIs that it serves:
 
 ```bash
 lightspeed model provider put openrouter \
   --base-url https://openrouter.ai/api/v1 \
   --api-kind openai:completions \
+  --api-kind openrouter:decisions \
+  --api-kind openrouter:images \
+  --api-kind openai:audio-transcriptions \
   --api-key-env OPENROUTER_API_KEY
 
 lightspeed model provider put ollama \
@@ -78,10 +99,23 @@ lightspeed model provider put ollama \
 - **`--base-url`**: the API address, with its path. It must use HTTPS, except
   for loopback addresses such as `localhost`. It cannot contain a user name, a
   password, a query, or a fragment.
-- **`--api-kind`**: `openai:completions`, `openai:responses`, or
-  `openai:audio-transcriptions`. Repeat the option for each API that the service
-  really implements.
+- **`--api-kind`**: one of the kinds below. Repeat the option for each API that
+  the service really implements. Models are only found and called through the
+  kinds that you name.
 - **`--no-auth`**: for a service that needs no key.
+
+| API kind | Operation |
+| --- | --- |
+| `openai:completions`, `openai:responses` | `generate`, and running agents |
+| `openai:decisions`, `openrouter:decisions` | `decide` |
+| `openai:images`, `openrouter:images` | `image` |
+| `openai:audio-transcriptions` | `transcribe` |
+
+The built-in `openai` provider has all kinds of OpenAI. OpenRouter reports for
+each model which API serves it. Other services don't, so their models appear
+under every kind of the provider. If a service has several, a [model catalog
+file](../deployment/configuration.md#describe-models) can say which model
+belongs where.
 
 When you change one setting, give `--base-url`, `--api-kind`, and all headers
 again.

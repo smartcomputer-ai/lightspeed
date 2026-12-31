@@ -9,6 +9,7 @@ base64 = "0.23"
 harness = { path = "../harness" }
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+jsonschema = { version = "0.58", default-features = false }
 llm-clients = { path = "../llm-clients" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

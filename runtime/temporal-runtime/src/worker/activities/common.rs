@@ -245,7 +245,6 @@ pub(super) async fn failed_tool_batch_result(
         )
         .await?;
         results.push(ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,
@@ -294,7 +293,6 @@ pub(super) async fn failed_tool_call_result(
     )
     .await?;
     Ok(ToolInvocationResult {
-        attachments: Vec::new(),
         duration_ms: None,
         output_bytes: projection.truncated.then_some(projection.output_bytes),
         truncated: projection.truncated,

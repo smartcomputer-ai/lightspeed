@@ -34,6 +34,9 @@ pub struct BlobPutResponse {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct BlobReadParams {
+    /// The blob's hash as `sha256:` with 64 hex characters, or the reference that agents
+    /// write in their answers, such as `ref:3f9a2c1d4e7b5a60/report.pdf`. Of a reference,
+    /// only the 16 characters count.
     pub blob_ref: String,
 }
 
@@ -66,13 +69,12 @@ pub struct ContentRefView {
     pub blob_ref: String,
     pub mime: Option<String>,
     pub provider_kind: Option<String>,
-    /// The model-facing name of provider-native media (an admitted image or
-    /// PDF): `media:` plus the first twelve hex characters of `blobRef`.
-    /// The model writes it as a URL (`![…](media:3f9a2c1d4e7b)`) to refer to
-    /// media it was shown; resolve it against the media of the same session.
+    /// What the model calls an image or a PDF that it was shown: `ref:` plus the first 16
+    /// hex characters of `blobRef`. The model writes it as a URL
+    /// (`![…](ref:3f9a2c1d4e7b5a60/photo.png)`), and `blobs/read` takes it too.
     /// Absent for text and other content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub media_handle: Option<String>,
+    pub media_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

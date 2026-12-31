@@ -504,7 +504,6 @@ fn detached_run_restarts_at_started_and_prepares_once_from_its_own_snapshot() {
         AwaitMaterializationResult {
             result_ref: aggregate.clone(),
             additional_context: vec![media.clone()],
-            attachments: vec![],
             visible_ref: None,
         },
     );

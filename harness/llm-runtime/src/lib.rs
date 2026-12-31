@@ -6,6 +6,7 @@
 
 pub mod anthropic_messages;
 pub mod blob_io;
+pub mod calls;
 mod catalog_prompts;
 mod compaction;
 mod draft_preview;

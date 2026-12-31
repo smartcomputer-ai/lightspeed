@@ -344,6 +344,36 @@ reset at connection start. Use the same filters as your ordinary list reads.
 The watch has no replay cursor, so reconnect and refresh if the stream ends.
 Continue using session event pages for durable transcript history.
 
+## Ask a model from a program
+
+`models/call` runs one operation of a model without a session. It answers when the
+model has, after at most five minutes:
+
+```ts
+const { blobRef } = await client.uploadFile(screenshot);
+const { answers } = await client.callModel({
+  model: { providerId: "openai", apiKind: "openai:decisions", model: "gpt-6-luna" },
+  operation: "decide",
+  input: {
+    content: [{ blobRef }],
+    questions: { ready: { type: "yesNo", question: "Has the page loaded?" } },
+  },
+});
+```
+
+- **Find models** with `models/list` and an `operation`: `generate`, `decide`, `image`,
+  or `transcribe`. `models/read` shows the settings of one model as `optionsSchema`.
+- **Files** are blobs. Upload them first. A generated image comes back with a `blobRef`:
+  download or use it, because unused blobs are removed after a while.
+- **Incomplete answers are errors**, such as a refusal. What arrived of a text that was cut
+  off is in `partialText`.
+- **Nothing is kept.** If the connection is lost, the call is cancelled and its answer is
+  gone. A proxy in between must wait that long.
+
+The questions, the errors, and good uses are the same as for [an
+agent](../using-lightspeed/model-calls.md). To follow a longer transcription, or to
+repeat it safely, use the next section.
+
 ## Transcribe audio before submitting session input
 
 1. Upload the audio to the universe's content store with `blobs/put`.

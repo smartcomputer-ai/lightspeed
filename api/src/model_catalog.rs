@@ -103,7 +103,8 @@ pub struct ModelCatalogEntryView {
     /// control.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
-    /// Absent means every API kind of the provider.
+    /// Absent means every API kind of the provider, and empty that no API kind
+    /// serves the model, which is then never listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_kinds: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

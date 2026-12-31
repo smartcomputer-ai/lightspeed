@@ -338,8 +338,8 @@ class AsyncLightspeedClient(GeneratedClient):
             request_headers["content-length"] = str(length)
             return self._http_client.build_request(method, url, headers=request_headers, content=body)
         request = self._http_client.build_request(method, url, headers=request_headers, json=data)
-        if operation == "blobs/compose" and self._owns_client:
-            # Storage responds only after the full digest has been verified.
+        if operation in {"blobs/compose", "models/call"} and self._owns_client:
+            # These answer only when the work is done, which can take minutes.
             request.extensions["timeout"] = {**request.extensions["timeout"], "read": None}
         return request
 

@@ -116,6 +116,7 @@ pub(super) fn convert_config(
             mcp_servers: convert_mcp_servers(features.mcp, &mut notes),
             agents,
             universe: None,
+            models: Default::default(),
             tools: Tools {
                 web_fetch: features.web.fetch.is_some(),
                 web_search: features.web.search.map(|search| WebSearch {

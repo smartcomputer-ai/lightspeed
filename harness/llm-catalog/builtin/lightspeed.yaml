@@ -123,6 +123,14 @@ models:
   "deepseek-v3*": *before-deepseek-v4
   "deepseek-r1*": *before-deepseek-v4
 
+  # OpenAI's image models, which models.dev leaves out because they write no text.
+  "gpt-image-*": { input: [text, image], tools: false }
+  gpt-image-2.6-flare: { name: "GPT-Image-2.6 Flare" }
+  gpt-image-2.6-sunburst: { name: "GPT-Image-2.6 Sunburst" }
+  "gpt-image-1*": &before-gpt-image-2-6 { visibility: hidden, reason: "Superseded by GPT-Image-2.6." }
+  "gpt-image-2.5-*": *before-gpt-image-2-6
+  gpt-image-2: { visibility: hidden, reason: "Superseded by GPT-Image-2.6. OpenAI shuts it down on 2027-02-10." }
+
   # DeepSeek input types. The flash models read images (they are served by
   # DeepSeek V4.1 Flash); the pro model reads text only.
   deepseek-v4-pro:
@@ -134,9 +142,8 @@ models:
 providers:
   openai:
     models:
-      # OpenAI's model list does not say which endpoint a model serves. Every
-      # model runs agents through both APIs, except the transcription models
-      # below; their exact entries win over this wildcard.
+      # OpenAI's model list does not say which endpoints serve a model, so the
+      # entries below do. A model that none of them names runs agents.
       "*":
         apiKinds: ["openai:responses", "openai:completions"]
 
@@ -149,44 +156,62 @@ providers:
         apiKinds: ["openai:responses"]
         defaults: { compaction: { mode: providerTriggered, compactThresholdTokens: 200000 } }
 
+      # The one model of the Decisions API. It writes text as well.
+      gpt-6-luna:
+        apiKinds: ["openai:responses", "openai:decisions"]
+
+      "gpt-image-*":
+        apiKinds: ["openai:images"]
+      # For text in and images out. Images in cost more.
+      "gpt-image-2*":
+        pricing: { input: 5, output: 30 }
+
       # File-transcription models that accept the plain JSON transcription
       # request the audio adapter sends. Diarization and realtime-only models
       # need other request options. Pickers offer gpt-transcribe; the older
       # ones stay usable by name.
       gpt-transcribe:
         apiKinds: ["openai:audio-transcriptions"]
+        input: [text, audio]
         visibility: shown
       whisper-1: &older-transcription
         apiKinds: ["openai:audio-transcriptions"]
+        input: [text, audio]
         visibility: hidden
         reason: "Superseded by gpt-transcribe."
       gpt-4o-transcribe: *older-transcription
       gpt-4o-mini-transcribe: *older-transcription
 
-      # Families that cannot be an agent's text-generation route. OpenRouter
-      # lists none of them: its models without tool calling are omitted.
-      "text-embedding-*": &not-generation { visibility: hidden, reason: "Not a text-generation model." }
-      "text-moderation-*": *not-generation
-      "omni-moderation-*": *not-generation
-      "dall-e-*": *not-generation
-      "gpt-image-*": *not-generation
-      "chatgpt-image-*": *not-generation
-      "sora-*": *not-generation
-      "whisper-*": *not-generation
-      "tts-*": *not-generation
-      "gpt-realtime*": *not-generation
-      "gpt-live-*": *not-generation
-      "gpt-transcribe*": *not-generation
-      "realtime-*": *not-generation
-      "gpt-audio*": *not-generation
-      "audio-*": *not-generation
-      "gpt-4o-transcribe*": *not-generation
-      "gpt-4o-mini-transcribe*": *not-generation
-      "gpt-4o-mini-tts*": *not-generation
-      "computer-use-*": *not-generation
-      "*-search-preview*": *not-generation
-      "*-search-api*": *not-generation
-      "*-deep-research*": *not-generation
+      # These answer from a web search, through Chat Completions only.
+      "*-search-preview*": &web-search
+        apiKinds: ["openai:completions"]
+        visibility: hidden
+        reason: "Made for single answers from a web search."
+      "*-search-api*": *web-search
+
+      # Families that no API above serves: embeddings, moderation, speech,
+      # realtime, video, and models that need an input or a tool of their own.
+      # They are hidden as well, for a deployment file whose `"*"` entry gives
+      # every model API kinds.
+      "text-embedding-*": &not-callable { apiKinds: [], visibility: hidden, reason: "No API that Lightspeed uses serves it." }
+      "text-moderation-*": *not-callable
+      "omni-moderation-*": *not-callable
+      "dall-e-*": *not-callable
+      "chatgpt-image-*": *not-callable
+      "sora-*": *not-callable
+      "whisper-*": *not-callable
+      "tts-*": *not-callable
+      "gpt-realtime*": *not-callable
+      "gpt-live-*": *not-callable
+      "gpt-transcribe*": *not-callable
+      "realtime-*": *not-callable
+      "gpt-audio*": *not-callable
+      "audio-*": *not-callable
+      "gpt-4o-transcribe*": *not-callable
+      "gpt-4o-mini-transcribe*": *not-callable
+      "gpt-4o-mini-tts*": *not-callable
+      "computer-use-*": *not-callable
+      "*-deep-research*": *not-callable
 
   openrouter:
     models:
@@ -197,6 +222,45 @@ providers:
       "*:tee": { visibility: hidden, reason: "Variant served in a trusted execution environment." }
       "~*": { visibility: hidden, reason: "Alias of the latest model in a family." }
       "openrouter/*": { visibility: hidden, reason: "A router that picks a model per request." }
+
+      # Decision models. OpenRouter lists dozens that do nearly the same, so the
+      # lists offer a few: clef-2, d1.3, drex-max-v2, gemini-decision-2,
+      # guardian-1-decider, jev-1.16, microsoft-decision-1.1 and span-02 for text
+      # and images, celeris-1.1-decision and nemotron-3.5-decision-8b for text.
+      # All were tried on 2026-12-30 with the same 24 questions about messages and
+      # 12 screenshots. Most were right nearly every time, so failures, speed,
+      # price and newer versions decided. A new model is offered until it is
+      # added here.
+      typesafe/jev-1.13: &older-decision-model { visibility: hidden, reason: "The maker has a newer version." }
+      typesafe/jev-1.14: *older-decision-model
+      google/gemini-decision-1: *older-decision-model
+      microsoft/microsoft-decision-1: *older-decision-model
+      liquid/d1.2: *older-decision-model
+      liquid/d1-ultra: *older-decision-model
+      cloudflare/clef: *older-decision-model
+      morph/prism: &some-questions-only { visibility: hidden, reason: "Takes only some types of questions." }
+      respan/span-01: *some-questions-only
+      respan/span-01-lite: *some-questions-only
+      scaledown/classify-1: { visibility: hidden, reason: "Slow, and often times out." }
+      subquadratic/subq-snap-1.3: { visibility: hidden, reason: "Fails with many images." }
+      openai/gpt-6-luna-decisions: { visibility: hidden, reason: "Refuses some images here. OpenAI itself serves it as gpt-6-luna." }
+      baseten/bison-1: &other-decision-model { visibility: hidden, reason: "Works, but a recommended decision model is as good, and faster or cheaper." }
+      baseten/elephant-1: *other-decision-model
+      baseten/groundhog-1: *other-decision-model
+      baseten/joey-1: *other-decision-model
+      baseten/mammoth-1: *other-decision-model
+      cloudflare/clef-flash: *other-decision-model
+      cloudflare/clef-omni: *other-decision-model
+      heygen/heygen-decision-1: *other-decision-model
+      heygen/heygen-decision-1-turbo: *other-decision-model
+      jaredpalmer/kev-4b: *other-decision-model
+      levanto/sage2: *other-decision-model
+      liquid/d1.3-ultra: *other-decision-model
+      morph/reflex: *other-decision-model
+      parallel/decisions-fast: *other-decision-model
+      perplexity/pplx-decider-v1.2: *other-decision-model
+      upstage/solar-decide: *other-decision-model
+      upstage/solar-decide-flash: *other-decision-model
 
   deepseek:
     models:

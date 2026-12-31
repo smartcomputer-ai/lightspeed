@@ -348,7 +348,8 @@ pub async fn invoke_workflow_tool(
             }
         })?,
         effects: vec![effect],
-        attachments: Vec::new(),
+        media: Vec::new(),
+        refs: Vec::new(),
     })
 }
 

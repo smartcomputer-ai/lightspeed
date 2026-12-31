@@ -3567,14 +3567,13 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                          'transfer': 'json'},
  'models/list': {'access': {'action': 'read', 'kind': 'universe'},
                  'description': 'Queries each provider directly, with a brief '
-                                'process-local cache, and merges the model '
-                                'facts of built-in data, the provider and the '
-                                "deployment's catalog files. Denied and "
-                                'disallowed models, and on agent APIs models '
-                                'without tool support, are never listed. Each '
+                                'process-local cache, and adds what the model '
+                                'catalog knows. Without an operation, it lists '
+                                'models that run agents or transcribe; with '
+                                'one, all that can be called for it. Models '
+                                'that may not be used are never listed. Each '
                                 'provider names the vault it resolved from; '
-                                'one provider failure does not discard the '
-                                'others.',
+                                'one that fails does not discard the others.',
                  'events': None,
                  'group': 'models',
                  'method': 'GET',
@@ -3587,24 +3586,52 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                             'type': 'string'}},
                                 {'explode': True,
                                  'in': 'query',
+                                 'name': 'operation',
+                                 'required': False,
+                                 'schema': {'anyOf': [{'$ref': '#/schemas/ModelOperation'},
+                                                      {'type': 'null'}],
+                                            'description': 'List the models '
+                                                           'that can be called '
+                                                           'for this '
+                                                           'operation. Without '
+                                                           'it, the list has\n'
+                                                           'what a session '
+                                                           'configuration or a '
+                                                           'model default can '
+                                                           'name: models that '
+                                                           'run agents,\n'
+                                                           'and models that '
+                                                           'transcribe.'},
+                                 'style': 'form',
+                                 'x-lightspeed-encoding': 'scalar'},
+                                {'explode': True,
+                                 'in': 'query',
                                  'name': 'selectableOnly',
                                  'required': False,
                                  'schema': {'description': 'Omit models the '
                                                            'catalog marks '
-                                                           'hidden. Models '
-                                                           'that cannot be '
-                                                           'used\n'
-                                                           '(denied, outside '
-                                                           "their provider's "
-                                                           'allow list or '
-                                                           'inside its deny '
-                                                           'list,\n'
-                                                           'and on agent API '
-                                                           'kinds those '
+                                                           'hidden, also with '
+                                                           'an `operation`. '
+                                                           'Otherwise they '
+                                                           'are\n'
+                                                           'listed with their '
+                                                           '`visibility`. '
+                                                           'Models that cannot '
+                                                           'be used are\n'
+                                                           'omitted from every '
+                                                           'listing: those '
+                                                           'that are denied, '
+                                                           'outside their\n'
+                                                           "provider's allow "
+                                                           'list or inside its '
+                                                           'deny list, and, '
+                                                           'unless '
+                                                           '`operation`\n'
+                                                           'is given, those '
                                                            'without tool '
-                                                           'support) are '
-                                                           'omitted from\n'
-                                                           'every listing.',
+                                                           'support that would '
+                                                           'have to run an '
+                                                           'agent.',
                                             'type': 'boolean'},
                                  'style': 'form',
                                  'x-lightspeed-encoding': 'scalar'}],
@@ -3612,13 +3639,95 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                             'type': 'ModelListParams'},
                  'path': '/api/v1/universes/{universe}/models',
                  'pathFields': [],
-                 'queryFields': ['selectableOnly'],
+                 'queryFields': ['operation', 'selectableOnly'],
                  'result': {'schema': {'$ref': 'api.schema.json#/definitions/ModelListResponse'},
                             'type': 'ModelListResponse'},
                  'role': 'viewer',
                  'scope': 'universe',
                  'success': 'ok',
                  'summary': 'Discover available models',
+                 'target': None,
+                 'transfer': 'json'},
+ 'models/read': {'access': {'action': 'read', 'kind': 'universe'},
+                 'description': 'Returns one listed model, hidden or not, with '
+                                'the schema of the options that a direct call '
+                                'of it takes. A model that its provider does '
+                                'not list under this API kind is not found.',
+                 'events': None,
+                 'group': 'models',
+                 'method': 'GET',
+                 'operationId': 'models/read',
+                 'parameters': [{'in': 'path',
+                                 'name': 'universe',
+                                 'required': True,
+                                 'schema': {'description': 'Universe UUID or '
+                                                           'active handle.',
+                                            'type': 'string'}},
+                                {'explode': True,
+                                 'in': 'query',
+                                 'name': 'apiKind',
+                                 'required': True,
+                                 'schema': {'type': 'string'},
+                                 'style': 'form',
+                                 'x-lightspeed-encoding': 'scalar'},
+                                {'explode': True,
+                                 'in': 'query',
+                                 'name': 'model',
+                                 'required': True,
+                                 'schema': {'type': 'string'},
+                                 'style': 'form',
+                                 'x-lightspeed-encoding': 'scalar'},
+                                {'explode': True,
+                                 'in': 'query',
+                                 'name': 'providerId',
+                                 'required': True,
+                                 'schema': {'type': 'string'},
+                                 'style': 'form',
+                                 'x-lightspeed-encoding': 'scalar'}],
+                 'params': {'schema': {'$ref': 'api.schema.json#/definitions/ModelReadParams'},
+                            'type': 'ModelReadParams'},
+                 'path': '/api/v1/universes/{universe}/models/details',
+                 'pathFields': [],
+                 'queryFields': ['apiKind', 'model', 'providerId'],
+                 'result': {'schema': {'$ref': 'api.schema.json#/definitions/ModelReadResponse'},
+                            'type': 'ModelReadResponse'},
+                 'role': 'viewer',
+                 'scope': 'universe',
+                 'success': 'ok',
+                 'summary': 'Read a model',
+                 'target': None,
+                 'transfer': 'json'},
+ 'models/call': {'access': {'action': 'useResource', 'kind': 'universe'},
+                 'description': 'Runs one operation of a model without an '
+                                'agent or a session and answers when it has: '
+                                'text, JSON, decisions, images or a '
+                                'transcript. That takes at most five minutes. '
+                                'A failure that may pass is followed by up to '
+                                'two more attempts while there is time, so a '
+                                'call can cost more than once. Closing the '
+                                'connection cancels it. An incomplete answer '
+                                'is an error.',
+                 'events': None,
+                 'group': 'models',
+                 'method': 'POST',
+                 'operationId': 'models/call',
+                 'parameters': [{'in': 'path',
+                                 'name': 'universe',
+                                 'required': True,
+                                 'schema': {'description': 'Universe UUID or '
+                                                           'active handle.',
+                                            'type': 'string'}}],
+                 'params': {'schema': {'$ref': 'api.schema.json#/definitions/ModelCallParams'},
+                            'type': 'ModelCallParams'},
+                 'path': '/api/v1/universes/{universe}/models/call',
+                 'pathFields': [],
+                 'queryFields': [],
+                 'result': {'schema': {'$ref': 'api.schema.json#/definitions/ModelCallResponse'},
+                            'type': 'ModelCallResponse'},
+                 'role': 'contributor',
+                 'scope': 'universe',
+                 'success': 'ok',
+                 'summary': 'Ask a model',
                  'target': None,
                  'transfer': 'json'},
  'profiles/create': {'access': {'action': 'createProfile', 'kind': 'universe'},
@@ -3966,7 +4075,18 @@ HTTP_OPERATIONS: dict[str, Any] = {'universe/watch': {'access': {'action': 'read
                                {'in': 'path',
                                 'name': 'blobRef',
                                 'required': True,
-                                'schema': {'type': 'string'}}],
+                                'schema': {'description': "The blob's hash as "
+                                                          '`sha256:` with 64 '
+                                                          'hex characters, or '
+                                                          'the reference that '
+                                                          'agents\n'
+                                                          'write in their '
+                                                          'answers, such as '
+                                                          '`ref:3f9a2c1d4e7b5a60/report.pdf`. '
+                                                          'Of a reference,\n'
+                                                          'only the 16 '
+                                                          'characters count.',
+                                           'type': 'string'}}],
                 'params': {'schema': {'$ref': 'api.schema.json#/definitions/BlobReadParams'},
                            'type': 'BlobReadParams'},
                 'path': '/api/v1/universes/{universe}/blobs/{blobRef}/content',

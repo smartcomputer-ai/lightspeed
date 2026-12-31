@@ -4,6 +4,7 @@
 //! deterministic workflow contract remains in `temporal-workflow`.
 
 pub mod agents;
+pub(crate) mod audio;
 pub mod bots;
 pub(crate) mod checkpoint;
 pub mod code;
@@ -14,6 +15,7 @@ pub(crate) mod environment_variables;
 pub mod environments;
 pub(crate) mod external_log;
 pub mod gateway;
+pub mod model_calls;
 mod model_handles;
 pub mod roles;
 pub(crate) mod session_deletion;

@@ -12,6 +12,7 @@ ignore = "0.4"
 environment-client = { path = "../../environments/environment-client" }
 environment-protocol = { path = "../../environments/environment-protocol", features = ["schema"] }
 jsonschema = { version = "0.58", default-features = false }
+percent-encoding = "2"
 regex = "1"
 schemars = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }

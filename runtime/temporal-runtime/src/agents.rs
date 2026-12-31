@@ -10,14 +10,13 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use api::{
     AgentApiError, AgentApiService, AgentProfile, InputItem, ProfileId, SessionCloseParams,
-    SessionEnvironment, SessionProfile, SessionReadParams,
+    SessionEnvironment, SessionProfile,
 };
 use async_trait::async_trait;
 use harness::{
     BlobRef, PromiseResolution, RunId, RunStatus, RunTerminalNotifyIntent, SessionId, SubmissionId,
-    media::MediaDescriptor,
     storage::{
-        BlobGraphStore, BlobStore, CreateSession, DisplayNameSource, SessionEngine, SessionOrigin,
+        BlobStore, CreateSession, DisplayNameSource, SessionEngine, SessionOrigin,
         SessionOriginKind, SessionOriginLimit, SessionRecord, SessionStore, SessionStoreError,
         SubagentOriginAgent,
     },
@@ -33,7 +32,6 @@ use tools::{
         AgentAssignArgs, AgentStartArgs, EnvironmentArgs, SubagentExecutionContext,
         SubagentResultEnvelope, SubagentResultStatus, SubagentTarget, SubagentToolKind,
     },
-    attachments::{Attachment, linked_attachments},
     concurrency::{AwaitArgs, AwaitModeArg},
 };
 
@@ -121,13 +119,6 @@ pub trait SubagentChildRuntime: Send + Sync {
     /// How the session's workflow stopped, or `None` while it runs.
     async fn stopped_reason(&self, session_id: &SessionId)
     -> Result<Option<String>, AgentApiError>;
-
-    /// The media the child's session holds in its active context: what the
-    /// child was shown and may therefore hand up by handle.
-    async fn session_media(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<MediaDescriptor>, AgentApiError>;
 }
 
 /// A deleted profile can stay listed in a grant, so a missing one is the ordinary
@@ -317,41 +308,6 @@ impl SubagentChildRuntime for AgentApiSubagentRuntime {
             .await?
             .stopped_description())
     }
-
-    async fn session_media(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<MediaDescriptor>, AgentApiError> {
-        let authority = self
-            .api
-            .delegated_session_authority(session_id, None)
-            .await?;
-        crate::gateway::service::authorization::with_controller_authority(authority, async {
-            let session = self
-                .api
-                .read_session(SessionReadParams {
-                    session_id: session_id.as_str().to_owned(),
-                    run_limit: Some(1),
-                })
-                .await?
-                .session;
-            Ok(session
-                .active_context
-                .entries
-                .iter()
-                .filter(|entry| entry.content.media_handle.is_some())
-                .filter_map(|entry| {
-                    let content_ref = BlobRef::parse(entry.content.blob_ref.clone()).ok()?;
-                    MediaDescriptor::new(
-                        content_ref,
-                        entry.content.mime.as_deref()?,
-                        harness::media::media_preview_name(entry.preview.as_deref()).as_deref(),
-                    )
-                })
-                .collect())
-        })
-        .await
-    }
 }
 
 #[derive(Clone)]
@@ -359,7 +315,6 @@ pub struct SubagentService {
     pub(crate) handles: Option<Arc<store_pg::PgStore>>,
     sessions: Arc<dyn SessionStore>,
     blobs: Arc<dyn BlobStore>,
-    blob_graph: Option<Arc<dyn BlobGraphStore>>,
     pub(crate) runtime: Arc<dyn SubagentChildRuntime>,
     wait: SubagentWaitPolicy,
 }
@@ -374,17 +329,9 @@ impl SubagentService {
             sessions,
             blobs,
             handles: None,
-            blob_graph: None,
             runtime,
             wait: SubagentWaitPolicy::default(),
         }
-    }
-
-    /// Retain handed-off attachments through the result envelope until the
-    /// receiving session records its own attachment and context references.
-    pub fn with_blob_graph(mut self, blob_graph: Option<Arc<dyn BlobGraphStore>>) -> Self {
-        self.blob_graph = blob_graph;
-        self
     }
 
     pub fn with_wait_policy(mut self, wait: SubagentWaitPolicy) -> Self {
@@ -765,81 +712,13 @@ impl SubagentService {
         })
     }
 
-    /// Resolve only attachments mentioned by the child. Media retains its
-    /// active-context admission; file versions come from recorded completions,
-    /// including metadata handed up by earlier children.
-    async fn linked_attachments(
-        &self,
-        session_id: &str,
-        text: &str,
-    ) -> Result<Vec<Attachment>, AgentApiError> {
-        let session_id = SessionId::try_new(session_id.to_owned())
-            .map_err(|error| AgentApiError::internal(error.to_string()))?;
-        let mut available = Vec::new();
-        if text.contains("media:") {
-            available.extend(
-                self.runtime
-                    .session_media(&session_id)
-                    .await?
-                    .into_iter()
-                    .map(Attachment::Media),
-            );
-        }
-        if text.contains("file:") {
-            let mut after = None;
-            loop {
-                let page = self
-                    .sessions
-                    .read_after(harness::storage::ReadSessionEvents {
-                        session_id: session_id.clone(),
-                        after,
-                        limit: 256,
-                    })
-                    .await
-                    .map_err(api_projection::map_session_store_error)?;
-                for entry in page.entries {
-                    if entry.event.kind != harness::event_kind::TOOL_CALL_COMPLETED {
-                        continue;
-                    }
-                    let event = harness::CoreAgentCodec
-                        .decode_event(&entry.event)
-                        .map_err(|error| AgentApiError::internal(error.to_string()))?;
-                    if let harness::CoreAgentEvent::Tool(harness::ToolEvent::CallCompleted {
-                        result,
-                        ..
-                    }) = event
-                    {
-                        available.extend(
-                            result
-                                .attachments
-                                .into_iter()
-                                .filter(|item| matches!(item, Attachment::File(_)))
-                                .filter(|item| text.contains(item.handle())),
-                        );
-                    }
-                }
-                if page.complete {
-                    break;
-                }
-                let next = page
-                    .next_after
-                    .filter(|next| after.is_none_or(|after| *next > after))
-                    .ok_or_else(|| {
-                        AgentApiError::internal("attachment history cursor did not advance")
-                    })?;
-                after = Some(next);
-            }
-        }
-        Ok(linked_attachments(text, available))
-    }
-
     /// Resolve the assignment's reply.
     pub async fn resolve(
         &self,
         child: SubagentChildRef,
         terminal: SubagentTerminal,
     ) -> Result<PromiseResolution, AgentApiError> {
-        let (status, output, error, attachments) = match terminal {
+        let (status, output, error) = match terminal {
             SubagentTerminal::Run {
                 status,
                 output,
@@ -853,27 +732,17 @@ impl SubagentService {
                     }
                     None => None,
                 };
-                // Unknown handles remain text; only recorded attachments travel.
-                let attachments = match output.as_deref() {
-                    Some(text) if status == RunStatus::Completed => {
-                        self.linked_attachments(&child.session_id, text).await?
-                    }
-                    _ => Vec::new(),
-                };
                 let failure = match failure_message_ref.as_ref() {
                     Some(failure_ref) => Some(self.read_text(failure_ref).await?),
                     None if status == RunStatus::Failed => self.external_failure(&child).await?,
                     None => None,
                 };
                 match status {
-                    RunStatus::Completed => {
-                        (SubagentResultStatus::Completed, output, None, attachments)
-                    }
+                    RunStatus::Completed => (SubagentResultStatus::Completed, output, None),
                     RunStatus::Cancelled => (
                         SubagentResultStatus::Cancelled,
                         output,
                         Some("sub-agent run was cancelled".to_owned()),
-                        Vec::new(),
                     ),
                     RunStatus::Failed
                     | RunStatus::Running
@@ -882,7 +751,6 @@ impl SubagentService {
                         SubagentResultStatus::Failed,
                         output,
                         Some(failure.unwrap_or_else(|| "sub-agent run failed".to_owned())),
-                        Vec::new(),
                     ),
                 }
             }
@@ -890,7 +758,6 @@ impl SubagentService {
                 SubagentResultStatus::Deadline,
                 None,
                 Some("sub-agent run exceeded the grant deadline".to_owned()),
-                Vec::new(),
             ),
             SubagentTerminal::SessionStopped { reason } => (
                 SubagentResultStatus::Failed,
@@ -898,7 +765,6 @@ impl SubagentService {
                 Some(format!(
                     "the sub-agent's session stopped before its run finished: {reason}"
                 )),
-                Vec::new(),
             ),
         };
         let envelope = SubagentResultEnvelope {
@@ -914,7 +780,6 @@ impl SubagentService {
             status,
             output,
             error,
-            attachments,
         };
         let payload_ref = self
             .blobs
@@ -923,16 +788,6 @@ impl SubagentService {
             })?)
             .await
             .map_err(|error| AgentApiError::internal(error.to_string()))?;
-        harness::storage::record_contains_edges(
-            self.blob_graph.as_deref(),
-            &payload_ref,
-            envelope
-                .attachments
-                .iter()
-                .map(|attachment| attachment.content_ref().clone()),
-        )
-        .await
-        .map_err(|error| AgentApiError::internal(error.to_string()))?;
         Ok(match status {
             SubagentResultStatus::Completed => PromiseResolution::Resolved {
                 payload_ref: Some(payload_ref),
@@ -1583,7 +1438,6 @@ mod tests {
         started_sessions: Mutex<Vec<String>>,
         started_runs: Mutex<Vec<StartedRun>>,
         closed: Mutex<Vec<(String, bool)>>,
-        media: Mutex<Vec<MediaDescriptor>>,
         options: Mutex<Vec<BTreeMap<String, api::ExternalOptionValue>>>,
         sessions: Mutex<Option<Arc<InMemorySessionStore>>>,
     }
@@ -1783,13 +1637,6 @@ mod tests {
                     .expect("discard");
             }
             Ok(())
-        }
-
-        async fn session_media(
-            &self,
-            _session_id: &SessionId,
-        ) -> Result<Vec<MediaDescriptor>, AgentApiError> {
-            Ok(self.media.lock().unwrap().clone())
         }
     }
 
@@ -3031,213 +2878,6 @@ mod tests {
         assert_eq!(envelope.output.as_deref(), Some("looks good"));
         assert_eq!(envelope.error, None);
         assert!(h.runtime.closed.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn resolve_hands_up_the_media_the_child_linked_by_handle_in_link_order() {
-        let runtime = Arc::new(FakeChildRuntime::default());
-        let png = MediaDescriptor::new(
-            BlobRef::from_bytes(b"png bytes"),
-            "image/png",
-            Some("render.png"),
-        )
-        .expect("png");
-        let pdf = MediaDescriptor::new(BlobRef::from_bytes(b"%PDF"), "application/pdf", None)
-            .expect("pdf");
-        let unseen = MediaDescriptor::new(BlobRef::from_bytes(b"other"), "image/jpeg", None)
-            .expect("unseen");
-        *runtime.media.lock().unwrap() = vec![png.clone(), pdf.clone()];
-        let h = harness(runtime).await;
-        let text = format!(
-            "The brief is [here]({}), the render ![r]({}) and again {}; not ours: {}",
-            pdf.handle, png.handle, png.handle, unseen.handle
-        );
-        let output = h.blobs.put_bytes(text.into_bytes()).await.expect("output");
-
-        let resolution = h
-            .service
-            .resolve(
-                child_ref(),
-                SubagentTerminal::Run {
-                    status: RunStatus::Completed,
-                    output: Some(harness::ContentRef::text(output.clone())),
-                    failure_message_ref: None,
-                },
-            )
-            .await
-            .expect("resolve");
-        let envelope = envelope_of(&h.blobs, &resolution).await;
-        assert_eq!(
-            envelope.attachments,
-            vec![
-                Attachment::Media(pdf.clone()),
-                Attachment::Media(png.clone())
-            ]
-        );
-
-        // A failed run hands nothing up even when its text links media.
-        let failed = h
-            .service
-            .resolve(
-                child_ref(),
-                SubagentTerminal::Run {
-                    status: RunStatus::Failed,
-                    output: Some(harness::ContentRef::text(output)),
-                    failure_message_ref: None,
-                },
-            )
-            .await
-            .expect("resolve failed");
-        let envelope = envelope_of(&h.blobs, &failed).await;
-        assert!(envelope.attachments.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn file_handoff_uses_recorded_versions_and_retains_them_for_nested_results() {
-        use harness::storage::{AppendSessionEvents, BlobEdge, UncommittedStoredEvent};
-        let mut h = harness(Arc::new(FakeChildRuntime::default())).await;
-        h.service = h.service.with_blob_graph(Some(h.blobs.clone()));
-        let original = h
-            .blobs
-            .put_bytes(b"original report".to_vec())
-            .await
-            .unwrap();
-        let reference = harness::FileAttachment::new(original.clone(), "report.txt".into(), None);
-        let unwanted = harness::FileAttachment::new(
-            h.blobs.put_bytes(b"intermediate".to_vec()).await.unwrap(),
-            "intermediate.txt".into(),
-            None,
-        );
-        let child_id = SessionId::new("agent_child");
-        h.sessions
-            .create_session(CreateSession {
-                session_id: child_id.clone(),
-                metadata: Default::default(),
-                display_name: None,
-                display_name_source: None,
-                origin: None,
-                delete_after_close_ms: None,
-                created_at_ms: 1,
-            })
-            .await
-            .unwrap();
-        let completion = |attachments| {
-            harness::CoreAgentEvent::Tool(harness::ToolEvent::CallCompleted {
-                run_id: harness::RunId::new(5),
-                turn_id: harness::TurnId::new(1),
-                batch_id: harness::ToolBatchId::new(1),
-                result: harness::ToolCallResult {
-                    attachments,
-                    call_id: harness::ToolCallId::new("call"),
-                    status: harness::ToolCallStatus::Succeeded,
-                    output_ref: None,
-                    model_visible_context_entries: vec![],
-                    error_ref: None,
-                    effects: Vec::new(),
-                    duration_ms: None,
-                    output_bytes: None,
-                    truncated: false,
-                },
-            })
-        };
-        h.sessions
-            .append(AppendSessionEvents {
-                session_id: child_id.clone(),
-                expected_head: None,
-                events: vec![UncommittedStoredEvent {
-                    observed_at_ms: 1,
-                    joins: Default::default(),
-                    event: harness::CoreAgentCodec
-                        .encode_event(&completion(vec![
-                            Attachment::File(reference.clone()),
-                            Attachment::File(unwanted.clone()),
-                        ]))
-                        .unwrap(),
-                }],
-            })
-            .await
-            .unwrap();
-        let text = format!(
-            "[report]({}) unknown file:000000000000000000000000",
-            reference.handle
-        );
-        let output = h.blobs.put_bytes(text.into_bytes()).await.unwrap();
-        let resolution = h
-            .service
-            .resolve(
-                child_ref(),
-                SubagentTerminal::Run {
-                    status: RunStatus::Completed,
-                    output: Some(harness::ContentRef::text(output.clone())),
-                    failure_message_ref: None,
-                },
-            )
-            .await
-            .unwrap();
-        let envelope = envelope_of(&h.blobs, &resolution).await;
-        assert_eq!(
-            envelope.attachments,
-            vec![Attachment::File(reference.clone())]
-        );
-        let PromiseResolution::Resolved {
-            payload_ref: Some(payload),
-            ..
-        } = resolution
-        else {
-            panic!("resolved payload");
-        };
-        assert!(
-            h.blobs
-                .edges()
-                .contains(&BlobEdge::contains(payload, original.clone()))
-        );
-        // A parent completion carries the same facts, so another level can forward
-        // them without the original workspace, environment, or child context.
-        h.sessions
-            .append(AppendSessionEvents {
-                session_id: SessionId::new("parent"),
-                expected_head: None,
-                events: vec![UncommittedStoredEvent {
-                    observed_at_ms: 2,
-                    joins: Default::default(),
-                    event: harness::CoreAgentCodec
-                        .encode_event(&completion(vec![Attachment::File(reference.clone())]))
-                        .unwrap(),
-                }],
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            h.service
-                .linked_attachments("parent", &reference.handle)
-                .await
-                .unwrap(),
-            envelope.attachments
-        );
-        assert_eq!(
-            h.blobs.read_bytes(&original).await.unwrap(),
-            b"original report"
-        );
-        for status in [RunStatus::Failed, RunStatus::Cancelled] {
-            let resolution = h
-                .service
-                .resolve(
-                    child_ref(),
-                    SubagentTerminal::Run {
-                        status,
-                        output: Some(harness::ContentRef::text(output.clone())),
-                        failure_message_ref: None,
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(
-                envelope_of(&h.blobs, &resolution)
-                    .await
-                    .attachments
-                    .is_empty()
-            );
-        }
     }
 
     #[tokio::test(flavor = "current_thread")]

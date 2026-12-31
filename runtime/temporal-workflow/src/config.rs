@@ -98,6 +98,15 @@ pub const TOOL_REMOTE_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TOOL_REMOTE_START_TO_CLOSE: Duration = Duration::from_secs(150);
 pub const TOOL_REMOTE_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(600);
 
+/// Worker-enforced deadline for one attempt to ask another model. Images of the best
+/// quality take minutes.
+pub const TOOL_MODEL_CALL_OPERATION_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+pub const TOOL_MODEL_CALL_START_TO_CLOSE: Duration = Duration::from_secs(5 * 60 + 30);
+/// Longest wait before another attempt, also if the provider asks for more.
+pub const TOOL_MODEL_CALL_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(60);
+/// All attempts with the longest waits between them, and time for a queue.
+pub const TOOL_MODEL_CALL_SCHEDULE_TO_CLOSE: Duration = Duration::from_secs(20 * 60);
+
 /// Deployment-owned ceiling on a validated `run_process` timeout. The worker
 /// clamps requested process timeouts to the same ceiling
 /// (`tools::ToolLimits::max_process_timeout_ms`, asserted equal by a
@@ -315,6 +324,7 @@ pub fn tool_call_operation_timeout(class: ToolExecutionClass) -> Duration {
     match class {
         ToolExecutionClass::Interactive => TOOL_INTERACTIVE_OPERATION_TIMEOUT,
         ToolExecutionClass::RemoteInteractive => TOOL_REMOTE_OPERATION_TIMEOUT,
+        ToolExecutionClass::ModelCall => TOOL_MODEL_CALL_OPERATION_TIMEOUT,
         ToolExecutionClass::Process => PROCESS_TIMEOUT_CEILING + TOOL_PROCESS_GRACE,
         ToolExecutionClass::Bulk => Duration::from_secs(24 * 60 * 60),
     }
@@ -331,6 +341,10 @@ pub fn tool_call_activity_options(execution: ToolExecutionSpec) -> ActivityOptio
         ToolExecutionClass::RemoteInteractive => {
             (TOOL_REMOTE_START_TO_CLOSE, TOOL_REMOTE_SCHEDULE_TO_CLOSE)
         }
+        ToolExecutionClass::ModelCall => (
+            TOOL_MODEL_CALL_START_TO_CLOSE,
+            TOOL_MODEL_CALL_SCHEDULE_TO_CLOSE,
+        ),
         ToolExecutionClass::Bulk => {
             let start_to_close = Duration::from_secs(24 * 60 * 60) + TOOL_PROCESS_GRACE;
             (start_to_close, start_to_close + TOOL_PROCESS_GRACE)
@@ -502,6 +516,7 @@ mod tests {
         [
             ToolExecutionClass::Interactive,
             ToolExecutionClass::RemoteInteractive,
+            ToolExecutionClass::ModelCall,
             ToolExecutionClass::Process,
             ToolExecutionClass::Bulk,
         ]
@@ -683,5 +698,11 @@ mod tests {
             panic!("tool call options must bound both timeouts");
         };
         assert!(schedule_to_close >= start_to_close * TOOL_RETRY_SAFE_MAX_ATTEMPTS as u32);
+        let attempts = TOOL_RETRY_SAFE_MAX_ATTEMPTS as u32;
+        assert!(
+            TOOL_MODEL_CALL_SCHEDULE_TO_CLOSE
+                > TOOL_MODEL_CALL_START_TO_CLOSE * attempts
+                    + TOOL_MODEL_CALL_RETRY_MAX_INTERVAL * (attempts - 1)
+        );
     }
 }

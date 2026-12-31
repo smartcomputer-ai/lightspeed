@@ -110,7 +110,7 @@ impl FileSystem for ScopedFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        content: &crate::content::ContentDescriptor,
+        content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         let resolved = self.resolved_path(path)?;
         self.ensure_write_allowed(path, &resolved)?;

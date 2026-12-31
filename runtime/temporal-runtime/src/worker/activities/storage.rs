@@ -193,8 +193,6 @@ pub(super) async fn materialize_await_result(
     // An `await` is one result, so the awaited payloads share one media
     // budget, in await order.
     let mut additional_context = Vec::new();
-    let mut attachments = Vec::new();
-    let mut file_budget = tools::attachments::MAX_FILE_ATTACHMENTS;
     let mut budget = harness::media::MAX_TOOL_MEDIA_ITEMS;
     let mut omitted = 0usize;
     for result in &request.results {
@@ -204,10 +202,8 @@ pub(super) async fn materialize_await_result(
         let Some(payload_ref) = &result.payload_ref else {
             continue;
         };
-        let prepared =
-            prepare_payload_context(deps, payload_ref, &mut budget, &mut file_budget).await?;
+        let prepared = prepare_payload_context(deps, payload_ref, &mut budget).await?;
         additional_context.extend(prepared.entries);
-        attachments.extend(prepared.attachments);
         omitted += prepared.omitted;
     }
     if omitted > 0 {
@@ -247,10 +243,10 @@ pub(super) async fn materialize_await_result(
                     Err(error) => {
                         let byte_len = error.as_bytes().len();
                         opaque_children.push(blob_ref.clone());
-                        serde_json::json!({
-                            "blob_ref": blob_ref,
-                            "media_type": "application/octet-stream",
-                            "byte_len": byte_len,
+                        serde_json::json!(tools::content::ContentDescriptor {
+                            reference: harness::content_refs::written_ref(&blob_ref, None, None),
+                            byte_len: byte_len as u64,
+                            media_type: Some("application/octet-stream".to_owned()),
                         })
                     }
                 },
@@ -316,7 +312,6 @@ pub(super) async fn materialize_await_result(
         result_ref: aggregate_ref,
         visible_ref,
         additional_context,
-        attachments,
     })
 }
 
@@ -340,110 +335,100 @@ fn awaited_text(
 }
 
 #[derive(Default)]
-struct PreparedAttachments {
+struct PreparedMedia {
     entries: Vec<harness::ContextEntryInput>,
-    attachments: Vec<harness::Attachment>,
     omitted: usize,
 }
 
-/// Materialize typed result attachments. Only media is model input; file
-/// references become completion metadata.
+/// The images and PDFs that a result shows. It lists their references under `media`, as a
+/// script does, or their hashes, as an external workflow has them. Whoever wrote the result
+/// can write anything there: other files are only kept, and the rest is ignored.
 async fn prepare_payload_context(
     deps: &StorageActivityDeps,
     payload_ref: &BlobRef,
     media_budget: &mut usize,
-    file_budget: &mut usize,
-) -> Result<PreparedAttachments, ActivityError> {
-    use tools::attachments::Attachment;
+) -> Result<PreparedMedia, ActivityError> {
+    use harness::{
+        media::{MediaDescriptor, admit_tool_media, sniff_media_type},
+        storage::BlobStoreError,
+    };
+    use tools::{ToolError, content::ContentError};
+
     let bytes = deps
         .blobs
         .read_bytes(payload_ref)
         .await
         .map_err(activity_error)?;
     let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return Ok(PreparedAttachments::default());
+        return Ok(PreparedMedia::default());
     };
-    let attachments = payload
-        .get("attachments")
+    let listed = payload
+        .get("media")
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter_map(|item| serde_json::from_value::<Attachment>(item.clone()).ok());
-    let mut prepared = PreparedAttachments::default();
-    for attachment in attachments {
-        match attachment {
-            Attachment::Media(descriptor) => {
-                let Some(admitted) = harness::media::MediaDescriptor::new(
-                    descriptor.content_ref,
-                    &descriptor.media_type,
-                    descriptor.name.as_deref(),
-                ) else {
-                    continue;
-                };
-                if admitted.handle != descriptor.handle {
-                    continue;
-                }
-                let info = match deps.blobs.stat_blob(&admitted.content_ref).await {
-                    Ok(info) => info,
-                    Err(harness::storage::BlobStoreError::NotFound { .. }) => {
-                        prepared
-                            .entries
-                            .push(unavailable_attachment_note(deps, &admitted.handle).await?);
-                        continue;
-                    }
-                    Err(error) => return Err(activity_error(error)),
-                };
-                if harness::media::admit_tool_media(Some(&admitted.media_type), info.byte_len)
-                    .is_err()
-                {
-                    continue;
-                }
-                if *media_budget == 0 {
-                    prepared.omitted += 1;
-                    continue;
-                }
-                match deps.blobs.retain_blob(&admitted.content_ref).await {
-                    Ok(()) => (),
-                    Err(harness::storage::BlobStoreError::NotFound { .. }) => {
-                        prepared
-                            .entries
-                            .push(unavailable_attachment_note(deps, &admitted.handle).await?);
-                        continue;
-                    }
-                    Err(error) => return Err(activity_error(error)),
-                }
-                *media_budget -= 1;
-                prepared.entries.push(admitted.context_entry());
-                prepared.attachments.push(Attachment::Media(admitted));
+        .filter_map(serde_json::Value::as_str)
+        .filter(|reference| {
+            harness::content_refs::WrittenRef::parse(reference).is_some()
+                || BlobRef::parse(*reference).is_ok()
+        });
+    let mut prepared = PreparedMedia::default();
+    let mut used = Vec::new();
+    for reference in listed {
+        let found = tools::content::resolve_content(
+            deps.blobs.as_ref(),
+            &tools::content::ContentReference::Reference(reference.to_owned()),
+        )
+        .await;
+        let content = match found {
+            Ok(content) => content,
+            Err(ToolError::BlobStore(error @ BlobStoreError::Store { .. })) => {
+                return Err(activity_error(error));
             }
-            Attachment::File(file) => {
-                if *file_budget == 0 || !file.is_valid() {
-                    continue;
-                }
-                match deps.blobs.retain_blob(&file.content_ref).await {
-                    Ok(()) => (),
-                    Err(harness::storage::BlobStoreError::NotFound { .. }) => {
-                        prepared
-                            .entries
-                            .push(unavailable_attachment_note(deps, &file.handle).await?);
-                        continue;
-                    }
-                    Err(error) => return Err(activity_error(error)),
-                }
-                *file_budget -= 1;
-                prepared.attachments.push(Attachment::File(file));
+            Err(
+                ToolError::BlobStore(BlobStoreError::NotFound { .. })
+                | ToolError::Content(ContentError::UnknownReference { .. }),
+            ) => {
+                prepared
+                    .entries
+                    .push(unavailable_media_note(deps, reference).await?);
+                continue;
             }
+            Err(_) => continue,
+        };
+        used.push(content.blob_ref.clone());
+        let header = deps
+            .blobs
+            .read_blob_range(&content.blob_ref, 0, 12)
+            .await
+            .map_err(activity_error)?;
+        let media_type = sniff_media_type(&header);
+        if admit_tool_media(media_type, content.byte_len).is_err() {
+            continue;
         }
+        let Some(media) = media_type.and_then(|media_type| {
+            MediaDescriptor::new(content.blob_ref, media_type, content.name.as_deref())
+        }) else {
+            continue;
+        };
+        if *media_budget == 0 {
+            prepared.omitted += 1;
+            continue;
+        }
+        *media_budget -= 1;
+        prepared.entries.push(media.context_entry());
     }
+    harness::storage::record_contains_edges(deps.blob_graph.as_deref(), payload_ref, used)
+        .await
+        .map_err(activity_error)?;
     Ok(prepared)
 }
 
-async fn unavailable_attachment_note(
+async fn unavailable_media_note(
     deps: &StorageActivityDeps,
-    handle: &str,
+    reference: &str,
 ) -> Result<harness::ContextEntryInput, ActivityError> {
-    let text =
-        format!("[Attachment {handle} could not be delivered: its stored content is unavailable.]");
+    let text = format!("[{reference} can't be shown: its content is not stored any more.]");
     let content_ref = deps
         .blobs
         .put_bytes(text.clone().into_bytes())
@@ -508,20 +493,17 @@ pub(super) async fn prepare_joined_context(
             continue;
         };
         let mut budget = harness::media::MAX_TOOL_MEDIA_ITEMS;
-        let mut file_budget = tools::attachments::MAX_FILE_ATTACHMENTS;
-        let PreparedAttachments {
+        let PreparedMedia {
             mut entries,
-            attachments,
             omitted,
-        } = prepare_payload_context(deps, &payload_ref, &mut budget, &mut file_budget).await?;
+        } = prepare_payload_context(deps, &payload_ref, &mut budget).await?;
         if omitted > 0 {
             entries.push(omission_note(deps, omitted, "result").await?);
         }
-        if !entries.is_empty() || !attachments.is_empty() {
+        if !entries.is_empty() {
             prepared.push(harness::PromiseContextEntries {
                 promise_id,
                 entries,
-                attachments,
             });
         }
     }
@@ -1029,7 +1011,6 @@ mod tests {
                         completion_promises: None,
                     };
                     ToolInvocationResult {
-                        attachments: Vec::new(),
                         duration_ms: None,
                         output_bytes: None,
                         truncated: false,
@@ -1408,7 +1389,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn attachment_store_failures_retry_instead_of_silently_losing_selected_media() {
+    async fn store_failures_retry_instead_of_silently_losing_selected_media() {
         struct FailingStatStore(harness::storage::InMemoryBlobStore);
         #[async_trait::async_trait]
         impl harness::storage::BlobStore for FailingStatStore {
@@ -1438,19 +1419,23 @@ mod tests {
                     message: "temporary storage outage".into(),
                 })
             }
+            async fn blobs_starting_with(
+                &self,
+                start: &harness::content_refs::RefStart,
+            ) -> Result<Vec<BlobRef>, harness::storage::BlobStoreError> {
+                self.0.blobs_starting_with(start).await
+            }
         }
         let mut deps = storage_deps(Arc::new(InMemorySessionStore::new()));
         deps.blobs = Arc::new(FailingStatStore(harness::storage::InMemoryBlobStore::new()));
         let reference = deps.blobs.put_bytes(b"image".to_vec()).await.unwrap();
-        let media = harness::Attachment::Media(
-            harness::media::MediaDescriptor::new(reference, "image/png", None).unwrap(),
-        );
+        let media = harness::content_refs::written_ref(&reference, Some("a.png"), None);
         let payload = deps
             .blobs
-            .put_bytes(serde_json::to_vec(&json!({"attachments":[media]})).unwrap())
+            .put_bytes(serde_json::to_vec(&json!({"media":[media]})).unwrap())
             .await
             .unwrap();
-        let error = match prepare_payload_context(&deps, &payload, &mut 8, &mut 128).await {
+        let error = match prepare_payload_context(&deps, &payload, &mut 8).await {
             Err(error) => error,
             Ok(_) => panic!("a storage outage must not masquerade as successful delivery"),
         };
@@ -1461,142 +1446,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn joined_and_awaited_file_attachments_are_metadata_without_media_input() {
-        use tools::attachments::Attachment;
-        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
-        let blob = deps.blobs.put_bytes(b"report".to_vec()).await.unwrap();
-        let reference = harness::FileAttachment::new(
-            blob.clone(),
-            "report.txt".into(),
-            Some("text/plain".into()),
-        );
-        let payload = deps
-            .blobs
-            .put_bytes(
-                serde_json::to_vec(&json!({
-                    "output": format!("[report]({})", reference.handle),
-                    "attachments": [Attachment::File(reference.clone())],
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let resolved = temporal_workflow::AwaitPromiseResult {
-            promise_id: "promise_1".into(),
-            status: "resolved".into(),
-            payload_ref: Some(payload),
-            error_ref: None,
-            command: None,
-        };
-        let joined = prepare_joined_context(
-            &deps,
-            temporal_workflow::JoinedContextPreparationRequest {
-                results: vec![resolved.clone()],
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(joined.len(), 1);
-        assert!(
-            joined[0].entries.is_empty(),
-            "file links must not become user messages"
-        );
-        assert_eq!(
-            joined[0].attachments,
-            vec![Attachment::File(reference.clone())]
-        );
-        let awaited = materialize_await_result(
-            &deps,
-            temporal_workflow::AwaitMaterializationRequest {
-                outcome: temporal_workflow::AwaitOutcome::Terminal,
-                results: vec![resolved],
-            },
-        )
-        .await
-        .unwrap();
-        assert!(awaited.additional_context.is_empty());
-        assert_eq!(awaited.attachments, joined[0].attachments);
-        assert!(
-            harness::storage::collect_blob_refs(
-                &serde_json::to_value(&awaited.attachments).unwrap()
-            )
-            .contains(&blob)
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn file_attachment_admission_is_independent_of_media_budget_and_rejects_forgery() {
-        use tools::attachments::Attachment;
-        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
-        let blob = deps.blobs.put_bytes(b"%PDF report".to_vec()).await.unwrap();
-        let reference = harness::FileAttachment::new(
-            blob.clone(),
-            "report.pdf".into(),
-            Some("application/pdf".into()),
-        );
-        let mut forged = reference.clone();
-        forged.content_ref = BlobRef::from_bytes(b"not recorded");
-        let payload = deps.blobs.put_bytes(serde_json::to_vec(&json!({"attachments": [
-            Attachment::File(forged), Attachment::File(reference.clone()),
-            Attachment::Media(harness::media::MediaDescriptor::new(blob, "application/pdf", None).unwrap()),
-        ]})).unwrap()).await.unwrap();
-        let prepared = prepare_payload_context(&deps, &payload, &mut 0, &mut 1)
-            .await
-            .unwrap();
-        assert_eq!(
-            prepared.attachments,
-            vec![Attachment::File(reference.clone())]
-        );
-        assert!(prepared.entries.is_empty());
-        assert_eq!(prepared.omitted, 1);
-        let no_files = prepare_payload_context(&deps, &payload, &mut 1, &mut 0)
-            .await
-            .unwrap();
-        assert!(
-            no_files
-                .attachments
-                .iter()
-                .all(|item| matches!(item, Attachment::Media(_)))
-        );
-        assert_eq!(no_files.entries.len(), 1);
-    }
-
-    /// A producer writes reply payloads, so what it lists is untrusted: a ref that
-    /// does not decode drops that one attachment and leaves the rest of the reply.
-    #[tokio::test(flavor = "current_thread")]
-    async fn a_listed_attachment_with_a_malformed_ref_is_dropped_on_its_own() {
-        use tools::attachments::Attachment;
-        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
-        let blob = deps.blobs.put_bytes(b"%PDF report".to_vec()).await.unwrap();
-        let reference = harness::FileAttachment::new(blob, "report.pdf".into(), None);
-        let malformed = |content_ref: &str| {
-            json!({
-                "kind": "file",
-                "data": { "handle": "file:x", "content_ref": content_ref, "name": "n" },
-            })
-        };
-        let payload = deps
-            .blobs
-            .put_bytes(
-                serde_json::to_vec(&json!({"attachments": [
-                    malformed("short"),
-                    malformed(&format!("sha256:{}", "A".repeat(64))),
-                    Attachment::File(reference.clone()),
-                ]}))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        let prepared = prepare_payload_context(&deps, &payload, &mut 1, &mut 8)
-            .await
-            .unwrap();
-        assert_eq!(prepared.attachments, vec![Attachment::File(reference)]);
-        assert!(prepared.entries.is_empty());
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn joined_context_keeps_admitted_listed_blobs_in_order() {
-        let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
+    async fn joined_context_shows_listed_media_in_order_and_keeps_other_files() {
+        let store = Arc::new(InMemoryBlobStore::new());
+        let mut deps = storage_deps(Arc::new(InMemorySessionStore::new()));
+        deps.blobs = store.clone();
+        deps.blob_graph = Some(store.clone());
         let png = deps
             .blobs
             .put_bytes(b"\x89PNG\r\n\x1a\n....".to_vec())
@@ -1608,27 +1462,23 @@ mod tests {
             .await
             .expect("pdf");
         let missing = harness::BlobRef::from_bytes(b"never stored");
-        let describe = |blob_ref: &harness::BlobRef, media_type: &str, name: &str| {
-            json!({"kind": "media", "data": {
-                "handle": harness::media::media_handle(blob_ref),
-                "content_ref": blob_ref,
-                "media_type": media_type,
-                "kind": if media_type == "application/pdf" { "document" } else { "image" },
-                "name": name,
-            }})
-        };
+        let text = deps.blobs.put_bytes(b"a report".to_vec()).await.unwrap();
+        let named = |blob_ref, name| harness::content_refs::written_ref(blob_ref, Some(name), None);
+        let gone = named(&missing, "gone.png");
         let payload = deps
             .blobs
             .put_bytes(
                 serde_json::to_vec(&json!({
                     "status": "completed",
                     "output": "see the render",
-                    "attachments": [
-                        describe(&pdf, "application/pdf", "report.pdf"),
-                        describe(&missing, "image/png", "gone.png"),
-                        describe(&png, "image/svg+xml", "vector.svg"),
-                        {"not": "a descriptor"},
-                        describe(&png, "image/png", "render.png"),
+                    "media": [
+                        named(&pdf, "report.pdf"),
+                        gone,
+                        named(&text, "claims-to-be-one.png"),
+                        {"not": "a reference"},
+                        "ref:short",
+                        png,
+                        named(&png, "render.png"),
                     ]
                 }))
                 .expect("payload"),
@@ -1648,7 +1498,7 @@ mod tests {
                     temporal_workflow::AwaitPromiseResult {
                         promise_id: "promise_1".to_owned(),
                         status: "resolved".to_owned(),
-                        payload_ref: Some(payload),
+                        payload_ref: Some(payload.clone()),
                         error_ref: None,
                         command: None,
                     },
@@ -1683,13 +1533,15 @@ mod tests {
             previews,
             vec![
                 "[document: report.pdf]".to_owned(),
-                format!(
-                    "[Attachment {} could not be delivered: its stored content is unavailable.]",
-                    harness::media::media_handle(&missing)
-                ),
+                format!("[{gone} can't be shown: its content is not stored any more.]"),
+                "[image]".to_owned(),
                 "[image: render.png]".to_owned(),
             ]
         );
+        for kept in [&pdf, &png, &text] {
+            let edge = BlobEdge::contains(payload.clone(), kept.clone());
+            assert!(store.edges().contains(&edge), "{kept}");
+        }
         assert_eq!(prepared[0].entries[2].content.content_ref, png);
         assert_eq!(
             prepared[0].entries[2].content.media_type.as_deref(),
@@ -1708,22 +1560,16 @@ mod tests {
             for index in 0..5u8 {
                 let blob = deps
                     .blobs
-                    .put_bytes(vec![0x89, b'P', b'N', b'G', promise, index])
+                    .put_bytes([b"\x89PNG\r\n\x1a\n", &[promise, index][..]].concat())
                     .await
                     .expect("png");
-                media.push(json!({"kind": "media", "data": {
-                    "handle": harness::media::media_handle(&blob),
-                    "content_ref": blob,
-                    "media_type": "image/png",
-                    "kind": "image",
-                    "name": format!("p{promise}-{index}.png"),
-                }}));
+                let name = format!("p{promise}-{index}.png");
+                media.push(harness::content_refs::written_ref(&blob, Some(&name), None));
             }
             let payload = deps
                 .blobs
                 .put_bytes(
-                    serde_json::to_vec(&json!({"status": "completed", "attachments": media}))
-                        .unwrap(),
+                    serde_json::to_vec(&json!({"status": "completed", "media": media})).unwrap(),
                 )
                 .await
                 .expect("payload");
@@ -1889,7 +1735,7 @@ mod tests {
         let deps = storage_deps(Arc::new(InMemorySessionStore::new()));
         let image = deps
             .blobs
-            .put_bytes(vec![0x89, b'P', b'N', b'G'])
+            .put_bytes(b"\x89PNG\r\n\x1a\n".to_vec())
             .await
             .unwrap();
         let envelope = deps
@@ -1897,13 +1743,7 @@ mod tests {
             .put_bytes(
                 serde_json::to_vec(&json!({
                     "status": "completed",
-                    "attachments": [{"kind": "media", "data": {
-                        "handle": harness::media::media_handle(&image),
-                        "content_ref": image,
-                        "media_type": "image/png",
-                        "kind": "image",
-                        "name": "chart.png",
-                    }}],
+                    "media": [harness::content_refs::written_ref(&image, Some("chart.png"), None)],
                 }))
                 .unwrap(),
             )
@@ -1942,7 +1782,10 @@ mod tests {
         )
         .expect("the result a later request lowers is text");
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(value["results"][0]["output"]["blob_ref"], binary.as_str());
+        assert_eq!(
+            value["results"][0]["output"]["ref"],
+            harness::content_refs::written_ref(&binary, None, None)
+        );
     }
 
     async fn check_reply(
@@ -2251,8 +2094,8 @@ mod tests {
             assert_eq!(value["results"][0]["output"], json!({"answer": 42}));
             assert_eq!(value["results"][1]["error"], "delegated answer");
             assert_eq!(
-                value["results"][2]["output"]["blob_ref"],
-                opaque_ref.as_str()
+                value["results"][2]["output"]["ref"],
+                harness::content_refs::written_ref(&opaque_ref, None, None)
             );
             assert_eq!(value["results"][2]["output"]["byte_len"], 2);
             assert!(value["results"][3].get("output").is_none());

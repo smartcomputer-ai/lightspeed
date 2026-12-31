@@ -1,62 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
-    "Attachment": {
-      "oneOf": [
-        {
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/MediaDescriptor"
-            },
-            "kind": {
-              "const": "media",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
-            "data": {
-              "$ref": "#/definitions/FileAttachment"
-            },
-            "kind": {
-              "const": "file",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "data"
-          ],
-          "type": "object"
-        }
-      ]
-    },
-    "AttachmentSource": {
-      "description": "Descriptive origin only; never an authority for resolving attachment bytes.",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "path"
-      ],
-      "type": "object"
-    },
     "Attribution": {
       "description": "Who created a resource or authored bytes. Actors are opaque caller claims;\nthe runtime records them without resolving caller permissions.",
       "oneOf": [
@@ -168,6 +112,13 @@
       "additionalProperties": false,
       "description": "Small, immutable input shared by code-execution orchestration and its runner.\n\nThe parent session owns the execution scope and its bindings. Possessing this\ndescriptor does not authorize tool calls. Validate it before loading artifacts\nor admitting an execution; deserialization alone is not validation.",
       "properties": {
+        "args_ref": {
+          "description": "The JSON value that the source reads as `args`. Without it, that is `{}`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "catalog_ref": {
           "description": "Immutable matched callable specifications and bindings in the same CAS.\nThis catalog is metadata, not an independent authorization database.",
           "type": "string"
@@ -417,12 +368,6 @@
     "CodeToolCallOutcome": {
       "description": "Script-facing completion metadata. Session effects, model context, and\nactivity configuration remain private to the owning session.",
       "properties": {
-        "attachments": {
-          "items": {
-            "$ref": "#/definitions/Attachment"
-          },
-          "type": "array"
-        },
         "call_id": {
           "$ref": "#/definitions/ToolCallId"
         },
@@ -431,6 +376,13 @@
             "string",
             "null"
           ]
+        },
+        "media": {
+          "description": "Images and PDFs that the call loaded, which the script can show.",
+          "items": {
+            "$ref": "#/definitions/MediaDescriptor"
+          },
+          "type": "array"
         },
         "output_ref": {
           "type": [
@@ -753,41 +705,6 @@
         }
       ]
     },
-    "FileAttachment": {
-      "properties": {
-        "content_ref": {
-          "type": "string"
-        },
-        "handle": {
-          "type": "string"
-        },
-        "media_type": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "source": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AttachmentSource"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "handle",
-        "content_ref",
-        "name"
-      ],
-      "type": "object"
-    },
     "InvokeCodeToolRequest": {
       "additionalProperties": false,
       "description": "Small request forwarded by a trusted host after serializing guest arguments.\nIdentity is execution-local. Reusing it with different arguments or a\ndifferent binding is rejected by the session, including across RPC retries.",
@@ -814,13 +731,9 @@
       "type": "object"
     },
     "MediaDescriptor": {
-      "description": "A media asset named for a consumer that did not see it enter context: the\nparent of a sub-agent, an awaited promise's holder. Carries everything\nneeded to append a media entry without reading the bytes.",
+      "description": "A media asset for a consumer that did not see it enter context, such as a script that\nshows it to its agent. Carries everything needed to append a media entry without\nreading the bytes.",
       "properties": {
         "content_ref": {
-          "type": "string"
-        },
-        "handle": {
-          "description": "`media:` plus the first twelve hex characters of `content_ref`.",
           "type": "string"
         },
         "kind": {
@@ -837,7 +750,6 @@
         }
       },
       "required": [
-        "handle",
         "content_ref",
         "media_type",
         "kind"

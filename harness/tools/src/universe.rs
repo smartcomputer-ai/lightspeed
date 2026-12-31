@@ -1,5 +1,8 @@
 //! Finding what the universe has.
-use crate::{ToolResult, definitions::output_schema_for, runtime::FunctionDefinition};
+use crate::{
+    ToolError, ToolResult, definitions::output_schema_for, model_call::ModelOperation,
+    runtime::FunctionDefinition,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,12 +26,20 @@ const KINDS: [&str; 5] = ["environment", "profile", "mcp_server", "workspace", "
 #[serde(deny_unknown_fields)]
 pub struct UniverseListArgs {
     pub kind: UniverseKind,
+    /// Models that can be called for it, instead of those that run agents.
+    pub operation: Option<ModelOperation>,
     pub query: Option<String>,
     pub after: Option<String>,
 }
 
 impl UniverseListArgs {
     pub fn validate(&self) -> ToolResult<()> {
+        if self.operation.is_some() && self.kind != UniverseKind::Model {
+            return Err(ToolError::InvalidRequest {
+                message: "operation is only for models: leave it out, or set kind to model"
+                    .to_owned(),
+            });
+        }
         crate::agent_list::validate_query(self.query.as_deref())
     }
 }
@@ -74,6 +85,7 @@ pub(crate) fn list_definition() -> FunctionDefinition {
             "type": "object",
             "properties": {
                 "kind": { "type": "string", "enum": KINDS },
+                "operation": { "type": "string", "enum": ModelOperation::ALL.map(ModelOperation::as_str), "description": "Only with kind model: the models that you can ask with model_call for this operation. Without it, models that can run an agent." },
                 "query": { "type": "string", "minLength": 1, "description": "Part of an ID, name or description." },
                 "after": { "type": "string", "description": "next_after of the previous page." }
             },
@@ -87,7 +99,7 @@ pub(crate) fn list_definition() -> FunctionDefinition {
 pub(crate) fn read_definition() -> FunctionDefinition {
     FunctionDefinition::new(
         "universe_read",
-        "Show one entry of universe_list in full. For a profile, adapt value.config and pass it as config to agent_start or agent_configure.",
+        "Show one entry of universe_list in full. For a profile, adapt value.config and pass it as config to agent_start or agent_configure. For a model that you can ask with model_call, value has the schemas of input and options and an example.",
         json!({
             "type": "object",
             "properties": {
@@ -111,5 +123,21 @@ mod tests {
             serde_json::from_value::<UniverseKind>(json!(kind)).unwrap();
         }
         assert!(serde_json::from_value::<UniverseListArgs>(json!({"kind": "secret"})).is_err());
+    }
+
+    #[test]
+    fn an_operation_is_only_for_models() {
+        let validate = |kind: &str| {
+            serde_json::from_value::<UniverseListArgs>(
+                json!({ "kind": kind, "operation": "decide" }),
+            )
+            .unwrap()
+            .validate()
+        };
+        validate("model").unwrap();
+        assert!(matches!(
+            validate("profile"),
+            Err(ToolError::InvalidRequest { .. })
+        ));
     }
 }

@@ -1,9 +1,10 @@
 import { Argument, Command, InvalidArgumentError, Option } from "commander";
 import type {
-  CredentialProviderConfigInput, CredentialProviderPutResponse, CredentialProviderView, LightspeedClient, ModelConfig, ModelDefaultSlot, ModelDefaultsResponse,
+  CredentialProviderConfigInput, CredentialProviderPutResponse, CredentialProviderView, LightspeedClient, ModelConfig, ModelDefaultSlot, ModelDefaultsResponse, ModelOperation,
 } from "@lightspeed-ai/sdk";
 import type { ConnectionOptions } from "../connection.js";
 import { CliError, escapeControls, printJson, printLine, printRecord, printTable, UsageError, type Host } from "../output.js";
+import { callCommand, OPERATIONS } from "./model-call.js";
 import { camelCase, onOrOff, readSecretText, requestHeaders } from "./flags.js";
 import { id } from "./resource.js";
 import { openUniverse, repeated, subcommand, wantsJson, wholeNumber } from "./shared.js";
@@ -33,9 +34,10 @@ export function modelCommand(globals: () => ConnectionOptions, host: Host = proc
 
   subcommand(model, "list", "List the models that the universe's providers offer")
     .option("--all", "Include models that the catalog marks hidden")
-    .action(async ({ all }: { all?: boolean }, command: Command) => {
+    .addOption(new Option("--operation <operation>", "Only models that can be asked for this, also those that can't run an agent").choices(OPERATIONS))
+    .action(async ({ all, operation }: { all?: boolean; operation?: ModelOperation }, command: Command) => {
       const { client } = await openUniverse(globals, host);
-      const response = await client.listModels({ selectableOnly: all ? undefined : true });
+      const response = await client.listModels({ operation, selectableOnly: all ? undefined : true });
       if (wantsJson(command)) return printJson(response, stdout);
       printTable(response.models ?? [], [["providerId", "PROVIDER"], ["apiKind", "API"], ["model", "MODEL"]],
         "No models available. Configure a provider with `lightspeed model provider put`.", stdout);
@@ -44,6 +46,7 @@ export function modelCommand(globals: () => ConnectionOptions, host: Host = proc
       }
     });
 
+  callCommand(model, globals, host);
   model.addCommand(defaultsCommand(globals, host));
   model.addCommand(providerCommand(globals, host));
   return model;

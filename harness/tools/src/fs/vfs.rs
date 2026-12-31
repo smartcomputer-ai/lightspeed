@@ -592,7 +592,7 @@ impl FileSystem for VfsSnapshotFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        _content: &crate::content::ContentDescriptor,
+        _content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         Err(self.deny_write(path))
     }
@@ -674,13 +674,13 @@ impl FileSystem for VfsWorkspaceFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        content: &crate::content::ContentDescriptor,
+        content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         self.update_head(
             path,
             HeadChange::Write {
                 path,
-                blob_ref: &content.content_ref,
+                blob_ref: &content.blob_ref,
                 size_bytes: content.byte_len,
                 media_type: content.media_type.as_ref(),
                 if_match: None,
@@ -794,7 +794,7 @@ impl FileSystem for AttachedVfsFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        content: &crate::content::ContentDescriptor,
+        content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         let Some(resolved) = self.route_attachment(path)? else {
             return Err(FsError::PermissionDenied { path: path.clone() });
@@ -1331,6 +1331,12 @@ mod tests {
             ) -> Result<harness::storage::BlobInfo, harness::storage::BlobStoreError> {
                 self.store.stat_blob(reference).await
             }
+            async fn blobs_starting_with(
+                &self,
+                start: &harness::content_refs::RefStart,
+            ) -> Result<Vec<BlobRef>, harness::storage::BlobStoreError> {
+                self.store.blobs_starting_with(start).await
+            }
         }
         for surface in [
             Surface::Canonical,
@@ -1341,21 +1347,12 @@ mod tests {
                 test_workspace_fs(Arc::new(TestWorkspaceStore::default()), Vec::new()).await;
             let bytes = vec![0, 255, 128, 1, 0];
             let reference = blobs.put_bytes(bytes.clone()).await.unwrap();
-            let attachment = harness::FileAttachment::new(
-                reference.clone(),
-                "binary.dat".into(),
-                Some("application/octet-stream".into()),
-            );
             let store = Arc::new(NoContentRead {
                 store: blobs.clone(),
                 content: reference.clone(),
             });
             fs.blobs = store.clone();
-            let ctx = FsToolContext::new(Arc::new(fs.clone()), store.clone())
-                .with_content_resolver(
-                    crate::content::ContentResolver::new(store)
-                        .with_attachments(vec![harness::Attachment::File(attachment.clone())]),
-                );
+            let ctx = FsToolContext::new(Arc::new(fs.clone()), store);
             let path_key = if surface == Surface::ClaudeCodeLike {
                 "file_path"
             } else {
@@ -1369,28 +1366,27 @@ mod tests {
                 )
                 .unwrap();
             let validator = jsonschema::validator_for(&definition.input_schema).unwrap();
+            let short = harness::content_refs::written_ref(&reference, Some("binary.dat"), None);
             for (index, input) in [
                 serde_json::json!(reference),
-                serde_json::json!(attachment.handle),
-                serde_json::json!({"blobRef": reference, "mediaType":"application/octet-stream"}),
+                serde_json::json!(short),
+                serde_json::json!({"ref": short, "byte_len": 5, "media_type":"application/octet-stream"}),
             ]
             .into_iter()
             .enumerate()
             {
                 let destination = format!("/nested/{index}.dat");
-                let arguments = serde_json::json!({path_key: destination, "content_ref":input});
+                let arguments = serde_json::json!({path_key: destination, "ref":input});
                 assert!(validator.is_valid(&arguments));
                 let result = tool
                     .invoke_json(
-                        BuiltinToolContext::Vfs {
-                            filesystem: &ctx,
-                            attachments: &[],
-                        },
+                        BuiltinToolContext::Vfs(&ctx),
                         arguments,
                     )
                     .await
                     .unwrap();
                 assert_eq!(result.output_json["bytes_written"], bytes.len());
+                assert_eq!(result.refs, vec![reference.clone()]);
                 let file = fs
                     .store_file(&FsPath::new(destination).unwrap())
                     .await
@@ -1400,21 +1396,15 @@ mod tests {
             }
             for arguments in [
                 serde_json::json!({path_key:"/invalid"}),
-                serde_json::json!({path_key:"/invalid", "content":"text", "content_ref":reference}),
-                serde_json::json!({path_key:"/invalid", "content":null, "content_ref":reference}),
-                serde_json::json!({path_key:"/invalid", "content":"text", "content_ref":null}),
+                serde_json::json!({path_key:"/invalid", "content":"text", "ref":reference}),
+                serde_json::json!({path_key:"/invalid", "content":null, "ref":reference}),
+                serde_json::json!({path_key:"/invalid", "content":"text", "ref":null}),
             ] {
                 // Invocation enforces exclusivity even though the advertised
                 // schema omits provider-incompatible top-level combinators.
                 assert!(matches!(
-                    tool.invoke_json(
-                        BuiltinToolContext::Vfs {
-                            filesystem: &ctx,
-                            attachments: &[]
-                        },
-                        arguments
-                    )
-                    .await,
+                    tool.invoke_json(BuiltinToolContext::Vfs(&ctx), arguments)
+                        .await,
                     Err(crate::error::ToolError::InvalidRequest { .. })
                 ));
             }
@@ -1424,11 +1414,8 @@ mod tests {
             );
             assert!(matches!(
                 tool.invoke_json(
-                    BuiltinToolContext::Vfs {
-                        filesystem: &read_only,
-                        attachments: &[]
-                    },
-                    serde_json::json!({path_key:"/denied.dat", "content_ref":reference})
+                    BuiltinToolContext::Vfs(&read_only),
+                    serde_json::json!({path_key:"/denied.dat", "ref":reference})
                 )
                 .await,
                 Err(crate::error::ToolError::Filesystem(
@@ -1464,74 +1451,56 @@ mod tests {
             };
             let read = BuiltinTool::vfs(Op::ReadFile, surface)
                 .invoke_json(
-                    BuiltinToolContext::Vfs {
-                        filesystem: &ctx,
-                        attachments: &[],
-                    },
+                    BuiltinToolContext::Vfs(&ctx),
                     serde_json::json!({key:"/report.md"}),
                 )
                 .await
                 .unwrap();
             assert_eq!(read.model_visible_text, "     1 | original");
-            assert!(read.attachments.is_empty());
+            assert!(read.refs.is_empty());
             let reference = BuiltinTool::vfs(Op::Reference, surface)
                 .invoke_json(
-                    BuiltinToolContext::Vfs {
-                        filesystem: &ctx,
-                        attachments: &[],
-                    },
+                    BuiltinToolContext::Vfs(&ctx),
                     serde_json::json!({"path":"/report.md"}),
                 )
                 .await
                 .unwrap();
-            assert_eq!(reference.attachments.len(), 1);
+            assert_eq!(reference.refs.len(), 1);
             assert_eq!(reference.output_json["byte_len"], 8);
             assert_eq!(
-                reference.output_json["content_ref"],
-                reference.attachments[0].content_ref().to_string()
+                reference.output_json["ref"],
+                harness::content_refs::written_ref(&reference.refs[0], Some("report.md"), None)
             );
             assert!(reference.effects.is_empty());
             let write = BuiltinTool::vfs(Op::WriteFile, surface)
                 .invoke_json(
-                    BuiltinToolContext::Vfs {
-                        filesystem: &ctx,
-                        attachments: &[],
-                    },
+                    BuiltinToolContext::Vfs(&ctx),
                     serde_json::json!({key:"/report.md", "content":"replacement"}),
                 )
                 .await
                 .unwrap();
             assert_eq!(write.model_visible_text, "Wrote 11 bytes to /report.md");
-            assert!(write.attachments.is_empty());
-            let edit = BuiltinTool::vfs(Op::EditFile, surface).invoke_json(BuiltinToolContext::Vfs { filesystem: &ctx, attachments: &[] }, serde_json::json!({key:"/report.md", "old_string":"replacement", "new_string":"edited"})).await.unwrap();
+            assert!(write.refs.is_empty());
+            let edit = BuiltinTool::vfs(Op::EditFile, surface).invoke_json(BuiltinToolContext::Vfs(&ctx), serde_json::json!({key:"/report.md", "old_string":"replacement", "new_string":"edited"})).await.unwrap();
             assert_eq!(
                 edit.model_visible_text,
                 "Replaced 1 match(es) in /report.md"
             );
-            assert!(edit.attachments.is_empty());
+            assert!(edit.refs.is_empty());
             let after = BuiltinTool::vfs(Op::Reference, surface)
                 .invoke_json(
-                    BuiltinToolContext::Vfs {
-                        filesystem: &ctx,
-                        attachments: &[],
-                    },
+                    BuiltinToolContext::Vfs(&ctx),
                     serde_json::json!({"path":"/report.md"}),
                 )
                 .await
                 .unwrap();
-            assert_ne!(
-                after.attachments[0].handle(),
-                reference.attachments[0].handle()
-            );
+            assert_ne!(after.output_json["ref"], reference.output_json["ref"]);
             ctx.fs
                 .remove(&FsPath::new("/report.md").unwrap(), RemoveOptions::file())
                 .await
                 .unwrap();
             assert_eq!(
-                blobs
-                    .read_bytes(reference.attachments[0].content_ref())
-                    .await
-                    .unwrap(),
+                blobs.read_bytes(&reference.refs[0]).await.unwrap(),
                 b"original"
             );
         }
@@ -1672,9 +1641,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn reference_preserves_workspace_origin_and_immutable_bytes() {
+    async fn a_reference_keeps_the_bytes_of_its_version() {
         use crate::runtime::{InlineToolRuntime, ToolBinding, ToolCatalog, ToolRuntime};
-        let (blobs, _, fs, workspace_id) = test_attached_fs().await;
+        let (blobs, _, fs, _) = test_attached_fs().await;
         let path = FsPath::new("/workspace/docs/report.md").unwrap();
         fs.create_directory(
             &FsPath::new("/workspace/docs").unwrap(),
@@ -1683,7 +1652,6 @@ mod tests {
         .await
         .unwrap();
         fs.write_file(&path, b"original".to_vec()).await.unwrap();
-        let mounts = fs.attachments().to_vec();
         let fs = Arc::new(fs);
         let ctx = crate::fs::FsToolContext::new(fs.clone(), blobs.clone())
             .with_cwd(FsPath::new("/workspace/docs").unwrap());
@@ -1692,8 +1660,7 @@ mod tests {
             harness::ToolName::new("file_reference"),
             "vfs.reference",
         ));
-        let runtime =
-            InlineToolRuntime::with_vfs_filesystem(ctx, catalog).with_vfs_attachments(mounts);
+        let runtime = InlineToolRuntime::with_vfs_filesystem(ctx, catalog);
         let result = runtime
             .invoke_json(
                 &harness::ToolName::new("file_reference"),
@@ -1701,21 +1668,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let harness::Attachment::File(file) = &result.attachments[0] else {
-            panic!("file attachment")
-        };
-        assert_eq!(
-            file.source,
-            Some(harness::AttachmentSource {
-                kind: "vfs_workspace".into(),
-                id: workspace_id.to_string(),
-                path: "docs/report.md".into(),
-            })
-        );
-        assert_eq!(result.output_json["source"]["id"], workspace_id.as_str());
         fs.write_file(&path, b"updated".to_vec()).await.unwrap();
         assert_eq!(
-            blobs.read_bytes(&file.content_ref).await.unwrap(),
+            blobs.read_bytes(&result.refs[0]).await.unwrap(),
             b"original"
         );
     }
@@ -2217,13 +2172,11 @@ mod tests {
         let content_ref = blobs.put_bytes(b"#!/bin/sh\n".to_vec()).await.unwrap();
         fs.write_file_ref(
             &script,
-            &crate::content::ContentDescriptor {
-                content_ref,
+            &crate::content::StoredContent {
+                blob_ref: content_ref,
                 byte_len: 10,
                 media_type: None,
                 name: None,
-                handle: None,
-                source: None,
             },
         )
         .await
@@ -2458,6 +2411,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![ToolInvocationRequest {
@@ -2527,7 +2481,6 @@ mod tests {
                 model_visible_context_entries: Vec::new(),
                 error_ref: None,
                 effects: result.effects.clone(),
-                attachments: Vec::new(),
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,
@@ -2586,7 +2539,7 @@ mod tests {
             WriteFileArgs {
                 path: FsPath::new("src/lib.rs").unwrap().into(),
                 content: Some("pub fn alpha() {}\n".to_owned()),
-                content_ref: None,
+                reference: None,
             },
         )
         .await
@@ -2901,7 +2854,7 @@ mod tests {
             WriteFileArgs {
                 path: FsPath::new("src/lib.rs").unwrap().into(),
                 content: Some("pub fn alpha() {}\n".to_owned()),
-                content_ref: None,
+                reference: None,
             },
         )
         .await

@@ -33,7 +33,7 @@ mod output_schema_tests;
 /// PDFs; a provider adapter that knows its model reads less swaps this
 /// sentence for [`read_file_media_sentence`] when it lowers the tool, so
 /// nothing about the model is stored with the tool.
-pub const READ_FILE_MEDIA_SENTENCE: &str = "Images (PNG, JPEG, GIF, WebP) and PDFs are shown to you as media and named by a media: handle. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline.";
+pub const READ_FILE_MEDIA_SENTENCE: &str = "Images (PNG, JPEG, GIF, WebP) and PDFs are shown to you as media and named by a ref:... reference. Use [label](ref:...) to link them or ![description](ref:...) to display an image inline.";
 
 /// The media sentence of a read-file description for a model that reads
 /// images when `images` and PDFs when `pdfs`; [`READ_FILE_MEDIA_SENTENCE`]
@@ -42,13 +42,13 @@ pub fn read_file_media_sentence(images: bool, pdfs: bool) -> &'static str {
     match (images, pdfs) {
         (true, true) => READ_FILE_MEDIA_SENTENCE,
         (true, false) => {
-            "Images (PNG, JPEG, GIF, WebP) are shown to you as media and named by a media: handle; PDFs are not shown to this model. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+            "Images (PNG, JPEG, GIF, WebP) are shown to you as media and named by a ref:... reference; PDFs are not shown to this model. Use [label](ref:...) to link them or ![description](ref:...) to display an image inline."
         }
         (false, true) => {
-            "PDFs are shown to you as media and named by a media: handle; images are not shown to this model. Use [label](media:handle) to link them or ![description](media:handle) to display an image inline."
+            "PDFs are shown to you as media and named by a ref:... reference; images are not shown to this model. Use [label](ref:...) to link them or ![description](ref:...) to display an image inline."
         }
         (false, false) => {
-            "This model cannot view images or PDFs: reading one shows only its media: handle, which you can still link with [label](media:handle)."
+            "This model cannot view images or PDFs: reading one shows only its ref:... reference, which you can still link with [label](ref:...)."
         }
     }
 }
@@ -132,19 +132,14 @@ pub struct BuiltinTool {
 
 #[derive(Clone, Copy)]
 pub enum BuiltinToolContext<'a> {
-    Vfs {
-        filesystem: &'a FsToolContext,
-        attachments: &'a [vfs::ResolvedWorkspaceAttachment],
-    },
+    Vfs(&'a FsToolContext),
     Environment(&'a EnvironmentToolContext),
 }
 
 impl<'a> BuiltinToolContext<'a> {
     pub fn filesystem(self) -> ToolResult<&'a FsToolContext> {
         match self {
-            Self::Vfs {
-                filesystem: ctx, ..
-            } => Ok(ctx),
+            Self::Vfs(ctx) => Ok(ctx),
             Self::Environment(ctx) => {
                 ctx.filesystem
                     .as_ref()
@@ -158,7 +153,7 @@ impl<'a> BuiltinToolContext<'a> {
     pub fn environment(self) -> ToolResult<&'a EnvironmentToolContext> {
         match self {
             Self::Environment(ctx) => Ok(ctx),
-            Self::Vfs { .. } => Err(ToolError::InvalidRequest {
+            Self::Vfs(_) => Err(ToolError::InvalidRequest {
                 message: "environment tool cannot use a VFS context".to_owned(),
             }),
         }
@@ -166,27 +161,21 @@ impl<'a> BuiltinToolContext<'a> {
 
     pub fn blobs(self) -> &'a std::sync::Arc<dyn harness::storage::BlobStore> {
         match self {
-            Self::Vfs {
-                filesystem: ctx, ..
-            } => &ctx.blobs,
+            Self::Vfs(ctx) => &ctx.blobs,
             Self::Environment(ctx) => &ctx.blobs,
         }
     }
 
     pub fn limits(self) -> crate::limits::ToolLimits {
         match self {
-            Self::Vfs {
-                filesystem: ctx, ..
-            } => ctx.limits,
+            Self::Vfs(ctx) => ctx.limits,
             Self::Environment(ctx) => ctx.limits,
         }
     }
 
     pub fn drain_tool_effects(self) -> Vec<harness::ToolEffect> {
         match self {
-            Self::Vfs {
-                filesystem: ctx, ..
-            } => ctx.fs.drain_tool_effects(),
+            Self::Vfs(ctx) => ctx.fs.drain_tool_effects(),
             Self::Environment(ctx) => ctx
                 .filesystem
                 .as_ref()
@@ -818,7 +807,7 @@ mod tests {
         assert!(text_only.starts_with("This model cannot view images or PDFs"));
         for sentence in [images_only, pdfs_only, text_only] {
             assert_ne!(sentence, READ_FILE_MEDIA_SENTENCE);
-            assert!(sentence.contains("[label](media:handle)"), "{sentence}");
+            assert!(sentence.contains("[label](ref:...)"), "{sentence}");
         }
     }
 

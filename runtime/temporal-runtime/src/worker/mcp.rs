@@ -1049,10 +1049,11 @@ pub fn attach_mcp_asset_refs(value: &mut serde_json::Value, refs: &[harness::Blo
             if let Some(index) = object.remove("blobIndex").and_then(|value| value.as_u64())
                 && let Some(blob_ref) = refs.get(index as usize)
             {
-                object.insert(
-                    "blobRef".to_owned(),
-                    serde_json::Value::String(blob_ref.as_str().to_owned()),
-                );
+                let text = |field: &str| object.get(field).and_then(serde_json::Value::as_str);
+                let name = text("uri").map(resource_name);
+                let reference =
+                    harness::content_refs::written_ref(blob_ref, name.as_deref(), text("mimeType"));
+                object.insert("ref".to_owned(), serde_json::Value::String(reference));
             }
             for value in object.values_mut() {
                 attach_mcp_asset_refs(value, refs);
@@ -1122,9 +1123,9 @@ fn spec_from_target(
 
 /// The model-visible text of a tool result plus the assets the model gets to
 /// see. Text blocks pass through. Every binary block is announced by position
-/// and handle (`[image 1 · media:3f9a2c1d4e7b · image/png · 38 KiB]`) when
+/// and reference (`[image 1 · ref:3f9a2c1d4e7b5a60/image.png · image/png · 38 KiB]`) when
 /// admitted, or dropped with its reason (`[image 2 omitted: image/svg+xml is
-/// not supported]`); tool-produced media never fails the run. Embedded text
+/// not supported · ref:3f9a2c1d4e7b5a60/image.svg]`); tool-produced media never fails the run. Embedded text
 /// resources and resource links are rendered inline since the structured
 /// output is not model-visible.
 fn visible_mcp_result(
@@ -1286,7 +1287,16 @@ fn render_mcp_asset(
             });
             line
         }
-        Err(rejection) => tool_media_omitted_line(label, index, &rejection),
+        Err(rejection) => tool_media_omitted_line(
+            label,
+            index,
+            &rejection,
+            &harness::content_refs::written_ref(
+                &asset.blob_ref,
+                name.as_deref(),
+                asset.media_type.as_deref(),
+            ),
+        ),
     }
 }
 
@@ -2179,18 +2189,22 @@ mod tests {
         assert_eq!(assets[0].bytes, b"hello");
         assert!(!value.to_string().contains("aGVsbG8="));
         attach_mcp_asset_refs(&mut value, &[harness::BlobRef::from_bytes(b"hello")]);
-        assert!(value.to_string().contains("sha256:"));
+        assert_eq!(
+            value["content"][0],
+            serde_json::json!({
+                "type": "image", "mimeType": "image/png", "ref": "ref:2cf24dba5fb0a30e/image.png",
+            })
+        );
     }
 
-    /// The output-to-asset edges the tool activity records are exactly the
-    /// refs the attached output embeds.
     #[test]
-    fn attached_asset_refs_are_the_only_refs_the_output_embeds() {
+    fn every_asset_of_a_result_gets_its_reference_and_name() {
         let mut value = serde_json::json!({
             "content": [
                 {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
-                {"type": "text", "text": "see sha256:not-a-ref"},
-                {"type": "resource", "resource": {"mimeType": "application/pdf", "blob": "d29ybGQ="}}
+                {"type": "resource", "resource": {
+                    "uri": "files://7/Q3 report.pdf", "mimeType": "application/pdf", "blob": "d29ybGQ="
+                }}
             ]
         });
         let mut assets = Vec::new();
@@ -2199,12 +2213,10 @@ mod tests {
             .iter()
             .map(|asset| harness::BlobRef::from_bytes(&asset.bytes))
             .collect::<Vec<_>>();
-        assert_eq!(refs.len(), 2);
         attach_mcp_asset_refs(&mut value, &refs);
-        assert_eq!(
-            harness::storage::collect_blob_refs(&value),
-            refs.iter().cloned().collect()
-        );
+        assert_eq!(value["content"][0]["ref"], "ref:2cf24dba5fb0a30e/image.png");
+        let report = &value["content"][1]["resource"]["ref"];
+        assert_eq!(report, "ref:486ea46224d1bb4f/Q3-report.pdf");
     }
 
     #[test]
@@ -2388,7 +2400,7 @@ mod tests {
     }
 
     #[test]
-    fn visible_text_announces_admitted_media_by_position_and_handle() {
+    fn visible_text_announces_admitted_media_by_position_and_reference() {
         let png = png_bytes();
         let jpeg = b"\xff\xd8\xff\xe0 second".to_vec();
         let pdf = b"%PDF-1.7 report".to_vec();
@@ -2409,16 +2421,20 @@ mod tests {
             lines[1],
             format!(
                 "[image 1 · {} · image/png · 2 KiB]",
-                harness::media::media_handle(&harness::BlobRef::from_bytes(&png))
+                harness::content_refs::written_ref(
+                    &harness::BlobRef::from_bytes(&png),
+                    None,
+                    Some("image/png")
+                )
             )
         );
         assert!(
-            lines[2].starts_with("[image 2 · media:") && lines[2].ends_with("· image/jpeg · 11 B]"),
+            lines[2].starts_with("[image 2 · ref:") && lines[2].ends_with("· image/jpeg · 11 B]"),
             "{}",
             lines[2]
         );
         assert!(
-            lines[3].starts_with("[document 1 · media:")
+            lines[3].starts_with("[document 1 · ref:")
                 && lines[3].contains("· application/pdf · report.pdf ·"),
             "{}",
             lines[3]
@@ -2471,24 +2487,17 @@ mod tests {
         }
         let (visible, media, _) = runtime_result(serde_json::Value::Array(content));
         let lines = visible.lines().collect::<Vec<_>>();
-        assert_eq!(
-            lines[0],
-            "[image 1 omitted: image/svg+xml is not supported]"
-        );
-        assert_eq!(lines[1], "[audio 1 omitted: audio/wav is not supported]");
-        assert_eq!(
-            lines[2],
-            format!(
-                "[image 2 omitted: {} bytes exceeds the {} byte limit]",
-                harness::media::MAX_TOOL_MEDIA_BYTES + 1,
-                harness::media::MAX_TOOL_MEDIA_BYTES
-            )
-        );
+        assert!(lines[0].starts_with("[image 1 omitted: image/svg+xml is not supported · ref:"));
+        assert!(lines[1].starts_with("[audio 1 omitted: audio/wav is not supported · ref:"));
+        assert!(lines[2].starts_with(&format!(
+            "[image 2 omitted: {} bytes exceeds the {} byte limit · ref:",
+            harness::media::MAX_TOOL_MEDIA_BYTES + 1,
+            harness::media::MAX_TOOL_MEDIA_BYTES
+        )));
         assert_eq!(media.len(), harness::media::MAX_TOOL_MEDIA_ITEMS);
-        assert!(lines[3].starts_with("[image 3 · media:"));
-        assert_eq!(
-            lines[11],
-            "[image 11 omitted: at most 8 media items per result]"
+        assert!(lines[3].starts_with("[image 3 · ref:"));
+        assert!(
+            lines[11].starts_with("[image 11 omitted: at most 8 media items per result · ref:")
         );
         assert_eq!(lines.len(), 12);
     }
@@ -2540,11 +2549,8 @@ mod tests {
         assert_eq!(media, expected_media);
         assert_eq!(assets.len(), harness::media::MAX_TOOL_MEDIA_ITEMS + 5);
         let lines: Vec<_> = visible.lines().collect();
-        assert_eq!(
-            lines[0],
-            "[image 1 omitted: image/svg+xml is not supported]"
-        );
-        assert_eq!(lines[1], "[audio 1 omitted: image/png is not supported]");
+        assert!(lines[0].starts_with("[image 1 omitted: image/svg+xml is not supported · ref:"));
+        assert!(lines[1].starts_with("[audio 1 omitted: image/png is not supported · ref:"));
         for (index, item) in media.iter().enumerate() {
             let position = if index % 2 == 0 {
                 index / 2 + 2
@@ -2552,7 +2558,11 @@ mod tests {
                 index / 2 + 1
             };
             let label = if index % 2 == 0 { "image" } else { "document" };
-            let handle = harness::media::media_handle(&assets[item.asset_index].blob_ref);
+            let reference = harness::content_refs::written_ref(
+                &assets[item.asset_index].blob_ref,
+                item.name.as_deref(),
+                Some(&item.media_type),
+            );
             let name = item
                 .name
                 .as_ref()
@@ -2561,20 +2571,22 @@ mod tests {
             assert_eq!(
                 lines[index + 2],
                 format!(
-                    "[{label} {position} · {handle} · {}{name} · 3 B]",
+                    "[{label} {position} · {reference} · {}{name} · 3 B]",
                     item.media_type
                 )
             );
         }
-        assert_eq!(
-            &lines[harness::media::MAX_TOOL_MEDIA_ITEMS + 2..],
-            &[
-                "between blocks",
-                "[image 6 omitted: at most 8 media items per result]",
-                "[document 5 omitted: at most 8 media items per result]",
-                "[document 6 omitted: image/svg+xml is not supported]",
-            ]
-        );
+        let rest = &lines[harness::media::MAX_TOOL_MEDIA_ITEMS + 2..];
+        let starts = [
+            "between blocks",
+            "[image 6 omitted: at most 8 media items per result · ref:",
+            "[document 5 omitted: at most 8 media items per result · ref:",
+            "[document 6 omitted: image/svg+xml is not supported · ref:",
+        ];
+        assert_eq!(rest.len(), starts.len(), "{rest:?}");
+        for (line, start) in rest.iter().zip(starts) {
+            assert!(line.starts_with(start), "{line}");
+        }
     }
 
     #[test]

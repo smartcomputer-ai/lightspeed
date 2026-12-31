@@ -33,6 +33,7 @@ impl SessionPreparationService {
                 .into_iter()
                 .any(|selection| !selection.is_none())
             });
+        config.model_call = !session_config.models.is_none();
         config.code_mode = own.code_mode.is_some();
         // Any attached workspace installs the read tools, one with edit the write tools.
         let workspaces = session_config.workspaces.as_ref();

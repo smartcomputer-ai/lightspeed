@@ -32,7 +32,6 @@ use crate::worker::{
     ToolInvokeCallActivityResult, ToolPreparePromiseControlsActivityRequest,
 };
 
-mod audio;
 mod common;
 mod compaction;
 mod context_refresh;
@@ -40,7 +39,7 @@ mod environment_access;
 mod external_session;
 mod llm;
 mod model_facts;
-pub(crate) use model_facts::run_model_facts;
+pub(crate) use model_facts::{input_type, run_model_facts};
 mod run_preparation;
 mod transcriptions;
 pub use context_refresh::subagent_catalog_snapshot;
@@ -51,7 +50,7 @@ mod storage;
 mod tools;
 mod workflow_tools;
 
-pub use audio::{
+pub use crate::audio::{
     AudioTranscodeError, AudioTranscodeOutput, AudioTranscodeRequest, AudioTranscoder,
     AudioTranscriber, AudioTranscription, AudioTranscriptionError, AudioTranscriptionRequest,
     FfmpegAudioTranscoder, default_audio_transcoder_from_env,
@@ -362,6 +361,7 @@ mod tests {
                     environment_use: None,
                     agents_policy: None,
                     universe_policy: None,
+                    models_policy: Default::default(),
                     code_mode_policy: None,
                     workspace_attachments: Vec::new(),
                     calls: vec![ToolInvocationRequest {
@@ -691,7 +691,8 @@ impl WorkerActivities {
         request: ToolInvokeCallActivityRequest,
     ) -> Result<ToolInvokeCallActivityResult, ActivityError> {
         let state = self.state_for(&ctx).await?;
-        common::cancellable(&ctx, tools::invoke_call(state.tools(), request)).await
+        let attempt = ctx.info().attempt;
+        common::cancellable(&ctx, tools::invoke_call(state.tools(), attempt, request)).await
     }
 
     #[activity(name = temporal_workflow::ACTIVITY_CODE_TOOL_INVOKE)]
@@ -701,7 +702,12 @@ impl WorkerActivities {
         request: temporal_workflow::CodeToolInvokeActivityRequest,
     ) -> Result<temporal_workflow::CodeToolInvokeActivityResult, ActivityError> {
         let state = self.state_for(&ctx).await?;
-        common::cancellable(&ctx, tools::invoke_code_tool(state.tools(), request)).await
+        let attempt = ctx.info().attempt;
+        common::cancellable(
+            &ctx,
+            tools::invoke_code_tool(state.tools(), attempt, request),
+        )
+        .await
     }
 
     #[activity(name = temporal_workflow::ACTIVITY_CODE_TOOL_PREPARE_SCOPE)]

@@ -4,8 +4,15 @@ use crate::{
     error::{ToolError, ToolResult},
     fs::{FsError, FsPath, FsToolContext},
 };
+use harness::content_refs::WrittenRef;
 
 pub(crate) fn resolve_path(ctx: &FsToolContext, path: &impl AsRef<str>) -> ToolResult<FsPath> {
+    if WrittenRef::parse(path.as_ref()).is_some() {
+        return Err(invalid_request(format!(
+            "{} is stored content and not a file. Read it with blob_read, or write it to a file with ref",
+            path.as_ref()
+        )));
+    }
     ctx.fs
         .resolve_input_path(ctx.fs_cwd.as_ref(), path.as_ref())
         .map_err(Into::into)

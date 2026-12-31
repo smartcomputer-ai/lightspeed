@@ -16,7 +16,7 @@ pub fn image_media_type(media_type: Option<&str>) -> Option<&str> {
 }
 
 /// The text block written immediately before a media entry's provider-native
-/// block, naming it for the model: `[image · media:3f9a2c1d4e7b · image/png]`.
+/// block, naming it for the model: `[image · ref:3f9a2c1d4e7b5a60 · image/png]`.
 pub fn media_announcement(entry: &harness::ContextEntry) -> String {
     harness::media::media_announcement(&entry.content, entry.preview.as_deref())
 }

@@ -213,8 +213,8 @@ pub enum ScriptToolResult {
 }
 
 impl ScriptToolResult {
-    /// Borrow the runtime result so the caller keeps its effects and attachments
-    /// for session application and artifact admission.
+    /// Borrow the runtime result so the caller keeps its effects, media and
+    /// refs for session application.
     pub fn succeeded(output: &ToolInvocationOutput) -> Self {
         Self::Succeeded {
             value: output.output_json.clone(),
@@ -736,7 +736,8 @@ mod tests {
             output_json: value.clone(),
             model_visible_text: "provider-formatted prose".into(),
             effects: vec![],
-            attachments: vec![],
+            media: vec![],
+            refs: vec![],
         };
         assert_eq!(
             ScriptToolResult::succeeded(&output),

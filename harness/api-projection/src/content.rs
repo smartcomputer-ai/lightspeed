@@ -8,8 +8,8 @@ pub fn content_ref_to_api(content: &ContentRef) -> ContentRefView {
         blob_ref: content.content_ref.as_str().to_owned(),
         mime: content.media_type.clone(),
         provider_kind: content.provider_kind.clone(),
-        media_handle: harness::media::is_media_content(content)
-            .then(|| harness::media::media_handle(&content.content_ref)),
+        media_ref: harness::media::is_media_content(content)
+            .then(|| harness::content_refs::written_ref(&content.content_ref, None, None)),
     }
 }
 

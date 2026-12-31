@@ -24,7 +24,8 @@ pub struct WriteFileArgs {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present_value"
     )]
-    pub content_ref: Option<crate::content::ContentReference>,
+    #[serde(rename = "ref")]
+    pub reference: Option<crate::content::ContentReference>,
 }
 
 pub(crate) fn present_value<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -40,13 +41,16 @@ pub struct WriteFileResult {
     pub path: FsPath,
     pub resolved_path: FsPath,
     pub bytes_written: usize,
+    /// The stored content that was written.
+    #[serde(skip)]
+    pub source: Option<harness::BlobRef>,
 }
 
 impl WriteFileArgs {
     pub fn validate(&self) -> ToolResult<()> {
-        if self.content.is_some() == self.content_ref.is_some() {
+        if self.content.is_some() == self.reference.is_some() {
             return Err(super::invalid_request(
-                "provide exactly one of content or content_ref",
+                "provide exactly one of content or ref",
             ));
         }
         Ok(())
@@ -60,8 +64,10 @@ pub async fn invoke_write_file(
     args.validate()?;
     let resolved_path = resolve_path(ctx, &args.path)?;
     // Validate and retain the source before creating any destination directories.
-    let reference = match &args.content_ref {
-        Some(reference) => Some(ctx.content_resolver.resolve(reference).await?),
+    let stored = match &args.reference {
+        Some(reference) => {
+            Some(crate::content::resolve_content(ctx.blobs.as_ref(), reference).await?)
+        }
         None => None,
     };
     if let Some(parent) = resolved_path.parent()
@@ -72,10 +78,10 @@ pub async fn invoke_write_file(
             .await?;
     }
 
-    let bytes_written = if let Some(reference) = reference {
-        let byte_len = usize::try_from(reference.byte_len)
+    let bytes_written = if let Some(stored) = &stored {
+        let byte_len = usize::try_from(stored.byte_len)
             .map_err(|_| super::invalid_request("file size exceeds platform limits"))?;
-        ctx.fs.write_file_ref(&resolved_path, &reference).await?;
+        ctx.fs.write_file_ref(&resolved_path, stored).await?;
         byte_len
     } else {
         let bytes = args.content.unwrap().into_bytes();
@@ -88,6 +94,7 @@ pub async fn invoke_write_file(
         path: args.path.presented(&resolved_path),
         resolved_path,
         bytes_written,
+        source: stored.map(|stored| stored.blob_ref),
     })
 }
 
@@ -119,7 +126,7 @@ mod tests {
                     .expect("relative path")
                     .into(),
                 content: Some("hello".to_string()),
-                content_ref: None,
+                reference: None,
             },
         )
         .await
@@ -148,7 +155,7 @@ mod tests {
             WriteFileArgs {
                 path: FsPath::new("/file.txt").expect("path").into(),
                 content: Some("hello".to_string()),
-                content_ref: None,
+                reference: None,
             },
         )
         .await

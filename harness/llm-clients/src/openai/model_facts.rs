@@ -1,6 +1,6 @@
 //! Model facts OpenAI-compatible providers add to `GET /models`.
 //!
-//! The OpenAI Models API reports identity only. Some compatible providers
+//! The OpenAI Models API reports identity only, and when a model is shut down. Some compatible providers
 //! report more on the same list: limits, input modalities, supported request
 //! parameters and prices. These views read those fields from
 //! [`Model::extra`] in each provider's own shape, leniently: a field that is
@@ -10,7 +10,42 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
-use super::responses::Model;
+use super::responses::{Client, Model, ModelList};
+use crate::{ApiResponse, EndpointOverride, LlmApiError, RequestAuth};
+
+impl Client {
+    /// Every model of OpenRouter. Without the parameter, its list only has those that
+    /// write text.
+    pub async fn list_openrouter_models(
+        &self,
+        auth: Option<RequestAuth<'_>>,
+        endpoint: &EndpointOverride,
+    ) -> Result<ApiResponse<ModelList>, LlmApiError> {
+        self.get_model_list(
+            "models",
+            &[("output_modalities", "all")],
+            auth,
+            Some(endpoint),
+        )
+        .await
+    }
+
+    /// OpenRouter's image models, whose [`image_parameters`] the general list lacks.
+    pub async fn list_openrouter_image_models(
+        &self,
+        auth: Option<RequestAuth<'_>>,
+        endpoint: &EndpointOverride,
+    ) -> Result<ApiResponse<ModelList>, LlmApiError> {
+        self.get_model_list("images/models", &[], auth, Some(endpoint))
+            .await
+    }
+}
+
+/// What an entry of OpenRouter's image models takes, by name: `{type: "enum", values}`,
+/// `{type: "range", min, max}` or `{type: "boolean"}`.
+pub fn image_parameters(model: &Model) -> Option<Value> {
+    field::<Map<String, Value>>(&model.extra, &["supported_parameters"]).map(Value::Object)
+}
 
 /// An OpenRouter model object, as its `GET /models` returns it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -20,6 +55,8 @@ pub struct OpenRouterModel {
     pub context_length: Option<u64>,
     /// `architecture.input_modalities`: `text`, `image`, `file`, `audio`, ...
     pub input_modalities: Option<Vec<String>>,
+    /// The paths that serve the model, such as `/api/v1/decisions`.
+    pub endpoints: Option<Vec<String>>,
     /// `top_provider.max_completion_tokens`.
     pub max_completion_tokens: Option<u64>,
     /// Request parameters the model accepts, such as `tools` and
@@ -38,6 +75,8 @@ pub struct OpenRouterPricing {
     pub completion: Option<String>,
     pub input_cache_read: Option<String>,
     pub input_cache_write: Option<String>,
+    /// For a token of an image that the model writes.
+    pub image_output: Option<String>,
 }
 
 impl OpenRouterModel {
@@ -47,6 +86,7 @@ impl OpenRouterModel {
             name: field(extra, &["name"]),
             context_length: field(extra, &["context_length"]),
             input_modalities: field(extra, &["architecture", "input_modalities"]),
+            endpoints: field(extra, &["endpoints"]),
             max_completion_tokens: field(extra, &["top_provider", "max_completion_tokens"]),
             supported_parameters: field(extra, &["supported_parameters"]),
             supported_efforts: field(extra, &["reasoning", "supported_efforts"]),
@@ -55,6 +95,7 @@ impl OpenRouterModel {
                 completion: decimal_field(extra, &["pricing", "completion"]),
                 input_cache_read: decimal_field(extra, &["pricing", "input_cache_read"]),
                 input_cache_write: decimal_field(extra, &["pricing", "input_cache_write"]),
+                image_output: decimal_field(extra, &["pricing", "image_output"]),
             },
         }
     }
@@ -164,7 +205,6 @@ fn lookup<'a>(extra: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openai::responses::ModelList;
     use serde_json::json;
 
     fn model(value: Value) -> Model {
@@ -183,6 +223,7 @@ mod tests {
                 "input_modalities": ["text", "image", "file"],
                 "output_modalities": ["text"]
             },
+            "endpoints": ["/api/v1/chat/completions"],
             "top_provider": { "context_length": 1_000_000, "max_completion_tokens": 64_000 },
             "supported_parameters": ["max_tokens", "tools", "tool_choice", "reasoning"],
             "reasoning": { "supported_efforts": ["low", "medium", "high"] },
@@ -190,7 +231,8 @@ mod tests {
                 "prompt": "0.000003",
                 "completion": "0.000015",
                 "input_cache_read": "0.0000003",
-                "input_cache_write": "0.00000375"
+                "input_cache_write": "0.00000375",
+                "image_output": "0.00003"
             }
         }));
 
@@ -202,6 +244,7 @@ mod tests {
                 name: Some("Anthropic: Claude Sonnet 5".to_owned()),
                 context_length: Some(1_000_000),
                 input_modalities: Some(["text", "image", "file"].map(str::to_owned).to_vec()),
+                endpoints: Some(vec!["/api/v1/chat/completions".to_owned()]),
                 max_completion_tokens: Some(64_000),
                 supported_parameters: Some(
                     ["max_tokens", "tools", "tool_choice", "reasoning"]
@@ -214,6 +257,7 @@ mod tests {
                     completion: Some("0.000015".to_owned()),
                     input_cache_read: Some("0.0000003".to_owned()),
                     input_cache_write: Some("0.00000375".to_owned()),
+                    image_output: Some("0.00003".to_owned()),
                 },
             }
         );
@@ -254,6 +298,23 @@ mod tests {
         assert_eq!(
             OpenRouterModel::from_model(&list.data[1]),
             OpenRouterModel::default()
+        );
+    }
+
+    #[test]
+    fn image_parameters_are_the_described_ones() {
+        let parameters = json!({ "n": { "type": "range", "min": 1, "max": 4 } });
+        assert_eq!(
+            image_parameters(&model(
+                json!({ "id": "lab/image", "supported_parameters": parameters })
+            )),
+            Some(parameters)
+        );
+        assert_eq!(
+            image_parameters(&model(
+                json!({ "id": "lab/image", "supported_parameters": ["seed"] })
+            )),
+            None
         );
     }
 

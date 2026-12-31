@@ -6,14 +6,13 @@ use async_trait::async_trait;
 use harness::{
     CoreAgentIoError, CoreAgentTools, ToolBatchOutcome, ToolCallStatus, ToolInvocationBatchRequest,
     ToolInvocationBatchResult, ToolInvocationRequest, ToolInvocationResult, ToolName,
-    storage::{BlobGraphStore, BlobStore, collect_blob_refs, record_contains_edges},
+    storage::{BlobGraphStore, BlobStore, record_contains_edges},
 };
 use serde_json::Value;
 
 use crate::{
     blobs::BlobTool,
     builtin::{BuiltinTool, BuiltinToolContext, BuiltinToolDomain},
-    content::ContentResolver,
     environment::{CommandCall, EnvironmentToolContext, process::ProcessError},
     error::{ToolError, ToolResult},
     fs::{FsError, FsToolContext},
@@ -25,12 +24,10 @@ use crate::{
 #[derive(Clone)]
 pub struct InlineToolRuntime {
     vfs: Option<FsToolContext>,
-    vfs_attachments: Vec<vfs::ResolvedWorkspaceAttachment>,
     environment: Option<EnvironmentToolContext>,
     catalog: ToolCatalog,
     blobs: Arc<dyn BlobStore>,
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
-    content_resolver: ContentResolver,
     call_scope: Option<String>,
     /// The first promise that calls of this scope may create, one for each call.
     promise_id_base: Option<u64>,
@@ -61,10 +58,8 @@ impl InlineToolRuntime {
     ) -> Self {
         Self {
             vfs,
-            vfs_attachments: Vec::new(),
             environment,
             catalog,
-            content_resolver: ContentResolver::new(blobs.clone()),
             blobs,
             blob_graph: None,
             call_scope: None,
@@ -101,33 +96,7 @@ impl InlineToolRuntime {
     }
 
     pub fn with_blob_graph(mut self, graph: Arc<dyn BlobGraphStore>) -> Self {
-        self.blob_graph = Some(graph.clone());
-        let resolver = self.content_resolver.clone().with_blob_graph(graph);
-        self.with_content_resolver(resolver)
-    }
-
-    /// Recorded aliases are descriptive facts, not a blob access allowlist.
-    pub fn with_content_resolver(mut self, resolver: ContentResolver) -> Self {
-        if let Some(ctx) = &mut self.vfs {
-            *ctx = ctx.clone().with_content_resolver(resolver.clone());
-        }
-        if let Some(ctx) = self
-            .environment
-            .as_mut()
-            .and_then(|ctx| ctx.filesystem.as_mut())
-        {
-            *ctx = ctx.clone().with_content_resolver(resolver.clone());
-        }
-        self.content_resolver = resolver;
-        self
-    }
-
-    /// Origin metadata from the same mounts used to construct the VFS filesystem.
-    pub fn with_vfs_attachments(
-        mut self,
-        attachments: Vec<vfs::ResolvedWorkspaceAttachment>,
-    ) -> Self {
-        self.vfs_attachments = attachments;
+        self.blob_graph = Some(graph);
         self
     }
 
@@ -271,16 +240,14 @@ impl InlineToolRuntime {
             message: format!("unsupported tool binding: {}", binding.logical_id),
         })?;
         match tool.domain() {
-            BuiltinToolDomain::Vfs => self
-                .vfs
-                .as_ref()
-                .map(|filesystem| BuiltinToolContext::Vfs {
-                    filesystem,
-                    attachments: &self.vfs_attachments,
-                })
-                .ok_or_else(|| ToolError::InvalidRequest {
-                    message: "no_vfs_workspace_attachments".to_owned(),
-                }),
+            BuiltinToolDomain::Vfs => {
+                self.vfs
+                    .as_ref()
+                    .map(BuiltinToolContext::Vfs)
+                    .ok_or_else(|| ToolError::InvalidRequest {
+                        message: "no_vfs_workspace_attachments".to_owned(),
+                    })
+            }
             BuiltinToolDomain::Environment => {
                 let ctx = self
                     .environment
@@ -327,8 +294,7 @@ impl InlineToolRuntime {
         let output_bytes = serde_json::to_vec(&output.output_json)
             .map_err(|error| io_error(format!("failed to encode tool output: {error}")))?;
         let output_ref = self.put_blob(ctx, output_bytes).await?;
-        self.record_output_edges(&output_ref, &output.output_json)
-            .await?;
+        self.keep_refs(&output_ref, output.refs).await?;
         let visible = output.model_visible_text.into_bytes();
         let projection = projected(visible, ctx.limits().max_model_visible_output_bytes);
         let model_visible_ref = self.put_blob(ctx, projection.bytes).await?;
@@ -346,9 +312,8 @@ impl InlineToolRuntime {
             model_visible_context_entries: model_visible_entries(
                 &call.call_id,
                 model_visible_ref,
-                &output.attachments,
+                &output.media,
             ),
-            attachments: output.attachments,
             error_ref: None,
             effects,
         })
@@ -372,7 +337,6 @@ impl InlineToolRuntime {
             truncated: projection.truncated,
             call_id: call.call_id.clone(),
             status: ToolCallStatus::Failed,
-            attachments: Vec::new(),
             output_ref: None,
             model_visible_context_entries: vec![ToolInvocationResult::tool_result_context_entry(
                 &call.call_id,
@@ -392,8 +356,7 @@ impl InlineToolRuntime {
         let output_bytes = serde_json::to_vec(&output.output_json)
             .map_err(|error| io_error(format!("failed to encode tool output: {error}")))?;
         let output_ref = self.put_blob_bytes(output_bytes).await?;
-        self.record_output_edges(&output_ref, &output.output_json)
-            .await?;
+        self.keep_refs(&output_ref, output.refs).await?;
         let projection = projected(
             output.model_visible_text.into_bytes(),
             self.limits.max_model_visible_output_bytes,
@@ -410,9 +373,8 @@ impl InlineToolRuntime {
             model_visible_context_entries: model_visible_entries(
                 &call.call_id,
                 model_visible_ref,
-                &output.attachments,
+                &output.media,
             ),
-            attachments: output.attachments,
             error_ref: None,
             effects: output.effects,
         })
@@ -435,7 +397,6 @@ impl InlineToolRuntime {
             truncated: projection.truncated,
             call_id: call.call_id.clone(),
             status: ToolCallStatus::Failed,
-            attachments: Vec::new(),
             output_ref: None,
             model_visible_context_entries: vec![ToolInvocationResult::tool_result_context_entry(
                 &call.call_id,
@@ -473,25 +434,13 @@ impl InlineToolRuntime {
             .map_err(|error| io_error(format!("failed to write tool blob: {error}")))
     }
 
-    async fn record_output_edges(
+    /// The session keeps the output, and the output what the call stored or used.
+    async fn keep_refs(
         &self,
         output_ref: &harness::BlobRef,
-        output: &Value,
+        refs: Vec<harness::BlobRef>,
     ) -> Result<(), CoreAgentIoError> {
-        let Some(graph) = self.blob_graph.as_deref() else {
-            return Ok(());
-        };
-        let mut children = Vec::new();
-        for child in collect_blob_refs(output) {
-            // A read can return arbitrary JSON containing hashes that do not
-            // name stored content. Only existing content forms retention edges.
-            match self.blobs.retain_blob(&child).await {
-                Ok(()) => children.push(child),
-                Err(harness::storage::BlobStoreError::NotFound { .. }) => {}
-                Err(error) => return Err(io_error(error.to_string())),
-            }
-        }
-        record_contains_edges(Some(graph), output_ref, children)
+        record_contains_edges(self.blob_graph.as_deref(), output_ref, refs)
             .await
             .map_err(|error| io_error(format!("failed to retain tool output content: {error}")))
     }
@@ -507,7 +456,7 @@ impl InlineToolRuntime {
             return invoke_web_fetch(self.blobs.as_ref(), arguments).await;
         }
         if let Some(tool) = BlobTool::from_logical_id(&binding.logical_id) {
-            return tool.invoke_json(&self.content_resolver, arguments).await;
+            return tool.invoke_json(self.blobs.as_ref(), arguments).await;
         }
         let builtin_tool = BuiltinTool::from_binding(
             &binding.logical_id,
@@ -594,18 +543,18 @@ impl CoreAgentTools for InlineToolRuntime {
 fn model_visible_entries(
     call_id: &harness::ToolCallId,
     model_visible_ref: harness::BlobRef,
-    attachments: &[crate::attachments::Attachment],
+    media: &[harness::media::MediaDescriptor],
 ) -> Vec<harness::ContextEntryInput> {
-    let mut entries = Vec::with_capacity(1 + attachments.len());
+    let mut entries = Vec::with_capacity(1 + media.len());
     entries.push(ToolInvocationResult::tool_result_context_entry(
         call_id,
         ToolCallStatus::Succeeded,
         model_visible_ref,
     ));
     entries.extend(
-        attachments
+        media
             .iter()
-            .filter_map(crate::attachments::Attachment::context_entry),
+            .map(harness::media::MediaDescriptor::context_entry),
     );
     entries
 }
@@ -753,6 +702,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
             calls: vec![call],
@@ -1013,8 +963,8 @@ mod tests {
             .read_text(&entries[0].content.content_ref)
             .await
             .expect("visible text");
-        let handle = harness::media::media_handle(&BlobRef::from_bytes(&png));
-        assert!(visible.contains(&handle), "{visible}");
+        let start = harness::content_refs::RefStart::of(&BlobRef::from_bytes(&png)).to_string();
+        assert!(visible.contains(&start), "{visible}");
         assert!(visible.contains("render.png"), "{visible}");
         let media = &entries[1];
         assert!(matches!(
@@ -1060,6 +1010,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![call(args_ref, "read_file")],

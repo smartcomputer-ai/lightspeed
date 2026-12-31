@@ -1,11 +1,8 @@
 //! Canonical read-file operation.
 
 use harness::{
-    BlobRef,
-    media::{
-        MediaDescriptor, MediaKind, admit_tool_media, media_handle, sniff_media_type,
-        tool_media_line,
-    },
+    content_refs::written_ref,
+    media::{MediaDescriptor, MediaKind, admit_tool_media, sniff_media_type, tool_media_line},
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,7 +32,7 @@ pub struct ReadFileResult {
     /// Empty for a media file; the bytes are in `media`.
     pub text: String,
     /// For a media file: the one-line announcement of the media the model
-    /// gets to see, with its handle.
+    /// gets to see, with its reference.
     pub line_numbered_text: String,
     pub line_start: usize,
     pub line_count: usize,
@@ -46,33 +43,20 @@ pub struct ReadFileResult {
     /// provider-native media instead of text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<ReadFileMedia>,
+    /// The same media for the runtime, which shows it to the model.
+    #[serde(skip)]
+    pub shown: Option<MediaDescriptor>,
 }
 
 /// An image or PDF read as media rather than text; the bytes are in CAS.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReadFileMedia {
-    pub content_ref: BlobRef,
+    /// Names the media in every tool and session, and in links.
+    #[serde(rename = "ref")]
+    pub reference: String,
     pub media_type: String,
     pub kind: MediaKind,
-    /// `media:` plus the first twelve hex characters of `content_ref`.
-    pub handle: String,
     pub byte_len: u64,
-}
-
-impl ReadFileResult {
-    /// The media the tool hands the model, named after the file.
-    pub fn media_outputs(&self) -> Vec<MediaDescriptor> {
-        self.media
-            .iter()
-            .map(|media| MediaDescriptor {
-                handle: media.handle.clone(),
-                content_ref: media.content_ref.clone(),
-                media_type: media.media_type.clone(),
-                kind: media.kind,
-                name: file_name(&self.resolved_path),
-            })
-            .collect()
-    }
 }
 
 fn file_name(path: &FsPath) -> Option<String> {
@@ -131,7 +115,7 @@ pub async fn invoke_read_file(
 
     // Images and PDFs reach the model as media, not text. They are
     // recognized by content, bounded like every tool-produced asset, and
-    // announced by handle; `offset` and `limit` do not apply.
+    // announced by reference; `offset` and `limit` do not apply.
     if let Some(media_type) = sniff_media_type(&read.bytes) {
         let byte_len = read.bytes.len() as u64;
         let kind = admit_tool_media(Some(media_type), byte_len).map_err(|rejection| {
@@ -140,15 +124,9 @@ pub async fn invoke_read_file(
             ))
         })?;
         let content_ref = ctx.blobs.put_bytes(read.bytes).await?;
-        let handle = media_handle(&content_ref);
-        let mut line = tool_media_line(
-            kind,
-            1,
-            &content_ref,
-            media_type,
-            file_name(&resolved_path).as_deref(),
-            byte_len,
-        );
+        let name = file_name(&resolved_path);
+        let mut line =
+            tool_media_line(kind, 1, &content_ref, media_type, name.as_deref(), byte_len);
         if args.offset.is_some() || args.limit.is_some() {
             line.push_str(" (offset and limit do not apply to media files)");
         }
@@ -163,12 +141,12 @@ pub async fn invoke_read_file(
             truncated: false,
             bytes_read,
             media: Some(ReadFileMedia {
-                content_ref,
+                reference: written_ref(&content_ref, name.as_deref(), Some(media_type)),
                 media_type: media_type.to_owned(),
                 kind,
-                handle,
                 byte_len,
             }),
+            shown: MediaDescriptor::new(content_ref, media_type, name.as_deref()),
         });
     }
 
@@ -208,6 +186,7 @@ pub async fn invoke_read_file(
         truncated,
         bytes_read,
         media: None,
+        shown: None,
     })
 }
 
@@ -215,7 +194,7 @@ pub async fn invoke_read_file(
 mod tests {
     use std::sync::Arc;
 
-    use harness::storage::InMemoryBlobStore;
+    use harness::{BlobRef, storage::InMemoryBlobStore};
 
     use super::*;
     use crate::{
@@ -524,31 +503,27 @@ mod tests {
             assert_eq!(media.media_type, media_type, "{path}");
             assert_eq!(media.kind, kind, "{path}");
             assert_eq!(media.byte_len, bytes.len() as u64);
-            assert_eq!(media.content_ref, BlobRef::from_bytes(&bytes));
-            assert_eq!(media.handle, media_handle(&media.content_ref));
+            let stored = BlobRef::from_bytes(&bytes);
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(media.reference, written_ref(&stored, Some(name), None));
             assert_eq!(
-                ctx.blobs
-                    .read_bytes(&media.content_ref)
-                    .await
-                    .expect("stored"),
+                ctx.blobs.read_bytes(&stored).await.expect("stored"),
                 bytes,
                 "bytes land in CAS"
             );
             assert!(result.text.is_empty());
-            let name = path.rsplit('/').next().unwrap();
             assert!(
                 result.line_numbered_text.starts_with(&format!(
                     "[{} 1 · {} · {media_type} · {name} · ",
                     kind.label(),
-                    media.handle
+                    media.reference
                 )),
                 "{}",
                 result.line_numbered_text
             );
-            let outputs = result.media_outputs();
-            assert_eq!(outputs.len(), 1);
-            assert_eq!(outputs[0].name.as_deref(), Some(name));
-            let entry = outputs[0].context_entry();
+            let shown = result.shown.expect("shown to the model");
+            assert_eq!(shown.name.as_deref(), Some(name));
+            let entry = shown.context_entry();
             assert_eq!(
                 entry.preview.as_deref(),
                 Some(format!("[{}: {name}]", kind.label())).as_deref()
@@ -564,7 +539,7 @@ mod tests {
         let result = read(&ctx, "/notes.txt").await.expect("read text");
         assert!(result.media.is_none());
         assert_eq!(result.text, "one\ntwo");
-        assert!(result.media_outputs().is_empty());
+        assert!(result.shown.is_none());
 
         write(&fs, "/archive.zip", b"PK\x03\x04\xff\xfe binary".to_vec()).await;
         let error = read(&ctx, "/archive.zip")

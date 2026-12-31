@@ -33,6 +33,8 @@ pub struct ToolBinding {
 #[derive(Clone, Debug)]
 pub struct ExecutionInput {
     pub source: String,
+    /// What the source reads as `args`.
+    pub args: Value,
     pub bindings: Vec<ToolBinding>,
     pub limits: ExecutionLimits,
 }
@@ -104,7 +106,6 @@ pub struct ExecutionMetrics {
 pub enum OutputSelection {
     Text { index: usize },
     Media { request_id: String },
-    File { request_id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

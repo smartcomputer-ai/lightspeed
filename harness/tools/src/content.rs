@@ -1,29 +1,29 @@
-//! Shared resolution of immutable content references in the bound blob store.
+//! Stored content as agents name it, and how a tool finds it.
 //!
-//! Recorded aliases provide identity and descriptive metadata, not authorization.
-//! A full hash can address any blob in the runtime's bound universe.
-
-use std::sync::Arc;
+//! An agent passes a [reference](harness::content_refs) or the result of another tool that
+//! has one. The store finds the content by the start of its hash, in every session of the
+//! universe. A full hash works as well.
 
 use harness::{
-    Attachment, AttachmentSource, BlobRef,
-    storage::{BlobGraphStore, BlobStore},
+    BlobRef,
+    content_refs::{WrittenRef, media_type_of_name, written_ref},
+    storage::BlobStore,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::ToolResult;
+use crate::{ToolError, ToolResult};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum ContentError {
     #[error(
-        "invalid content reference: {reference}; expected a full sha256 reference or a recorded media:/file: handle"
+        "invalid reference: {reference}. Expected ref: with 16 characters, as another tool returned it"
     )]
     InvalidReference { reference: String },
-    #[error("unknown content handle: {handle}")]
-    UnknownHandle { handle: String },
-    #[error("ambiguous content handle: {handle}")]
-    AmbiguousHandle { handle: String },
+    #[error("nothing is stored under {reference}. Copy references unchanged")]
+    UnknownReference { reference: String },
+    #[error("{reference} fits more than one stored content, so it can't be used")]
+    AmbiguousReference { reference: String },
     #[error("content offset {offset} exceeds blob size {byte_len}")]
     InvalidOffset { offset: u64, byte_len: u64 },
     #[error("{operation} requires {actual_bytes} bytes, exceeding the {max_bytes} byte limit")]
@@ -42,29 +42,57 @@ pub enum ContentError {
     InvalidMedia { message: String },
 }
 
-/// An immutable identity plus verified size and optional descriptive metadata.
-/// A handle is returned only when recorded or explicitly admitted as an attachment.
+/// Stored content, and what is known about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredContent {
+    pub blob_ref: BlobRef,
+    pub byte_len: u64,
+    pub name: Option<String>,
+    pub media_type: Option<String>,
+}
+
+impl StoredContent {
+    /// How an agent names it.
+    pub fn reference(&self) -> String {
+        written_ref(
+            &self.blob_ref,
+            self.name.as_deref(),
+            self.media_type.as_deref(),
+        )
+    }
+
+    pub fn descriptor(&self) -> ContentDescriptor {
+        ContentDescriptor {
+            reference: self.reference(),
+            byte_len: self.byte_len,
+            media_type: self.media_type.clone(),
+        }
+    }
+}
+
+/// Stored content in the result of a tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ContentDescriptor {
-    pub content_ref: BlobRef,
+    /// Names the content in every tool and session, and in links.
+    #[serde(rename = "ref")]
+    pub reference: String,
     pub byte_len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_type: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<String>,
-    /// Navigation/provenance metadata; never permission to fetch another source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<AttachmentSource>,
 }
 
-/// Accept owned result envelopes without rewriting arbitrary external payloads.
-/// Supplied sizes and handles are not trusted as availability or admission facts.
+/// A reference, or any result that has one. Its other fields don't matter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ContentReferenceDescriptor {
-    #[serde(alias = "blobRef")]
-    pub content_ref: String,
+#[serde(untagged)]
+pub enum ContentReference {
+    Reference(String),
+    Described(DescribedReference),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct DescribedReference {
+    #[serde(rename = "ref")]
+    pub reference: String,
     #[serde(
         default,
         alias = "mediaType",
@@ -72,18 +100,9 @@ pub struct ContentReferenceDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub media_type: Option<String>,
+    /// Counts more than the label of the reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<AttachmentSource>,
-}
-
-/// A full SHA-256 ref, a recorded short handle, or an owned content descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(untagged)]
-pub enum ContentReference {
-    Reference(String),
-    Descriptor(ContentReferenceDescriptor),
 }
 
 impl From<BlobRef> for ContentReference {
@@ -92,359 +111,194 @@ impl From<BlobRef> for ContentReference {
     }
 }
 
-impl From<ContentDescriptor> for ContentReference {
-    fn from(value: ContentDescriptor) -> Self {
-        Self::Descriptor(ContentReferenceDescriptor {
-            content_ref: value.content_ref.to_string(),
-            media_type: value.media_type,
-            name: value.name,
-            source: value.source,
-        })
+impl ContentReference {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Reference(reference) => reference,
+            Self::Described(described) => &described.reference,
+        }
     }
 }
 
-/// One host-side boundary for tools consuming content. Snapshots are supplied
-/// from durable session records, including completed code calls and compacted
-/// context; the resolver itself does not restore sessions or enumerate storage.
-#[derive(Clone)]
-pub struct ContentResolver {
-    blobs: Arc<dyn BlobStore>,
-    graph: Option<Arc<dyn BlobGraphStore>>,
-    attachments: Vec<Attachment>,
-}
-
-impl ContentResolver {
-    pub fn new(blobs: Arc<dyn BlobStore>) -> Self {
-        Self {
-            blobs,
-            graph: None,
-            attachments: Vec::new(),
+/// Finds stored content for a tool that is about to use it. That renews its grace, so that
+/// it stays until the call's result keeps it.
+pub async fn resolve_content(
+    blobs: &dyn BlobStore,
+    reference: &ContentReference,
+) -> ToolResult<StoredContent> {
+    let (name, media_type) = match reference {
+        ContentReference::Reference(_) => (None, None),
+        ContentReference::Described(described) => {
+            (described.name.clone(), described.media_type.clone())
         }
-    }
-
-    pub fn with_blob_graph(mut self, graph: Arc<dyn BlobGraphStore>) -> Self {
-        self.graph = Some(graph);
-        self
-    }
-
-    pub fn with_attachments(mut self, attachments: Vec<Attachment>) -> Self {
-        self.attachments = attachments;
-        self
-    }
-
-    pub fn store(&self) -> &Arc<dyn BlobStore> {
-        &self.blobs
-    }
-
-    pub fn blob_graph(&self) -> Option<&dyn BlobGraphStore> {
-        self.graph.as_deref()
-    }
-
-    /// Do not publish a short handle already bound to a different recorded asset.
-    /// Callers can still use full hashes when a truncated handle collides.
-    pub fn validate_attachment(&self, attachment: &Attachment) -> ToolResult<()> {
-        match self.attachment_for_handle(attachment.handle()) {
-            Ok(recorded) if same_alias_identity(recorded, attachment) => Ok(()),
-            Err(ContentError::UnknownHandle { .. }) => Ok(()),
-            _ => Err(ContentError::AmbiguousHandle {
-                handle: attachment.handle().to_owned(),
-            }
-            .into()),
-        }
-    }
-
-    pub async fn resolve(&self, reference: &ContentReference) -> ToolResult<ContentDescriptor> {
-        let (value, supplied) = match reference {
-            ContentReference::Reference(value) => (value.as_str(), None),
-            ContentReference::Descriptor(value) => (value.content_ref.as_str(), Some(value)),
-        };
-        if let Some(supplied) = supplied {
-            validate_content_metadata(
-                supplied.name.as_deref(),
-                supplied.media_type.as_deref(),
-                supplied.source.as_ref(),
-            )?;
-        }
-        let (content_ref, selected) = if value.starts_with("sha256:") {
-            let reference = BlobRef::parse(value).map_err(|_| ContentError::InvalidReference {
-                reference: value.to_owned(),
-            })?;
-            (reference, None)
-        } else if valid_handle(value) {
-            let attachment = self.attachment_for_handle(value)?;
-            (attachment.content_ref().clone(), Some(attachment))
-        } else {
-            return Err(ContentError::InvalidReference {
-                reference: value.to_owned(),
-            }
-            .into());
-        };
-        let info = self.blobs.stat_blob(&content_ref).await?;
-        let attachment = selected.or_else(|| {
-            self.attachments.iter().rev().find(|attachment| {
-                attachment.content_ref() == &content_ref
-                    && self.attachment_for_handle(attachment.handle()).is_ok()
-            })
-        });
-        let (name, media_type, source) = match attachment {
-            Some(Attachment::Media(media)) => {
-                (media.name.clone(), Some(media.media_type.clone()), None)
-            }
-            Some(Attachment::File(file)) => (
-                Some(file.name.clone()),
-                file.media_type.clone(),
-                file.source.clone(),
-            ),
-            None => (None, None, None),
-        };
-        let descriptor = ContentDescriptor {
-            content_ref,
-            byte_len: info.byte_len,
-            media_type: supplied
-                .and_then(|value| value.media_type.clone())
-                .or(media_type),
-            name: supplied.and_then(|value| value.name.clone()).or(name),
-            handle: attachment.map(|value| value.handle().to_owned()),
-            source: supplied.and_then(|value| value.source.clone()).or(source),
-        };
-        // Reused old content must survive the gap until its new durable owner
-        // and containment edges are committed by the tool completion path.
-        self.blobs.retain_blob(&descriptor.content_ref).await?;
-        Ok(descriptor)
-    }
-
-    fn attachment_for_handle(&self, handle: &str) -> Result<&Attachment, ContentError> {
-        let mut matches = self
-            .attachments
-            .iter()
-            .filter(|item| item.handle() == handle);
-        let first = matches.next().ok_or_else(|| ContentError::UnknownHandle {
-            handle: handle.to_owned(),
-        })?;
-        if matches.any(|other| !same_alias_identity(first, other)) {
-            return Err(ContentError::AmbiguousHandle {
-                handle: handle.to_owned(),
-            });
-        }
-        Ok(first)
-    }
-}
-
-/// Bound caller-supplied descriptions independently of the immutable byte size.
-/// Provenance is copied as data and never used to fetch or authorize content.
-pub(crate) fn validate_content_metadata(
-    name: Option<&str>,
-    media_type: Option<&str>,
-    source: Option<&AttachmentSource>,
-) -> ToolResult<()> {
-    for (label, value, limit, allow_empty) in [
-        ("name", name, 1024, false),
-        ("media_type", media_type, 256, false),
-        (
-            "source.kind",
-            source.map(|source| source.kind.as_str()),
-            128,
-            false,
-        ),
-        (
-            "source.id",
-            source.map(|source| source.id.as_str()),
-            8192,
-            false,
-        ),
-        (
-            "source.path",
-            source.map(|source| source.path.as_str()),
-            4096,
-            true,
-        ),
-    ] {
-        if let Some(value) = value
-            && ((!allow_empty && value.trim().is_empty()) || value.len() > limit)
-        {
-            return Err(crate::ToolError::InvalidRequest {
-                message: format!(
-                    "{label} must be at most {limit} bytes{}",
-                    if allow_empty { "" } else { " and nonblank" }
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn valid_handle(value: &str) -> bool {
-    let (hex, len) = if let Some(hex) = value.strip_prefix("media:") {
-        (hex, 12)
-    } else if let Some(hex) = value.strip_prefix("file:") {
-        (hex, 24)
-    } else {
-        return false;
     };
-    hex.len() == len
-        && hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    validate_label("name", name.as_deref())?;
+    validate_label("media_type", media_type.as_deref())?;
+    let (blob_ref, label) = find_content(blobs, reference.as_str()).await?;
+    let name = name.or(label);
+    let lengths = blobs.retain_blobs(std::slice::from_ref(&blob_ref)).await?;
+    Ok(StoredContent {
+        byte_len: lengths[0],
+        media_type: media_type.or_else(|| {
+            name.as_deref()
+                .and_then(media_type_of_name)
+                .map(str::to_owned)
+        }),
+        blob_ref,
+        name,
+    })
 }
 
-fn same_alias_identity(left: &Attachment, right: &Attachment) -> bool {
-    match (left, right) {
-        (Attachment::Media(left), Attachment::Media(right)) => {
-            left.content_ref == right.content_ref
-                && left.media_type == right.media_type
-                && left.kind == right.kind
+/// Which content a reference means, and its label. Changes nothing.
+pub async fn find_content(
+    blobs: &dyn BlobStore,
+    reference: &str,
+) -> ToolResult<(BlobRef, Option<String>)> {
+    let reference = reference.trim();
+    if let Ok(blob_ref) = BlobRef::parse(reference) {
+        return Ok((blob_ref, None));
+    }
+    let written = WrittenRef::parse(reference).ok_or_else(|| ContentError::InvalidReference {
+        reference: reference.chars().take(200).collect(),
+    })?;
+    let mut found = blobs.blobs_starting_with(&written.start).await?;
+    let reference = written.start.to_string();
+    match (found.pop(), found.is_empty()) {
+        (None, _) => Err(ContentError::UnknownReference { reference }.into()),
+        (Some(_), false) => Err(ContentError::AmbiguousReference { reference }.into()),
+        (Some(blob_ref), true) => Ok((blob_ref, written.label)),
+    }
+}
+
+/// Names and types that a caller gives.
+pub(crate) fn validate_label(field: &str, value: Option<&str>) -> ToolResult<()> {
+    const MAX_BYTES: usize = 1024;
+    match value {
+        Some(value) if value.trim().is_empty() || value.len() > MAX_BYTES => {
+            Err(ToolError::InvalidRequest {
+                message: format!("{field} must be at most {MAX_BYTES} bytes and nonblank"),
+            })
         }
-        (Attachment::File(left), Attachment::File(right)) => left.content_ref == right.content_ref,
-        _ => false,
+        _ => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use async_trait::async_trait;
     use harness::{
-        FileAttachment,
-        storage::{BlobStoreError, InMemoryBlobStore},
+        content_refs::RefStart,
+        storage::{BlobInfo, BlobStoreError, InMemoryBlobStore},
     };
     use serde_json::json;
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn full_refs_need_no_session_record_and_verify_supplied_size_and_handle() {
-        let store = Arc::new(InMemoryBlobStore::new());
-        let reference = store.put_bytes(b"hello".to_vec()).await.unwrap();
-        let resolver = ContentResolver::new(store);
-        let input = serde_json::from_value(json!({
-            "content_ref":reference, "byte_len":9000, "name":"hello.txt", "handle":"file:000000000000000000000000"
-        })).unwrap();
-        let descriptor = resolver.resolve(&input).await.unwrap();
-        assert_eq!(descriptor.content_ref, reference);
-        assert_eq!(descriptor.byte_len, 5);
-        assert_eq!(descriptor.name.as_deref(), Some("hello.txt"));
-        assert_eq!(descriptor.handle, None);
-        assert!(matches!(
-            resolver
-                .resolve(&ContentReference::from(BlobRef::from_bytes(b"absent")))
-                .await,
-            Err(crate::ToolError::BlobStore(BlobStoreError::NotFound { .. }))
-        ));
+    use super::*;
+
+    fn reference(value: serde_json::Value) -> ContentReference {
+        serde_json::from_value(value).unwrap()
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn recorded_aliases_resolve_but_ambiguous_or_unrecorded_aliases_fail() {
-        let store = Arc::new(InMemoryBlobStore::new());
-        let a = store.put_bytes(b"one".to_vec()).await.unwrap();
-        let b = store.put_bytes(b"two".to_vec()).await.unwrap();
-        let attachment =
-            FileAttachment::new(a.clone(), "one.txt".into(), Some("text/plain".into()));
-        let input = ContentReference::Reference(attachment.handle.clone());
-        let resolver = ContentResolver::new(store.clone());
-        assert!(matches!(
-            resolver.resolve(&input).await,
-            Err(crate::ToolError::Content(
-                ContentError::UnknownHandle { .. }
-            ))
-        ));
-        let resolver = resolver.with_attachments(vec![Attachment::File(attachment.clone())]);
-        assert_eq!(resolver.resolve(&input).await.unwrap().content_ref, a);
-        let mut conflicting = FileAttachment::new(b, "two.txt".into(), None);
-        conflicting.handle = attachment.handle.clone();
-        let resolver = ContentResolver::new(store).with_attachments(vec![
-            Attachment::File(attachment),
-            Attachment::File(conflicting),
-        ]);
-        assert!(matches!(
-            resolver.resolve(&input).await,
-            Err(crate::ToolError::Content(
-                ContentError::AmbiguousHandle { .. }
-            ))
-        ));
-        assert_eq!(resolver.resolve(&a.into()).await.unwrap().handle, None);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn supplied_provenance_is_bounded_descriptive_data() {
-        let store = Arc::new(InMemoryBlobStore::new());
-        let reference = store.put_bytes(b"body".to_vec()).await.unwrap();
-        let resolver = ContentResolver::new(store);
-        let source = AttachmentSource {
-            kind: "web_fetch".into(),
-            id: "https://example.org/page".into(),
-            path: String::new(),
-        };
-        let descriptor = resolver
-            .resolve(
-                &serde_json::from_value(json!({
-                    "content_ref":reference,"source":source,"media_type":"text/html"
-                }))
-                .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(descriptor.source, Some(source));
-        for extra in [
-            json!({"name":"a".repeat(1025)}),
-            json!({"media_type":"a".repeat(257)}),
-            json!({"source":{"kind":"web_fetch","id":"a".repeat(8193),"path":""}}),
+    async fn a_reference_a_full_hash_and_a_result_find_the_same_content() {
+        let store = InMemoryBlobStore::new();
+        let blob_ref = store.put_bytes(b"a,b".to_vec()).await.unwrap();
+        store.put_bytes(b"other".to_vec()).await.unwrap();
+        let short = RefStart::of(&blob_ref).to_string();
+        for (value, name, media_type) in [
+            (json!(blob_ref), None, None),
+            (json!(short), None, None),
+            (json!(format!(" {short}\n")), None, None),
+            (
+                json!(format!("{short}/t.csv")),
+                Some("t.csv"),
+                Some("text/csv"),
+            ),
+            (
+                json!({"ref": format!("{short}/t.csv"), "byte_len": 9000, "width": 1}),
+                Some("t.csv"),
+                Some("text/csv"),
+            ),
+            (
+                json!({"ref": format!("{short}/t.csv"), "name": "Table 1.md"}),
+                Some("Table 1.md"),
+                Some("text/markdown"),
+            ),
+            (
+                json!({"type": "resource", "ref": short, "mimeType": "text/x"}),
+                None,
+                Some("text/x"),
+            ),
         ] {
-            let mut value = json!({"content_ref":reference});
-            value
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert!(matches!(
-                resolver
-                    .resolve(&serde_json::from_value(value).unwrap())
-                    .await,
-                Err(crate::ToolError::InvalidRequest { .. })
-            ));
+            let found = resolve_content(&store, &reference(value.clone()))
+                .await
+                .unwrap();
+            assert_eq!(found.blob_ref, blob_ref, "{value}");
+            assert_eq!(found.byte_len, 3, "{value}");
+            assert_eq!(found.name.as_deref(), name, "{value}");
+            assert_eq!(found.media_type.as_deref(), media_type, "{value}");
         }
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn mcp_envelopes_are_accepted_without_admitting_claimed_handles() {
-        let store = Arc::new(InMemoryBlobStore::new());
-        let reference = store.put_bytes(b"data".to_vec()).await.unwrap();
-        let resolver = ContentResolver::new(store);
-        let input = serde_json::from_value(json!({
-            "type":"resource", "blobRef":reference,"byteLen":123,"mediaType":"text/plain","other":"ignored"
-        })).unwrap();
-        let output = resolver.resolve(&input).await.unwrap();
-        assert_eq!(output.content_ref, reference);
-        assert_eq!(output.byte_len, 4);
-        assert_eq!(output.media_type.as_deref(), Some("text/plain"));
-        let mcp_input = serde_json::from_value(
-            json!({"type":"image","blobRef":reference,"mimeType":"image/png"}),
-        )
-        .unwrap();
-        assert_eq!(
-            resolver
-                .resolve(&mcp_input)
-                .await
-                .unwrap()
-                .media_type
-                .as_deref(),
-            Some("image/png")
-        );
-        assert!(
-            serde_json::from_value::<ContentReference>(json!({
-                "content_ref":reference, "blobRef":reference
-            }))
-            .is_err()
-        );
+    async fn wrong_and_unknown_references_say_what_is_wrong() {
+        let store = InMemoryBlobStore::new();
         for value in [
             "/tmp/file",
             "https://example.org/a",
-            "file:0000",
+            "file:0123456789abcdef01234567",
+            "media:0123456789ab",
+            "ref:0123",
             "sha256:ABCD",
         ] {
-            assert!(matches!(
-                resolver
-                    .resolve(&ContentReference::Reference(value.into()))
-                    .await,
-                Err(crate::ToolError::Content(
-                    ContentError::InvalidReference { .. }
-                ))
-            ));
+            assert!(
+                matches!(
+                    resolve_content(&store, &reference(json!(value))).await,
+                    Err(ToolError::Content(ContentError::InvalidReference { .. }))
+                ),
+                "{value}"
+            );
         }
+        assert!(matches!(
+            resolve_content(&store, &reference(json!("ref:0123456789abcdef/a.txt"))).await,
+            Err(ToolError::Content(ContentError::UnknownReference { reference }))
+                if reference == "ref:0123456789abcdef"
+        ));
+        assert!(matches!(
+            resolve_content(&store, &BlobRef::from_bytes(b"absent").into()).await,
+            Err(ToolError::BlobStore(BlobStoreError::NotFound { .. }))
+        ));
+    }
+
+    /// Two contents whose hashes start the same can't be made here, so the store claims it.
+    struct Ambiguous;
+
+    #[async_trait]
+    impl BlobStore for Ambiguous {
+        async fn put_bytes(&self, _bytes: Vec<u8>) -> Result<BlobRef, BlobStoreError> {
+            unreachable!()
+        }
+        async fn read_bytes(&self, _blob_ref: &BlobRef) -> Result<Vec<u8>, BlobStoreError> {
+            unreachable!()
+        }
+        async fn has_blob(&self, _blob_ref: &BlobRef) -> Result<bool, BlobStoreError> {
+            unreachable!()
+        }
+        async fn stat_blob(&self, _blob_ref: &BlobRef) -> Result<BlobInfo, BlobStoreError> {
+            unreachable!()
+        }
+        async fn blobs_starting_with(
+            &self,
+            _start: &RefStart,
+        ) -> Result<Vec<BlobRef>, BlobStoreError> {
+            Ok(vec![BlobRef::from_bytes(b"a"), BlobRef::from_bytes(b"b")])
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_ambiguous_reference_opens_neither_content() {
+        assert!(matches!(
+            find_content(&Ambiguous, "ref:0123456789abcdef").await,
+            Err(ToolError::Content(ContentError::AmbiguousReference { .. }))
+        ));
     }
 }

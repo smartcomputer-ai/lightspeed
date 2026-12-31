@@ -1365,9 +1365,6 @@ pub enum SessionEventKindView {
         status: ToolItemStatus,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         effects: Vec<ToolEffectView>,
-        /// Files the call linked. Media it supplied arrives as context entries.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<ToolAttachmentView>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_bytes: Option<u64>,
         #[serde(default)]

@@ -22,9 +22,9 @@ pub use builtin::BUILTIN_SOURCES;
 pub use error::CatalogError;
 pub use facts::{FactSource, ModelFacts, ResolvedModel};
 pub use format::{
-    AGENT_API_KINDS, CATALOG_VERSION, CatalogFile, CatalogVersion, CompactionDefault,
-    GeneralModelEntry, InputType, LimitFacts, ModelEntry, Pricing, ProviderSection, ReleaseDate,
-    SettingDefaults, TRANSCRIPTION_API_KIND, UsdPerMillion, Visibility,
+    CATALOG_VERSION, CatalogFile, CatalogVersion, CompactionDefault, GeneralModelEntry, InputType,
+    LimitFacts, ModelEntry, Pricing, ProviderSection, ReleaseDate, SettingDefaults, UsdPerMillion,
+    Visibility,
 };
 pub use pattern::{MatchTier, ModelPattern};
 pub use policy::{ModelRefusal, ModelUse, ProviderPolicyOutcome, RefusalCause};

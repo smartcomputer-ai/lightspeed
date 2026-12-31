@@ -108,6 +108,9 @@ pub struct CodeExecutionDescriptor {
     pub session_workflow_id: String,
     /// UTF-8 JavaScript source in the parent session's universe-scoped CAS.
     pub source_ref: BlobRef,
+    /// The JSON value that the source reads as `args`. Without it, that is `{}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args_ref: Option<BlobRef>,
     /// Immutable matched callable specifications and bindings in the same CAS.
     /// This catalog is metadata, not an independent authorization database.
     pub catalog_ref: BlobRef,
@@ -244,6 +247,7 @@ mod tests {
                 &harness::SessionId::new("parent-session"),
             ),
             source_ref: BlobRef::from_bytes(b"return await tools.read({path: 'file'});"),
+            args_ref: Some(BlobRef::from_bytes(b"{\"path\":\"file\"}")),
             catalog_ref: BlobRef::from_bytes(b"[]"),
             limits: CodeExecutionLimits {
                 timeout_ms: 10_000,
@@ -267,7 +271,7 @@ mod tests {
         let value = serde_json::to_value(&expected).expect("serialize descriptor");
         assert_eq!(value["source_ref"], expected.source_ref.as_str());
         assert_eq!(value["catalog_ref"], expected.catalog_ref.as_str());
-        assert_eq!(value.as_object().expect("object").len(), 5);
+        assert_eq!(value.as_object().expect("object").len(), 6);
         let decoded: CodeExecutionDescriptor =
             serde_json::from_value(value).expect("deserialize descriptor");
         assert_eq!(decoded, expected);
@@ -312,7 +316,7 @@ mod tests {
 
     #[test]
     fn a_descriptor_with_a_malformed_cas_ref_does_not_decode() {
-        for field in ["source_ref", "catalog_ref"] {
+        for field in ["source_ref", "args_ref", "catalog_ref"] {
             let mut value = serde_json::to_value(descriptor()).expect("serialize descriptor");
             value[field] = json!("sha256:not-a-digest");
             assert!(serde_json::from_value::<CodeExecutionDescriptor>(value).is_err());

@@ -193,6 +193,16 @@ def render_helper(entry: dict, name: str, targets: list[str], schema: dict, fiel
     data = "bytes" if entry["result"]["type"] == "bytes" else "Api." + reference(entry["result"]["schema"])
     required = schema[params].get("required", [])
     properties = schema[params].get("properties", {})
+    if "oneOf" in schema[params]:
+        # A tagged union: its fields depend on each other, so the caller builds it.
+        if targets:
+            raise ValueError(f"{method}: a union of parameters has no target arguments")
+        return [
+            "",
+            f"    async def {name}(self, params: Api.{params}, *, headers: HeadersInput | None = None) -> {data}:",
+            *docstring(entry["summary"], entry["description"], {}),
+            f"        return cast({data}, await self._invoke({method!r}, cast(dict[str, Any], params), headers))",
+        ]
     arguments = {"self", "headers"}
     for field in properties:
         argument = snake_case(field)

@@ -28,12 +28,16 @@ fn subagent_failure(error: api::AgentApiError) -> ActivityError {
         | Kind::SessionCapabilityUnavailable
         | Kind::ModelDefaultUnset
         | Kind::ModelNotAllowed
+        | Kind::ModelAnswerRefused
+        | Kind::ModelAnswerTruncated
+        | Kind::ModelAnswerInvalid
         | Kind::InputTypeUnsupported
         | Kind::AudioBlobTooLarge
         | Kind::ResponseTooLarge
         | Kind::SessionExecutionStopped
         | Kind::ConversationLost => non_retryable_activity_error(error),
         Kind::Conflict
+        | Kind::ModelUnavailable
         | Kind::EnvironmentNotReady
         | Kind::SessionBootstrapFailed
         | Kind::OperationPending

@@ -624,34 +624,19 @@ async fn reconcile_waits(ctx: &mut WorkflowContext<AgentSessionWorkflow>) -> any
                     error_ref: None,
                     effects: vec![],
                     model_visible_context_entries: vec![],
-                    attachments: materialized.attachments,
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
                 }
             }
-            harness::ToolBatchSuspension::JoinedWorkflowCalls { .. } => {
-                let supplements = ctx
-                    .execute_activity(
-                        WorkflowActivities::prepare_joined_context,
-                        crate::JoinedContextPreparationRequest { results },
-                        crate::activity_options(),
-                    )
-                    .await
-                    .map_err(|error| anyhow::anyhow!("{error}"))?;
-                let mut result = ctx.state(|state| {
-                    harness::code_tool_joined_result(
-                        &state.core_state,
-                        &origin,
-                        wake != harness::AwaitOutcome::Terminal,
-                    )
-                })?;
-                result.attachments = supplements
-                    .into_iter()
-                    .flat_map(|item| item.attachments)
-                    .collect();
-                result
-            }
+            // The script reads the reply itself, with the references in it.
+            harness::ToolBatchSuspension::JoinedWorkflowCalls { .. } => ctx.state(|state| {
+                harness::code_tool_joined_result(
+                    &state.core_state,
+                    &origin,
+                    wake != harness::AwaitOutcome::Terminal,
+                )
+            })?,
         };
         apply_internal(
             ctx,
@@ -1055,7 +1040,6 @@ fn canceled_result(call_id: harness::ToolCallId) -> harness::ToolInvocationResul
         error_ref: None,
         model_visible_context_entries: vec![],
         effects: vec![],
-        attachments: vec![],
         duration_ms: None,
         output_bytes: None,
         truncated: false,

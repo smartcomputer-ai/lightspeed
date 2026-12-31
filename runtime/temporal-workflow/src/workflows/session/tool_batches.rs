@@ -534,7 +534,6 @@ pub(super) fn boundary_call_result(
     error_ref: BlobRef,
 ) -> ToolInvocationResult {
     ToolInvocationResult {
-        attachments: Vec::new(),
         duration_ms: None,
         output_bytes: None,
         truncated: false,
@@ -588,6 +587,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             calls,
         }
@@ -610,6 +610,7 @@ mod tests {
         for class in [
             harness::ToolExecutionClass::Interactive,
             harness::ToolExecutionClass::RemoteInteractive,
+            harness::ToolExecutionClass::ModelCall,
             harness::ToolExecutionClass::Bulk,
         ] {
             assert_eq!(text(class, false), "worker lost");

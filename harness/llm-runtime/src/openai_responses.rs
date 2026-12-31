@@ -4102,7 +4102,7 @@ mod tests {
             value["content"][0]["text"]
                 .as_str()
                 .expect("announcement")
-                .starts_with("[image · media:")
+                .starts_with("[image · ref:")
         );
         assert_eq!(value["content"][1]["type"], json!("input_image"));
         assert_eq!(value["content"][2]["type"], json!("input_text"));
@@ -4152,7 +4152,11 @@ mod tests {
             value["content"][0]["text"],
             json!(format!(
                 "[document: offer.pdf · {} · application/pdf]",
-                harness::media::media_handle(&BlobRef::from_bytes(b"%PDF-1.4 fake"))
+                harness::content_refs::written_ref(
+                    &BlobRef::from_bytes(b"%PDF-1.4 fake"),
+                    Some("offer.pdf"),
+                    Some("application/pdf")
+                )
             ))
         );
         assert_eq!(value["content"][1]["type"], json!("input_file"));
@@ -4435,7 +4439,11 @@ mod tests {
             value["content"][0]["text"],
             json!(format!(
                 "[image: photo.png · {} · image/png]",
-                harness::media::media_handle(&entry.content.content_ref)
+                harness::content_refs::written_ref(
+                    &entry.content.content_ref,
+                    Some("photo.png"),
+                    Some("image/png")
+                )
             ))
         );
         assert_eq!(value["content"][1]["type"], json!("input_image"));
@@ -4557,7 +4565,7 @@ mod tests {
             batch_id: None,
         };
         let result_ref = blobs
-            .insert_text("[image 1 · media:x · image/png · 4 B]")
+            .insert_text("[image 1 · ref:x · image/png · 4 B]")
             .await;
         let image_ref = blobs
             .put_bytes(vec![0x89, 0x50, 0x4e, 0x47])
@@ -4651,7 +4659,7 @@ mod tests {
             parts[0]["text"]
                 .as_str()
                 .expect("text")
-                .starts_with("[image · media:")
+                .starts_with("[image · ref:")
         );
         assert_eq!(parts[3]["filename"], json!("report.pdf"));
     }
@@ -4833,7 +4841,11 @@ mod tests {
             format!(
                 "[document: report.pdf · {} · application/pdf not shown: this model does not \
                  accept PDFs. Do not load it again.]",
-                harness::media::media_handle(&entries[2].content.content_ref)
+                harness::content_refs::written_ref(
+                    &entries[2].content.content_ref,
+                    Some("report.pdf"),
+                    Some("application/pdf")
+                )
             )
         );
     }

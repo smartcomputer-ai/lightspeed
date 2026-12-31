@@ -246,11 +246,8 @@ impl Fixture {
         let model: Value =
             serde_json::from_slice(&self.store.read_bytes(&result.content.content_ref).await?)?;
         anyhow::ensure!(model["status"] == "succeeded", "code failed: {model}");
-        let report_ref = harness::BlobRef::parse(
-            model["report_ref"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing detailed report"))?,
-        )?;
+        let report_ref =
+            support::live::referenced(self.store.as_ref(), &model["report_ref"]).await?;
         let detail: Value = serde_json::from_slice(&self.store.read_bytes(&report_ref).await?)?;
         let scope: CodeToolScopeReport = serde_json::from_value(detail["scope"].clone())?;
         anyhow::ensure!(
@@ -867,20 +864,18 @@ async fn files_case(fixture: Fixture) -> anyhow::Result<()> {
             document,
             r#"
             const report = await tools.file_reference({path:"report.bin"});
-            await tools.write_file({path:"archive/report.bin", content_ref:report});
-            const list = await tools.blob_put({json:{files:[report.name]}, name:"list.json"});
-            await tools.write_file({path:"archive/list.json", content_ref:list});
-            const link = await file(report);
-            return {report, link};
+            await tools.write_file({path:"archive/report.bin", ref:report});
+            const list = await tools.blob_put({json:{files:["report.bin"]}, name:"list.json"});
+            await tools.write_file({path:"archive/list.json", ref:list});
+            return {report};
         "#,
         )
         .await?;
     let expected = harness::BlobRef::from_bytes(&content);
     let result = &model["return_value"];
     anyhow::ensure!(
-        result["report"]["content_ref"] == expected.as_str()
-            && result["report"]["byte_len"] == content.len()
-            && result["link"]["content_ref"] == expected.as_str(),
+        result["report"]["ref"] == support::live::named(&content, "report.bin")
+            && result["report"]["byte_len"] == content.len(),
         "{model}"
     );
     anyhow::ensure!(fixture.store.read_bytes(&expected).await? == content);
@@ -891,7 +886,7 @@ async fn files_case(fixture: Fixture) -> anyhow::Result<()> {
         "both files must be on the machine"
     );
     anyhow::ensure!(
-        scope.calls.len() == 5
+        scope.calls.len() == 4
             && scope
                 .calls
                 .values()

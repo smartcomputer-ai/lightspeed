@@ -4979,7 +4979,11 @@ mod tests {
             announcement["text"],
             json!(format!(
                 "[image · {} · image/jpeg]",
-                harness::media::media_handle(&entry.content.content_ref)
+                harness::content_refs::written_ref(
+                    &entry.content.content_ref,
+                    None,
+                    Some("image/jpeg")
+                )
             ))
         );
         let block = &blocks[1];
@@ -5035,7 +5039,11 @@ mod tests {
             announcement["text"],
             json!(format!(
                 "[document: offer.pdf · {} · application/pdf]",
-                harness::media::media_handle(&entry.content.content_ref)
+                harness::content_refs::written_ref(
+                    &entry.content.content_ref,
+                    Some("offer.pdf"),
+                    Some("application/pdf")
+                )
             ))
         );
         let block = &blocks[1];
@@ -5349,7 +5357,7 @@ mod tests {
             batch_id: None,
         };
         let result_ref = blobs
-            .insert_text("[image 1 · media:x · image/png · 4 B]")
+            .insert_text("[image 1 · ref:x · image/png · 4 B]")
             .await;
         let image_ref = blobs
             .put_bytes(vec![0x89, 0x50, 0x4e, 0x47])
@@ -5481,13 +5489,13 @@ mod tests {
             blocks[1]["text"]
                 .as_str()
                 .expect("announcement")
-                .starts_with("[image · media:")
+                .starts_with("[image · ref:")
         );
         assert!(
             blocks[3]["text"]
                 .as_str()
                 .expect("announcement")
-                .starts_with("[document: report.pdf · media:")
+                .starts_with("[document: report.pdf · ref:")
         );
         assert_eq!(blocks[4]["title"], json!("report.pdf"));
     }
@@ -5865,7 +5873,11 @@ mod tests {
             format!(
                 "[document: report.pdf · {} · application/pdf not shown: this model does not \
                  accept PDFs. Do not load it again.]",
-                harness::media::media_handle(&entries[2].content.content_ref)
+                harness::content_refs::written_ref(
+                    &entries[2].content.content_ref,
+                    Some("report.pdf"),
+                    Some("application/pdf")
+                )
             )
         );
     }

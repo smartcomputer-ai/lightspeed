@@ -1,6 +1,7 @@
 //! The tools with which an agent finds and reads other agents, gives them another
 //! configuration, and looks up what its universe has. They run the methods of the API with the
 //! authority of the calling session. What it may see and choose comes on top of that.
+use super::agent_models::model_entry;
 use super::*;
 use crate::model_handles::{Fields, resolve_session, universe_kind};
 use api::{SessionEventKindView, SessionEventView};
@@ -40,6 +41,8 @@ pub struct AgentCaller {
     pub run_id: RunId,
     pub agents: Option<AgentsConfig>,
     pub universe: Option<UniverseConfig>,
+    /// Models that it can ask with `model_call`.
+    pub models: Selection,
     pub environment: Option<SessionEnvironment>,
 }
 
@@ -50,6 +53,7 @@ impl AgentCaller {
             run_id: request.run_id,
             agents: request.agents_policy.clone(),
             universe: request.universe_policy.clone(),
+            models: request.models_policy.clone(),
             environment: request.environment.clone(),
         }
     }
@@ -60,6 +64,7 @@ impl AgentCaller {
             run_id: request.run_id,
             agents: request.agents_policy.clone(),
             universe: request.universe_policy.clone(),
+            models: request.models_policy.clone(),
             environment: request.environment.clone(),
         }
     }
@@ -182,16 +187,35 @@ impl AgentCaller {
             UniverseKind::McpServer => universe.map(|universe| universe.mcp_servers.clone()),
             UniverseKind::Workspace => universe.map(|universe| universe.workspaces.clone()),
             UniverseKind::Profile => agents.map(|agents| agents.profiles.clone()),
-            UniverseKind::Model => agents
-                .filter(|agents| agents.configure || agents.configure_self)
-                .map(|_| Selection::ALL),
+            UniverseKind::Model if self.may_configure() => Some(Selection::ALL),
+            UniverseKind::Model if !self.models.is_none() => {
+                return Err(AgentApiError::rejected(
+                    "name an operation to find the models that you can ask with model_call: generate, decide, image or transcribe",
+                ));
+            }
+            UniverseKind::Model => None,
         };
-        selection
-            .filter(|selection| !selection.is_none())
-            .ok_or_else(|| {
-                AgentApiError::rejected("your configuration doesn't allow to look these up")
-            })
+        looked_up(selection)
     }
+
+    /// The models that it can ask with `model_call`.
+    pub(super) fn callable_models(&self) -> Result<Selection, AgentApiError> {
+        looked_up(Some(self.models.clone()))
+    }
+
+    /// Whether it writes configurations, for its children or itself, which name a model.
+    pub(super) fn may_configure(&self) -> bool {
+        self.agents
+            .as_ref()
+            .is_some_and(|agents| agents.configure || agents.configure_self)
+    }
+}
+
+/// A selection that has something in it.
+fn looked_up(selection: Option<Selection>) -> Result<Selection, AgentApiError> {
+    selection
+        .filter(|selection| !selection.is_none())
+        .ok_or_else(|| AgentApiError::rejected("your configuration doesn't allow to look these up"))
 }
 
 #[derive(Debug)]
@@ -739,11 +763,19 @@ impl GatewayAgentApi {
         caller: &AgentCaller,
         args: UniverseListArgs,
     ) -> Result<UniverseListOutput, AgentApiError> {
-        let allowed = caller.lookup(args.kind)?;
+        let (allowed, found) = match args.operation {
+            Some(operation) => {
+                let allowed = caller.callable_models()?;
+                let found = self.callable_models(&allowed, operation).await?;
+                (allowed, found)
+            }
+            None => (
+                caller.lookup(args.kind)?,
+                self.universe_entries(args.kind).await?,
+            ),
+        };
         let query = args.query.map(|query| query.to_lowercase());
-        let mut entries: Vec<_> = self
-            .universe_entries(args.kind)
-            .await?
+        let mut entries: Vec<_> = found
             .into_iter()
             .filter(|entry| {
                 allowed.contains(&entry.id)
@@ -839,26 +871,16 @@ impl GatewayAgentApi {
                 );
             }
             UniverseKind::Model => {
-                entries.extend(self.usable_models().await?.into_iter().map(|model| {
-                    UniverseEntry {
-                        id: model_id(&model),
-                        name: Some(model.display_name),
-                        description: None,
-                        details: None,
-                    }
-                }));
+                let listed = self
+                    .list_models(api::ModelListParams {
+                        selectable_only: true,
+                        ..Default::default()
+                    })
+                    .await?;
+                entries.extend(listed.models.into_iter().map(model_entry));
             }
         }
         Ok(entries)
-    }
-
-    async fn usable_models(&self) -> Result<Vec<api::ModelView>, AgentApiError> {
-        Ok(self
-            .list_models(api::ModelListParams {
-                selectable_only: true,
-            })
-            .await?
-            .models)
     }
 
     async fn read_universe(
@@ -867,7 +889,8 @@ impl GatewayAgentApi {
         args: UniverseReadArgs,
     ) -> Result<UniverseReadOutput, AgentApiError> {
         let UniverseReadArgs { kind, id } = args;
-        if !caller.lookup(kind)?.contains(&id) {
+        // For a model, it depends on the use what the caller may see.
+        if kind != UniverseKind::Model && !caller.lookup(kind)?.contains(&id) {
             return Err(AgentApiError::rejected(format!(
                 "that {} is not on the list in your configuration",
                 word(kind).replace('_', " ")
@@ -960,27 +983,7 @@ impl GatewayAgentApi {
                     "updated_at_ms": workspace.updated_at_ms,
                 })
             }
-            UniverseKind::Model => {
-                let model = self
-                    .usable_models()
-                    .await?
-                    .into_iter()
-                    .find(|model| model_id(model) == id)
-                    .ok_or_else(|| AgentApiError::not_found(format!("model not found: {id}")))?;
-                json!({
-                    "name": model.display_name,
-                    // As it goes into a configuration.
-                    "model": {
-                        "providerId": model.provider_id,
-                        "apiKind": model.api_kind,
-                        "model": model.model,
-                    },
-                    "capabilities": model.capabilities,
-                    "input_types": model.input_types,
-                    "released_at": model.released_at,
-                    "pricing": model.pricing,
-                })
-            }
+            UniverseKind::Model => self.read_model_for(caller, &id).await?,
         };
         Ok(UniverseReadOutput { kind, id, value })
     }
@@ -990,12 +993,8 @@ fn refused(error: tools::ToolError) -> AgentApiError {
     AgentApiError::invalid_request(error.to_string())
 }
 
-fn model_id(model: &api::ModelView) -> String {
-    format!("{}/{}/{}", model.provider_id, model.api_kind, model.model)
-}
-
 /// How a plain enum is spelled on the wire.
-fn word(value: impl serde::Serialize) -> String {
+pub(super) fn word(value: impl serde::Serialize) -> String {
     match serde_json::to_value(value) {
         Ok(Value::String(word)) => word,
         _ => "unknown".to_owned(),
@@ -1240,6 +1239,8 @@ mod tests {
         struct Policies {
             agents: Option<AgentsConfig>,
             universe: Option<UniverseConfig>,
+            #[serde(default)]
+            models: Selection,
         }
         let policies: Policies = serde_json::from_value(config).unwrap();
         AgentCaller {
@@ -1247,6 +1248,7 @@ mod tests {
             run_id: RunId::new(1),
             agents: policies.agents,
             universe: policies.universe,
+            models: policies.models,
             environment: environment.map(|id| SessionEnvironment {
                 environment_id: id.to_owned(),
                 directory: None,
@@ -1290,6 +1292,29 @@ mod tests {
         all.check_environment(Some("any")).unwrap();
         all.check_profile("any").unwrap();
         assert_eq!(all.lookup(UniverseKind::Model).unwrap(), Selection::ALL);
+    }
+
+    #[test]
+    fn models_are_looked_up_for_a_configuration_or_for_a_call() {
+        let nobody = caller(json!({}), None);
+        assert!(nobody.lookup(UniverseKind::Model).is_err());
+        assert!(nobody.callable_models().is_err());
+
+        let asks = caller(json!({ "models": ["a/openai:images/b"] }), None);
+        let refusal = asks.lookup(UniverseKind::Model).unwrap_err().message;
+        assert!(refusal.contains("name an operation"), "{refusal}");
+        assert!(
+            asks.callable_models()
+                .unwrap()
+                .contains("a/openai:images/b")
+        );
+
+        let configures = caller(json!({ "agents": { "configure_self": true } }), None);
+        assert_eq!(
+            configures.lookup(UniverseKind::Model).unwrap(),
+            Selection::ALL
+        );
+        assert!(configures.callable_models().is_err());
     }
 
     #[test]

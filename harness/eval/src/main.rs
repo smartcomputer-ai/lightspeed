@@ -1374,7 +1374,7 @@ mod tests {
                 blob_ref: "sha256:entry".to_owned(),
                 mime: None,
                 provider_kind: None,
-                media_handle: None,
+                media_ref: None,
             },
             origin: None,
             provenance_ref: None,

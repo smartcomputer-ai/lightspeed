@@ -362,11 +362,25 @@ impl ResolvedModel {
         self.visibility() == Visibility::Hidden
     }
 
-    /// Why the model may not be used under `api_kind`, if it may not:
-    /// `denied`, then the provider's deny list, then its allow list, then
-    /// explicit lack of tool support on an agent kind. Unknown tool support
-    /// is assumed present; `hidden` never refuses.
-    pub fn refusal(&self, api_kind: &str) -> Option<ModelRefusal> {
+    /// The input types that `usage` can send this model; unknown when nothing describes
+    /// what it reads.
+    pub fn input_types(&self, usage: ModelUse) -> Option<BTreeSet<InputType>> {
+        let known = self.facts.input.as_ref()?;
+        Some(
+            usage
+                .input_types()
+                .iter()
+                .copied()
+                .filter(|input| known.contains(input))
+                .collect(),
+        )
+    }
+
+    /// Why the model may not be put to `usage`, if it may not: `denied`,
+    /// then the provider's deny list, then its allow list, then explicit lack
+    /// of tool support for an agent run. Unknown tool support is assumed
+    /// present; `hidden` never refuses.
+    pub fn refusal(&self, usage: ModelUse) -> Option<ModelRefusal> {
         if self.visibility() == Visibility::Denied {
             return Some(ModelRefusal {
                 cause: RefusalCause::Denied,
@@ -390,7 +404,7 @@ impl ResolvedModel {
             }
             ProviderPolicyOutcome::Allowed => {}
         }
-        if self.facts.tools == Some(false) && ModelUse::for_api_kind(api_kind) == ModelUse::Agent {
+        if self.facts.tools == Some(false) && usage == ModelUse::Agent {
             return Some(ModelRefusal {
                 cause: RefusalCause::NoToolSupport,
                 reason: None,

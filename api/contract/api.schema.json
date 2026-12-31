@@ -62,6 +62,9 @@
         "model": {
           "$ref": "#/definitions/AgentModel"
         },
+        "models": {
+          "$ref": "#/definitions/Selection"
+        },
         "tools": {
           "$ref": "#/definitions/Tools"
         },
@@ -151,6 +154,26 @@
         {
           "const": "modelNotAllowed",
           "description": "The deployment does not allow this model: it is denied, outside its\nprovider's allow list or inside its deny list, or, for an agent run,\ndeclares no tool support. `modelRefusal` says which and why.",
+          "type": "string"
+        },
+        {
+          "const": "modelAnswerRefused",
+          "description": "The model declined to answer a direct call.",
+          "type": "string"
+        },
+        {
+          "const": "modelAnswerTruncated",
+          "description": "The answer to a direct call was cut off at its length limit. `partialText` has\nwhat arrived.",
+          "type": "string"
+        },
+        {
+          "const": "modelAnswerInvalid",
+          "description": "The answer to a direct call doesn't have the form that was asked for.",
+          "type": "string"
+        },
+        {
+          "const": "modelUnavailable",
+          "description": "The provider of a directly called model isn't set up, can't be reached or\nfailed. The same call may work later.",
           "type": "string"
         },
         {
@@ -245,6 +268,14 @@
             }
           ],
           "description": "Omitted, the session keeps the universe's default model from its start."
+        },
+        "models": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Selection"
+            }
+          ],
+          "description": "Models that it can ask one question at a time with `model_call`, by the IDs that\n`universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent."
         },
         "tools": {
           "allOf": [
@@ -610,6 +641,14 @@
           ],
           "description": "Omitted, the session keeps the universe's default model from its start."
         },
+        "models": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Selection"
+            }
+          ],
+          "description": "Models that it can ask one question at a time with `model_call`, by the IDs that\n`universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent."
+        },
         "profileId": {
           "$ref": "#/definitions/ProfileId"
         },
@@ -751,6 +790,14 @@
             }
           ],
           "description": "Omitted, the session keeps the universe's default model from its start."
+        },
+        "models": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/Selection"
+            }
+          ],
+          "description": "Models that it can ask one question at a time with `model_call`, by the IDs that\n`universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent."
         },
         "profileId": {
           "$ref": "#/definitions/ProfileId"
@@ -923,26 +970,6 @@
           ]
         }
       },
-      "type": "object"
-    },
-    "AttachmentSourceView": {
-      "description": "Descriptive source, independent of the attachment's immutable content identity.",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "id",
-        "path"
-      ],
       "type": "object"
     },
     "Attribution": {
@@ -1220,6 +1247,7 @@
     "BlobReadParams": {
       "properties": {
         "blobRef": {
+          "description": "The blob's hash as `sha256:` with 64 hex characters, or the reference that agents\nwrite in their answers, such as `ref:3f9a2c1d4e7b5a60/report.pdf`. Of a reference,\nonly the 16 characters count.",
           "type": "string"
         }
       },
@@ -3736,8 +3764,8 @@
         "blobRef": {
           "type": "string"
         },
-        "mediaHandle": {
-          "description": "The model-facing name of provider-native media (an admitted image or\nPDF): `media:` plus the first twelve hex characters of `blobRef`.\nThe model writes it as a URL (`![…](media:3f9a2c1d4e7b)`) to refer to\nmedia it was shown; resolve it against the media of the same session.\nAbsent for text and other content.",
+        "mediaRef": {
+          "description": "What the model calls an image or a PDF that it was shown: `ref:` plus the first 16\nhex characters of `blobRef`. The model writes it as a URL\n(`![…](ref:3f9a2c1d4e7b5a60/photo.png)`), and `blobs/read` takes it too.\nAbsent for text and other content.",
           "type": [
             "string",
             "null"
@@ -10858,6 +10886,13 @@
           ],
           "description": "Present for modelNotAllowed: which model was refused, and why."
         },
+        "partialText": {
+          "description": "Present for modelAnswerRefused, modelAnswerTruncated and modelAnswerInvalid if the\nmodel wrote some text.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "status": {
           "format": "uint16",
           "maximum": 65535,
@@ -12331,6 +12366,23 @@
         }
       ]
     },
+    "ModelAnswer": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ModelYesNoAnswer"
+        },
+        {
+          "$ref": "#/definitions/ModelChoiceAnswer"
+        },
+        {
+          "$ref": "#/definitions/ModelScoreAnswer"
+        },
+        {
+          "$ref": "#/definitions/ModelRefusedAnswer"
+        }
+      ],
+      "description": "The answer to one question. Probabilities are absent if the provider gives none."
+    },
     "ModelApiKindView": {
       "description": "One agent API kind and the reasoning effort values its adapter can send.\nThe union over its models, not a claim about any one model.",
       "properties": {
@@ -12348,6 +12400,183 @@
       "required": [
         "apiKind"
       ],
+      "type": "object"
+    },
+    "ModelCallParams": {
+      "description": "One question to a model, without an agent or a session.",
+      "oneOf": [
+        {
+          "description": "Writes text, or JSON that satisfies a schema.",
+          "properties": {
+            "input": {
+              "$ref": "#/definitions/ModelGenerateInput"
+            },
+            "model": {
+              "$ref": "#/definitions/ModelConfig"
+            },
+            "operation": {
+              "const": "generate",
+              "type": "string"
+            },
+            "options": {
+              "additionalProperties": true,
+              "description": "Settings of this model, as `optionsSchema` of `models/read` describes them. Their\nnames are the model's own and not in camelCase. One that it doesn't have is refused.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "operation",
+            "input",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answers bounded questions with probabilities.",
+          "properties": {
+            "input": {
+              "$ref": "#/definitions/ModelDecideInput"
+            },
+            "model": {
+              "$ref": "#/definitions/ModelConfig"
+            },
+            "operation": {
+              "const": "decide",
+              "type": "string"
+            },
+            "options": {
+              "additionalProperties": true,
+              "description": "Settings of this model, as `optionsSchema` of `models/read` describes them. Their\nnames are the model's own and not in camelCase. One that it doesn't have is refused.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "operation",
+            "input",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Makes images, or edits those that are given.",
+          "properties": {
+            "input": {
+              "$ref": "#/definitions/ModelImageInput"
+            },
+            "model": {
+              "$ref": "#/definitions/ModelConfig"
+            },
+            "operation": {
+              "const": "image",
+              "type": "string"
+            },
+            "options": {
+              "additionalProperties": true,
+              "description": "Settings of this model, as `optionsSchema` of `models/read` describes them. Their\nnames are the model's own and not in camelCase. One that it doesn't have is refused.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "operation",
+            "input",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Turns speech into text. At most 25 MiB and ten minutes.",
+          "properties": {
+            "input": {
+              "$ref": "#/definitions/ModelTranscribeInput"
+            },
+            "model": {
+              "$ref": "#/definitions/ModelConfig"
+            },
+            "operation": {
+              "const": "transcribe",
+              "type": "string"
+            },
+            "options": {
+              "additionalProperties": true,
+              "description": "Settings of this model, as `optionsSchema` of `models/read` describes them. Their\nnames are the model's own and not in camelCase. One that it doesn't have is refused.",
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "operation",
+            "input",
+            "model"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/ModelConfig"
+        },
+        "options": {
+          "additionalProperties": true,
+          "description": "Settings of this model, as `optionsSchema` of `models/read` describes them. Their\nnames are the model's own and not in camelCase. One that it doesn't have is refused.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    },
+    "ModelCallResponse": {
+      "description": "The complete answer: one field for its operation, and what the provider counted.",
+      "properties": {
+        "answers": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ModelAnswer"
+          },
+          "description": "From `decide`, by the name of the question.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "images": {
+          "description": "From `image`.",
+          "items": {
+            "$ref": "#/definitions/ModelImage"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "json": {
+          "description": "From `generate` with a schema, which it satisfies."
+        },
+        "text": {
+          "description": "From `transcribe`, and from `generate` without a schema.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "usage": {
+          "description": "As the provider reports it, in its own words."
+        }
+      },
       "type": "object"
     },
     "ModelCapabilitiesView": {
@@ -12394,7 +12623,7 @@
       "description": "One key of a catalog `models` mapping after every file is applied.\nFields are the catalog file's; an absent field is unknown.",
       "properties": {
         "apiKinds": {
-          "description": "Absent means every API kind of the provider.",
+          "description": "Absent means every API kind of the provider, and empty that no API kind\nserves the model, which is then never listed.",
           "items": {
             "type": "string"
           },
@@ -12665,6 +12894,27 @@
       ],
       "type": "string"
     },
+    "ModelChoiceAnswer": {
+      "properties": {
+        "choice": {
+          "type": "string"
+        },
+        "probabilities": {
+          "additionalProperties": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "choice"
+      ],
+      "type": "object"
+    },
     "ModelConfig": {
       "properties": {
         "apiKind": {
@@ -12681,6 +12931,53 @@
         "providerId",
         "apiKind",
         "model"
+      ],
+      "type": "object"
+    },
+    "ModelContent": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "items": {
+            "$ref": "#/definitions/ModelContentPart"
+          },
+          "type": "array"
+        }
+      ],
+      "description": "Text, or a list of parts in the order the model sees them."
+    },
+    "ModelContentPart": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ModelTextPart"
+        },
+        {
+          "$ref": "#/definitions/ModelJsonPart"
+        },
+        {
+          "$ref": "#/definitions/ModelFile"
+        }
+      ]
+    },
+    "ModelDecideInput": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "$ref": "#/definitions/ModelContent"
+        },
+        "questions": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ModelQuestion"
+          },
+          "description": "Up to 100, each by a name of the caller's choice, which its answer has too.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "content",
+        "questions"
       ],
       "type": "object"
     },
@@ -12809,20 +13106,164 @@
       ],
       "type": "string"
     },
+    "ModelFile": {
+      "additionalProperties": false,
+      "description": "A stored file: an image, a PDF or text, and audio for `transcribe`. Upload it with\n`blobs/upload` or `blobs/put` first. It is sent to the provider of the model.",
+      "properties": {
+        "blobRef": {
+          "type": "string"
+        },
+        "mediaType": {
+          "description": "Only needed for a type that the first bytes don't show.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "blobRef"
+      ],
+      "type": "object"
+    },
+    "ModelGenerateInput": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "$ref": "#/definitions/ModelContent"
+        },
+        "instructions": {
+          "description": "What to do with the content.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema": {
+          "additionalProperties": true,
+          "description": "JSON Schema of the answer. The response then has `json` instead of `text`.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "type": "object"
+    },
+    "ModelImage": {
+      "description": "An image that the model made. Download it with `blobs/read`. Like every blob that nothing\nuses, it is removed after a while.",
+      "properties": {
+        "blobRef": {
+          "type": "string"
+        },
+        "bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mediaType": {
+          "type": "string"
+        },
+        "name": {
+          "description": "A suggestion, such as `image-1.png`.",
+          "type": "string"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blobRef",
+        "mediaType",
+        "name",
+        "bytes",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "ModelImageInput": {
+      "additionalProperties": false,
+      "properties": {
+        "images": {
+          "description": "Images to edit or to follow, at most 16.",
+          "items": {
+            "$ref": "#/definitions/ModelFile"
+          },
+          "type": "array"
+        },
+        "mask": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelFile"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "PNG of the size of the first image. Its transparent parts are what may change. Not\nevery model takes one."
+        },
+        "prompt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "type": "object"
+    },
     "ModelInputType": {
       "description": "An input type a model accepts.",
       "enum": [
         "text",
         "image",
-        "pdf"
+        "pdf",
+        "audio"
       ],
       "type": "string"
+    },
+    "ModelJsonPart": {
+      "additionalProperties": false,
+      "properties": {
+        "json": true
+      },
+      "required": [
+        "json"
+      ],
+      "type": "object"
     },
     "ModelListParams": {
       "description": "Direct provider model discovery. Results may be served from a brief\nprocess-local cache; clients refresh by calling this method.",
       "properties": {
+        "operation": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelOperation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "List the models that can be called for this operation. Without it, the list has\nwhat a session configuration or a model default can name: models that run agents,\nand models that transcribe."
+        },
         "selectableOnly": {
-          "description": "Omit models the catalog marks hidden. Models that cannot be used\n(denied, outside their provider's allow list or inside its deny list,\nand on agent API kinds those without tool support) are omitted from\nevery listing.",
+          "description": "Omit models the catalog marks hidden, also with an `operation`. Otherwise they are\nlisted with their `visibility`. Models that cannot be used are\nomitted from every listing: those that are denied, outside their\nprovider's allow list or inside its deny list, and, unless `operation`\nis given, those without tool support that would have to run an agent.",
           "type": "boolean"
         }
       },
@@ -12853,6 +13294,31 @@
         }
       },
       "type": "object"
+    },
+    "ModelOperation": {
+      "description": "What a direct call asks of a model. Each API kind serves one operation.",
+      "oneOf": [
+        {
+          "const": "generate",
+          "description": "Text, or JSON that satisfies a schema.",
+          "type": "string"
+        },
+        {
+          "const": "decide",
+          "description": "Bounded questions, answered with probabilities.",
+          "type": "string"
+        },
+        {
+          "const": "image",
+          "description": "Making and editing images.",
+          "type": "string"
+        },
+        {
+          "const": "transcribe",
+          "description": "Speech to text.",
+          "type": "string"
+        }
+      ]
     },
     "ModelOptions": {
       "additionalProperties": false,
@@ -13061,6 +13527,115 @@
       ],
       "type": "object"
     },
+    "ModelQuestion": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "question": {
+              "type": "string"
+            },
+            "type": {
+              "const": "yesNo",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "choices": {
+              "additionalProperties": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": "2 to 255 names to choose from, each with what it means or null. Offer a way\nout, such as `other`.",
+              "type": "object"
+            },
+            "question": {
+              "type": "string"
+            },
+            "type": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question",
+            "choices"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "levels": {
+              "description": "2 to 10, from the lowest to the highest.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "question": {
+              "type": "string"
+            },
+            "type": {
+              "const": "score",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "question",
+            "levels"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ModelReadParams": {
+      "description": "Names one model of `models/list`.",
+      "properties": {
+        "apiKind": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "providerId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "providerId",
+        "apiKind",
+        "model"
+      ],
+      "type": "object"
+    },
+    "ModelReadResponse": {
+      "properties": {
+        "model": {
+          "$ref": "#/definitions/ModelView"
+        },
+        "optionsSchema": {
+          "description": "JSON Schema of the `options` that a direct call of this model takes."
+        }
+      },
+      "required": [
+        "model",
+        "optionsSchema"
+      ],
+      "type": "object"
+    },
     "ModelRefusalCause": {
       "description": "Why the deployment refuses a model, in the order checked.",
       "oneOf": [
@@ -13117,6 +13692,43 @@
       ],
       "type": "object"
     },
+    "ModelRefusedAnswer": {
+      "description": "The model declined this question. The other answers stay valid.",
+      "properties": {
+        "refused": {
+          "description": "Always true.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "refused"
+      ],
+      "type": "object"
+    },
+    "ModelScoreAnswer": {
+      "properties": {
+        "probabilities": {
+          "description": "In the order of the levels.",
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "score": {
+          "description": "The average level weighted by probability, counted from 0.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "score"
+      ],
+      "type": "object"
+    },
     "ModelSettingDefaultsView": {
       "description": "Defaults the model's catalog entry gives for settings a session and run\nleave unset. Each is omitted when the catalog gives none.",
       "properties": {
@@ -13152,6 +13764,44 @@
         "provider"
       ],
       "type": "string"
+    },
+    "ModelTextPart": {
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ModelTranscribeInput": {
+      "additionalProperties": false,
+      "properties": {
+        "audio": {
+          "$ref": "#/definitions/ModelFile"
+        },
+        "language": {
+          "description": "Such as `de`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "description": "Context that helps with names and terms.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "audio"
+      ],
+      "type": "object"
     },
     "ModelView": {
       "description": "A model route returned directly by a provider API.",
@@ -13194,7 +13844,7 @@
           "type": "integer"
         },
         "inputTypes": {
-          "description": "Input types the model accepts, in the order text, image, pdf. Omitted\nwhen unknown, which is not the same as text only: media for such a\nmodel is sent as its API kind's defaults allow.",
+          "description": "Input types the model accepts through this API kind, in the order text,\nimage, pdf, audio. Omitted when unknown, which is not the same as text\nonly: media for such a model is sent as its API kind's defaults allow.",
           "items": {
             "$ref": "#/definitions/ModelInputType"
           },
@@ -13205,6 +13855,14 @@
         },
         "model": {
           "type": "string"
+        },
+        "operation": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ModelOperation"
+            }
+          ],
+          "description": "What a direct call through this API kind does. Models that `generate`\nalso run agents, unless `tools` is false."
         },
         "pricing": {
           "anyOf": [
@@ -13237,7 +13895,7 @@
           "description": "Where the listing came from. Always `provider`: the catalog describes\nlisted models and never adds one."
         },
         "tools": {
-          "description": "Whether the model supports tool calling. Omitted when unknown, which\ncounts as supported. Never false on an agent API kind: such models are\nnot listed there.",
+          "description": "Whether the model supports tool calling. Omitted when unknown, which\ncounts as supported. A model without it can't run an agent, and is only\nlisted for an `operation`.",
           "type": [
             "boolean",
             "null"
@@ -13249,7 +13907,7 @@
               "$ref": "#/definitions/ModelVisibility"
             }
           ],
-          "description": "`hidden` models appear only in listings without `selectableOnly`; a\nhidden model can still be named."
+          "description": "`hidden` models are not recommended, such as older ones. They appear\nonly in listings without `selectableOnly`, and can still be named."
         },
         "visibilityReason": {
           "description": "The operator's reason for the visibility, when given.",
@@ -13262,6 +13920,7 @@
       "required": [
         "providerId",
         "apiKind",
+        "operation",
         "model",
         "displayName",
         "capabilities",
@@ -13285,6 +13944,19 @@
           "type": "string"
         }
       ]
+    },
+    "ModelYesNoAnswer": {
+      "properties": {
+        "probability": {
+          "description": "Of yes.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "probability"
+      ],
+      "type": "object"
     },
     "PollCursorSpec": {
       "description": "Dedupe discipline of a poll: an id set for unordered feeds, a watermark\nfor ordered ones.",
@@ -16640,13 +17312,6 @@
         {
           "description": "One tool call finished. `output_bytes` is the size of the\nmodel-visible text the tool produced before the runtime's projection\nbudget was applied, absent for synthetic results; `truncated` is true\nwhen that budget cut it.",
           "properties": {
-            "attachments": {
-              "description": "Files the call linked. Media it supplied arrives as context entries.",
-              "items": {
-                "$ref": "#/definitions/ToolAttachmentView"
-              },
-              "type": "array"
-            },
             "batchId": {
               "type": "string"
             },
@@ -18467,44 +19132,6 @@
       ],
       "type": "object"
     },
-    "ToolAttachmentView": {
-      "description": "A file a completed tool call supplied, linked by name rather than shown to the\nmodel. Media a call supplied is in `media` on the call and in context entries.",
-      "properties": {
-        "blobRef": {
-          "description": "Full immutable blob identity; read through the universe-scoped blob API.",
-          "type": "string"
-        },
-        "handle": {
-          "description": "Model-facing alias, resolved against recorded attachments.",
-          "type": "string"
-        },
-        "mime": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "name": {
-          "type": "string"
-        },
-        "source": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/AttachmentSourceView"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "handle",
-        "blobRef",
-        "name"
-      ],
-      "type": "object"
-    },
     "ToolBatchView": {
       "properties": {
         "calls": {
@@ -18652,10 +19279,6 @@
         "blobRef": {
           "type": "string"
         },
-        "handle": {
-          "description": "`media:` plus the first twelve hex characters of `blobRef`; what the\nmodel calls this item.",
-          "type": "string"
-        },
         "kind": {
           "$ref": "#/definitions/MediaKind"
         },
@@ -18670,7 +19293,6 @@
         }
       },
       "required": [
-        "handle",
         "blobRef",
         "mime",
         "kind"
@@ -18691,13 +19313,6 @@
         },
         "argumentsRef": {
           "type": "string"
-        },
-        "attachments": {
-          "description": "Files the call linked, which the model does not get as input. Media it supplied\nis in `media`.",
-          "items": {
-            "$ref": "#/definitions/ToolAttachmentView"
-          },
-          "type": "array"
         },
         "callId": {
           "type": "string"

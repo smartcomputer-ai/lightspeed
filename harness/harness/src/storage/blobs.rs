@@ -1,6 +1,6 @@
 //! Content-addressed blob storage contract.
 
-use crate::BlobRef;
+use crate::{BlobRef, content_refs::RefStart};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
@@ -333,6 +333,14 @@ pub trait BlobStore: Send + Sync {
 
     async fn stat_blob(&self, blob_ref: &BlobRef) -> Result<BlobInfo, BlobStoreError>;
 
+    /// The blobs whose hash starts like this, at most two: a second one already says that
+    /// the reference is ambiguous.
+    async fn blobs_starting_with(&self, _start: &RefStart) -> Result<Vec<BlobRef>, BlobStoreError> {
+        Err(BlobStoreError::Store {
+            message: "references are unsupported by this store".into(),
+        })
+    }
+
     async fn read_text(&self, blob_ref: &BlobRef) -> Result<String, BlobStoreError> {
         let bytes = self.read_bytes(blob_ref).await?;
         String::from_utf8(bytes).map_err(|error| BlobStoreError::Store {
@@ -468,6 +476,10 @@ where
 
     async fn stat_blob(&self, blob_ref: &BlobRef) -> Result<BlobInfo, BlobStoreError> {
         self.as_ref().stat_blob(blob_ref).await
+    }
+
+    async fn blobs_starting_with(&self, start: &RefStart) -> Result<Vec<BlobRef>, BlobStoreError> {
+        self.as_ref().blobs_starting_with(start).await
     }
 }
 
@@ -689,6 +701,17 @@ impl BlobStore for InMemoryBlobStore {
             .expect("blob store lock poisoned")
             .bytes_by_ref
             .contains_key(blob_ref))
+    }
+
+    async fn blobs_starting_with(&self, start: &RefStart) -> Result<Vec<BlobRef>, BlobStoreError> {
+        let inner = self.inner.read().expect("blob store lock poisoned");
+        Ok(inner
+            .bytes_by_ref
+            .keys()
+            .filter(|blob_ref| start.matches(blob_ref))
+            .take(2)
+            .cloned()
+            .collect())
     }
 
     async fn stat_blob(&self, blob_ref: &BlobRef) -> Result<BlobInfo, BlobStoreError> {

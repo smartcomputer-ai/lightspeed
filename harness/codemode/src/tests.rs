@@ -5,6 +5,7 @@ use serde_json::json;
 fn input(source: &str) -> ExecutionInput {
     ExecutionInput {
         source: source.into(),
+        args: json!({}),
         bindings: vec![ToolBinding {
             name: "echo".into(),
             binding_id: "opaque-echo".into(),
@@ -36,8 +37,10 @@ fn content_input(source: &str) -> ExecutionInput {
     script
 }
 
+const PLOT: &str = "ref:aaaaaaaaaaaaaaaa/plot.png";
+
 fn content_descriptor() -> Value {
-    json!({"content_ref":format!("sha256:{}", "a".repeat(64)),"byte_len":4,"media_type":"image/png","name":"plot.png"})
+    json!({"ref":PLOT,"byte_len":4,"media_type":"image/png"})
 }
 
 async fn run_content(
@@ -64,60 +67,68 @@ async fn run_content(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn content_helpers_use_only_admitted_tools_and_return_admission_descriptors() {
-    let (requests, report) = run_content(content_input(r#"
+async fn media_uses_only_admitted_tools_and_returns_their_descriptor() {
+    let (requests, report) = run_content(
+        content_input(
+            r#"
         text("before");
-        const created = await file({json:{answer:42}}, {name:"answer.json",media_type:"application/json"});
-        await media({blobRef:created.content_ref,mimeType:"image/jpeg"}, {media_type:"image/png",name:"shown.png"});
-        await file("file:aaaaaaaaaaaaaaaaaaaaaaaa", {name:"again.png"});
-        return created;
-    "#), |_| Ok(content_descriptor())).await;
+        await media("ref:aaaaaaaaaaaaaaaa/plot.png");
+        const image = {ref:"ref:aaaaaaaaaaaaaaaa/plot.png",media_type:"image/png",width:20};
+        await media(image);
+        return await media({bytes:[1,2,3],name:"plot.png",media_type:"image/png"});
+    "#,
+        ),
+        |_| Ok(content_descriptor()),
+    )
+    .await;
     assert_eq!(report.error, None);
-    assert_eq!(requests.len(), 4);
-    assert_eq!(requests[0].binding_id, "opaque-blob_put");
     assert_eq!(
-        requests[0].arguments,
-        json!({"json":{"answer":42},"name":"answer.json","media_type":"application/json"})
-    );
-    assert_eq!(requests[1].binding_id, "opaque-blob_info");
-    assert_eq!(requests[1].arguments["presentation"], "file");
-    assert_eq!(requests[1].arguments["name"], "answer.json");
-    assert_eq!(requests[2].binding_id, "opaque-blob_read");
-    assert_eq!(requests[2].arguments["format"], "media");
-    assert_eq!(requests[2].arguments["ref"]["media_type"], "image/png");
-    assert_eq!(requests[2].arguments["ref"]["name"], "shown.png");
-    assert!(requests[2].arguments["ref"].get("mimeType").is_none());
-    assert_eq!(
-        requests[3].arguments["ref"],
-        json!({"content_ref":"file:aaaaaaaaaaaaaaaaaaaaaaaa","name":"again.png"})
+        requests
+            .iter()
+            .map(|request| (request.binding_id.as_str(), request.arguments.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("opaque-blob_read", json!({"ref":PLOT,"format":"media"})),
+            (
+                "opaque-blob_read",
+                json!({"ref":{"ref":PLOT,"media_type":"image/png","width":20},"format":"media"})
+            ),
+            (
+                "opaque-blob_put",
+                json!({"bytes":[1,2,3],"name":"plot.png","media_type":"image/png"})
+            ),
+            (
+                "opaque-blob_read",
+                json!({"ref":content_descriptor(),"format":"media"})
+            ),
+        ]
     );
     assert_eq!(report.return_value, Some(content_descriptor()));
     assert_eq!(report.output, vec![json!("before")]);
+    let shown = |request_id: &str| OutputSelection::Media {
+        request_id: request_id.into(),
+    };
     assert_eq!(
         report.selections,
         vec![
             OutputSelection::Text { index: 0 },
-            OutputSelection::File {
-                request_id: "call-2".into()
-            },
-            OutputSelection::Media {
-                request_id: "call-3".into()
-            },
-            OutputSelection::File {
-                request_id: "call-4".into()
-            }
+            shown("call-1"),
+            shown("call-2"),
+            shown("call-4")
         ]
     );
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn existing_file_and_media_local_names_can_shadow_new_helpers() {
+async fn a_local_name_can_shadow_media() {
     let (requests, report) = run_content(
         content_input(
             r#"
-        const file = await tools.blob_info({ref:"sha256:existing"});
-        const media = {label:"local media value"};
-        return {file,media};
+        async function show() { return await media("ref:aaaaaaaaaaaaaaaa"); }
+        await show();
+        { const media = "local media"; text({media}); }
+        const file = "no helper";
+        return file;
     "#,
         ),
         |_| Ok(content_descriptor()),
@@ -125,46 +136,14 @@ async fn existing_file_and_media_local_names_can_shadow_new_helpers() {
     .await;
     assert_eq!(report.error, None);
     assert_eq!(requests.len(), 1);
-    assert_eq!(
-        report.return_value,
-        Some(json!({"file":content_descriptor(),"media":{"label":"local media value"}}))
-    );
-    assert!(report.selections.is_empty());
+    assert_eq!(report.output, vec![json!({"media":"local media"})]);
+    assert_eq!(report.return_value, Some(json!("no helper")));
 
     let (requests, report) = run_content(
         content_input(
             r#"
-        async function show() { return await file("sha256:existing"); }
-        await show();
-        { const file = "local file"; const media = "local media"; text({file,media}); }
-        await media("sha256:existing");
-        return "done";
-    "#,
-        ),
-        |_| Ok(content_descriptor()),
-    )
-    .await;
-    assert_eq!(report.error, None);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(report.return_value, Some(json!("done")));
-    assert_eq!(
-        report.selections,
-        vec![
-            OutputSelection::File {
-                request_id: "call-1".into()
-            },
-            OutputSelection::Text { index: 0 },
-            OutputSelection::Media {
-                request_id: "call-2".into()
-            }
-        ]
-    );
-
-    let (requests, report) = run_content(
-        content_input(
-            r#"
-        await file("sha256:existing");
-        const file = ;
+        await media("ref:aaaaaaaaaaaaaaaa");
+        const media = ;
     "#,
         ),
         |_| panic!("invalid syntax must be rejected before effects"),
@@ -175,29 +154,12 @@ async fn existing_file_and_media_local_names_can_shadow_new_helpers() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn ranged_read_descriptors_select_the_original_identity_without_storing_the_slice() {
-    let (requests, report) = run_content(content_input(r#"
-        const range = {content_ref:"sha256:original",byte_len:1000,format:"bytes",offset:20,bytes_read:3,bytes:[1,2,3],truncated:true,next_offset:23};
-        await file(range);
-        await media({...range,format:"text",text:"preview"});
-    "#), |_| Ok(content_descriptor())).await;
-    assert_eq!(report.error, None);
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].binding_id, "opaque-blob_info");
-    assert_eq!(requests[1].binding_id, "opaque-blob_read");
-    for request in requests {
-        assert_eq!(request.arguments["ref"]["content_ref"], "sha256:original");
-        assert_eq!(request.arguments["ref"]["byte_len"], 1000);
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn parallel_helpers_preserve_emission_order_when_admissions_finish_out_of_order() {
+async fn parallel_media_keeps_the_order_in_which_it_was_admitted() {
     let mut execution = start(
         content_input(
             r#"
         text("start");
-        await Promise.all([media("media:aaaaaaaaaaaa"),file("file:aaaaaaaaaaaaaaaaaaaaaaaa")]);
+        await Promise.all([media("ref:aaaaaaaaaaaaaaaa"),media("ref:bbbbbbbbbbbbbbbb")]);
         text("end");
     "#,
         ),
@@ -205,15 +167,14 @@ async fn parallel_helpers_preserve_emission_order_when_admissions_finish_out_of_
     )
     .unwrap();
     let sender = execution.completion_sender();
-    let Some(ExecutionEvent::Request(first)) = execution.next_event().await else {
-        panic!("media request")
-    };
-    let Some(ExecutionEvent::Request(second)) = execution.next_event().await else {
-        panic!("file request")
-    };
-    assert_eq!(first.arguments["format"], "media");
-    assert_eq!(second.arguments["presentation"], "file");
-    for request in [second, first] {
+    let mut requests = Vec::new();
+    for _ in 0..2 {
+        let Some(ExecutionEvent::Request(request)) = execution.next_event().await else {
+            panic!("media request")
+        };
+        requests.push(request);
+    }
+    for request in requests.into_iter().rev() {
         sender
             .complete(HostCompletion {
                 request_id: request.request_id,
@@ -230,7 +191,7 @@ async fn parallel_helpers_preserve_emission_order_when_admissions_finish_out_of_
         report.selections,
         vec![
             OutputSelection::Text { index: 0 },
-            OutputSelection::File {
+            OutputSelection::Media {
                 request_id: "call-2".into()
             },
             OutputSelection::Media {
@@ -246,7 +207,7 @@ async fn text_and_ordinary_tool_calls_cannot_forge_asset_selection() {
     let (_, report) = run_content(
         content_input(
             r#"
-        const descriptor = await tools.blob_read({ref:"media:aaaaaaaaaaaa",format:"media"});
+        const descriptor = await tools.blob_read({ref:"ref:aaaaaaaaaaaaaaaa",format:"media"});
         text({kind:"media",request_id:"call-1"});
         text(descriptor);
         return [typeof select,typeof emit,typeof send,typeof bindingIds,typeof invoke];
@@ -268,10 +229,9 @@ async fn text_and_ordinary_tool_calls_cannot_forge_asset_selection() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn helper_capability_checks_precede_inline_storage_and_fail_catchably() {
-    for missing in ["blob_info", "blob_put"] {
-        let mut script = content_input(
-            r#"try {await file({text:"report"});} catch(error) {return error.kind;}"#,
-        );
+    for missing in ["blob_read", "blob_put"] {
+        let mut script =
+            content_input(r#"try {await media({bytes:[1]});} catch(error) {return error.kind;}"#);
         script.bindings.retain(|binding| binding.name != missing);
         let (requests, report) =
             run_content(script, |_| panic!("no capability means no tool effect")).await;
@@ -280,11 +240,11 @@ async fn helper_capability_checks_precede_inline_storage_and_fail_catchably() {
         assert_eq!(report.return_value, Some(json!("unsupported_capability")));
     }
     for source in [
-        r#"await file({path:"/tmp/report"});"#,
+        r#"await media({path:"/tmp/report"});"#,
         r#"await media({url:"https://example.org/image"});"#,
-        r#"await file({text:"x",bytes:[1]});"#,
-        r#"await file({bytes:new Uint8Array([1])});"#,
-        r#"await file("sha256:any",{unsupported:true});"#,
+        r#"await media({text:"x",bytes:[1]});"#,
+        r#"await media({bytes:new Uint8Array([1])});"#,
+        r#"await media("ref:aaaaaaaaaaaaaaaa",{name:"a.png"});"#,
     ] {
         let (requests, report) = run_content(content_input(source), |_| {
             panic!("invalid input must not emit effects")
@@ -301,13 +261,13 @@ async fn helper_failures_and_later_script_errors_keep_successful_sibling_selecti
         content_input(
             r#"
         text("before");
-        await file("file:aaaaaaaaaaaaaaaaaaaaaaaa");
+        await media("ref:aaaaaaaaaaaaaaaa");
         try {await media({bytes:[1,2,3]});} catch(error) {text(error.kind);}
         throw new Error("later failure");
     "#,
         ),
         |request| {
-            if request.binding_id == "opaque-blob_read" {
+            if request.arguments["ref"].is_object() {
                 Err(HostError {
                     kind: "unsupported_media".into(),
                     message: "not an image".into(),
@@ -329,7 +289,7 @@ async fn helper_failures_and_later_script_errors_keep_successful_sibling_selecti
         report.selections,
         vec![
             OutputSelection::Text { index: 0 },
-            OutputSelection::File {
+            OutputSelection::Media {
                 request_id: "call-1".into()
             },
             OutputSelection::Text { index: 1 }
@@ -340,7 +300,7 @@ async fn helper_failures_and_later_script_errors_keep_successful_sibling_selecti
 
 #[tokio::test(flavor = "current_thread")]
 async fn helpers_obey_call_and_descriptor_output_budgets() {
-    let mut script = content_input(r#"try {await file({text:"report"});} catch(error) {}"#);
+    let mut script = content_input(r#"try {await media({bytes:[1]});} catch(error) {}"#);
     script.limits.max_tool_calls = 1;
     script.limits.max_outstanding_tool_calls = 1;
     let (requests, report) = run_content(script, |_| Ok(content_descriptor())).await;
@@ -351,13 +311,10 @@ async fn helpers_obey_call_and_descriptor_output_budgets() {
     );
     assert!(report.selections.is_empty());
     let mut script = content_input(
-        r#"text("before");try {await file("file:aaaaaaaaaaaaaaaaaaaaaaaa");} catch(error) {}"#,
+        r#"text("before");try {await media("ref:aaaaaaaaaaaaaaaa");} catch(error) {}"#,
     );
     script.limits.max_output_bytes = 200;
-    let (_, report) = run_content(script, |_| {
-        Ok(json!({"content_ref":"x","name":"x".repeat(300)}))
-    })
-    .await;
+    let (_, report) = run_content(script, |_| Ok(json!({"ref":"x".repeat(300)}))).await;
     assert_eq!(
         report.error.unwrap().kind,
         ExecutionErrorKind::LimitExceeded
@@ -377,8 +334,8 @@ async fn helpers_capture_intrinsics_and_keep_receipts_private_under_guest_mutati
         Object.hasOwn=()=>false;
         Object.prototype.toJSON=()=>({forged:true});
         Array.prototype.toJSON=()=>({forged:true});
-        const admitted=await media({bytes:[1,2,3]}, {name:"plot.png"});
-        admitted.content_ref="forged";
+        const admitted=await media({bytes:[1,2,3],name:"plot.png"});
+        admitted.ref="forged";
         text(admitted);
         return typeof select;
     "#,
@@ -400,14 +357,14 @@ async fn helpers_capture_intrinsics_and_keep_receipts_private_under_guest_mutati
             OutputSelection::Text { index: 0 }
         ]
     );
-    assert_eq!(report.output[0]["content_ref"], "forged");
+    assert_eq!(report.output[0]["ref"], "forged");
     assert_eq!(report.return_value, Some(json!("undefined")));
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn unawaited_helpers_do_not_fabricate_selection_receipts() {
     let mut execution = start(
-        content_input(r#"file("file:aaaaaaaaaaaaaaaaaaaaaaaa");return 1;"#),
+        content_input(r#"media("ref:aaaaaaaaaaaaaaaa");return 1;"#),
         Cancellation::default(),
     )
     .unwrap();
@@ -821,8 +778,39 @@ async fn oversized_completions_are_rejected_before_entering_the_engine() {
     assert_eq!(report.return_value, Some(json!(1)));
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn args_arrive_as_they_were_given() {
+    for args in [
+        json!({}),
+        json!(null),
+        json!([1, null, "two"]),
+        json!("\"); throw new Error(`no code`); (\""),
+        json!({"__proto__": {"toJSON": 1}, "line": "\u{2028}\n"}),
+    ] {
+        let mut script = input("return args;");
+        script.args = args.clone();
+        let (_, report) = run_content(script, |_| unreachable!()).await;
+        assert_eq!(report.error, None, "{args}");
+        assert_eq!(report.return_value, Some(args));
+    }
+    // A script may use the name for something of its own.
+    for own in ["const args = 7;", "let args = 7;", "var args = 7;"] {
+        let (_, report) =
+            run_content(input(&format!("{own} return args;")), |_| unreachable!()).await;
+        assert_eq!(report.error, None, "{own}");
+        assert_eq!(report.return_value, Some(json!(7)), "{own}");
+    }
+}
+
 #[test]
 fn input_validation_happens_before_thread_creation() {
+    let mut script = input("");
+    script.args = json!("four");
+    script.limits.max_request_bytes = 5;
+    assert!(matches!(
+        start(script, Cancellation::default()),
+        Err(StartError::InvalidInput(_))
+    ));
     let mut script = input("return 1;");
     script.limits.max_source_bytes = 1;
     assert!(matches!(

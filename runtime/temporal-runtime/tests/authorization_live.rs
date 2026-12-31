@@ -450,6 +450,12 @@ async fn resource_http_profiles_binary_ownership_and_watch() -> anyhow::Result<(
             let downloaded = http.get(&blob_url).bearer_auth(PLATFORM_TOKEN).send().await?;
             assert_eq!(downloaded.status(), StatusCode::OK);
             assert_eq!(downloaded.headers()["content-type"], "application/octet-stream");
+            assert_eq!(downloaded.headers()["etag"], format!("\"{blob_ref}\""));
+            let short = harness::content_refs::written_ref(&blob_ref, None, None);
+            let found = http.get(format!("{universe_url}/blobs/{short}%2Freport.bin/content"))
+                .bearer_auth(PLATFORM_TOKEN).send().await?;
+            assert_eq!(found.headers()["etag"], format!("\"{blob_ref}\""));
+            assert_eq!(found.bytes().await?.as_ref(), bytes.as_slice());
             assert_eq!(downloaded.content_length(), Some(bytes.len() as u64));
             assert_eq!(downloaded.bytes().await?.as_ref(), bytes.as_slice());
             resource_problem(http.get(format!("{base}/api/v1/universes/{other_handle}/blobs/{blob_ref}/content"))

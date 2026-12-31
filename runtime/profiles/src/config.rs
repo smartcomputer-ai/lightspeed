@@ -68,6 +68,7 @@ pub fn resolve_config(
                 ..agents
             }),
             universe: config.universe,
+            models: config.models,
             tools: Tools {
                 code_mode: config.tools.code_mode.map(|code_mode| {
                     let defaults = CodeModeConfig::default();
@@ -141,6 +142,7 @@ pub fn validate_config(config: &AgentConfig) -> Result<(), ProfileError> {
         validate_selection("universe.mcpServers", mcp_servers)?;
         validate_selection("universe.workspaces", workspaces)?;
     }
+    validate_selection("models", &config.models)?;
     validate_tools(&config.tools, config.model.as_ref())
 }
 
@@ -436,6 +438,7 @@ mod tests {
                 "mcpServers": ["linear", "notion"],
                 "agents": {"profiles": ["tester"], "installed": "all", "maxDepth": 1},
                 "universe": {"environments": "all", "workspaces": ["notes"]},
+                "models": ["openai/openai:decisions/gpt-6-luna"],
                 "tools": {"webFetch": true, "webSearch": {"allowedDomains": ["a.com"], "blockedDomains": ["b.com"]},
                           "timers": true, "codeMode": {"timeoutMs": 600_000, "maxToolCalls": 1024}},
             }),
@@ -506,6 +509,7 @@ mod tests {
                 json!({"universe": {"workspaces": ["a", "a"]}}),
                 "universe.workspaces names a twice",
             ),
+            (json!({"models": ["a", "a"]}), "models names a twice"),
             (attached(&["notes"]), "absolute"),
             (attached(&[""]), "absolute"),
             (attached(&["/notes/"]), "absolute"),

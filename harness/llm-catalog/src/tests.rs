@@ -1,6 +1,16 @@
 use super::*;
 
-const AGENT_KIND: &str = "openai:completions";
+const EVERY_API_KIND: [&str; 8] = [
+    "openai:responses",
+    "openai:completions",
+    "anthropic:messages",
+    "openai:decisions",
+    "openrouter:decisions",
+    "openai:images",
+    "openrouter:images",
+    "openai:audio-transcriptions",
+];
+const TRANSCRIPTION_API_KIND: &str = "openai:audio-transcriptions";
 
 fn catalog(files: &[&str]) -> ModelCatalog {
     let names: Vec<String> = (0..files.len())
@@ -208,7 +218,7 @@ fn entry_values_are_checked_where_they_are_written() {
             4,
         ),
         (
-            "version: 1\nmodels:\n  zeta-1:\n    input: [text, audio]\n",
+            "version: 1\nmodels:\n  zeta-1:\n    input: [text, video]\n",
             4,
         ),
         (
@@ -230,7 +240,7 @@ fn entry_values_are_checked_where_they_are_written() {
         ),
         ("version: 1\nproviders:\n  \"ac me\": {}\n", 3),
         (
-            "version: 1\nproviders:\n  acme:\n    models:\n      zeta-1: { apiKinds: [\"openai:images\"] }\n",
+            "version: 1\nproviders:\n  acme:\n    models:\n      zeta-1: { apiKinds: [\"openai:embeddings\"] }\n",
             5,
         ),
         (
@@ -287,7 +297,7 @@ fn provider_ids_follow_the_vault_rules() {
     let site = catalog(&["version: 1\nproviders:\n  Acme.EU/gw+1:\n    deny: [zeta-1]\n"]);
     assert!(
         site.resolve("acme.eu/GW+1", "zeta-1", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_some()
     );
     for bad in [
@@ -582,13 +592,13 @@ providers:
 "]);
     let refusal = site
         .resolve("acme", "zeta-1", None)
-        .refusal(AGENT_KIND)
+        .refusal(ModelUse::Agent)
         .expect("denied");
     assert_eq!(refusal.cause, RefusalCause::Denied);
     assert_eq!(refusal.reason.as_deref(), Some("Superseded; use zeta-2."));
     assert!(
         site.resolve("other", "zeta-1", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
 }
@@ -600,7 +610,7 @@ fn deny_list_refuses_with_the_pattern() {
     ]);
     let refusal = site
         .resolve("openrouter", "deepseek/deepseek-v4-pro:free", None)
-        .refusal(AGENT_KIND)
+        .refusal(ModelUse::Agent)
         .expect("denied by pattern");
     assert_eq!(
         refusal.cause,
@@ -610,7 +620,7 @@ fn deny_list_refuses_with_the_pattern() {
     );
     assert!(
         site.resolve("openrouter", "deepseek/deepseek-v4-pro", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
 }
@@ -620,23 +630,23 @@ fn outside_allow_list_is_refused() {
     let site = catalog(&["version: 1\nproviders:\n  acme:\n    allow: [zeta-1, \"omega-*\"]\n"]);
     assert!(
         site.resolve("acme", "zeta-1-2026-01-01", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
     assert!(
         site.resolve("acme", "omega-large", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
     assert_eq!(
         site.resolve("acme", "zeta-2", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .map(|refusal| refusal.cause),
         Some(RefusalCause::NotInAllowList)
     );
     assert!(
         site.resolve("other", "zeta-2", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
 }
@@ -648,7 +658,7 @@ fn deny_beats_allow() {
     ]);
     assert_eq!(
         site.resolve("acme", "zeta-1", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .map(|refusal| refusal.cause),
         Some(RefusalCause::InDenyList {
             pattern: "zeta-1".to_owned()
@@ -663,34 +673,69 @@ fn a_later_file_replaces_allow_and_deny_separately() {
     let site = catalog(&[first, second]);
     assert!(
         site.resolve("acme", "zeta-1", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_none()
     );
     assert!(
         site.resolve("acme", "zeta-2", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .is_some()
     );
     assert_eq!(
         site.resolve("acme", "omega-1", None)
-            .refusal(AGENT_KIND)
+            .refusal(ModelUse::Agent)
             .map(|refusal| refusal.cause),
         Some(RefusalCause::NotInAllowList)
     );
 }
 
 #[test]
-fn tools_false_refuses_agent_kinds_only() {
+fn a_model_without_tools_is_refused_for_agents_only() {
     let site = catalog(&["version: 1\nmodels:\n  zeta-1: { tools: false }\n"]);
     let resolved = site.resolve("acme", "zeta-1", None);
-    for kind in AGENT_API_KINDS {
-        assert_eq!(
-            resolved.refusal(kind).map(|refusal| refusal.cause),
-            Some(RefusalCause::NoToolSupport),
-            "{kind}"
-        );
+    assert_eq!(
+        resolved
+            .refusal(ModelUse::Agent)
+            .map(|refusal| refusal.cause),
+        Some(RefusalCause::NoToolSupport)
+    );
+    for usage in ModelUse::CALLS {
+        assert!(resolved.refusal(usage).is_none(), "{usage:?}");
     }
-    assert!(resolved.refusal(TRANSCRIPTION_API_KIND).is_none());
+}
+
+#[test]
+fn each_api_kind_serves_one_operation() {
+    assert_eq!(
+        ModelUse::CALLS.map(ModelUse::api_kinds).concat(),
+        EVERY_API_KIND
+    );
+    assert_eq!(ModelUse::of_call("openai:images"), Some(ModelUse::Image));
+    assert_eq!(ModelUse::of_call("openai:embeddings"), None);
+    assert_eq!(ModelUse::Agent.api_kinds(), ModelUse::Generate.api_kinds());
+}
+
+#[test]
+fn input_types_are_those_that_the_use_can_send() {
+    let site = catalog(&["version: 1\nmodels:\n  zeta-1: { input: [text, pdf, audio, image] }\n"]);
+    let input = |model, usage| {
+        site.resolve("acme", model, None)
+            .input_types(usage)
+            .map(|types| types.iter().map(|input| input.as_str()).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        input("zeta-1", ModelUse::Generate),
+        Some(vec!["text", "image", "pdf"])
+    );
+    assert_eq!(
+        input("zeta-1", ModelUse::Decide),
+        Some(vec!["text", "image"])
+    );
+    assert_eq!(
+        input("zeta-1", ModelUse::Transcribe),
+        Some(vec!["text", "audio"])
+    );
+    assert_eq!(input("zeta-2", ModelUse::Generate), None);
 }
 
 #[test]
@@ -698,7 +743,7 @@ fn unknown_tool_support_is_allowed() {
     let site = catalog(&["version: 1\nmodels:\n  zeta-1: { name: Zeta }\n"]);
     let resolved = site.resolve("acme", "zeta-1", None);
     assert_eq!(resolved.facts.tools, None);
-    assert!(resolved.refusal(AGENT_KIND).is_none());
+    assert!(resolved.refusal(ModelUse::Agent).is_none());
 }
 
 #[test]
@@ -707,7 +752,7 @@ fn hidden_never_refuses() {
     let resolved = site.resolve("acme", "zeta-1", None);
     assert!(resolved.is_hidden());
     assert_eq!(resolved.visibility_reason(), Some("Old"));
-    assert!(resolved.refusal(AGENT_KIND).is_none());
+    assert!(resolved.refusal(ModelUse::Agent).is_none());
 }
 
 #[test]
@@ -735,6 +780,16 @@ fn absent_api_kinds_list_under_every_provider_kind() {
             .listed_under(&provider_kinds),
         provider_kinds
     );
+}
+
+#[test]
+fn no_api_kinds_list_a_model_nowhere_but_refuse_nothing() {
+    let site = catalog(&[
+        "version: 1\nproviders:\n  acme:\n    models:\n      zeta-1: { apiKinds: [] }\n",
+    ]);
+    let resolved = site.resolve("acme", "zeta-1", None);
+    assert!(resolved.listed_under(&strings(&EVERY_API_KIND)).is_empty());
+    assert!(resolved.refusal(ModelUse::Agent).is_none());
 }
 
 #[test]
@@ -875,41 +930,101 @@ fn builtin_entries_have_facts_and_valid_defaults() {
 }
 
 #[test]
-fn builtin_hides_non_generation_openai_families() {
-    let builtin = ModelCatalog::builtin();
-    let provider_kinds = strings(&[
-        "openai:responses",
-        "openai:completions",
-        TRANSCRIPTION_API_KIND,
+fn api_kinds_for_every_openai_model_offer_no_other_models_to_agents() {
+    let site = catalog(&[
+        "version: 1\nproviders:\n  openai:\n    models:\n      \"*\": { apiKinds: [\"openai:responses\"] }\n",
     ]);
+    let offered = |model: &str| {
+        let resolved = site.resolve("openai", model, None);
+        assert_eq!(
+            resolved.listed_under(&strings(&EVERY_API_KIND)),
+            strings(&["openai:responses"]),
+            "{model}"
+        );
+        !resolved.is_hidden() && resolved.refusal(ModelUse::Agent).is_none()
+    };
+    for model in [
+        "text-embedding-3-large",
+        "omni-moderation-2024-09-26",
+        "tts-1",
+        "tts-1-hd-1106",
+        "gpt-4o-mini-tts-2025-12-15",
+        "gpt-realtime-2.1-mini",
+        "gpt-live-1.2",
+        "gpt-live-transcribe",
+        "gpt-audio-1.5",
+        "gpt-image-2",
+        "gpt-image-2.6-flare",
+        "gpt-image-3",
+        "gpt-transcribe",
+        "whisper-1",
+        "sora-2",
+    ] {
+        assert!(!offered(model), "{model}");
+    }
+    for model in ["gpt-6.2-sol", "gpt-6-luna", "custom-fine-tune"] {
+        assert!(offered(model), "{model}");
+    }
+}
+
+#[test]
+fn builtin_lists_openai_models_under_the_apis_that_serve_them() {
+    let builtin = ModelCatalog::builtin();
+    let listed = |model: &str| {
+        let resolved = builtin.resolve("openai", model, None);
+        (
+            resolved.listed_under(&strings(&EVERY_API_KIND)),
+            resolved.is_hidden(),
+        )
+    };
     for model in [
         "text-embedding-3-large",
         "omni-moderation-latest",
-        "gpt-image-1",
         "chatgpt-image-latest",
         "sora-2",
-        "whisper-1",
         "tts-1",
         "gpt-realtime",
         "gpt-live-transcribe",
+        "gpt-audio-1.5",
         "computer-use-preview",
-        "gpt-4o-search-preview",
-        "gpt-5-search-api",
         "o3-deep-research",
-        "gpt-4o-mini-transcribe",
         "gpt-4o-mini-tts",
         "dall-e-3",
     ] {
-        let resolved = builtin.resolve("openai", model, None);
-        let agent_listed = resolved
-            .listed_under(&provider_kinds)
-            .iter()
-            .any(|kind| kind != TRANSCRIPTION_API_KIND);
-        assert!(
-            resolved.is_hidden() || !agent_listed,
-            "{model} is offered as a shown agent model"
+        assert_eq!(listed(model).0, strings(&[]), "{model}");
+    }
+    for (model, hidden) in [
+        ("gpt-image-1", true),
+        ("gpt-image-2-2026-04-21", true),
+        ("gpt-image-2.5-flare-2026-09-08", true),
+        ("gpt-image-2.6-flare", false),
+        ("gpt-image-3", false),
+    ] {
+        assert_eq!(
+            listed(model),
+            (strings(&["openai:images"]), hidden),
+            "{model}"
         );
     }
+    for model in ["gpt-4o-search-preview", "gpt-5-search-api"] {
+        assert_eq!(
+            listed(model),
+            (strings(&["openai:completions"]), true),
+            "{model}"
+        );
+    }
+    assert_eq!(
+        listed("gpt-6-luna"),
+        (strings(&["openai:responses", "openai:decisions"]), false)
+    );
+    assert_eq!(
+        listed("gpt-6-luna-healthcare").0,
+        strings(&["openai:responses"])
+    );
+    assert_eq!(
+        listed("custom-fine-tune").0,
+        strings(&["openai:responses", "openai:completions"])
+    );
     for model in [
         "gpt-6.2-sol",
         "gpt-6-luna-2026-07-01",
@@ -918,7 +1033,7 @@ fn builtin_hides_non_generation_openai_families() {
     ] {
         let resolved = builtin.resolve("openai", model, None);
         assert!(!resolved.is_hidden(), "{model}");
-        assert!(resolved.refusal("openai:responses").is_none(), "{model}");
+        assert!(resolved.refusal(ModelUse::Agent).is_none(), "{model}");
     }
 }
 
@@ -1048,7 +1163,7 @@ fn builtin_lists_openai_gpt_6_for_agents_through_responses_only() {
             "{model}"
         );
         // Naming it on Chat Completions is not refused.
-        assert!(resolved.refusal("openai:completions").is_none(), "{model}");
+        assert!(resolved.refusal(ModelUse::Agent).is_none(), "{model}");
     }
     assert_eq!(
         builtin
@@ -1077,7 +1192,7 @@ fn builtin_hides_superseded_openai_models_but_keeps_them_usable() {
     ] {
         let resolved = builtin.resolve("openai", model, None);
         assert!(resolved.is_hidden(), "{model}");
-        assert!(resolved.refusal("openai:responses").is_none(), "{model}");
+        assert!(resolved.refusal(ModelUse::Agent).is_none(), "{model}");
     }
     assert!(
         builtin
@@ -1165,6 +1280,36 @@ fn builtin_hides_older_families_on_every_provider() {
 }
 
 #[test]
+fn builtin_offers_a_few_decision_models_and_says_why_not_the_others() {
+    let builtin = ModelCatalog::builtin();
+    for model in [
+        "celeris/celeris-1.1-decision",
+        "cloudflare/clef-2",
+        "google/gemini-decision-2",
+        "liquid/d1.3",
+        "microsoft/microsoft-decision-1.1",
+        "nace-ai/drex-max-v2",
+        "nvidia/nemotron-3.5-decision-8b",
+        "perplexity/guardian-1-decider",
+        "respan/span-02",
+        "typesafe/jev-1.16",
+        // One that nobody has tried yet.
+        "somebody/new-decider",
+    ] {
+        assert!(
+            !builtin.resolve("openrouter", model, None).is_hidden(),
+            "{model}"
+        );
+    }
+    for model in ["typesafe/jev-1.14", "morph/prism", "baseten/bison-1"] {
+        let resolved = builtin.resolve("openrouter", model, None);
+        assert!(resolved.is_hidden(), "{model}");
+        assert!(resolved.visibility_reason().is_some(), "{model}");
+        assert!(resolved.refusal(ModelUse::Decide).is_none(), "{model}");
+    }
+}
+
+#[test]
 fn builtin_hides_openrouter_variants_aliases_and_routers() {
     let builtin = ModelCatalog::builtin();
     for model in [
@@ -1176,7 +1321,7 @@ fn builtin_hides_openrouter_variants_aliases_and_routers() {
     ] {
         let resolved = builtin.resolve("openrouter", model, None);
         assert!(resolved.is_hidden(), "{model}");
-        assert!(resolved.refusal("openai:completions").is_none(), "{model}");
+        assert!(resolved.refusal(ModelUse::Agent).is_none(), "{model}");
     }
     // Only OpenRouter's: another provider's ids are not read this way.
     assert!(
@@ -1189,11 +1334,7 @@ fn builtin_hides_openrouter_variants_aliases_and_routers() {
 #[test]
 fn builtin_lists_transcription_models_only_under_audio() {
     let builtin = ModelCatalog::builtin();
-    let provider_kinds = strings(&[
-        "openai:responses",
-        "openai:completions",
-        TRANSCRIPTION_API_KIND,
-    ]);
+    let provider_kinds = strings(&EVERY_API_KIND);
     for model in [
         "whisper-1",
         "gpt-transcribe",
@@ -1209,10 +1350,7 @@ fn builtin_lists_transcription_models_only_under_audio() {
         );
         // The older ones still transcribe, but pickers offer gpt-transcribe.
         assert_eq!(resolved.is_hidden(), model != "gpt-transcribe", "{model}");
-        assert!(
-            resolved.refusal(TRANSCRIPTION_API_KIND).is_none(),
-            "{model}"
-        );
+        assert!(resolved.refusal(ModelUse::Transcribe).is_none(), "{model}");
         assert_eq!(resolved.facts.reasoning_efforts, None, "{model}");
     }
     for model in [

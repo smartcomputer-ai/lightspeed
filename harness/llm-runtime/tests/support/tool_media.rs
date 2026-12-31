@@ -6,7 +6,8 @@ use harness::{
     BlobRef, ContextEntry, ContextEntryId, ContextEntryKind, ContextEntrySource,
     ContextMessageRole, FunctionToolSpec, RunId, ToolCallId, ToolExecutionSpec, ToolId, ToolKind,
     ToolParallelism, ToolSpec, TurnId,
-    media::{MediaKind, media_context_entry, media_handle, tool_media_line},
+    content_refs::RefStart,
+    media::{MediaKind, media_context_entry, tool_media_line},
     storage::{BlobStore, InMemoryBlobStore},
 };
 use serde_json::json;
@@ -33,22 +34,22 @@ impl ToolMediaSet {
             Self::ImagesAndPdf => {
                 "Please call the view_images tool once; it shows you two images and one PDF \
 document from our design review. Then tell me, in a short reply: the dominant color of image 1, \
-the dominant color of image 2, the number written in the PDF document, and the media handle \
-(it starts with media:) of the blue image so I can look it up."
+the dominant color of image 2, the number written in the PDF document, and the reference \
+(it starts with ref:) of the blue image so I can look it up."
             }
             Self::ImagesOnly => {
                 "Please call the view_images tool once; it shows you two images from our design \
 review. Then tell me, in a short reply: the dominant color of image 1, the dominant color of \
-image 2, and the media handle (it starts with media:) of the blue image so I can look it up."
+image 2, and the reference (it starts with ref:) of the blue image so I can look it up."
             }
             Self::PdfOnly => {
                 "Please call the view_images tool once; it shows you one PDF document from our \
 design review. Then tell me, in a short reply, the number written in the document and its media \
-handle (it starts with media:) so I can look it up."
+reference (it starts with ref:) so I can look it up."
             }
             Self::SingleImage => {
                 "Call view_images once, then tell me the dominant color of the image it shows \
-and the image's media handle (it starts with media:)."
+and the image's reference (it starts with ref:)."
             }
         }
     }
@@ -85,9 +86,9 @@ pub struct ToolMediaFixture {
     /// The tool result entry followed by its media entries.
     pub entries: Vec<ContextEntry>,
     pub set: ToolMediaSet,
-    pub red_handle: String,
-    pub blue_handle: String,
-    pub pdf_handle: String,
+    pub red_reference: String,
+    pub blue_reference: String,
+    pub pdf_reference: String,
 }
 
 /// The entries a tool activity commits for `call_id`: the visible result
@@ -217,14 +218,14 @@ pub async fn tool_media_entries_for(
     ToolMediaFixture {
         entries,
         set,
-        red_handle: media_handle(&red_ref),
-        blue_handle: media_handle(&blue_ref),
-        pdf_handle: media_handle(&pdf_ref),
+        red_reference: RefStart::of(&red_ref).to_string(),
+        blue_reference: RefStart::of(&blue_ref).to_string(),
+        pdf_reference: RefStart::of(&pdf_ref).to_string(),
     }
 }
 
 /// The model must have told the two images apart (red is image 1, so it is
-/// named first) and named the blue image by its handle; with a PDF in the
+/// named first) and named the blue image by its reference; with a PDF in the
 /// set it must also have read the number in it.
 pub fn assert_tool_media_answer(text: &str, fixture: &ToolMediaFixture) {
     let lower = text.to_lowercase();
@@ -232,9 +233,9 @@ pub fn assert_tool_media_answer(text: &str, fixture: &ToolMediaFixture) {
         ToolMediaSet::SingleImage => {
             assert!(lower.contains("red"), "the image is red: {text:?}");
             assert!(
-                lower.contains(&fixture.red_handle),
+                lower.contains(&fixture.red_reference),
                 "the answer should name the image by {}: {text:?}",
-                fixture.red_handle
+                fixture.red_reference
             );
         }
         ToolMediaSet::ImagesAndPdf | ToolMediaSet::ImagesOnly => {
@@ -249,16 +250,16 @@ pub fn assert_tool_media_answer(text: &str, fixture: &ToolMediaFixture) {
                 "image 1 is red and should be named first: {text:?}"
             );
             assert!(
-                lower.contains(&fixture.blue_handle),
+                lower.contains(&fixture.blue_reference),
                 "the answer should name the blue image by {}: {text:?}",
-                fixture.blue_handle
+                fixture.blue_reference
             );
         }
         ToolMediaSet::PdfOnly => {
             assert!(
-                lower.contains(&fixture.pdf_handle),
+                lower.contains(&fixture.pdf_reference),
                 "the answer should name the document by {}: {text:?}",
-                fixture.pdf_handle
+                fixture.pdf_reference
             );
         }
     }

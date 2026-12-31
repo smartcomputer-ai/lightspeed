@@ -133,16 +133,24 @@ pub struct ToolInvocationOutput {
     pub model_visible_text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ToolEffect>,
-    /// Immutable assets announced by this result. Media becomes native model
-    /// input; file references remain metadata for answer links.
+    /// Images and PDFs that the model sees after the result.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::attachments::Attachment>,
+    pub media: Vec<harness::media::MediaDescriptor>,
+    /// Content that the call stored or used. The session keeps it as long as the result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refs: Vec<harness::BlobRef>,
 }
 
 impl ToolInvocationOutput {
     pub fn with_media(mut self, media: Vec<harness::media::MediaDescriptor>) -> Self {
-        self.attachments
-            .extend(media.into_iter().map(crate::attachments::Attachment::Media));
+        self.refs
+            .extend(media.iter().map(|media| media.content_ref.clone()));
+        self.media.extend(media);
+        self
+    }
+
+    pub fn keeping(mut self, refs: impl IntoIterator<Item = harness::BlobRef>) -> Self {
+        self.refs.extend(refs);
         self
     }
 }
@@ -154,6 +162,13 @@ pub trait ToolRuntime: Send + Sync {
         tool_name: &ToolName,
         arguments: Value,
     ) -> ToolResult<ToolInvocationOutput>;
+}
+
+/// Keeps an explicit `null` apart from a missing field.
+pub(crate) fn present_json<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    <Value as serde::Deserialize>::deserialize(deserializer).map(Some)
 }
 
 pub(crate) fn decode_args<T>(arguments: Value) -> ToolResult<T>
@@ -179,6 +194,7 @@ where
         output_json,
         model_visible_text: model_visible_text.into(),
         effects: Vec::new(),
-        attachments: Vec::new(),
+        media: Vec::new(),
+        refs: Vec::new(),
     })
 }

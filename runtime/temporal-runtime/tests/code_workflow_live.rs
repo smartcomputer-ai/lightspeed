@@ -344,11 +344,8 @@ impl Fixture {
             anyhow::bail!("workflow has no resolved report: {snapshot:?}")
         };
         let model: Value = serde_json::from_slice(&self.store.read_bytes(&reference).await?)?;
-        let reference = BlobRef::parse(
-            model["report_ref"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("missing detailed report ref: {model}"))?,
-        )?;
+        let reference =
+            support::live::referenced(self.store.as_ref(), &model["report_ref"]).await?;
         let detail = serde_json::from_slice(&self.store.read_bytes(&reference).await?)?;
         Ok((model, detail))
     }
@@ -561,17 +558,16 @@ async fn admitted_code_tool_runs_on_separate_queue_and_returns_selected_output()
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_blob_tools_round_trip_descriptors_and_new_file_handles_with_retention()
--> anyhow::Result<()> {
+async fn code_blob_tools_round_trip_references_with_retention() -> anyhow::Result<()> {
     scenario(
         json!({"code": r#"
             const value = {message: "blob tools round trip", values: [1, 2, 3]};
             const stored = await tools.blob_put({json: value, name: "report.json", media_type: "application/json"});
             const direct = await tools.blob_read({ref: stored, format: "json"});
-            const file = await tools.blob_info({ref: stored, presentation: "file"});
-            const aliased = await tools.blob_read({ref: file.handle, format: "json"});
-            text({direct: direct.json, aliased: aliased.json});
-            return {content_ref: stored.content_ref, handle: file.handle, name: file.name};
+            const info = await tools.blob_info({ref: stored});
+            const again = await tools.blob_read({ref: info.ref, format: "json"});
+            text({direct: direct.json, again: again.json});
+            return info;
         "#}),
         api::CodeMode::default(),
         false,
@@ -581,23 +577,16 @@ async fn code_blob_tools_round_trip_descriptors_and_new_file_handles_with_retent
             let value = json!({"message":"blob tools round trip", "values":[1,2,3]});
             let bytes = serde_json::to_vec(&value)?;
             let body_ref = BlobRef::from_bytes(&bytes);
-            let file = harness::FileAttachment::new(
-                body_ref.clone(),
-                "report.json".into(),
-                Some("application/json".into()),
-            );
-            assert_eq!(model["output"], json!([{"direct":value, "aliased":value}]));
+            assert_eq!(model["output"], json!([{"direct":value, "again":value}]));
             assert_eq!(model["return_value"], json!({
-                "content_ref":body_ref, "handle":file.handle, "name":"report.json"
+                "ref":support::live::named(&bytes, "report.json"), "byte_len":bytes.len(),
+                "media_type":"application/json"
             }));
             assert_eq!(fixture.store.read_bytes(&body_ref).await?, bytes);
             let calls = detail["scope"]["calls"].as_object().expect("code calls");
             assert_eq!(calls.len(), 4, "blob effects do not create extra model turns");
-            assert_eq!(
-                calls["call-3"]["attachments"],
-                json!([harness::Attachment::File(file)])
-            );
-            let report_ref = BlobRef::parse(model["report_ref"].as_str().expect("report ref"))?;
+            let report_ref =
+                support::live::referenced(fixture.store.as_ref(), &model["report_ref"]).await?;
             for call in calls.values() {
                 assert_eq!(call["status"], "succeeded", "{call}");
                 let output_ref = BlobRef::parse(call["output_ref"].as_str().expect("call output"))?;
@@ -629,7 +618,7 @@ async fn assert_contains_edge(
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_media_and_file_helpers_select_outputs_without_promoting_intermediate_or_forged_media()
+async fn code_media_selects_outputs_without_promoting_intermediate_or_forged_media()
 -> anyhow::Result<()> {
     let selected_bytes = code_media::png(false);
     let hidden_bytes = code_media::png(true);
@@ -639,52 +628,67 @@ async fn code_media_and_file_helpers_select_outputs_without_promoting_intermedia
         const hidden = await tools.blob_put({{bytes: {hidden}, media_type: "image/png", name: "hidden.png"}});
         const unselected = await tools.blob_read({{ref: hidden, format: "media"}});
         text({{kind: "media", data: unselected}});
-        const selected = await media({{bytes: {selected}}}, {{name: "selected.png", media_type: "image/png"}});
-        const document = await file({{text: "persisted helper file"}}, {{name: "note.txt", media_type: "text/plain"}});
-        const later = await tools.blob_read({{ref: document.handle, format: "text"}});
+        const selected = await media({{bytes: {selected}, name: "selected.png", media_type: "image/png"}});
         text("after");
-        return {{text: later.text, media_ref: selected.content_ref, file_ref: document.content_ref}};
+        return selected;
     "#,
         hidden = json!(hidden_bytes),
         selected = json!(selected_bytes)
     );
-    scenario(json!({"code":code}), api::CodeMode::default(), false, move |fixture| async move {
-        let (model, detail) = fixture.completed().await?;
-        assert_eq!(model["status"], "succeeded", "{model}");
-        let media_ref = BlobRef::from_bytes(&selected_bytes);
-        let hidden_ref = BlobRef::from_bytes(&hidden_bytes);
-        let file_ref = BlobRef::from_bytes(b"persisted helper file");
-        assert_eq!(model["return_value"], json!({"text":"persisted helper file", "media_ref":media_ref, "file_ref":file_ref}));
-        let selected: Vec<harness::Attachment> = serde_json::from_value(model["attachments"].clone())?;
-        assert_eq!(selected.len(), 2);
-        assert!(matches!(&selected[0], harness::Attachment::Media(media) if media.content_ref == media_ref && media.name.as_deref() == Some("selected.png")));
-        assert!(matches!(&selected[1], harness::Attachment::File(file) if file.content_ref == file_ref && file.name == "note.txt"));
-        assert!(selected.iter().all(|attachment| attachment.content_ref() != &hidden_ref));
-        let output = model["output"].as_array().expect("ordered output");
-        assert_eq!(output.len(), 5);
-        assert_eq!(output[0], "before");
-        assert_eq!(output[1]["kind"], "media", "forged text remains ordinary JSON");
-        assert_eq!(output[1]["data"]["content_ref"], hidden_ref.as_str());
-        assert_eq!(output[2], serde_json::to_value(&selected[0])?);
-        assert_eq!(output[3], serde_json::to_value(&selected[1])?);
-        assert_eq!(output[4], "after");
-        let outer = fixture.outer_result().await?;
-        assert_eq!(outer.attachments, selected);
-        let native: Vec<_> = outer.model_visible_context_entries.iter()
-            .filter(|entry| harness::media::is_media_content(&entry.content)).collect();
-        assert_eq!(native.len(), 1);
-        assert_eq!(native[0].content.content_ref, media_ref);
-        assert_eq!(fixture.store.read_bytes(&file_ref).await?, b"persisted helper file");
-        assert!(detail["scope"]["calls"].as_object().unwrap().values().any(|call|
-            call["attachments"].as_array().is_some_and(|assets| assets.iter().any(|asset| asset["data"]["content_ref"] == hidden_ref.as_str()))));
-        Ok(())
-    }).await
+    scenario(
+        json!({"code":code}),
+        api::CodeMode::default(),
+        false,
+        move |fixture| async move {
+            let (model, detail) = fixture.completed().await?;
+            assert_eq!(model["status"], "succeeded", "{model}");
+            let media_ref = BlobRef::from_bytes(&selected_bytes);
+            let hidden_ref = BlobRef::from_bytes(&hidden_bytes);
+            let shown = json!({
+                "ref":support::live::named(&selected_bytes, "selected.png"),
+                "byte_len":selected_bytes.len(), "media_type":"image/png"
+            });
+            assert_eq!(model["return_value"]["ref"], shown["ref"]);
+            assert_eq!(model["media"], json!([shown["ref"]]));
+            let output = model["output"].as_array().expect("ordered output");
+            assert_eq!(output.len(), 4);
+            assert_eq!(output[0], "before");
+            assert_eq!(
+                output[1]["kind"], "media",
+                "forged text remains ordinary JSON"
+            );
+            assert_eq!(
+                output[1]["data"]["ref"],
+                support::live::named(&hidden_bytes, "hidden.png")
+            );
+            assert_eq!(output[2], shown);
+            assert_eq!(output[3], "after");
+            let outer = fixture.outer_result().await?;
+            let native: Vec<_> = outer
+                .model_visible_context_entries
+                .iter()
+                .filter(|entry| harness::media::is_media_content(&entry.content))
+                .collect();
+            assert_eq!(native.len(), 1);
+            assert_eq!(native[0].content.content_ref, media_ref);
+            assert!(
+                detail["scope"]["calls"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .any(|call| call["media"].as_array().is_some_and(|media| media
+                        .iter()
+                        .any(|media| media["content_ref"] == hidden_ref.as_str())))
+            );
+            Ok(())
+        },
+    )
+    .await
 }
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_media_helper_accepts_existing_descriptors_and_full_references() -> anyhow::Result<()>
-{
+async fn code_media_accepts_results_references_and_bytes() -> anyhow::Result<()> {
     let first_bytes = code_media::png(false);
     let second_bytes = code_media::png(true);
     let pdf = pdf_fixture("Selected native document");
@@ -694,40 +698,58 @@ async fn code_media_helper_accepts_existing_descriptors_and_full_references() ->
         const first = await tools.blob_put({{bytes:{first},media_type:"image/png",name:"first.png"}});
         const second = await tools.blob_put({{bytes:{second},media_type:"image/png"}});
         await media(first);
-        await media(second.content_ref, {{name:"second.png"}});
-        await media({{bytes:{pdf}}}, {{name:"brief.pdf",media_type:"application/pdf"}});
-        await file({{bytes:{download_only}}}, {{name:"download-only.pdf",media_type:"application/pdf"}});
-        return "selected";
+        await media(second.ref.split("/")[0] + "/second.png");
+        await media({{bytes:{pdf},name:"brief.pdf"}});
+        return await tools.blob_put({{bytes:{download_only},name:"download-only.pdf"}});
     "#,
         first = json!(first_bytes),
         second = json!(second_bytes),
         pdf = json!(pdf),
         download_only = json!(download_only)
     );
-    scenario(json!({"code":code}), api::CodeMode::default(), false, move |fixture| async move {
-        let (model, _) = fixture.completed().await?;
-        assert_eq!(model["status"], "succeeded", "{model}");
-        assert_eq!(model["return_value"], "selected");
-        let outer = fixture.outer_result().await?;
-        assert_eq!(outer.attachments.len(), 4);
-        assert!(matches!(&outer.attachments[0], harness::Attachment::Media(media) if media.content_ref == BlobRef::from_bytes(&first_bytes) && media.name.as_deref() == Some("first.png")));
-        assert!(matches!(&outer.attachments[1], harness::Attachment::Media(media) if media.content_ref == BlobRef::from_bytes(&second_bytes) && media.name.as_deref() == Some("second.png")));
-        assert_eq!(outer.model_visible_context_entries.iter().filter(|entry| harness::media::is_media_content(&entry.content)).count(), 3);
-        assert!(matches!(&outer.attachments[2], harness::Attachment::Media(media) if media.content_ref == BlobRef::from_bytes(&pdf) && media.kind == harness::media::MediaKind::Document));
-        assert!(matches!(&outer.attachments[3], harness::Attachment::File(file) if file.content_ref == BlobRef::from_bytes(&download_only) && file.name == "download-only.pdf"));
-        verify_selected_provider_input(&fixture, &pdf, &download_only).await?;
-        let run = wait_for_terminal_run(&fixture.api, &fixture.session_id, &fixture.run_id).await?;
-        let public = run.tool_batches.iter().flat_map(|batch| &batch.calls)
-            .find(|call| call.call_id == "code-call").expect("public completed code call");
-        assert_eq!(public.media.len(), 3);
-        let [download] = public.attachments.as_slice() else {
-            panic!("only the linked file is an attachment: {:?}", public.attachments);
-        };
-        assert_eq!(download.blob_ref, BlobRef::from_bytes(&download_only).as_str());
-        assert_eq!(download.name, "download-only.pdf");
-        assert!(download.handle.starts_with("file:"));
-        Ok(())
-    }).await
+    scenario(
+        json!({"code":code}),
+        api::CodeMode::default(),
+        false,
+        move |fixture| async move {
+            let (model, _) = fixture.completed().await?;
+            assert_eq!(model["status"], "succeeded", "{model}");
+            let named = support::live::named;
+            assert_eq!(
+                model["return_value"]["ref"],
+                named(&download_only, "download-only.pdf")
+            );
+            assert_eq!(
+                model["media"],
+                json!([
+                    named(&first_bytes, "first.png"),
+                    named(&second_bytes, "second.png"),
+                    named(&pdf, "brief.pdf")
+                ])
+            );
+            let outer = fixture.outer_result().await?;
+            assert_eq!(
+                outer
+                    .model_visible_context_entries
+                    .iter()
+                    .filter(|entry| harness::media::is_media_content(&entry.content))
+                    .count(),
+                3
+            );
+            verify_selected_provider_input(&fixture, &pdf, &download_only).await?;
+            let run =
+                wait_for_terminal_run(&fixture.api, &fixture.session_id, &fixture.run_id).await?;
+            let public = run
+                .tool_batches
+                .iter()
+                .flat_map(|batch| &batch.calls)
+                .find(|call| call.call_id == "code-call")
+                .expect("public completed code call");
+            assert_eq!(public.media.len(), 3);
+            Ok(())
+        },
+    )
+    .await
 }
 
 fn pdf_fixture(text: &str) -> Vec<u8> {
@@ -964,14 +986,14 @@ fn native_input_kinds<'a>(value: &'a Value, kinds: &mut Vec<&'a str>) {
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_selected_files_survive_a_failed_media_sibling_and_later_script_error()
+async fn code_stored_files_survive_a_failed_media_sibling_and_later_script_error()
 -> anyhow::Result<()> {
     scenario(
         json!({"code":r#"
         const completed = await Promise.allSettled([
-            file({text:"first retained file"}, {name:"first.txt"}),
-            media({text:"these bytes are not an image"}, {media_type:"image/png"}),
-            file({json:{ok:true}}, {name:"second.json",media_type:"application/json"})
+            tools.blob_put({text:"first retained file",name:"first.txt"}),
+            media({bytes:[1,2,3],media_type:"image/png"}),
+            tools.blob_put({json:{ok:true},name:"second.json"})
         ]);
         text(completed.map(item => item.status));
         throw new Error("stop after completed selections");
@@ -986,20 +1008,9 @@ async fn code_selected_files_survive_a_failed_media_sibling_and_later_script_err
                 model["output"].as_array().unwrap().last().unwrap(),
                 &json!(["fulfilled", "rejected", "fulfilled"])
             );
-            let outer = fixture.outer_result().await?;
-            assert_eq!(outer.attachments.len(), 2);
-            let mut names = outer
-                .attachments
-                .iter()
-                .map(|attachment| match attachment {
-                    harness::Attachment::File(file) => file.name.as_str(),
-                    _ => panic!("invalid media must never be selected"),
-                })
-                .collect::<Vec<_>>();
-            names.sort_unstable();
-            assert_eq!(names, ["first.txt", "second.json"]);
-            for file in &outer.attachments {
-                assert!(fixture.store.has_blob(file.content_ref()).await?);
+            assert!(model.get("media").is_none(), "{model}");
+            for bytes in [&b"first retained file"[..], br#"{"ok":true}"#] {
+                assert!(fixture.store.has_blob(&BlobRef::from_bytes(bytes)).await?);
             }
             assert_eq!(
                 detail["scope"]["calls"]
@@ -1018,20 +1029,20 @@ async fn code_selected_files_survive_a_failed_media_sibling_and_later_script_err
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires local Temporal and PostgreSQL; run serially"]
-async fn code_output_helpers_return_catchable_errors() -> anyhow::Result<()> {
+async fn code_media_errors_are_catchable() -> anyhow::Result<()> {
     let missing = BlobRef::from_bytes(b"missing helper input");
     let code = format!(
         r#"
         const rejected = [];
         for (const operation of [
             () => media({missing}),
-            () => file({missing}, {{name:"missing.txt"}})
+            () => media("ref:0123456789abcdef")
         ]) {{
             try {{ await operation(); rejected.push(false); }}
             catch (error) {{ rejected.push(!!error.message); }}
         }}
         text(rejected);
-        return {{media:typeof media,file:typeof file}};
+        return {{media:typeof media}};
     "#,
         missing = json!(missing)
     );
@@ -1043,11 +1054,8 @@ async fn code_output_helpers_return_catchable_errors() -> anyhow::Result<()> {
             let (model, detail) = fixture.completed().await?;
             assert_eq!(model["status"], "succeeded", "{model}");
             assert_eq!(model["output"], json!([[true, true]]));
-            assert_eq!(
-                model["return_value"],
-                json!({"media":"function","file":"function"})
-            );
-            assert!(fixture.outer_result().await?.attachments.is_empty());
+            assert_eq!(model["return_value"], json!({"media":"function"}));
+            assert!(model.get("media").is_none(), "{model}");
             let calls = detail["scope"]["calls"].as_object().unwrap();
             assert_eq!(calls.len(), 2);
             assert!(calls.values().all(|call| call["status"] == "failed"));

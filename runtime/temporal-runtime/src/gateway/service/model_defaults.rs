@@ -1,3 +1,6 @@
+use llm_catalog::ModelUse;
+use llm_runtime::calls::ModelRoute;
+
 use super::*;
 
 pub(super) fn map_store_error(error: store_pg::ModelDefaultsStoreError) -> AgentApiError {
@@ -96,20 +99,24 @@ impl GatewayAgentApi {
         self.model_discovery.admit(model, effort).await
     }
 
-    /// Admit a model selection named by its API kind string, the
-    /// transcription kind included: refused when the catalog does not allow
-    /// it for that use.
+    /// Admit a model for what `slot` uses it for: refused when the catalog
+    /// does not allow it.
     pub(super) async fn admit_model_config(
         &self,
+        slot: ModelDefaultSlot,
         model: &ModelConfig,
     ) -> Result<(), AgentApiError> {
+        let usage = match slot {
+            ModelDefaultSlot::AgentRun => ModelUse::Agent,
+            ModelDefaultSlot::SpeechToText => ModelUse::Transcribe,
+        };
+        let route = ModelRoute {
+            provider_id: model.provider_id.clone(),
+            api_kind: model.api_kind.clone(),
+            model: model.model.clone(),
+        };
         self.model_discovery
-            .resolve_route(
-                &model.provider_id,
-                &model.api_kind,
-                &model.model,
-                FactsLookup::CachedOnly,
-            )
+            .resolve_route(usage, &route, FactsLookup::CachedOnly)
             .await
             .map(drop)
     }

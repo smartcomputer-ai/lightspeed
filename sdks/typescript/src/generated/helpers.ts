@@ -38,6 +38,8 @@ export const CLIENT_HELPERS = {
   deleteProfile: "profiles/delete",
   listProfileRevisions: "profiles/revisions/list",
   listModels: "models/list",
+  readModel: "models/read",
+  callModel: "models/call",
   readModelDefaults: "models/defaults/read",
   createEnvironment: "environments/create",
   readEnvironment: "environments/read",
@@ -455,10 +457,28 @@ export abstract class LightspeedHelpers {
   /**
    * Discover available models
    *
-   * Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
+   * Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.
    */
   listModels(options: Api.ModelListParams & CallOptions = {}): Promise<Api.ModelListResponse> {
     return this.invoke("models/list", {  }, options);
+  }
+
+  /**
+   * Read a model
+   *
+   * Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.
+   */
+  readModel(options: Api.ModelReadParams & CallOptions): Promise<Api.ModelReadResponse> {
+    return this.invoke("models/read", {  }, options);
+  }
+
+  /**
+   * Ask a model
+   *
+   * Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.
+   */
+  callModel(options: Api.ModelCallParams & CallOptions): Promise<Api.ModelCallResponse> {
+    return this.invoke("models/call", {  }, options);
   }
 
   /**

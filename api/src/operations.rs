@@ -24,6 +24,16 @@ pub enum AgentApiErrorKind {
     /// provider's allow list or inside its deny list, or, for an agent run,
     /// declares no tool support. `modelRefusal` says which and why.
     ModelNotAllowed,
+    /// The model declined to answer a direct call.
+    ModelAnswerRefused,
+    /// The answer to a direct call was cut off at its length limit. `partialText` has
+    /// what arrived.
+    ModelAnswerTruncated,
+    /// The answer to a direct call doesn't have the form that was asked for.
+    ModelAnswerInvalid,
+    /// The provider of a directly called model isn't set up, can't be reached or
+    /// failed. The same call may work later.
+    ModelUnavailable,
     /// The model this run uses is known not to read an attached input type,
     /// such as an image or a PDF. A model whose input types are unknown is not
     /// refused here.
@@ -83,6 +93,10 @@ pub struct AgentApiError {
     /// else changed. Absent if the workspace's revision is another one than expected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_conflicts: Option<Vec<crate::VfsWorkspaceFileConflict>>,
+    /// Present for modelAnswerRefused, modelAnswerTruncated and modelAnswerInvalid if the
+    /// model wrote some text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_text: Option<Box<str>>,
 }
 
 /// A model the deployment's catalog does not allow for the requested use.
@@ -123,6 +137,7 @@ impl AgentApiError {
             deleted_universe: None,
             model_refusal: None,
             file_conflicts: None,
+            partial_text: None,
         }
     }
 
@@ -138,6 +153,7 @@ impl AgentApiError {
             deleted_universe: None,
             model_refusal: None,
             file_conflicts: None,
+            partial_text: None,
         }
     }
 
@@ -551,8 +567,14 @@ macro_rules! for_each_universe_operation {
         ["Set a universe model default", "Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery."], access: $crate::MethodAccess::Universe($crate::UniverseAction::ConfigureResource),
         http: (PUT, "/api/v1/universes/{universe}/model-defaults/{slot}", [("slot", "slot")], [], Json, Ok),
     $crate::METHOD_MODELS_LIST => list_models($crate::ModelListParams) -> $crate::ModelListResponse =>
-        ["Discover available models", "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
-        http: (GET, "/api/v1/universes/{universe}/models", [], ["selectableOnly"], Json, Ok),
+        ["Discover available models", "Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/models", [], ["operation", "selectableOnly"], Json, Ok),
+    $crate::METHOD_MODELS_READ => read_model($crate::ModelReadParams) -> $crate::ModelReadResponse =>
+        ["Read a model", "Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        http: (GET, "/api/v1/universes/{universe}/models/details", [], ["apiKind", "model", "providerId"], Json, Ok),
+    $crate::METHOD_MODELS_CALL => call_model($crate::ModelCallParams) -> $crate::ModelCallResponse =>
+        ["Ask a model", "Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
+        http: (POST, "/api/v1/universes/{universe}/models/call", [], [], Json, Ok),
     $crate::METHOD_PROFILES_CREATE => create_profile($crate::ProfileCreateParams) -> $crate::ProfileCreateResponse =>
         ["Create an agent profile", "Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics."], access: $crate::MethodAccess::Universe($crate::UniverseAction::CreateProfile),
         http: (POST, "/api/v1/universes/{universe}/profiles", [], [], Json, Ok),
@@ -578,7 +600,7 @@ macro_rules! for_each_universe_operation {
         ["Join uploaded parts into one blob", "Streams the part blobs, in order, into blobRef and verifies its length and SHA-256 before publishing. Upload a large file as parts with blobs/upload, use blobs/has to resume, then compose. Composing existing content only renews its grace. Parts stay ordinary blobs, collected after the usual grace period."], access: $crate::MethodAccess::Universe($crate::UniverseAction::UseResource),
         http: (POST, "/api/v1/universes/{universe}/blobs/{blobRef}/compose", [("blobRef", "blobRef")], [], Json, Ok),
     $crate::METHOD_BLOBS_READ => read_blob($crate::BlobReadParams) -> Vec<u8> =>
-        ["Read a content-addressed blob", "Returns the complete immutable blob of this universe as base64; large values count against gateway and MCP response limits."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
+        ["Read a content-addressed blob", "Returns the complete immutable blob of this universe as base64. Takes its hash, or the short reference that agents write in their answers. Large values count against gateway and MCP response limits."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),
         http: (GET, "/api/v1/universes/{universe}/blobs/{blobRef}/content", [("blobRef", "blobRef")], [], BinaryDownload, Ok),
     $crate::METHOD_BLOBS_HAS => has_blobs($crate::BlobHasParams) -> $crate::BlobHasResponse =>
         ["Check blob availability", "Checks a batch of content references without returning blob bodies, preserving request order."], access: $crate::MethodAccess::Universe($crate::UniverseAction::Read),

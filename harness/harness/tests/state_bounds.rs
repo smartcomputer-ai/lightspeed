@@ -367,7 +367,6 @@ fn tool_results(request: &ToolInvocationBatchRequest) -> ToolInvocationBatchResu
                     ],
                     error_ref: None,
                     effects: Vec::new(),
-                    attachments: Vec::new(),
                     duration_ms: Some(42),
                     output_bytes: Some(4_096),
                     truncated: false,

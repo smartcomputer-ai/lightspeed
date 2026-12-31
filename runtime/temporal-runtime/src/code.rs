@@ -228,6 +228,20 @@ impl CodeRunner {
             .map_err(|error| CodeRunError::Preparation(error.message))?;
             let source = String::from_utf8(source)
                 .map_err(|error| CodeRunError::Preparation(error.to_string()))?;
+            let args = match &descriptor.args_ref {
+                Some(args_ref) => {
+                    let args = read_bounded(
+                        self.blobs.as_ref(),
+                        args_ref,
+                        descriptor.limits.max_request_bytes,
+                    )
+                    .await
+                    .map_err(|error| CodeRunError::Preparation(error.message))?;
+                    serde_json::from_slice(&args)
+                        .map_err(|error| CodeRunError::Preparation(error.to_string()))?
+                }
+                None => serde_json::json!({}),
+            };
             let catalog = read_bounded(
                 self.blobs.as_ref(),
                 &descriptor.catalog_ref,
@@ -241,10 +255,10 @@ impl CodeRunner {
             if cancellation.is_cancelled() {
                 return Err(CodeRunError::Cancelled);
             }
-            Ok((permit, source, catalog))
+            Ok((permit, source, args, catalog))
         };
         let prepared = cancellable_preparation(preparation_deadline, &cancellation, prepare).await;
-        let (_permit, source, catalog) = match prepared {
+        let (_permit, source, args, catalog) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 return Err(self
@@ -273,6 +287,7 @@ impl CodeRunner {
         let mut execution = match codemode::start(
             codemode::ExecutionInput {
                 source,
+                args,
                 bindings: catalog.bindings,
                 limits,
             },
@@ -575,6 +590,13 @@ async fn materialize(
         CodeToolCallOutcomeStatus::Unavailable => "tool_unavailable",
         _ => "invalid_output",
     };
+    // A tool can tell its failures apart, as `model_call` does.
+    let kind = match &value {
+        Some(value) if outcome.status == CodeToolCallOutcomeStatus::Failed => {
+            value["kind"].as_str().unwrap_or(kind).to_owned()
+        }
+        _ => kind.to_owned(),
+    };
     let message = match &outcome.error_ref {
         Some(reference) => String::from_utf8(read_bounded(blobs, reference, limit).await?)
             .map_err(|error| {
@@ -586,7 +608,7 @@ async fn materialize(
         None => format!("tool completed with status {:?}", outcome.status),
     };
     Err(HostError {
-        kind: kind.into(),
+        kind,
         message,
         value,
     })
@@ -665,7 +687,7 @@ mod tests {
             status,
             output_ref,
             error_ref,
-            attachments: Vec::new(),
+            media: Vec::new(),
         }
     }
 
@@ -724,6 +746,30 @@ mod tests {
                 value: Some(envelope),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_names_its_kind_keeps_it() {
+        let blobs = InMemoryBlobStore::new();
+        let value = json!({"kind": "truncated", "message": "cut off", "text": "The"});
+        let output_ref = blobs
+            .put_bytes(serde_json::to_vec(&value).unwrap())
+            .await
+            .unwrap();
+        let error_ref = blobs.put_bytes(b"cut off".to_vec()).await.unwrap();
+        let mut failure = outcome(
+            CodeToolCallOutcomeStatus::Failed,
+            Some(output_ref),
+            Some(error_ref),
+        );
+        let error = materialize(&blobs, &failure, 4096).await.unwrap_err();
+        assert_eq!(error.kind, "truncated");
+        assert_eq!(error.message, "cut off");
+        assert_eq!(error.value, Some(value));
+        // Only a failure of the tool itself says so, not a cancelled one.
+        failure.status = CodeToolCallOutcomeStatus::Cancelled;
+        let error = materialize(&blobs, &failure, 4096).await.unwrap_err();
+        assert_eq!(error.kind, "tool_cancelled");
     }
 
     #[tokio::test]

@@ -19,6 +19,7 @@ Each group of tools has an entry in the profile:
 | `mcpServers` | Call tools of external MCP servers. |
 | `agents` | [Start other agents](subagents-and-federation.md) and work with them. |
 | `universe` | [Look up](subagents-and-federation.md#let-an-agent-look-things-up) machines, MCP servers and workspaces. |
+| `models` | [Ask other models](model-calls.md), for example to decide something quickly or to make an image. |
 | `tools.webFetch`, `tools.webSearch` | Fetch pages and search the web. |
 | `tools.codeMode` | Combine tools in [JavaScript](code-mode.md), with loops and parallel calls. |
 | `tools.timers` | Wait for a time within a run. For repeated work, use a [bot's schedule](bots-and-triggers.md). |
@@ -262,7 +263,7 @@ for a while.
 ## See images and documents from tools
 
 If a tool reads a PNG, JPEG, GIF, or WebP image or a PDF, the model can see it.
-MCP servers and sub-agents can return such files too. To give people a file, ask
+MCP servers can return such files too. To give people a file, ask
 the agent for a [file
 link](workspaces-and-skills.md#share-an-immutable-file-in-an-answer) instead.
 
@@ -273,7 +274,7 @@ link](workspaces-and-skills.md#share-an-immutable-file-in-an-answer) instead.
 | Image size that the model gets | 2,000 pixels per side and 3.75 MiB; larger images are scaled down |
 
 If a request has too many, the oldest ones are replaced by a note with their
-`media:` handle. The stored files do not change.
+reference, so the agent can open them again. The stored files do not change.
 
 A model that reads only text, or no PDFs, gets a note instead of the file. If
 Lightspeed does not know what a model reads and the provider refuses the

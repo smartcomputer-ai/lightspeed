@@ -9,7 +9,7 @@
 //! reasoning. Compliant images pass through byte-identical.
 //!
 //! The copy exists only in the provider request. Stored blobs, context
-//! entries, and `media:` handles keep referring to the original, because a
+//! entries, and references keep referring to the original, because a
 //! session may change models and a copy computed for one request shape must
 //! not become durable state.
 //!
@@ -129,7 +129,7 @@ impl MediaInputs {
 
     /// Whether binary media of `media_type` is taken: an image type, or
     /// otherwise a PDF, see [`binary_media_type`].
-    fn takes(self, media_type: &str) -> bool {
+    pub(crate) fn takes(self, media_type: &str) -> bool {
         if crate::blob_io::image_media_type(Some(media_type)).is_some() {
             self.images
         } else {
@@ -293,11 +293,11 @@ impl<'a> MediaRoute<'a> {
     }
 
     /// The text sent in place of media this route omits, saying why and that
-    /// loading it again would not help: `[document: a.pdf · media:3f9a2c1d4e7b
+    /// loading it again would not help: `[document: a.pdf · ref:3f9a2c1d4e7b5a60
     /// · application/pdf not shown: this model does not accept PDFs. Do not
     /// load it again.]`. Media a withholding route omits although the model
     /// may read it is `not shown: the provider rejected a request that
-    /// carried it`. The handle stays, so the model can still name the media,
+    /// carried it`. The reference stays, so the model can still name the media,
     /// and the text is a pure function of the entry and the route, so it
     /// never changes between requests on one route.
     pub fn omission_note(self, entry: &ContextEntry) -> String {
@@ -476,8 +476,8 @@ impl RequestMedia {
 }
 
 /// The text sent in place of media omitted to keep a request in budget:
-/// `[image · media:3f9a2c1d4e7b · omitted from this request to stay within
-/// provider limits]`. The handle stays, so the model can still name it.
+/// `[image · ref:3f9a2c1d4e7b5a60 · omitted from this request to stay within
+/// provider limits]`. The reference stays, so the model can still name it.
 pub fn omission_placeholder(entry: &ContextEntry) -> String {
     let announcement = crate::blob_io::media_announcement(entry);
     match announcement.rsplit_once(" · ") {
@@ -572,16 +572,70 @@ pub async fn model_image(
             return Ok(passthrough(&bytes, media_type));
         }
     };
-    let image = ModelImage {
-        media_type: normalized.media_type.to_owned(),
-        base64: base64::engine::general_purpose::STANDARD.encode(&normalized.bytes),
-        resize: normalized.resize,
-    };
+    let image = encoded(normalized);
     cache()
         .lock()
         .expect("image cache lock")
         .insert(blob_ref.clone(), image.clone());
     Ok(image)
+}
+
+/// The images that an API takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ImageRules {
+    /// Longest side in pixels.
+    pub max_side: u32,
+    /// Any other format is sent as one of these two.
+    pub png_or_jpeg: bool,
+}
+
+impl ImageRules {
+    /// Those of every model that runs agents.
+    pub(crate) const USUAL: Self = Self {
+        max_side: MAX_IMAGE_SIDE,
+        png_or_jpeg: false,
+    };
+
+    fn takes(self, format: ImageFormat, width: u32, height: u32) -> bool {
+        width.max(height) <= self.max_side
+            && (!self.png_or_jpeg || matches!(format, ImageFormat::Png | ImageFormat::Jpeg))
+    }
+}
+
+/// The copy of an image to send for a direct model call, whose bytes are in memory. The
+/// media type is what the bytes are, whatever they were called. `None` for bytes that are
+/// no readable image.
+pub(crate) async fn model_image_from_bytes(
+    bytes: Vec<u8>,
+    rules: ImageRules,
+) -> Option<ModelImage> {
+    tokio::task::spawn_blocking(move || {
+        let format = image::guess_format(&bytes).ok()?;
+        let media_type = crate::blob_io::image_media_type(Some(format.to_mime_type()))?;
+        // Dimensions come from the header, so this refuses what isn't an image at all.
+        ImageReader::with_format(Cursor::new(&bytes), format)
+            .into_dimensions()
+            .ok()?;
+        match normalize_image_to(&bytes, rules) {
+            Ok(Some(normalized)) => Some(encoded(normalized)),
+            Ok(None) => Some(passthrough(&bytes, media_type)),
+            Err(error) => {
+                tracing::warn!(%error, "image normalization failed; sending original bytes");
+                Some(passthrough(&bytes, media_type))
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn encoded(normalized: NormalizedImage) -> ModelImage {
+    ModelImage {
+        media_type: normalized.media_type.to_owned(),
+        base64: base64::engine::general_purpose::STANDARD.encode(&normalized.bytes),
+        resize: normalized.resize,
+    }
 }
 
 fn passthrough(bytes: &[u8], media_type: &str) -> ModelImage {
@@ -607,17 +661,23 @@ struct NormalizedImage {
 /// Output is a pure function of the input: fixed filter, fixed encoder
 /// settings, no timestamps or metadata.
 fn normalize_image(bytes: &[u8]) -> image::ImageResult<Option<NormalizedImage>> {
-    let Some((width, height)) = ImageReader::new(Cursor::new(bytes))
+    normalize_image_to(bytes, ImageRules::USUAL)
+}
+
+fn normalize_image_to(
+    bytes: &[u8],
+    rules: ImageRules,
+) -> image::ImageResult<Option<NormalizedImage>> {
+    let Some((format, (width, height))) = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()
-        .and_then(|reader| reader.into_dimensions().ok())
+        .and_then(|reader| Some((reader.format()?, reader.into_dimensions().ok()?)))
     else {
         return Ok(None);
     };
-    if width <= MAX_IMAGE_SIDE && height <= MAX_IMAGE_SIDE && bytes.len() <= MAX_IMAGE_BYTES {
+    if rules.takes(format, width, height) && bytes.len() <= MAX_IMAGE_BYTES {
         return Ok(None);
     }
-
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let lossless_source = reader.format() != Some(ImageFormat::Jpeg);
     // Animated GIFs decode to their first frame, which is what providers read.
@@ -626,8 +686,8 @@ fn normalize_image(bytes: &[u8]) -> image::ImageResult<Option<NormalizedImage>> 
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
     let (original_width, original_height) = image.dimensions();
-    if original_width > MAX_IMAGE_SIDE || original_height > MAX_IMAGE_SIDE {
-        image = image.resize(MAX_IMAGE_SIDE, MAX_IMAGE_SIDE, FilterType::Lanczos3);
+    if original_width.max(original_height) > rules.max_side {
+        image = image.resize(rules.max_side, rules.max_side, FilterType::Lanczos3);
     }
 
     let (media_type, bytes) = loop {
@@ -752,6 +812,15 @@ fn cache() -> &'static Mutex<ImageCache> {
 mod tests {
     use super::*;
     use image::{ImageEncoder, Rgba, RgbaImage};
+
+    /// As the model reads it in a note about an entry.
+    fn reference_of(entry: &ContextEntry) -> String {
+        harness::content_refs::written_ref(
+            &entry.content.content_ref,
+            harness::media::media_preview_name(entry.preview.as_deref()).as_deref(),
+            entry.content.media_type.as_deref(),
+        )
+    }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
         let image = RgbaImage::from_fn(width, height, |x, y| {
@@ -934,7 +1003,7 @@ mod tests {
             image.announcement(&entry),
             format!(
                 "[image · {} · image/png · shown at 2000×1400 of 4000×2800]",
-                harness::media::media_handle(&blob_ref)
+                harness::content_refs::written_ref(&blob_ref, None, Some("image/png"))
             )
         );
     }
@@ -1242,7 +1311,7 @@ mod tests {
                 .is_ok()
         );
 
-        let handle = harness::media::media_handle(&pdf.content.content_ref);
+        let handle = reference_of(&pdf);
         assert_eq!(
             IMAGES_ONLY.omission_note(&pdf),
             format!(
@@ -1307,7 +1376,7 @@ mod tests {
     #[test]
     fn omission_note_says_not_to_retry() {
         let image = media_entry(1, run_input(1), "image/png", "[image]");
-        let handle = harness::media::media_handle(&image.content.content_ref);
+        let handle = reference_of(&image);
         let pdfs_only = MediaRoute::Limited {
             model: "pdf-model",
             accepts: MediaInputs {
@@ -1394,8 +1463,7 @@ mod tests {
         let pdf = media_entry(2, run_input(1), "application/pdf", "[document: a.pdf]");
         let withholding =
             IMAGES_ONLY.with_history_media(HistoryMedia::Withheld, "m", Some(RunId::new(2)));
-        let handle =
-            |entry: &ContextEntry| harness::media::media_handle(&entry.content.content_ref);
+        let handle = reference_of;
         assert_eq!(
             withholding.omission_note(&image),
             format!(

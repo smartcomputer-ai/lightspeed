@@ -64,7 +64,8 @@ async fn temporal_live_agent_start_returns_child_result_inline() -> anyhow::Resu
 /// it.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_agent_start_hands_up_media_the_child_linked() -> anyhow::Result<()> {
+async fn temporal_live_a_parent_reads_the_link_to_a_childs_image_and_is_not_shown_it()
+-> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -74,7 +75,7 @@ async fn temporal_live_agent_start_hands_up_media_the_child_linked() -> anyhow::
 
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires ./dev.sh infra or compatible Temporal + Postgres env"]
-async fn temporal_live_a_child_hands_up_only_linked_files_and_as_metadata() -> anyhow::Result<()> {
+async fn temporal_live_a_childs_file_link_works_for_the_parent() -> anyhow::Result<()> {
     let _lock = LIVE_TEST_LOCK.lock().await;
     let _ = dotenvy::dotenv();
     require_storage_live_env()?;
@@ -584,32 +585,28 @@ impl CoreAgentLlm for ScriptedAgentLlm {
                             .read_text(&entry.content.content_ref)
                             .await
                             .map_err(io_error)?;
-                        if text.starts_with("File attachment: report.md") {
-                            let handle = text
-                                .split_whitespace()
-                                .find(|word| word.starts_with("file:"))
-                                .expect("reference tool handle");
-                            return self.final_result(&request, format!("[report]({handle}) and [unknown](file:000000000000000000000000)")).await;
+                        if let Some(reference) = text
+                            .split_whitespace()
+                            .find(|word| word.starts_with("ref:") && word.ends_with("/report.md"))
+                        {
+                            return self
+                                .final_result(&request, format!("[report]({reference})"))
+                                .await;
                         }
                     }
                 }
                 return Err(io_error("child did not receive report reference"));
             }
             if user_text.starts_with("CHILD_MEDIA") {
-                // The child links the image it read by the handle the tool
-                // result announced, plus one handle it never saw.
-                let handles = harness::media::find_media_handles(&tool_result);
-                let Some(handle) = handles.first() else {
-                    return Err(CoreAgentIoError::Failed {
-                        message: format!(
-                            "child read_file announced no media handle: {tool_result}"
-                        ),
-                    });
-                };
+                // The child links the image that it read.
+                let reference = tool_result
+                    .split_whitespace()
+                    .find(|word| word.starts_with("ref:"))
+                    .ok_or_else(|| io_error(format!("read_file named no image: {tool_result}")))?;
                 return self
                     .final_result(
                         &request,
-                        format!("Here is the render: ![render]({handle}) and not ours ![x](media:000000000000)"),
+                        format!("Here is the render: ![render]({reference})"),
                     )
                     .await;
             }
@@ -627,7 +624,7 @@ impl CoreAgentLlm for ScriptedAgentLlm {
             for content_ref in results {
                 texts.push(self.blobs.read_text(&content_ref).await.map_err(io_error)?);
             }
-            // Media a child handed up follows the result as media entries.
+            // An image that a child links is not shown to the parent.
             let media = request
                 .request
                 .context
@@ -637,7 +634,7 @@ impl CoreAgentLlm for ScriptedAgentLlm {
                     matches!(entry.source, harness::ContextEntrySource::Tool { .. })
                         && harness::media::is_media_content(&entry.content)
                 })
-                .map(|entry| harness::media::media_handle(&entry.content.content_ref))
+                .map(|entry| entry.content.content_ref.to_string())
                 .collect::<Vec<_>>();
             let media_report = if media.is_empty() {
                 String::new()
@@ -1096,7 +1093,7 @@ async fn run_agent_start_media_live_client(
     // A workspace holding one PNG, linked read-only into the child's profile.
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     png.extend_from_slice(b"live-agent-render");
-    let handle = harness::media::media_handle(&harness::BlobRef::from_bytes(&png));
+    let reference = support::live::named(&png, "render.png");
     let snapshot = support::live::upload_snapshot(
         api.as_ref(),
         vec![vfs::InlineFile::new("/render.png", png)?],
@@ -1135,20 +1132,12 @@ async fn run_agent_start_media_live_client(
     );
     let parent_output = final_assistant_text(&parent_run).expect("parent assistant output");
     assert!(
-        parent_output.contains(&format!("\"handle\":\"{handle}\"")),
-        "the envelope must name the handed-up image: {parent_output}"
+        parent_output.contains(&format!("![render]({reference})")),
+        "the parent reads the child's link: {parent_output}"
     );
     assert!(
-        parent_output.contains("\"name\":\"render.png\""),
-        "the envelope must carry the file name: {parent_output}"
-    );
-    assert!(
-        !parent_output.contains("\"handle\":\"media:000000000000\""),
-        "a handle the child never saw must not be handed up: {parent_output}"
-    );
-    assert!(
-        parent_output.ends_with(&format!(" parent media: {handle}")),
-        "the parent must see exactly the handed-up image as a media entry: {parent_output}"
+        !parent_output.contains("parent media:"),
+        "the parent opens an image itself if it needs to see it: {parent_output}"
     );
     let agent_call = parent_run
         .tool_batches
@@ -1157,32 +1146,7 @@ async fn run_agent_start_media_live_client(
         .find(|call| call.tool_name == AWAIT_TOOL_NAME)
         .expect("await call");
     assert_eq!(agent_call.status, api::ToolItemStatus::Succeeded);
-    assert_eq!(
-        agent_call
-            .media
-            .iter()
-            .map(|item| (item.handle.clone(), item.mime.clone(), item.name.clone()))
-            .collect::<Vec<_>>(),
-        vec![(
-            handle.clone(),
-            "image/png".to_owned(),
-            Some("render.png".to_owned())
-        )]
-    );
-    let parent_view = api
-        .read_session(SessionReadParams {
-            session_id: session_id.as_str().to_owned(),
-            run_limit: None,
-        })
-        .await?
-        .session;
-    let handles = parent_view
-        .active_context
-        .entries
-        .iter()
-        .filter_map(|entry| entry.content.media_handle.clone())
-        .collect::<Vec<_>>();
-    assert_eq!(handles, vec![handle]);
+    assert!(agent_call.media.is_empty());
 
     api.delete_profile(ProfileDeleteParams { profile_id })
         .await?;
@@ -1199,11 +1163,7 @@ async fn run_file_attachment_live_client(
     model: ModelSelection,
 ) -> anyhow::Result<()> {
     let bytes = b"# Final report\n";
-    let reference = harness::FileAttachment::new(
-        harness::BlobRef::from_bytes(bytes),
-        "report.md".into(),
-        None,
-    );
+    let reference = support::live::named(bytes, "report.md");
     let snapshot = support::live::upload_snapshot(
         api.as_ref(),
         vec![
@@ -1241,39 +1201,14 @@ async fn run_file_attachment_live_client(
         .flat_map(|batch| &batch.calls)
         .find(|call| call.tool_name == AWAIT_TOOL_NAME)
         .expect("receiving tool call");
-    assert_eq!(call.attachments.len(), 1, "only the linked report travels");
-    let attachment = &call.attachments[0];
-    assert_eq!(attachment.handle, reference.handle);
-    assert_eq!(attachment.blob_ref, reference.content_ref.as_str());
-    let source = attachment
-        .source
-        .as_ref()
-        .expect("workspace origin travels with the file");
-    assert_eq!(source.kind, "vfs_workspace");
-    assert_eq!(source.id, workspace.workspace_id);
-    assert_eq!(source.path, "report.md");
-    assert!(call.effects.is_empty(), "attachments are not effects");
-    assert!(
-        call.media.is_empty(),
-        "file metadata does not load model input"
-    );
-    assert_eq!(blobs.read_bytes(&reference.content_ref).await?, bytes);
+    assert!(call.media.is_empty());
     let output = final_assistant_text(&run).expect("parent output");
-    assert!(output.contains(&reference.handle));
-    assert!(!output.contains("intermediate.txt"));
-    let events = api
-        .read_session_events(SessionEventsReadParams {
-            session_id: session_id.to_string(),
-            direction: Default::default(),
-            before: None,
-            after: None,
-            limit: Some(500),
-            wait_ms: Some(0),
-        })
-        .await?;
-    assert!(events.events.iter().any(|event| matches!(&event.kind,
-        api::SessionEventKindView::ToolCallCompleted { attachments, .. }
-            if attachments.iter().any(|item| item.handle == reference.handle))));
+    assert!(
+        output.contains(&format!("[report]({reference})")),
+        "{output}"
+    );
+    let found = support::live::referenced(blobs.as_ref(), &serde_json::json!(reference)).await?;
+    assert_eq!(blobs.read_bytes(&found).await?, bytes);
     api.delete_profile(ProfileDeleteParams { profile_id })
         .await?;
     terminate_live_session(&client, &session_id, "file attachment live cleanup").await;

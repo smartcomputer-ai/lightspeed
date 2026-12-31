@@ -32,6 +32,10 @@ pub struct AgentConfig {
     /// What it can look up in its universe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe: Option<UniverseLookup>,
+    /// Models that it can ask one question at a time with `model_call`, by the IDs that
+    /// `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub models: Selection,
     /// What Lightspeed itself brings.
     #[serde(default, skip_serializing_if = "Tools::is_default")]
     pub tools: Tools,
@@ -344,6 +348,8 @@ pub struct ActiveConfig {
     pub agents: Option<Agents>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe: Option<UniverseLookup>,
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub models: Selection,
     #[serde(default, skip_serializing_if = "Tools::is_default")]
     pub tools: Tools,
 }

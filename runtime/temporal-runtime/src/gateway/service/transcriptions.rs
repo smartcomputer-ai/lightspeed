@@ -92,7 +92,8 @@ impl GatewayAgentApi {
             }
         };
         ModelDefaultSlot::SpeechToText.validate_model(&model)?;
-        self.admit_model_config(&model).await?;
+        self.admit_model_config(ModelDefaultSlot::SpeechToText, &model)
+            .await?;
         let info = self
             .store
             .stat_blob(&source)

@@ -179,6 +179,7 @@ pub fn resolve(
         crate::agent_configure::AGENT_CONFIGURE_TOOL_ID => crate::agent_configure::definition(),
         crate::agent_read::AGENT_READ_TOOL_ID => crate::agent_read::definition(),
         crate::agent_rename::AGENT_RENAME_TOOL_ID => crate::agent_rename::definition(),
+        crate::model_call::MODEL_CALL_TOOL_ID => crate::model_call::definition(),
         crate::universe::UNIVERSE_LIST_TOOL_ID => crate::universe::list_definition(),
         crate::universe::UNIVERSE_READ_TOOL_ID => crate::universe::read_definition(),
         "code.execute" => crate::code::code_execute_tool_definition()?,

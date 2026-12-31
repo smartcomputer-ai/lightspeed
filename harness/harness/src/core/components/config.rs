@@ -36,6 +36,9 @@ pub struct SessionConfig {
     pub agents: Option<AgentsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe: Option<UniverseConfig>,
+    /// Models that it can ask one question at a time, by their IDs.
+    #[serde(default, skip_serializing_if = "Selection::is_none")]
+    pub models: Selection,
     #[serde(default, skip_serializing_if = "ToolsConfig::is_default")]
     pub tools: ToolsConfig,
 }
@@ -59,6 +62,8 @@ struct RecordedSessionConfig {
     agents: Option<AgentsConfig>,
     #[serde(default)]
     universe: Option<UniverseConfig>,
+    #[serde(default)]
+    models: Selection,
     #[serde(default)]
     subagents: Option<RecordedSubagents>,
     #[serde(default)]
@@ -110,6 +115,7 @@ impl From<RecordedSessionConfig> for SessionConfig {
             mcp_servers: recorded.mcp_servers,
             agents: recorded.agents.or(earlier),
             universe: recorded.universe,
+            models: recorded.models,
             tools: recorded.tools,
         }
     }
@@ -127,6 +133,7 @@ impl SessionConfig {
             mcp_servers: Vec::new(),
             agents: None,
             universe: None,
+            models: Selection::default(),
             tools: ToolsConfig::default(),
         }
     }
@@ -151,6 +158,7 @@ impl SessionConfig {
             universe.mcp_servers.validate("MCP server")?;
             universe.workspaces.validate("workspace")?;
         }
+        self.models.validate("model")?;
         if let Some(search) = &self.tools.web_search {
             validate_web_search(search, &self.model.api_kind)?;
         }
@@ -1859,6 +1867,7 @@ mod tests {
         full.options.reasoning_effort = Some("high".to_owned());
         full.tools.timers = true;
         full.agents = Some(AgentsConfig::default());
+        full.models = Selection::Listed(vec!["openai/openai:responses/gpt-test".to_owned()]);
         let value = serde_json::to_value(&full).expect("serialize");
         assert_eq!(value["agents"]["max_depth"], 2);
         let decoded: SessionConfig = serde_json::from_value(value).expect("deserialize");

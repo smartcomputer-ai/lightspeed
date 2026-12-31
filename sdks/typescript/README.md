@@ -294,7 +294,7 @@ and access requirements, see the [HTTP API reference](https://ls.bot/docs/refere
 | session/context | `appendContext`, `compactContext`, `removeContext`, `replaceContext` |
 | session/skills | `listSessionSkills` |
 | profiles | `createProfile`, `readProfile`, `listProfiles`, `putProfile`, `deleteProfile`, `listProfileRevisions` |
-| models | `listModels`, `readModelDefaults`, `putModelDefaults` |
+| models | `listModels`, `readModel`, `callModel`, `readModelDefaults`, `putModelDefaults` |
 | Environments | `createEnvironment`, `readEnvironment`, `listEnvironments`, `closeEnvironment`, `updateEnvironment` |
 | environments/templates | `listEnvironmentTemplates`, `readEnvironmentTemplate` |
 | environments/agents | `listEnvironmentAgents` |

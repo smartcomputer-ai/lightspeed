@@ -212,20 +212,24 @@ Save the finished notes to /workspace/release-notes.md. Use file_reference for t
 file, then include the returned link in your final answer.
 ```
 
-The answer then contains a link such as `[Release notes](file:HANDLE)`. The link
-belongs to this version of the file, even after the file is changed, moved, or
-deleted. `![Preview](file:HANDLE)` marks an image that a client can display.
+The answer then contains a link such as
+`[Release notes](ref:3f9a2c1d4e7b5a60/release-notes.md)`. The link belongs to this version of
+the file, even after the file is changed, moved, or deleted.
+`![Preview](ref:…)` marks an image that a client can display.
 
-The terminal chat prints the link as text. A program finds the file in the
-`attachments` of the tool call: the entry with the same `handle` has the name
-and the `blobRef`, whose content you get with `blobs/read`.
+The 16 characters say which content is meant. The name behind the slash is only a label.
+**A reference works in the whole universe**: agents can pass it to their tools and scripts, and
+to other agents.
+
+A client can open the link. The terminal chat prints it as text. A program finds it in
+the text of the answer and gets the content with `blobs/read`, which takes the
+reference as `blobRef`.
 
 - Writing or reading a file does not create a reference. The agent has to ask
   for it.
 - It works the same for [files on a machine](../environments/files.md).
-- A sub-agent's file reaches the agent that called it only if the sub-agent
-  links it in its final answer. See [Return file
-  attachments](subagents-and-federation.md#return-file-attachments).
+- **The content is kept as long as a session that created or used it.** To keep a file for
+  longer, save it in a workspace.
 
 ## Add project instructions
 

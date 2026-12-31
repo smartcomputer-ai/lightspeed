@@ -1359,7 +1359,6 @@ impl<'a> CoreAgentProjector<'a> {
                     call_id: result.call_id.as_str().to_owned(),
                     status: core_tool_status_to_api_status(result.status),
                     effects: tool_effects_to_api(&result.effects),
-                    attachments: tool_attachments_to_api(&result.attachments),
                     output_bytes: result.output_bytes,
                     truncated: result.truncated,
                 }),
@@ -1426,7 +1425,6 @@ impl<'a> CoreAgentProjector<'a> {
     ) -> Result<Vec<ToolBatchView>, AgentApiError> {
         let result_by_call = self.project_tool_results_for_run(context_entries).await?;
         let effect_by_call = tool_effects_for_run(projection, run_id);
-        let attachment_by_call = tool_attachments_for_run(projection, run_id);
         let mut batches = Vec::new();
         let mut completed_batches = BTreeMap::new();
 
@@ -1468,10 +1466,6 @@ impl<'a> CoreAgentProjector<'a> {
                                     ToolItemStatus::Unavailable
                                 },
                             ),
-                            attachments: attachment_by_call
-                                .get(call.call_id.as_str())
-                                .cloned()
-                                .unwrap_or_default(),
                             effects: effect_by_call
                                 .get(call.call_id.as_str())
                                 .cloned()
@@ -1986,7 +1980,6 @@ struct ProjectedToolResult {
 fn tool_call_media_view(entry: &ContextEntry) -> ToolCallMediaView {
     let mime = entry.content.media_type.clone().unwrap_or_default();
     ToolCallMediaView {
-        handle: harness::media::media_handle(&entry.content.content_ref),
         blob_ref: entry.content.content_ref.as_str().to_owned(),
         kind: media_kind_for_mime(&mime),
         mime,
@@ -2382,6 +2375,7 @@ fn model_input_type_to_api(input_type: harness::ModelInputType) -> api::ModelInp
         harness::ModelInputType::Text => api::ModelInputType::Text,
         harness::ModelInputType::Image => api::ModelInputType::Image,
         harness::ModelInputType::Pdf => api::ModelInputType::Pdf,
+        harness::ModelInputType::Audio => api::ModelInputType::Audio,
     }
 }
 
@@ -2563,6 +2557,7 @@ pub fn active_config_to_api(config: &SessionConfig) -> api::ActiveConfig {
                 mcp_servers: selection_to_api(&universe.mcp_servers),
                 workspaces: selection_to_api(&universe.workspaces),
             }),
+        models: selection_to_api(&config.models),
         tools: api::Tools {
             web_fetch: tools.web_fetch,
             web_search: tools.web_search.as_ref().map(|search| api::WebSearch {
@@ -2962,55 +2957,6 @@ fn tool_effects_for_run(
     effects
 }
 
-fn tool_attachments_for_run(
-    projection: &CoreAgentProjection<'_>,
-    run_id: RunId,
-) -> BTreeMap<String, Vec<api::ToolAttachmentView>> {
-    projection
-        .entries()
-        .iter()
-        .filter_map(|entry| {
-            if let CoreAgentEvent::Tool(ToolEvent::CallCompleted {
-                run_id: event_run_id,
-                result,
-                ..
-            }) = &entry.event
-                && *event_run_id == run_id
-            {
-                let attachments = tool_attachments_to_api(&result.attachments);
-                (!attachments.is_empty()).then(|| (result.call_id.to_string(), attachments))
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-/// Media a call supplied is on the call's `media` and in context entries, so the wire's
-/// attachments are its files alone.
-fn tool_attachments_to_api(attachments: &[harness::Attachment]) -> Vec<api::ToolAttachmentView> {
-    attachments
-        .iter()
-        .filter_map(|attachment| match attachment {
-            harness::Attachment::Media(_) => None,
-            harness::Attachment::File(file) => Some(api::ToolAttachmentView {
-                handle: file.handle.clone(),
-                blob_ref: file.content_ref.to_string(),
-                name: file.name.clone(),
-                mime: file.media_type.clone(),
-                source: file
-                    .source
-                    .as_ref()
-                    .map(|source| api::AttachmentSourceView {
-                        kind: source.kind.clone(),
-                        id: source.id.clone(),
-                        path: source.path.clone(),
-                    }),
-            }),
-        })
-        .collect()
-}
-
 fn tool_effects_to_api(effects: &[harness::ToolEffect]) -> Vec<ToolEffectView> {
     effects
         .iter()
@@ -3182,7 +3128,12 @@ fn tool_call_display(
             verb: "Run code".to_owned(),
             target: Some("JavaScript".to_owned()),
             detail: json.as_ref().and_then(|json| {
-                let code = json.get("code")?.as_str()?.trim();
+                let Some(code) = json.get("code") else {
+                    let script = json.get("ref")?;
+                    return first_string(script, &["ref"])
+                        .or_else(|| script.as_str().map(str::to_owned));
+                };
+                let code = code.as_str()?.trim();
                 let lines = code.lines().count();
                 (lines > 0)
                     .then(|| format!("{lines} {}", if lines == 1 { "line" } else { "lines" }))
@@ -3423,6 +3374,7 @@ fn tool_call_display(
                 .as_ref()
                 .and_then(|json| first_string(json, &["id", "query"])),
         },
+        "model_call" => model_call_display(json.as_ref()),
         "agent_rename" | "session_rename" => ToolCallDisplayView {
             group: ToolCallDisplayGroup::Agent,
             verb: "Rename session".to_owned(),
@@ -3602,6 +3554,56 @@ fn json_text(value: &Value) -> Option<String> {
         Value::String(value) if !value.is_empty() => Some(value.clone()),
         Value::Number(value) => Some(value.to_string()),
         _ => None,
+    }
+}
+
+/// A call can be shown while its arguments still stream, so any of them may be missing.
+fn model_call_display(json: Option<&Value>) -> ToolCallDisplayView {
+    let text = |pointer: &str| Some(json?.pointer(pointer)?.as_str()?.to_owned());
+    let first_text = || match json?.pointer("/input/content")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(parts) => parts
+            .iter()
+            .find_map(|part| part.as_str().or_else(|| part.get("text")?.as_str()))
+            .map(str::to_owned),
+        _ => None,
+    };
+    let (verb, detail) = match text("/operation").as_deref() {
+        Some("generate") => ("Ask model", text("/input/instructions").or_else(first_text)),
+        Some("decide") => (
+            "Decide",
+            json.and_then(|json| json.pointer("/input/questions")?.as_object())
+                .map(|questions| {
+                    let names = questions.keys().map(String::as_str);
+                    names.collect::<Vec<_>>().join(", ")
+                }),
+        ),
+        Some("image") => {
+            let edits = json
+                .and_then(|json| json.pointer("/input/images")?.as_array())
+                .is_some_and(|images| !images.is_empty());
+            let verb = if edits { "Edit image" } else { "Make image" };
+            (verb, text("/input/prompt"))
+        }
+        Some("transcribe") => {
+            let reference = text("/input/audio/ref").or_else(|| text("/input/audio"));
+            let name = reference
+                .and_then(|reference| harness::content_refs::WrittenRef::parse(&reference)?.label);
+            ("Transcribe", text("/input/audio/name").or(name))
+        }
+        _ => ("Ask model", None),
+    };
+    ToolCallDisplayView {
+        group: ToolCallDisplayGroup::Other,
+        verb: verb.to_owned(),
+        // Without the provider and its API. The name of a model can have slashes itself.
+        target: text("/model").map(|id| match id.splitn(3, '/').nth(2) {
+            Some(model) => model.to_owned(),
+            None => id,
+        }),
+        detail: detail
+            .map(|detail| summary_line(&detail))
+            .filter(|detail| !detail.is_empty()),
     }
 }
 
@@ -4069,7 +4071,6 @@ mod tests {
 
     fn tool_call_with_status(status: ToolItemStatus) -> ToolCallView {
         ToolCallView {
-            attachments: Vec::new(),
             tool_id: None,
             call_id: "call-1".to_owned(),
             tool_name: "read_file".to_owned(),
@@ -4106,6 +4107,16 @@ mod tests {
                 .as_deref(),
             Some("1 line")
         );
+        for arguments in [
+            r#"{"ref":"ref:3f9a2c1d4e7b5a60/script.js","args":{"n":1}}"#,
+            r#"{"ref":{"ref":"ref:3f9a2c1d4e7b5a60/script.js"}}"#,
+        ] {
+            let display = tool_call_display(None, "code_execute", arguments).unwrap();
+            assert_eq!(
+                display.detail.as_deref(),
+                Some("ref:3f9a2c1d4e7b5a60/script.js")
+            );
+        }
         for arguments in ["{", "{}", r#"{"code":" "}"#] {
             let display = tool_call_display(None, "code_execute", arguments).unwrap();
             assert_eq!(display.group, ToolCallDisplayGroup::Code);
@@ -4180,10 +4191,10 @@ mod tests {
         for (name, args, group, verb, target) in [
             (
                 "blob_info",
-                r#"{"ref":"file:abc"}"#,
+                r#"{"ref":"ref:abc"}"#,
                 ToolCallDisplayGroup::Explore,
                 "Inspect blob",
-                "file:abc",
+                "ref:abc",
             ),
             (
                 "blob_read",
@@ -4424,6 +4435,74 @@ mod tests {
     }
 
     #[test]
+    fn model_calls_show_what_is_asked_of_which_model() {
+        let shown = |arguments: Value| {
+            let display = tool_call_display(None, "model_call", &arguments.to_string()).unwrap();
+            assert_eq!(display.group, ToolCallDisplayGroup::Other);
+            (
+                display.verb,
+                display.target.unwrap_or_default(),
+                display.detail.unwrap_or_default(),
+            )
+        };
+        let image = "openai/openai:images/gpt-image-2";
+        let file = json!({ "ref": "ref:0123456789abcdef/note.ogg" });
+        for (arguments, verb, target, detail) in [
+            (
+                json!({ "model": "openrouter/openrouter:decisions/typesafe/jev-1.16", "operation": "decide",
+                    "input": { "content": "x", "questions": { "next": {}, "urgent": {} } } }),
+                "Decide",
+                "typesafe/jev-1.16",
+                "next, urgent",
+            ),
+            (
+                json!({ "model": "router", "operation": "generate",
+                    "input": { "instructions": "Extract it.\nThen stop.", "content": "Invoice" } }),
+                "Ask model",
+                "router",
+                "Extract it.",
+            ),
+            (
+                json!({ "operation": "generate", "input": { "content": [file, { "text": "Compare" }] } }),
+                "Ask model",
+                "",
+                "Compare",
+            ),
+            (
+                json!({ "model": image, "operation": "image", "input": { "prompt": "A fox", "images": [] } }),
+                "Make image",
+                "gpt-image-2",
+                "A fox",
+            ),
+            (
+                json!({ "model": image, "operation": "image", "input": { "prompt": "A forest", "images": [file] } }),
+                "Edit image",
+                "gpt-image-2",
+                "A forest",
+            ),
+            (
+                json!({ "model": "a/b", "operation": "transcribe", "input": { "audio": file } }),
+                "Transcribe",
+                "a/b",
+                "note.ogg",
+            ),
+            (json!({}), "Ask model", "", ""),
+            (json!({ "operation": "decide" }), "Decide", "", ""),
+            (
+                json!({ "operation": "image", "input": 3 }),
+                "Make image",
+                "",
+                "",
+            ),
+        ] {
+            let expected = (verb.to_owned(), target.to_owned(), detail.to_owned());
+            assert_eq!(shown(arguments), expected);
+        }
+        let partial = tool_call_display(None, "model_call", r#"{"model":"op"#).unwrap();
+        assert_eq!(partial.verb, "Ask model");
+    }
+
+    #[test]
     fn summary_line_takes_the_first_line_and_cuts_on_a_char_boundary() {
         assert_eq!(summary_line("\n  first 🦀 line \nsecond"), "first 🦀 line");
         let long = "é".repeat(100);
@@ -4622,7 +4701,6 @@ mod tests {
                         model_visible_context_entries: Vec::new(),
                         error_ref: None,
                         effects: Vec::new(),
-                        attachments: Vec::new(),
                         duration_ms: None,
                         output_bytes: Some(9_000),
                         truncated: true,
@@ -5609,7 +5687,6 @@ mod tests {
                 turn_id: TurnId::new(3),
                 batch_id: ToolBatchId::new(4),
                 result: harness::ToolCallResult {
-                    attachments: Vec::new(),
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
@@ -5670,7 +5747,6 @@ mod tests {
                     data: Default::default(),
                     refs: Default::default(),
                 }],
-                attachments: vec![],
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,
@@ -5742,7 +5818,7 @@ mod tests {
                     .to_owned(),
                     mime: Some("application/json".to_owned()),
                     provider_kind: Some("openai.responses.compaction".to_owned()),
-                    media_handle: None,
+                    media_ref: None,
                 },
                 origin: None,
                 provenance_ref: None,
@@ -5812,7 +5888,7 @@ mod tests {
                     blob_ref: content_ref.as_str().to_owned(),
                     mime: Some("application/json".to_owned()),
                     provider_kind: Some(OPENAI_RESPONSES_MCP_CALL_PROVIDER_KIND.to_owned()),
-                    media_handle: None,
+                    media_ref: None,
                 },
                 origin: None,
                 provenance_ref: None,
@@ -6174,6 +6250,7 @@ mod tests {
                 environments: harness::Selection::ALL,
                 ..Default::default()
             }),
+            models: harness::Selection::ALL,
             tools: harness::ToolsConfig {
                 web_fetch: true,
                 web_search: Some(harness::WebSearchConfig {
@@ -6201,6 +6278,7 @@ mod tests {
                 "environmentUse": { "access": "exec", "instructions": true, "mcpServers": true },
                 "mcpServers": ["linear"],
                 "universe": { "environments": "all" },
+                "models": "all",
                 "agents": { "profiles": ["researcher"], "maxDepth": 2, "maxConcurrent": 8 },
                 "tools": {
                     "webFetch": true,
@@ -6411,45 +6489,17 @@ mod tests {
             2,
             "run-input media never attaches to a call"
         );
-        assert_eq!(call.media[0].handle, harness::media::media_handle(&png_ref));
+        assert_eq!(call.media[0].blob_ref, png_ref.as_str());
         assert_eq!(call.media[0].kind, MediaKind::Image);
         assert_eq!(call.media[0].name, None);
         assert_eq!(call.media[1].mime, "application/pdf");
         assert_eq!(call.media[1].kind, MediaKind::Document);
         assert_eq!(call.media[1].name.as_deref(), Some("report.pdf"));
         assert_eq!(
-            content_ref_to_api(&image.content).media_handle,
-            Some(harness::media::media_handle(&png_ref))
+            content_ref_to_api(&image.content).media_ref,
+            Some(harness::content_refs::written_ref(&png_ref, None, None))
         );
-        assert_eq!(content_ref_to_api(&result.content).media_handle, None);
-    }
-
-    #[test]
-    fn only_file_attachments_reach_the_wire() {
-        let image =
-            harness::media::MediaDescriptor::new(BlobRef::from_bytes(b"png"), "image/png", None)
-                .expect("an admitted media type");
-        let file_ref = BlobRef::from_bytes(b"report");
-        let file = harness::FileAttachment::new(
-            file_ref.clone(),
-            "report.md".to_owned(),
-            Some("text/markdown".to_owned()),
-        );
-        let handle = file.handle.clone();
-        let projected = tool_attachments_to_api(&[
-            harness::Attachment::Media(image),
-            harness::Attachment::File(file),
-        ]);
-        assert_eq!(
-            projected,
-            vec![api::ToolAttachmentView {
-                handle,
-                blob_ref: file_ref.to_string(),
-                name: "report.md".to_owned(),
-                mime: Some("text/markdown".to_owned()),
-                source: None,
-            }]
-        );
+        assert_eq!(content_ref_to_api(&result.content).media_ref, None);
     }
 
     fn context_entry(id: u64, source: ContextEntrySource) -> ContextEntry {

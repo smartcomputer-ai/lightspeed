@@ -1,5 +1,5 @@
 import type { Attribution, InteractionValue, InteractionView, LlmUsageView, ToolItemStatus, TranscriptMessageAuthor, TranscriptMessageMetadata } from "@lightspeed-ai/sdk";
-import type { SessionEventView as SessionEvent, ContextEntryView as SessionItem, RunSummaryView as SessionRunView, ToolCallDisplayView as ToolCallDisplay, ToolAttachmentView } from "@lightspeed-ai/sdk";
+import type { SessionEventView as SessionEvent, ContextEntryView as SessionItem, RunSummaryView as SessionRunView, ToolCallDisplayView as ToolCallDisplay } from "@lightspeed-ai/sdk";
 
 /// Folded chat model for a session. The event log is the source of truth;
 /// this module reduces it into renderable entries plus live-run state,
@@ -9,12 +9,9 @@ import type { SessionEventView as SessionEvent, ContextEntryView as SessionItem,
 /// into one entry, run-lifecycle events drive a human status vocabulary,
 /// and opaque engine reasoning markers are filtered out.
 
-/// Media the model was shown, named the way the model names it: `media:` plus
-/// the first twelve hex characters of the blob reference. Assistant text
-/// refers to it by that handle (`![…](media:3f9a2c1d4e7b)`), so the transcript
-/// resolves handles against the media it has folded.
+/// Media the model was shown. Assistant text refers to it like to any stored content,
+/// with the start of its hash (`![…](ref:3f9a2c1d4e7b5a60/photo.png)`).
 export interface TranscriptMedia {
-  handle: string;
   blobRef: string;
   mime: string;
   kind: "image" | "document";
@@ -144,7 +141,9 @@ export interface TranscriptToolCall {
   external?: true;
   toolName: string;
   status: ToolItemStatus;
+  /// A bounded preview, which is then no JSON. `argumentsRef` has all of it.
   argumentsJson?: string | null;
+  argumentsRef?: string;
   output?: string | null;
   outputContentRef?: string;
   outputTruncated?: boolean;
@@ -153,7 +152,6 @@ export interface TranscriptToolCall {
   /// The call began before the loaded history window. Older pages hydrate it.
   continuation?: boolean;
   display?: ToolCallDisplay | null;
-  attachments?: ToolAttachmentView[];
   effects?: Array<{ kind?: string; data?: Record<string, string> }>;
   /// Observed times of the call's dispatch and terminal result; the window
   /// includes runtime scheduling overhead, which is what a reader waited.
@@ -526,7 +524,6 @@ export function applyEvents(
             : {}),
           ...(kind.outputBytes != null ? { outputBytes: kind.outputBytes } : {}),
           ...(kind.effects?.length ? { effects: kind.effects } : {}),
-          ...(kind.attachments?.length ? { attachments: kind.attachments } : {}),
         }));
         syncToolGroupStatusForCall(next, String(kind.callId));
         break;
@@ -877,7 +874,7 @@ function applyItems(state: TranscriptState, items: SessionItem[]) {
     if (source?.type === "runtime" && ["standalone_compaction_prefix", "provider_standalone_compaction"].includes(source.label)) continue;
     const runId = source && "runId" in source ? String(source.runId) : undefined;
 
-    if (kind.type === "message" && kind.role === "user" && (item.content.mediaHandle || isAttachedTextDocument(item))) {
+    if (kind.type === "message" && kind.role === "user" && (item.content.mediaRef || isAttachedTextDocument(item))) {
       const media = transcriptMedia(item);
       if (source?.type === "tool") {
         if (lastToolResultCallId) {
@@ -1097,7 +1094,6 @@ function transcriptMedia(item: SessionItem): TranscriptMedia {
   const mime = item.content.mime ?? "application/octet-stream";
   const name = mediaPreviewName(item.preview);
   return {
-    handle: item.content.mediaHandle ?? mediaHandleFor(item.content.blobRef),
     blobRef: item.content.blobRef,
     mime,
     kind: mime.startsWith("image/") ? "image" : "document",
@@ -1106,19 +1102,11 @@ function transcriptMedia(item: SessionItem): TranscriptMedia {
 }
 
 /// A text file attached as input (Markdown, CSV, JSON, plain text). The
-/// model reads it as text, so it carries no media handle, but its preview
+/// model reads it as text, so it is no media, but its preview
 /// names the file; typed messages have no preview. Shown as a document chip
 /// rather than as the file's contents.
 function isAttachedTextDocument(item: SessionItem): boolean {
   return item.source?.type !== "tool" && /^\[document: .+\]$/.test(item.preview?.trim() ?? "");
-}
-
-/// The handle the model uses for a blob: `media:` plus the first twelve hex
-/// characters of its reference. Mirrors the server's derivation for media
-/// items that carry no explicit handle (run input items, for example).
-export function mediaHandleFor(blobRef: string): string {
-  const hex = blobRef.slice(blobRef.lastIndexOf(":") + 1);
-  return `media:${hex.slice(0, 12)}`;
 }
 
 /// The name in a media preview, `[image: photo.png]` → `photo.png`.
@@ -1192,22 +1180,6 @@ function appendInputMedia(
     state.entries[index] = { ...entry, media: [...(entry.media ?? []), media] };
   }
   return index;
-}
-
-/// Every media item the transcript has folded, by handle, for resolving the
-/// `media:` links assistant text writes.
-export function mediaByHandle(entries: TranscriptEntry[]): Map<string, TranscriptMedia> {
-  const map = new Map<string, TranscriptMedia>();
-  for (const entry of entries) {
-    if (entry.kind === "message") {
-      for (const media of entry.media ?? []) map.set(media.handle, media);
-    } else if (entry.kind === "tool-group") {
-      for (const call of entry.calls) {
-        for (const media of call.media ?? []) map.set(media.handle, media);
-      }
-    }
-  }
-  return map;
 }
 
 function ensureToolCall(
@@ -1304,6 +1276,7 @@ function applyToolBatchStarted(
         continuation: false,
         status: isTerminalToolStatus(call.status) ? call.status : "requested",
         argumentsJson: raw.arguments ?? call.argumentsJson,
+        argumentsRef: raw.argumentsRef,
         display: display ?? call.display,
       }));
     } else {
@@ -1313,6 +1286,7 @@ function applyToolBatchStarted(
         toolName: raw.toolName,
         status: "requested",
         argumentsJson: raw.arguments,
+        argumentsRef: raw.argumentsRef,
         display,
         isError: false,
       });

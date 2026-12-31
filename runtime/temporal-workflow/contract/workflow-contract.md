@@ -98,7 +98,7 @@ cancels admitted operations, without undoing completed effects. Dropping an
 Update client wait does not cancel the operation.
 Read `code_tool_scope_report` with `CodeToolScopeReportRequest` for a fresh authoritative
 snapshot, including results that finish after scope closure. Reports contain
-result references and attachments, never raw session effects or model context.
+result references and loaded media, never raw session effects or model context.
 A scope leaves the session's state after its parent invocation finishes. From then
 on the query rejects it as unknown, and closing it returns it closed with no calls.
 
@@ -109,5 +109,5 @@ is distinct from a successfully admitted tool returning a failed outcome.
 
 ## Schema inventory
 
-The schema bundle contains 50 definitions. Its public roots
+The schema bundle contains 47 definitions. Its public roots
 are: EmissionEnvelope, WorkflowToolStartArgs, WorkflowToolRecoveryResult, WorkflowToolRecipeV1, TranscriptionWorkflowArgs, TranscriptionSnapshot, TranscriptionActivityResult, OpenCodeToolScopeRequest, InvokeCodeToolRequest, CloseCodeToolScopeRequest, CodeToolScopeReportRequest, CodeToolScopeReport, CodeToolCallOutcome, CodeToolRejection, CodeExecutionDescriptor, CodeExecutionSnapshot, CodeRunActivityResult.

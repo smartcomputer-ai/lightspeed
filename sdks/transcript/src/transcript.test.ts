@@ -7,8 +7,6 @@ import {
   formatDuration,
   formatTokens,
   isFailedToolCall,
-  mediaByHandle,
-  mediaHandleFor,
   reconcileRuns,
   runFailureText,
   runInProgress,
@@ -682,6 +680,7 @@ describe("session transcript traces", () => {
         {
           callId: "call-a",
           argumentsJson: "{\"path\":\"README.md\"}",
+          argumentsRef: "sha256:args-a",
           output: "# Project",
           display: { group: "explore", verb: "Read", target: "README.md" },
         },
@@ -1062,7 +1061,7 @@ describe("session transcript run control", () => {
         type: "contextEntriesApplied",
         entries: [
           { id: "image", kind: { type: "message", role: "user" }, preview: "[image: screen.png]", source: source(0),
-            content: { blobRef: png, mime: "image/png", providerKind: null, mediaHandle: mediaHandleFor(png) } },
+            content: { blobRef: png, mime: "image/png", providerKind: null, mediaRef: `ref:${png.slice(7, 23)}` } },
           { id: "notes", kind: { type: "message", role: "user" }, preview: "[document: notes.md]", source: source(1),
             text: "# Raw file contents", content: { blobRef: notes, mime: "text/markdown", providerKind: null } },
           item("text", { type: "message", role: "user" }, { text: "Compare these", source: source(2) }),
@@ -1076,8 +1075,8 @@ describe("session transcript run control", () => {
       text: "Compare these",
       runId: "run_1",
       media: [
-        { handle: mediaHandleFor(png), blobRef: png, mime: "image/png", kind: "image", name: "screen.png" },
-        { handle: mediaHandleFor(notes), blobRef: notes, mime: "text/markdown", kind: "document", name: "notes.md" },
+        { blobRef: png, mime: "image/png", kind: "image", name: "screen.png" },
+        { blobRef: notes, mime: "text/markdown", kind: "document", name: "notes.md" },
       ],
     }]);
   });
@@ -1603,7 +1602,7 @@ describe("input a rejected request withdrew", () => {
     event(2, { type: "runStarted", runId: "run_1" }),
     event(3, { type: "contextEntriesApplied", entries: [
       item("item_1", { type: "message", role: "user" }, { preview: "[image: chart.png]", source: runInput(0),
-        content: { blobRef: png, mime: "image/png", providerKind: null, mediaHandle: mediaHandleFor(png) } }),
+        content: { blobRef: png, mime: "image/png", providerKind: null, mediaRef: `ref:${png.slice(7, 23)}` } }),
       item("item_2", { type: "message", role: "user" }, { text: "What does this chart show?", source: runInput(1) }),
     ] }),
     event(4, { type: "turnGenerationCompleted", runId: "run_1", status: "rejected" }),
@@ -1619,7 +1618,7 @@ describe("input a rejected request withdrew", () => {
     const state = applyEvents(emptyTranscript(), rejectedInput);
     expect(messages(state.entries)).toEqual([{
       kind: "message", key: "item_1", role: "user", runId: "run_1", text: "What does this chart show?", undelivered: true,
-      media: [{ handle: mediaHandleFor(png), blobRef: png, mime: "image/png", kind: "image", name: "chart.png" }],
+      media: [{ blobRef: png, mime: "image/png", kind: "image", name: "chart.png" }],
     }]);
     expect(state.entries.at(-1)).toMatchObject({ kind: "run-summary", status: "failed", failureKind: "requestRejected" });
     const [section] = sectionsByRun(state.entries, state.activeRun) as RunSection[];
@@ -1653,7 +1652,7 @@ describe("input a rejected request withdrew", () => {
       event(5, { type: "contextEntriesApplied", entries: [
         item("item_3", { type: "message", role: "user" }, { text: "Use this screenshot too", source: steering }),
         item("item_4", { type: "message", role: "user" }, { preview: "[image: screen.png]", source: { ...steering, inputIndex: 1 },
-          content: { blobRef: png, mime: "image/png", providerKind: null, mediaHandle: mediaHandleFor(png) } }),
+          content: { blobRef: png, mime: "image/png", providerKind: null, mediaRef: `ref:${png.slice(7, 23)}` } }),
       ] }),
       event(6, { type: "contextEntriesRemoved", entryIds: ["item_3", "item_4"], reason: "inputRejected" }),
       event(7, { type: "runFailed", runId: "run_1", kind: "requestRejected", message: "text only" }),

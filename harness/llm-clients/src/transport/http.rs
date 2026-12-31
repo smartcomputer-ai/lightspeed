@@ -260,7 +260,7 @@ impl HttpClient {
     /// The transport failure for one failed exchange, the same for every
     /// provider client. See [`transport_error`].
     pub fn transport_error(&self, err: reqwest::Error) -> LlmApiError {
-        transport_error(err, self.config.request_timeout)
+        transport_error(err, self.config)
     }
 }
 
@@ -269,17 +269,26 @@ impl HttpClient {
 /// reqwest reports a connection reset or a truncated body after the headers as
 /// a decode error, not a body error. What stays terminal is a request reqwest
 /// refused to build or follow, which would fail the same way again.
-fn transport_error(err: reqwest::Error, request_timeout: Duration) -> LlmApiError {
+fn transport_error(err: reqwest::Error, config: HttpClientConfig) -> LlmApiError {
     let retryable = err.is_timeout() || err.is_connect() || err.is_request() || err.is_decode();
-    let message = if err.is_timeout() {
+    let message = if err.is_timeout() && err.is_connect() {
+        format!(
+            "no connection within {}: {err}",
+            format_duration(config.connect_timeout)
+        )
+    } else if err.is_timeout() {
         format!(
             "request timed out after {}: {err}",
-            format_duration(request_timeout)
+            format_duration(config.request_timeout)
         )
     } else {
         err.to_string()
     };
-    TransportError::new(message, retryable).into()
+    TransportError {
+        answer_timed_out: err.is_timeout() && !err.is_connect(),
+        ..TransportError::new(message, retryable)
+    }
+    .into()
 }
 
 fn format_duration(duration: Duration) -> String {
@@ -331,9 +340,36 @@ mod tests {
     fn a_request_reqwest_refuses_to_build_is_terminal() {
         let client = reqwest::Client::new();
         let err = client.get("not a url").build().expect_err("invalid URL");
-        let error = transport_error(err, Duration::from_secs(1));
+        let error = transport_error(err, HttpClientConfig::default());
         assert!(matches!(error, LlmApiError::Transport(_)));
         assert!(!error.retryable());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connection_that_takes_too_long_is_not_called_a_slow_answer() {
+        // Nobody accepts the connection, so its TLS handshake gets no answer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let client = HttpClient::new(HttpClientConfig {
+            connect_timeout: Duration::from_millis(20),
+            ..HttpClientConfig::default()
+        })
+        .expect("client");
+        let address = listener.local_addr().expect("address");
+        let url = Url::parse(&format!("https://{address}/")).expect("URL");
+        let err = client
+            .request(Method::GET, url)
+            .send()
+            .await
+            .expect_err("no time to connect");
+        let error = client.transport_error(err);
+        assert!(error.retryable());
+        assert!(matches!(&error, LlmApiError::Transport(error) if !error.answer_timed_out));
+        assert!(
+            error.to_string().contains("no connection within 20ms"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -259,6 +259,7 @@ mod commands {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![ToolInvocationRequest {
@@ -808,7 +809,7 @@ mod contents {
         BuiltinTool::environment(Op::WriteFile, surface)
             .invoke_json(
                 BuiltinToolContext::Environment(context),
-                json!({key: path, "content_ref": content}),
+                json!({key: path, "ref": content}),
             )
             .await
     }
@@ -859,7 +860,7 @@ mod contents {
                 assert!(!machine.answered().contains_key("fs/writeFile"));
 
                 let known = reference(&context, &path).await.expect("a known file");
-                assert_eq!(known.output_json["content_ref"], content.to_string());
+                assert_eq!(known.refs, vec![content.clone()]);
                 assert!(!machine.answered().contains_key("fs/readFile"));
 
                 let other = Store::open().await;
@@ -867,8 +868,7 @@ mod contents {
                 let stored = stored.expect("a file that the store misses");
                 assert_eq!(stored.output_json, known.output_json);
                 assert_eq!(stored.output_json["byte_len"], size);
-                assert_eq!(stored.output_json["source"]["id"], "test-env");
-                assert_eq!(stored.attachments.len(), 1);
+                assert_eq!(stored.refs, vec![content.clone()]);
                 let tail = size.min(7);
                 let end = other
                     .blobs
@@ -1027,8 +1027,8 @@ mod contents {
         let stored = reference(&machine.context(&store), "file").await;
         let expected = BlobRef::from_bytes(b"changed");
         assert_eq!(
-            stored.expect("the later version").output_json["content_ref"],
-            expected.to_string()
+            stored.expect("the later version").refs,
+            vec![expected.clone()]
         );
         assert_eq!(
             store.blobs.read_bytes(&expected).await.expect("stored"),

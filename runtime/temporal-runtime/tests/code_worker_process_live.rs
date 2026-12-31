@@ -9,10 +9,10 @@ use std::{process::Stdio, sync::Arc, time::Duration};
 use api::AgentApiService;
 use async_trait::async_trait;
 use harness::{
-    BlobRef, ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError,
-    CoreAgentLlm, CoreAgentState, LlmFinish, LlmGenerationFacts, LlmGenerationRequest,
-    LlmGenerationResult, LlmGenerationStatus, ObservedToolCall, PromiseResolution, SessionId,
-    ToolCallId, ToolName, WorkflowToolTarget,
+    ContextEntryInput, ContextEntryKind, ContextMessageRole, CoreAgentIoError, CoreAgentLlm,
+    CoreAgentState, LlmFinish, LlmGenerationFacts, LlmGenerationRequest, LlmGenerationResult,
+    LlmGenerationStatus, ObservedToolCall, PromiseResolution, SessionId, ToolCallId, ToolName,
+    WorkflowToolTarget,
     storage::{BlobStore, ReadSessionEvents, SessionStore},
 };
 use serde_json::{Value, json};
@@ -272,7 +272,7 @@ async fn killed_code_worker_recovers_on_another_process_without_replaying_javasc
                     assert_eq!(model["output_available"], false, "lost process has no runner receipt");
                     assert_eq!(model["calls"], json!({"succeeded": 1}));
                     assert!(model["cleanup_error"].is_null(), "{model}");
-                    let report_ref = BlobRef::parse(model["report_ref"].as_str().unwrap())?;
+                    let report_ref = support::live::referenced(store.as_ref(), &model["report_ref"]).await?;
                     let detail: Value = serde_json::from_slice(&store.read_bytes(&report_ref).await?)?;
                     assert_eq!(detail["scope"]["closed"], true);
                     assert_eq!(detail["scope"]["calls"].as_object().unwrap().len(), 1);

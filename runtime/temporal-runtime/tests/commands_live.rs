@@ -925,6 +925,33 @@ async fn a_script_awaits_its_commands_and_hands_over_the_one_that_outlives_it() 
     .await
 }
 
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires local Temporal, PostgreSQL and object storage; run serially"]
+async fn a_script_that_is_a_file_on_the_machine_runs() -> anyhow::Result<()> {
+    scenario(|stack| async move {
+        stack.start_session(json!({"codeMode": {}})).await?;
+        let path = format!("{}/count.js", stack.machine.root.display());
+        let write = format!("echo 'return args.n + 1;' > '{path}'");
+        stack
+            .script
+            .then(move |_| call("exec_command", json!({"cmd": write})))
+            .then(move |_| call("file_reference", json!({"path": path})))
+            .then(|shown| {
+                let file = scripted::shown_reference(shown.last_result());
+                call("code_execute", json!({"ref": file, "args": {"n": 41}}))
+            })
+            .then(|shown| {
+                let result: Value = serde_json::from_str(shown.last_result()).expect("a report");
+                assert_eq!(result["return_value"], 42, "{result}");
+                Say::Answer("42")
+            });
+        let run = stack.run("count").await?;
+        assert_eq!(output(&run), "42");
+        Ok(())
+    })
+    .await
+}
+
 /// A call that is given up has no result, and so no promise: nothing but its name is
 /// left of the command it started.
 #[tokio::test(flavor = "current_thread")]

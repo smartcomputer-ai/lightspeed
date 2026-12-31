@@ -56,7 +56,7 @@ to continue seamlessly. Reply with the summary only.";
 /// not its endpoint, so transport configuration remains outside durable model
 /// and request state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CompletionDialect {
+pub(crate) enum CompletionDialect {
     OpenAi,
     DeepSeek,
     OpenRouter,
@@ -64,7 +64,7 @@ enum CompletionDialect {
 }
 
 impl CompletionDialect {
-    fn for_provider(provider_id: &str) -> Self {
+    pub(crate) fn for_provider(provider_id: &str) -> Self {
         match provider_id.to_ascii_lowercase().as_str() {
             "openai" => Self::OpenAi,
             "deepseek" => Self::DeepSeek,
@@ -100,14 +100,14 @@ impl CompletionDialect {
         }
     }
 
-    fn instruction_role(self) -> &'static str {
+    pub(crate) fn instruction_role(self) -> &'static str {
         match self {
             Self::OpenAi | Self::OpenRouter => "developer",
             Self::DeepSeek | Self::Compatible => "system",
         }
     }
 
-    fn uses_max_completion_tokens(self) -> bool {
+    pub(crate) fn uses_max_completion_tokens(self) -> bool {
         matches!(self, Self::OpenAi | Self::OpenRouter)
     }
 
@@ -123,13 +123,22 @@ impl CompletionDialect {
     /// `image_url` parts are widely accepted. OpenAI and OpenRouter take
     /// both. Otherwise the provider judges what its model reads.
     fn media_route(self, model: &ModelSelection, current_run: Option<RunId>) -> MediaRoute<'_> {
-        match self {
-            Self::DeepSeek | Self::Compatible => MediaRoute::Limited {
+        match self.media_inputs() {
+            MediaInputs::ALL => MediaRoute::Native,
+            accepts => MediaRoute::Limited {
                 model: &model.model,
-                accepts: MediaInputs::IMAGES,
+                accepts,
                 current_run,
             },
-            Self::OpenAi | Self::OpenRouter => MediaRoute::Native,
+        }
+    }
+
+    /// The media this route takes when nothing describes the model, see
+    /// [`CompletionDialect::media_route`].
+    pub(crate) fn media_inputs(self) -> MediaInputs {
+        match self {
+            Self::DeepSeek | Self::Compatible => MediaInputs::IMAGES,
+            Self::OpenAi | Self::OpenRouter => MediaInputs::ALL,
         }
     }
 }
@@ -1218,7 +1227,7 @@ fn validate_dialect_capabilities(
     Ok(())
 }
 
-fn materialize_reasoning_effort(
+pub(crate) fn materialize_reasoning_effort(
     effort: Option<&str>,
     dialect: CompletionDialect,
     extra: &mut BTreeMap<String, Value>,
@@ -1743,6 +1752,15 @@ mod tests {
     use super::*;
 
     struct StaticMcpInventory;
+
+    /// As the model reads it in a note about an entry.
+    fn reference_of(entry: &ContextEntry) -> String {
+        harness::content_refs::written_ref(
+            &entry.content.content_ref,
+            harness::media::media_preview_name(entry.preview.as_deref()).as_deref(),
+            entry.content.media_type.as_deref(),
+        )
+    }
 
     #[async_trait]
     impl McpInventoryResolver for StaticMcpInventory {
@@ -2475,7 +2493,11 @@ mod tests {
             parts[0]["text"],
             format!(
                 "[image · {} · image/png]",
-                harness::media::media_handle(&BlobRef::from_bytes(&[1, 2, 3]))
+                harness::content_refs::written_ref(
+                    &BlobRef::from_bytes(&[1, 2, 3]),
+                    None,
+                    Some("image/png")
+                )
             )
         );
         assert_eq!(parts[1]["type"], "image_url");
@@ -2485,7 +2507,7 @@ mod tests {
             parts[2]["text"]
                 .as_str()
                 .expect("announcement")
-                .starts_with("[document: brief.pdf · media:")
+                .starts_with("[document: brief.pdf · ref:")
         );
         assert_eq!(parts[3]["type"], "file");
         assert_eq!(parts[3]["file"]["filename"], "brief.pdf");
@@ -3437,7 +3459,7 @@ mod tests {
             batch_id: None,
         };
         let result_ref = blobs
-            .insert_text("[image 1 · media:x · image/png · 4 B]")
+            .insert_text("[image 1 · ref:x · image/png · 4 B]")
             .await;
         let image_ref = blobs
             .put_bytes(vec![0x89, 0x50, 0x4e, 0x47])
@@ -3530,7 +3552,7 @@ mod tests {
             parts[0]["text"]
                 .as_str()
                 .expect("text")
-                .starts_with("[image · media:")
+                .starts_with("[image · ref:")
         );
         assert_eq!(parts[3]["file"]["filename"], "report.pdf");
     }
@@ -3603,7 +3625,7 @@ mod tests {
     fn text_only_note(entry: &ContextEntry, head: &str) -> String {
         format!(
             "[{head} · {} · {} not shown: this model accepts text only. Do not load it again.]",
-            harness::media::media_handle(&entry.content.content_ref),
+            reference_of(entry),
             entry.content.media_type.as_deref().expect("media type"),
         )
     }
@@ -3671,8 +3693,8 @@ mod tests {
             );
             assert!(!user.contains("image_url"), "{user}");
             assert!(!user.contains("file_data"), "{user}");
-            assert!(user.contains("[image · media:"), "{user}");
-            assert!(user.contains("[document: report.pdf · media:"), "{user}");
+            assert!(user.contains("[image · ref:"), "{user}");
+            assert!(user.contains("[document: report.pdf · ref:"), "{user}");
         }
     }
 
@@ -3886,7 +3908,7 @@ mod tests {
     fn no_pdf_note(entry: &ContextEntry, head: &str) -> String {
         format!(
             "[{head} · {} · application/pdf not shown: this model does not accept PDFs. Do not load it again.]",
-            harness::media::media_handle(&entry.content.content_ref),
+            reference_of(entry),
         )
     }
 
@@ -4153,8 +4175,7 @@ mod tests {
             .expect("parts")
             .clone();
         assert_eq!(part_kinds(&parts), ["text", "text"]);
-        let handle =
-            |entry: &ContextEntry| harness::media::media_handle(&entry.content.content_ref);
+        let handle = |entry: &ContextEntry| reference_of(entry);
         assert_eq!(
             parts[0]["text"],
             format!(

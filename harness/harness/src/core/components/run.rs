@@ -374,9 +374,6 @@ pub enum ToolBatchUnparkOutput {
         /// which reads the payloads; the reducer only validates and records.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_context: Vec<crate::ContextEntryInput>,
-        /// Runtime-prepared result metadata, recorded without interpretation.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        attachments: Vec<crate::Attachment>,
         /// The promises whose end this result shows. One that ended after the
         /// result was prepared is not among them.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -391,16 +388,14 @@ pub enum ToolBatchUnparkOutput {
     },
 }
 
-/// Context entries and metadata one resolved promise supplies beside its result.
-/// These have the same shape as ordinary tool results. Their interpretation
+/// Context entries one resolved promise supplies beside its result, such as an image
+/// that a script shows. They have the same shape as those of an ordinary tool. Their interpretation
 /// belongs to the runtime; the reducer owns promise status, call association,
 /// and order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromiseContextEntries {
     pub promise_id: PromiseId,
     pub entries: Vec<crate::ContextEntryInput>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::Attachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

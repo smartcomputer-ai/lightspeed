@@ -9,6 +9,7 @@ pub mod anthropic;
 pub mod content;
 pub mod error;
 pub mod openai;
+pub mod openrouter;
 pub mod transport;
 
 pub use error::{

@@ -49,7 +49,7 @@ These variables configure `lightspeed-runtime`.
 | `LIGHTSPEED_TASK_QUEUE_CODE` | `lightspeed-code` | Task queue of the `code` role. |
 | `LIGHTSPEED_CODE_MAX_CONCURRENT_EXECUTIONS` | `4` | Code Mode scripts that one process with the `code` role runs at the same time. |
 | `LIGHTSPEED_BLOB_CACHE_BYTES` | `268435456` (256 MiB) | Memory for the blob cache of each process. `0` turns it off. |
-| `LIGHTSPEED_CAS_SWEEP_GRACE_MS` | `604800000` (7 days) | Shortest time after a blob's last write, or the last request that referred to it, before the runtime deletes it if nothing uses it. Reading does not extend it. `0` turns collection off. See [Blob collection](../deployment/operations.md#blob-collection). |
+| `LIGHTSPEED_CAS_SWEEP_GRACE_MS` | `604800000` (7 days) | Shortest time after a blob's last write, or after a request or an agent's tool last used it, before the runtime deletes it if nothing refers to it. A download does not extend it. `0` turns collection off. See [Blob collection](../deployment/operations.md#blob-collection). |
 | `LIGHTSPEED_MCP_PRIVATE_NETWORKS` | Empty | Comma-separated host names and CIDR ranges on private networks that the runtime may call. See [Private networks](#private-networks). |
 | `LIGHTSPEED_LOG_FORMAT` | `compact` | `compact`, `pretty`, or `json`. |
 | `RUST_LOG` | `warn,temporal_runtime=info,temporal_workflow=info,temporalio_sdk_core=info` | Log levels by module. |

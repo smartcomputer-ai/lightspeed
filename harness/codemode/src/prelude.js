@@ -90,90 +90,51 @@
     const text = freeze(function (value) { emit(serialize(value)); });
     function requiredBinding(name) {
         if (!hasOwn(bindingIds, name)) {
-            const error = new NativeError("Output helper requires the admitted " + name + " tool");
+            const error = new NativeError("media needs the tool " + name);
             define(error, "kind", { value: "unsupported_capability", enumerable: true });
             throw error;
         }
         return bindingIds[name];
     }
-    function outputHelper(kind) {
-        return freeze(async function (value, options) {
-            const source = copy(value);
-            const metadata = options === undefined ? create(null) : copy(options);
-            if (metadata === null || typeof metadata !== "object" || isArray(metadata)) {
-                throw new NativeTypeError("Output options must be an object with optional name and media_type");
+    const media = freeze(async function (value, extra) {
+        if (extra !== undefined) throw new NativeTypeError("media takes one argument");
+        let source = copy(value);
+        // Check every required capability before storing bytes.
+        const read = requiredBinding("blob_read");
+        if (typeof source !== "string") {
+            if (source === null || typeof source !== "object" || isArray(source)) {
+                throw new NativeTypeError("media takes a reference, a result with ref, or {bytes}");
             }
-            const optionKeys = keys(metadata);
-            for (let i = 0; i < optionKeys.length; i++) {
-                const key = optionKeys[i];
-                if (key !== "name" && key !== "media_type") throw new NativeTypeError("Unknown output option: " + key);
-                if (typeof metadata[key] !== "string") throw new NativeTypeError("Output option " + key + " must be a string");
-            }
-            let inline = false;
-            if (typeof source !== "string") {
-                if (source === null || typeof source !== "object" || isArray(source)) {
-                    throw new NativeTypeError("Output requires a content reference, descriptor, or explicit text/json/bytes source");
+            if (!hasOwn(source, "ref")) {
+                if (!hasOwn(source, "bytes")) throw new NativeTypeError("media takes a reference, a result with ref, or {bytes}");
+                const put = create(null);
+                const sourceKeys = keys(source);
+                for (let i = 0; i < sourceKeys.length; i++) {
+                    const key = sourceKeys[i];
+                    if (key !== "bytes" && key !== "name" && key !== "media_type") throw new NativeTypeError("Unknown field: " + key);
+                    put[key] = source[key];
                 }
-                if (!hasOwn(source, "content_ref") && !hasOwn(source, "blobRef")) {
-                    let representations = 0;
-                    const sourceKeys = keys(source);
-                    for (let i = 0; i < sourceKeys.length; i++) {
-                        const key = sourceKeys[i];
-                        if (key === "text" || key === "json" || key === "bytes") representations++;
-                        else if (key !== "name" && key !== "media_type") throw new NativeTypeError("Unknown inline content field: " + key);
-                    }
-                    if (representations !== 1) throw new NativeTypeError("Inline output requires exactly one of text, json, or bytes");
-                    inline = true;
-                }
+                source = await invoke(requiredBinding("blob_put"), put, "").promise;
             }
-            // Check every required capability before storing an inline source.
-            const admission = requiredBinding(kind === "media" ? "blob_read" : "blob_info");
-            const put = inline ? requiredBinding("blob_put") : undefined;
-            let reference = source;
-            if (inline) {
-                for (let i = 0; i < optionKeys.length; i++) source[optionKeys[i]] = metadata[optionKeys[i]];
-                reference = await invoke(put, source, "").promise;
-            }
-            if (optionKeys.length !== 0) {
-                if (typeof reference === "string") {
-                    const object = create(null);
-                    object.content_ref = reference;
-                    reference = object;
-                } else {
-                    reference = copy(reference);
-                }
-                if (hasOwn(metadata, "name")) reference.name = metadata.name;
-                if (hasOwn(metadata, "media_type")) {
-                    delete reference.mediaType;
-                    delete reference.mimeType;
-                    reference.media_type = metadata.media_type;
-                }
-            }
-            const args = create(null);
-            args.ref = reference;
-            if (kind === "media") args.format = "media";
-            else {
-                args.presentation = "file";
-                if (hasOwn(metadata, "name")) args.name = metadata.name;
-            }
-            const call = invoke(admission, args, kind);
-            const admitted = await call.promise;
-            // Only this closure has the native emitter. It authenticates this
-            // successful admission by the native request identity, never by
-            // guest-editable descriptor fields or a value supplied to text().
-            select(call.request);
-            return admitted;
-        });
-    }
-    const media = outputHelper("media");
-    const file = outputHelper("file");
+        }
+        const args = create(null);
+        args.ref = source;
+        args.format = "media";
+        const call = invoke(read, args, "media");
+        const admitted = await call.promise;
+        // Only this closure has the native emitter. It authenticates this
+        // successful admission by the native request identity, never by
+        // guest-editable descriptor fields or a value supplied to text().
+        select(call.request);
+        return admitted;
+    });
     return {
         compile: function (source) {
             // A lexical block lets existing scripts keep local names such as
-            // `const file` without redeclaring the helper parameters. Parse the
+            // `const media` without redeclaring the helper parameters. Parse the
             // entire block before invoking it, as for every authored script.
-            const body = new AsyncFunction("tools", "text", "media", "file", "\"use strict\";\n{\n" + source + "\n}");
-            return function () { return body(tools, text, media, file); };
+            const body = new AsyncFunction("tools", "text", "media", "args", "\"use strict\";\n{\n" + source + "\n}");
+            return function (argsJson) { return body(tools, text, media, parse(argsJson)); };
         },
         serialize,
         deliver: function (id, success, json) {

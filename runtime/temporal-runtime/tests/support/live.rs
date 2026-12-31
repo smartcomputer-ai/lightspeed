@@ -1107,6 +1107,23 @@ pub async fn seed_agent_default(
     Ok(())
 }
 
+/// The content that an agent's reference means.
+pub async fn referenced(
+    blobs: &dyn BlobStore,
+    reference: &serde_json::Value,
+) -> anyhow::Result<harness::BlobRef> {
+    let reference = reference
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no reference: {reference}"))?;
+    anyhow::ensure!(reference.starts_with("ref:"), "{reference}");
+    Ok(tools::content::find_content(blobs, reference).await?.0)
+}
+
+/// What an agent sees of a content with this name.
+pub fn named(bytes: &[u8], name: &str) -> String {
+    harness::content_refs::written_ref(&harness::BlobRef::from_bytes(bytes), Some(name), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

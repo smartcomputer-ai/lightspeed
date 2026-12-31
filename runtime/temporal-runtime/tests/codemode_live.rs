@@ -41,6 +41,7 @@ async fn descriptor(
         execution_id: fixture.execution_id.clone(),
         session_workflow_id: compose_workflow_id(live_universe_id()?, &fixture.session_id),
         source_ref: fixture.store.put_bytes(source.as_bytes().to_vec()).await?,
+        args_ref: None,
         catalog_ref: fixture
             .store
             .put_bytes(serde_json::to_vec(&CodeToolCatalog::from_scope(
@@ -371,6 +372,7 @@ async fn fresh_quickjs_runtime_timing() -> anyhow::Result<()> {
         let mut execution = codemode::start(
             codemode::ExecutionInput {
                 source: "return 1 + 1;".to_owned(),
+                args: json!({}),
                 bindings: Vec::new(),
                 limits: codemode::ExecutionLimits {
                     timeout_ms: limits.timeout_ms,

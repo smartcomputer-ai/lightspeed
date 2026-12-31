@@ -1,6 +1,7 @@
 //! `api` gateway for the Temporal-backed agent workflow.
 
 mod agent_messages;
+pub(crate) mod agent_models;
 pub(crate) mod agent_tools;
 pub(crate) mod api_config;
 pub(crate) mod authorization;
@@ -23,6 +24,7 @@ mod input;
 mod interactions;
 mod mcp_api;
 pub(crate) mod mcp_discovery;
+mod model_calls;
 mod model_defaults;
 mod models_api;
 mod oauth_api;
@@ -43,6 +45,7 @@ mod vfs_api;
 mod vfs_files;
 mod workflow;
 
+use crate::model_calls::ModelCalls;
 #[cfg(test)]
 use api_config::*;
 use blobs::{compose_blob, has_blobs, put_blobs};
@@ -121,7 +124,10 @@ use harness::{
     WorkflowToolId, WorkflowToolTarget,
     storage::{BlobStore, BlobStoreError, ReadSessionEvents, SessionStore},
 };
-use llm_clients::{anthropic::messages as anthropic, openai::responses as openai};
+use llm_clients::{
+    anthropic::messages as anthropic, openai::audio as openai_audio, openai::responses as openai,
+};
+use llm_runtime::calls::ModelCaller;
 use mcp::McpRegistryStore;
 use store_pg::PgStore;
 use temporalio_client::WorkflowExecutionStatus;
@@ -620,6 +626,10 @@ pub struct GatewayAgentApiBuilder {
     model_discovery_anthropic: Option<Arc<anthropic::Client>>,
     model_discovery_cache: Option<Arc<ModelDiscoveryCache>>,
     model_catalog: Option<Arc<llm_catalog::ModelCatalog>>,
+    model_caller: Option<ModelCaller>,
+    audio_client: Option<Arc<openai_audio::Client>>,
+    /// The inner value is the choice of a deployment, which may have none.
+    audio_transcoder: Option<Option<Arc<dyn crate::audio::AudioTranscoder>>>,
     credential_vaults: Option<Arc<CredentialVaults>>,
     provider_controller_connector: Arc<dyn ProviderControllerConnector>,
     environment_gateway: crate::environments::gateway::EnvironmentGatewayClientConfig,
@@ -692,6 +702,23 @@ impl GatewayAgentApiBuilder {
     /// alone by default.
     pub fn with_model_catalog(mut self, catalog: Arc<llm_catalog::ModelCatalog>) -> Self {
         self.model_catalog = Some(catalog);
+        self
+    }
+
+    /// Ask models with shared clients, and always with the universe's own providers.
+    pub(crate) fn with_model_caller(mut self, caller: ModelCaller) -> Self {
+        self.model_caller = Some(caller);
+        self
+    }
+
+    /// Transcribe with a shared client, and the deployment's transcoder if it has one.
+    pub(crate) fn with_audio(
+        mut self,
+        client: Arc<openai_audio::Client>,
+        transcoder: Option<Arc<dyn crate::audio::AudioTranscoder>>,
+    ) -> Self {
+        self.audio_client = Some(client);
+        self.audio_transcoder = Some(transcoder);
         self
     }
 
@@ -782,6 +809,36 @@ impl GatewayAgentApiBuilder {
             self.model_catalog
                 .unwrap_or_else(llm_catalog::ModelCatalog::builtin),
         );
+        let model_discovery = Arc::new(model_discovery);
+        let model_providers: Arc<dyn llm_runtime::ModelProviderResolver> =
+            Arc::new(crate::credential_vaults::UniverseModelProviders::new(
+                self.store.config().universe_id,
+                vaults.clone(),
+            ));
+        let transcriber = crate::audio::OpenAiAudioTranscriber::new(
+            self.audio_client.unwrap_or_else(|| {
+                Arc::new(
+                    openai_audio::Client::new(openai_audio::Config::from_env_transport())
+                        .expect("construct OpenAI audio client"),
+                )
+            }),
+            model_providers.clone(),
+        );
+        let model_calls = Arc::new(ModelCalls::new(
+            model_discovery.clone(),
+            match &self.model_caller {
+                Some(caller) => caller.with_providers(model_providers),
+                None => ModelCaller::new(model_providers)
+                    .expect("construct the clients for model calls"),
+            },
+            crate::audio::SpeechToText {
+                transcriber: Arc::new(transcriber),
+                transcoder: self.audio_transcoder.unwrap_or_else(|| {
+                    crate::audio::default_audio_transcoder_from_env()
+                        .expect("validate the audio transcoder configuration")
+                }),
+            },
+        ));
         GatewayAgentApi {
             client: self.client,
             store: self.store,
@@ -799,7 +856,8 @@ impl GatewayAgentApiBuilder {
             mcp_discovery_gate,
             github_api,
             vaults,
-            model_discovery: Arc::new(model_discovery),
+            model_discovery,
+            model_calls,
             provider_controller_connector: self.provider_controller_connector,
             environment_gateway: self.environment_gateway,
             environment_signals: self.environment_signals,
@@ -825,6 +883,7 @@ pub struct GatewayAgentApi {
     github_api: Arc<dyn GitHubApiClient>,
     vaults: Arc<CredentialVaults>,
     model_discovery: Arc<ModelDiscoveryService>,
+    model_calls: Arc<ModelCalls>,
     provider_controller_connector: Arc<dyn ProviderControllerConnector>,
     pub(crate) environment_gateway: crate::environments::gateway::EnvironmentGatewayClientConfig,
     environment_signals: Arc<crate::environments::signals::EnvironmentSignals>,
@@ -840,6 +899,11 @@ impl GatewayAgentApi {
     /// The universe's one discovery cache, shared with run preparation.
     pub(crate) fn model_discovery(&self) -> Arc<ModelDiscoveryService> {
         self.model_discovery.clone()
+    }
+
+    /// Asks the universe's models, for the API and for `model_call` in its sessions.
+    pub fn model_calls(&self) -> Arc<ModelCalls> {
+        self.model_calls.clone()
     }
 
     pub fn builder(client: Client, store: Arc<PgStore>) -> GatewayAgentApiBuilder {
@@ -864,6 +928,9 @@ impl GatewayAgentApi {
             model_discovery_anthropic: None,
             model_discovery_cache: None,
             model_catalog: None,
+            model_caller: None,
+            audio_client: None,
+            audio_transcoder: None,
             credential_vaults: None,
             provider_controller_connector: Arc::new(WebSocketProviderControllerConnector),
             environment_gateway,
@@ -2049,7 +2116,7 @@ impl AgentApiService for GatewayAgentApi {
             .await?;
         if let Some(model) = &params.model {
             params.slot.validate_model(model)?;
-            self.admit_model_config(model).await?;
+            self.admit_model_config(params.slot, model).await?;
         }
         let defaults = self
             .store
@@ -2064,7 +2131,29 @@ impl AgentApiService for GatewayAgentApi {
         params: ModelListParams,
     ) -> Result<ModelListResponse, AgentApiError> {
         self.authorize_method(METHOD_MODELS_LIST, None).await?;
-        Ok(self.model_discovery.list(params.selectable_only).await)
+        Ok(self.model_discovery.list(&params).await)
+    }
+
+    async fn call_model(
+        &self,
+        params: api::ModelCallParams,
+    ) -> Result<api::ModelCallResponse, AgentApiError> {
+        self.authorize_method(api::METHOD_MODELS_CALL, None).await?;
+        self.call_model_impl(params).await
+    }
+
+    async fn read_model(
+        &self,
+        params: api::ModelReadParams,
+    ) -> Result<api::ModelReadResponse, AgentApiError> {
+        self.authorize_method(api::METHOD_MODELS_READ, None).await?;
+        self.model_discovery
+            .read(&llm_runtime::calls::ModelRoute {
+                provider_id: params.provider_id,
+                api_kind: params.api_kind,
+                model: params.model,
+            })
+            .await
     }
 
     /// Idempotent on a client-supplied session id: when the session already

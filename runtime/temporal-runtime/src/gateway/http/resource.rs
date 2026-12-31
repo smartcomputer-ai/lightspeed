@@ -270,11 +270,16 @@ impl From<AgentApiError> for Failure {
             AgentApiErrorKind::Rejected
             | AgentApiErrorKind::SessionCapabilityUnavailable
             | AgentApiErrorKind::ModelNotAllowed
+            | AgentApiErrorKind::ModelAnswerRefused
+            | AgentApiErrorKind::ModelAnswerTruncated
+            | AgentApiErrorKind::ModelAnswerInvalid
             | AgentApiErrorKind::InputTypeUnsupported => StatusCode::UNPROCESSABLE_ENTITY,
             AgentApiErrorKind::Unauthenticated => StatusCode::UNAUTHORIZED,
             AgentApiErrorKind::Forbidden => StatusCode::FORBIDDEN,
             AgentApiErrorKind::AudioBlobTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            AgentApiErrorKind::EnvironmentNotReady => StatusCode::SERVICE_UNAVAILABLE,
+            AgentApiErrorKind::EnvironmentNotReady | AgentApiErrorKind::ModelUnavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             AgentApiErrorKind::OperationPending => StatusCode::GATEWAY_TIMEOUT,
             AgentApiErrorKind::Internal | AgentApiErrorKind::ResponseTooLarge => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -760,7 +765,8 @@ fn effective_schema<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
         if let Some(variants) = schema.get(keyword).and_then(Value::as_array) {
             let mut non_null = variants
                 .iter()
-                .map(|value| api::http_resolve_schema(root, value))
+                // An optional enum is a union in a union.
+                .map(|value| effective_schema(root, value))
                 .filter(|value| schema_type(value) != Some("null"));
             if let Some(first) = non_null.next() {
                 let kind = schema_type(first);
@@ -1376,6 +1382,13 @@ mod tests {
         assert_eq!(parsed["visibleTo"], "null");
         assert!(serde_json::from_value::<api::UniverseWatchParams>(Value::Object(parsed)).is_ok());
         assert_eq!(decode_form_component("%EF%BF%BD").unwrap(), "\u{fffd}");
+
+        let schema = api::http_input_schema::<api::ModelListParams>();
+        let query = "operation=image&selectableOnly=true";
+        let parsed = decode_query(binding(api::METHOD_MODELS_LIST), &schema, query).unwrap();
+        let parsed: api::ModelListParams = serde_json::from_value(Value::Object(parsed)).unwrap();
+        assert_eq!(parsed.operation, Some(api::ModelOperation::Image));
+        assert!(parsed.selectable_only);
     }
 
     #[test]

@@ -50,7 +50,7 @@ The model writes the body of an async function and passes it as `code`. It can u
 
 In this example, a workspace holds two JSON reports with the numeric fields
 `revenue` and `cost`. The script reads both at once, calculates the profit, and
-publishes a file:
+stores a file that the agent can link in its answer:
 
 ```js
 const paths = [
@@ -66,7 +66,7 @@ const reports = await Promise.all(paths.map(async (path) => {
 
 const totalProfit = reports.reduce((sum, report) => sum + report.profit, 0);
 text({ totalProfit, unprofitable: reports.filter((report) => report.profit < 0) });
-await file({ json: reports }, { name: "profit-report.json" });
+return await tools.blob_put({ json: reports, name: "profit-report.json" });
 ```
 
 You do not write these scripts. The model writes them from the definitions of its
@@ -104,6 +104,56 @@ Commands and sub-agents belong to the run, not to the script. If something takes
 than a script may run, the script returns the promise, and the agent waits for it
 afterwards.
 
+## Run a script again
+
+A script can read a value that the call gives it. The model passes it as `args`, and the
+script reads it under the same name. It can be any JSON value, and is `{}` if the call has
+none:
+
+```js
+const { prompts, size = "1024x1024" } = args;
+if (!prompts?.length) throw new Error("args.prompts is missing");
+
+const results = await Promise.all(prompts.map((prompt) => tools.model_call({
+  model: "lab/images/studio",
+  operation: "image",
+  input: { prompt },
+  options: { size },
+})));
+return results.flatMap(({ images }) => images);
+```
+
+Every result has a `script_ref`, also if the script failed. To run the same script again,
+the model passes this [reference](workspaces-and-skills.md#share-an-immutable-file-in-an-answer)
+as `ref` instead of `code`, with other `args`:
+
+```json
+{
+  "ref": "ref:3f9a2c1d4e7b5a60/script.js",
+  "args": { "prompts": ["A harbour at night"], "size": "1536x1024" }
+}
+```
+
+`ref` takes any stored text, so a script can also come from somewhere else:
+
+| Source | How the model gets the reference |
+| --- | --- |
+| A file in a workspace or on a machine | `file_reference({ path })` |
+| Text that is not in a file | `blob_put({ text })` |
+
+Use a file for a script that should last or that the agent improves in small steps. A
+[skill](workspaces-and-skills.md) can say when to use it. A reference always means the
+same text, so after a change to the file the agent needs a new one.
+
+- **A script gets the tools of the session that runs it.** A reference from another
+  session brings no tools or permissions with it.
+- **A script may not work with another model.** Models of different providers have different
+  tools for files and commands. `model_call`, `file_reference` and the blob tools are the
+  same everywhere, so a script that uses only these runs with every model, if the session
+  has them.
+- **Scripts can't use other scripts.** There are no imports, and a script can't call
+  `code_execute`.
+
 ## Select the output
 
 The model does not see the results of tool calls inside a script. The script
@@ -113,13 +163,11 @@ selects what to show:
 | --- | --- |
 | `text(value)` | Shows a string or a JSON value, such as a summary. |
 | `await media(source)` | Shows a supported image or PDF file to the model. |
-| `await file(source, options)` | Publishes a file that people can download. |
 | `return value` | Returns a final JSON value. |
 
-`source` is a reference to stored content: a tool's file or media descriptor, a full
-`sha256:` reference, or a `media:` or `file:` handle. It can also be new content:
-`{ text: "..." }`, `{ json: value }`, or `{ bytes: [...] }`. A plain string is always
-read as a reference, never as text.
+`source` is the [reference](workspaces-and-skills.md#share-an-immutable-file-in-an-answer) of
+a stored file, such as `ref:3f9a2c1d4e7b5a60/chart.png`, or the result of a tool that has
+one. It can also be new content: `{ bytes: [...], name: "chart.png" }`.
 
 This shows the model an image from a workspace:
 
@@ -128,10 +176,17 @@ const image = await tools.read_file({ path: "/workspace/chart.png" });
 await media(image.media);
 ```
 
-These helpers use ordinary tools, so they count as tool calls.
+**For a file that people can open**, the script returns a reference, and the agent links it
+in its answer. `blob_put` stores new content and returns one:
+
+```js
+return await tools.blob_put({ json: reports, name: "profit-report.json" });
+```
+
+`media` uses ordinary tools, so it counts as tool calls.
 
 Variables exist only during one script. To keep data for a later call, save it in a
-workspace.
+workspace, or return it and pass it on as `args`.
 
 ## When a script fails
 

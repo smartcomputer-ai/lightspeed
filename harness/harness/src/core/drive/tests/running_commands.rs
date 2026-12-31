@@ -458,7 +458,6 @@ fn an_awaited_result_is_delivered_by_the_await_only() {
             result_ref: BlobRef::from_bytes(b"{}"),
             visible_ref: Some(visible.clone()),
             additional_context: Vec::new(),
-            attachments: Vec::new(),
             delivered: vec![first.clone()],
         },
     }));

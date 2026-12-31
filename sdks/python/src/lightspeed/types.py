@@ -20,6 +20,10 @@ AgentApiErrorKind: TypeAlias = (
     | Literal['forbidden']
     | Literal['modelDefaultUnset']
     | Literal['modelNotAllowed']
+    | Literal['modelAnswerRefused']
+    | Literal['modelAnswerTruncated']
+    | Literal['modelAnswerInvalid']
+    | Literal['modelUnavailable']
     | Literal['inputTypeUnsupported']
     | Literal['sessionCapabilityUnavailable']
     | Literal['sessionBootstrapFailed']
@@ -81,16 +85,6 @@ class AgentProfileRevisionSummary(TypedDict):
     displayName: NotRequired[str | None]
     revision: int
     savedAtMs: int
-
-
-class AttachmentSourceView(TypedDict):
-    """
-    Descriptive source, independent of the attachment's immutable content identity.
-    """
-
-    id: str
-    kind: str
-    path: str
 
 
 class AttributionActor(TypedDict):
@@ -229,6 +223,11 @@ class BlobPutResult(TypedDict):
 
 class BlobReadParams(TypedDict):
     blobRef: str
+    """
+    The blob's hash as `sha256:` with 64 hex characters, or the reference that agents
+    write in their answers, such as `ref:3f9a2c1d4e7b5a60/report.pdf`. Of a reference,
+    only the 16 characters count.
+    """
 
 
 class BlobUploadParams(TypedDict):
@@ -564,12 +563,11 @@ class ContentRefView(TypedDict):
     """
 
     blobRef: str
-    mediaHandle: NotRequired[str | None]
+    mediaRef: NotRequired[str | None]
     """
-    The model-facing name of provider-native media (an admitted image or
-    PDF): `media:` plus the first twelve hex characters of `blobRef`.
-    The model writes it as a URL (`![…](media:3f9a2c1d4e7b)`) to refer to
-    media it was shown; resolve it against the media of the same session.
+    What the model calls an image or a PDF that it was shown: `ref:` plus the first 16
+    hex characters of `blobRef`. The model writes it as a URL
+    (`![…](ref:3f9a2c1d4e7b5a60/photo.png)`), and `blobs/read` takes it too.
     Absent for text and other content.
     """
     mime: NotRequired[str | None]
@@ -3229,6 +3227,11 @@ Whether pickers offer a model. `denied` also refuses it.
 """
 
 
+class ModelChoiceAnswer(TypedDict):
+    choice: str
+    probabilities: NotRequired[dict[str, Any] | None]
+
+
 class ModelConfig(TypedDict):
     apiKind: str
     model: str
@@ -3284,25 +3287,64 @@ model list reports, and the deployment's catalog files.
 """
 
 
-ModelInputType: TypeAlias = Literal['text', 'image', 'pdf']
+class ModelFile(TypedDict):
+    """
+    A stored file: an image, a PDF or text, and audio for `transcribe`. Upload it with
+    `blobs/upload` or `blobs/put` first. It is sent to the provider of the model.
+    """
+
+    blobRef: str
+    mediaType: NotRequired[str | None]
+    """
+    Only needed for a type that the first bytes don't show.
+    """
+    name: NotRequired[str | None]
+
+
+class ModelImage(TypedDict):
+    """
+    An image that the model made. Download it with `blobs/read`. Like every blob that nothing
+    uses, it is removed after a while.
+    """
+
+    blobRef: str
+    bytes: int
+    height: int
+    mediaType: str
+    name: str
+    """
+    A suggestion, such as `image-1.png`.
+    """
+    width: int
+
+
+class ModelImageInput(TypedDict):
+    images: NotRequired[list[ModelFile]]
+    """
+    Images to edit or to follow, at most 16.
+    """
+    mask: NotRequired[ModelFile | None]
+    """
+    PNG of the size of the first image. Its transparent parts are what may change. Not
+    every model takes one.
+    """
+    prompt: str
+
+
+ModelInputType: TypeAlias = Literal['text', 'image', 'pdf', 'audio']
 """
 An input type a model accepts.
 """
 
 
-class ModelListParams(TypedDict):
-    """
-    Direct provider model discovery. Results may be served from a brief
-    process-local cache; clients refresh by calling this method.
-    """
+class ModelJsonPart(TypedDict):
+    json: Any
 
-    selectableOnly: NotRequired[bool]
-    """
-    Omit models the catalog marks hidden. Models that cannot be used
-    (denied, outside their provider's allow list or inside its deny list,
-    and on agent API kinds those without tool support) are omitted from
-    every listing.
-    """
+
+ModelOperation: TypeAlias = Literal['generate', 'decide', 'image', 'transcribe']
+"""
+What a direct call asks of a model. Each API kind serves one operation.
+"""
 
 
 class ModelPricing(TypedDict):
@@ -3368,6 +3410,43 @@ class ModelProviderDiscoveryView(TypedDict):
     """
 
 
+class ModelQuestionYesNo(TypedDict):
+    question: str
+    type: Literal['yesNo']
+
+
+class ModelQuestionChoice(TypedDict):
+    choices: dict[str, str | None]
+    """
+    2 to 255 names to choose from, each with what it means or null. Offer a way
+    out, such as `other`.
+    """
+    question: str
+    type: Literal['choice']
+
+
+class ModelQuestionScore(TypedDict):
+    levels: list[str]
+    """
+    2 to 10, from the lowest to the highest.
+    """
+    question: str
+    type: Literal['score']
+
+
+ModelQuestion: TypeAlias = ModelQuestionYesNo | ModelQuestionChoice | ModelQuestionScore
+
+
+class ModelReadParams(TypedDict):
+    """
+    Names one model of `models/list`.
+    """
+
+    apiKind: str
+    model: str
+    providerId: str
+
+
 ModelRefusalCause: TypeAlias = Literal[
     'denied', 'inDenyList', 'notInAllowList', 'noToolSupport'
 ]
@@ -3392,6 +3471,28 @@ class ModelRefusalView(TypedDict):
     """
 
 
+class ModelRefusedAnswer(TypedDict):
+    """
+    The model declined this question. The other answers stay valid.
+    """
+
+    refused: bool
+    """
+    Always true.
+    """
+
+
+class ModelScoreAnswer(TypedDict):
+    probabilities: NotRequired[list[float] | None]
+    """
+    In the order of the levels.
+    """
+    score: float
+    """
+    The average level weighted by probability, counted from 0.
+    """
+
+
 class ModelSettingDefaultsView(TypedDict):
     """
     Defaults the model's catalog entry gives for settings a session and run
@@ -3406,11 +3507,34 @@ class ModelSettingDefaultsView(TypedDict):
 ModelSource: TypeAlias = Literal['provider']
 
 
+class ModelTextPart(TypedDict):
+    text: str
+
+
+class ModelTranscribeInput(TypedDict):
+    audio: ModelFile
+    language: NotRequired[str | None]
+    """
+    Such as `de`.
+    """
+    prompt: NotRequired[str | None]
+    """
+    Context that helps with names and terms.
+    """
+
+
 ModelVisibility: TypeAlias = Literal['shown'] | Literal['hidden']
 """
 Whether pickers offer a model. Denied models are never listed, so they
 have no visibility on the wire.
 """
+
+
+class ModelYesNoAnswer(TypedDict):
+    probability: float
+    """
+    Of yes.
+    """
 
 
 class PollCursorSpecIdSet(TypedDict):
@@ -4699,25 +4823,6 @@ class TokenEstimateView(TypedDict):
     tokens: int
 
 
-class ToolAttachmentView(TypedDict):
-    """
-    A file a completed tool call supplied, linked by name rather than shown to the
-    model. Media a call supplied is in `media` on the call and in context entries.
-    """
-
-    blobRef: str
-    """
-    Full immutable blob identity; read through the universe-scoped blob API.
-    """
-    handle: str
-    """
-    Model-facing alias, resolved against recorded attachments.
-    """
-    mime: NotRequired[str | None]
-    name: str
-    source: NotRequired[AttachmentSourceView | None]
-
-
 ToolCallDisplayGroup: TypeAlias = (
     Literal['other']
     | Literal['explore']
@@ -4760,11 +4865,6 @@ class ToolCallMediaView(TypedDict):
     """
 
     blobRef: str
-    handle: str
-    """
-    `media:` plus the first twelve hex characters of `blobRef`; what the
-    model calls this item.
-    """
     kind: MediaKind
     mime: str
     name: NotRequired[str | None]
@@ -6998,6 +7098,11 @@ class HttpProblem(TypedDict):
     """
     Present for modelNotAllowed: which model was refused, and why.
     """
+    partialText: NotRequired[str | None]
+    """
+    Present for modelAnswerRefused, modelAnswerTruncated and modelAnswerInvalid if the
+    model wrote some text.
+    """
     status: int
     submissionId: NotRequired[str | None]
     title: str
@@ -7207,6 +7312,71 @@ MethodAccess: TypeAlias = (
 )
 
 
+ModelAnswer: TypeAlias = (
+    ModelYesNoAnswer | ModelChoiceAnswer | ModelScoreAnswer | ModelRefusedAnswer
+)
+"""
+The answer to one question. Probabilities are absent if the provider gives none.
+"""
+
+
+class ModelCallParamsImage(TypedDict):
+    """
+    Makes images, or edits those that are given.
+    """
+
+    model: ModelConfig
+    options: NotRequired[dict[str, Any] | None]
+    """
+    Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+    names are the model's own and not in camelCase. One that it doesn't have is refused.
+    """
+    input: ModelImageInput
+    operation: Literal['image']
+
+
+class ModelCallParamsTranscribe(TypedDict):
+    """
+    Turns speech into text. At most 25 MiB and ten minutes.
+    """
+
+    model: ModelConfig
+    options: NotRequired[dict[str, Any] | None]
+    """
+    Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+    names are the model's own and not in camelCase. One that it doesn't have is refused.
+    """
+    input: ModelTranscribeInput
+    operation: Literal['transcribe']
+
+
+class ModelCallResponse(TypedDict):
+    """
+    The complete answer: one field for its operation, and what the provider counted.
+    """
+
+    answers: NotRequired[dict[str, Any] | None]
+    """
+    From `decide`, by the name of the question.
+    """
+    images: NotRequired[list[ModelImage] | None]
+    """
+    From `image`.
+    """
+    json: NotRequired[Any]
+    """
+    From `generate` with a schema, which it satisfies.
+    """
+    text: NotRequired[str | None]
+    """
+    From `transcribe`, and from `generate` without a schema.
+    """
+    usage: NotRequired[Any]
+    """
+    As the provider reports it, in its own words.
+    """
+
+
 class ModelCatalogEntryView(TypedDict):
     """
     One key of a catalog `models` mapping after every file is applied.
@@ -7215,7 +7385,8 @@ class ModelCatalogEntryView(TypedDict):
 
     apiKinds: NotRequired[list[str] | None]
     """
-    Absent means every API kind of the provider.
+    Absent means every API kind of the provider, and empty that no API kind
+    serves the model, which is then never listed.
     """
     defaults: NotRequired[ModelSettingDefaultsView]
     fieldSources: dict[str, str]
@@ -7260,6 +7431,9 @@ class ModelCatalogEntryView(TypedDict):
     visibility: NotRequired[ModelCatalogVisibility | None]
 
 
+ModelContentPart: TypeAlias = ModelTextPart | ModelJsonPart | ModelFile
+
+
 class ModelEndpointConfig(TypedDict):
     apiKinds: list[str]
     baseUrl: str
@@ -7270,6 +7444,28 @@ class ModelEndpointConfig(TypedDict):
     lowercased; transport headers and `authorization` are reserved.
     `api-key`, `x-api-key` and `proxy-authorization` carry a secret and
     accept only a `credential` value.
+    """
+
+
+class ModelListParams(TypedDict):
+    """
+    Direct provider model discovery. Results may be served from a brief
+    process-local cache; clients refresh by calling this method.
+    """
+
+    operation: NotRequired[ModelOperation | None]
+    """
+    List the models that can be called for this operation. Without it, the list has
+    what a session configuration or a model default can name: models that run agents,
+    and models that transcribe.
+    """
+    selectableOnly: NotRequired[bool]
+    """
+    Omit models the catalog marks hidden, also with an `operation`. Otherwise they are
+    listed with their `visibility`. Models that cannot be used are
+    omitted from every listing: those that are denied, outside their
+    provider's allow list or inside its deny list, and, unless `operation`
+    is given, those without tool support that would have to run an agent.
     """
 
 
@@ -7340,11 +7536,16 @@ class ModelView(TypedDict):
     fetchedAtMs: int
     inputTypes: NotRequired[list[ModelInputType] | None]
     """
-    Input types the model accepts, in the order text, image, pdf. Omitted
-    when unknown, which is not the same as text only: media for such a
-    model is sent as its API kind's defaults allow.
+    Input types the model accepts through this API kind, in the order text,
+    image, pdf, audio. Omitted when unknown, which is not the same as text
+    only: media for such a model is sent as its API kind's defaults allow.
     """
     model: str
+    operation: ModelOperation
+    """
+    What a direct call through this API kind does. Models that `generate`
+    also run agents, unless `tools` is false.
+    """
     pricing: NotRequired[ModelPricing | None]
     """
     Prices this provider charges for the model. Shown only; never totaled
@@ -7364,13 +7565,13 @@ class ModelView(TypedDict):
     tools: NotRequired[bool | None]
     """
     Whether the model supports tool calling. Omitted when unknown, which
-    counts as supported. Never false on an agent API kind: such models are
-    not listed there.
+    counts as supported. A model without it can't run an agent, and is only
+    listed for an `operation`.
     """
     visibility: NotRequired[ModelVisibility]
     """
-    `hidden` models appear only in listings without `selectableOnly`; a
-    hidden model can still be named.
+    `hidden` models are not recommended, such as older ones. They appear
+    only in listings without `selectableOnly`, and can still be named.
     """
     visibilityReason: NotRequired[str | None]
     """
@@ -7604,10 +7805,6 @@ class SessionEventKindViewToolCallCompleted(TypedDict):
     when that budget cut it.
     """
 
-    attachments: NotRequired[list[ToolAttachmentView]]
-    """
-    Files the call linked. Media it supplied arrives as context entries.
-    """
     batchId: str
     callId: str
     effects: NotRequired[list[ToolEffectView]]
@@ -7676,11 +7873,6 @@ class ToolCallView(TypedDict):
     """
     argumentsPreviewTruncated: NotRequired[bool]
     argumentsRef: str
-    attachments: NotRequired[list[ToolAttachmentView]]
-    """
-    Files the call linked, which the model does not get as input. Media it supplied
-    is in `media`.
-    """
     callId: str
     display: NotRequired[ToolCallDisplayView | None]
     durationMs: NotRequired[int | None]
@@ -7935,6 +8127,11 @@ class AgentProfile(TypedDict):
     """
     Omitted, the session keeps the universe's default model from its start.
     """
+    models: NotRequired[Selection]
+    """
+    Models that it can ask one question at a time with `model_call`, by the IDs that
+    `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
+    """
     profileId: ProfileId
     revision: int
     tools: NotRequired[Tools]
@@ -7997,6 +8194,11 @@ class AgentProfileInput(TypedDict):
     model: NotRequired[AgentModel | None]
     """
     Omitted, the session keeps the universe's default model from its start.
+    """
+    models: NotRequired[Selection]
+    """
+    Models that it can ask one question at a time with `model_call`, by the IDs that
+    `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
     """
     profileId: ProfileId
     tools: NotRequired[Tools]
@@ -8815,6 +9017,32 @@ class McpServerReadResponse(TypedDict):
     server: McpServerView
 
 
+ModelContent: TypeAlias = str | list[ModelContentPart]
+"""
+Text, or a list of parts in the order the model sees them.
+"""
+
+
+class ModelDecideInput(TypedDict):
+    content: ModelContent
+    questions: dict[str, ModelQuestion]
+    """
+    Up to 100, each by a name of the caller's choice, which its answer has too.
+    """
+
+
+class ModelGenerateInput(TypedDict):
+    content: ModelContent
+    instructions: NotRequired[str | None]
+    """
+    What to do with the content.
+    """
+    schema: NotRequired[dict[str, Any] | None]
+    """
+    JSON Schema of the answer. The response then has `json` instead of `text`.
+    """
+
+
 class ModelListResponse(TypedDict):
     apiKinds: NotRequired[list[ModelApiKindView]]
     """
@@ -8824,6 +9052,14 @@ class ModelListResponse(TypedDict):
     """
     models: NotRequired[list[ModelView]]
     providers: NotRequired[list[ModelProviderDiscoveryView]]
+
+
+class ModelReadResponse(TypedDict):
+    model: ModelView
+    optionsSchema: Any
+    """
+    JSON Schema of the `options` that a direct call of this model takes.
+    """
 
 
 class ProfileCreateParams(TypedDict):
@@ -9313,6 +9549,7 @@ class ActiveConfig(TypedDict):
     environmentUse: NotRequired[EnvironmentUse | None]
     mcpServers: NotRequired[list[str]]
     model: AgentModel
+    models: NotRequired[Selection]
     tools: NotRequired[Tools]
     universe: NotRequired[UniverseLookup | None]
     workspaces: NotRequired[Workspaces | None]
@@ -9347,6 +9584,11 @@ class AgentConfig(TypedDict):
     model: NotRequired[AgentModel | None]
     """
     Omitted, the session keeps the universe's default model from its start.
+    """
+    models: NotRequired[Selection]
+    """
+    Models that it can ask one question at a time with `model_call`, by the IDs that
+    `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
     """
     tools: NotRequired[Tools]
     """
@@ -9464,6 +9706,47 @@ class DeploymentUniverseListResponse(TypedDict):
 
 class DeploymentUniverseReadResponse(TypedDict):
     universe: DeploymentUniverseView
+
+
+class ModelCallParamsGenerate(TypedDict):
+    """
+    Writes text, or JSON that satisfies a schema.
+    """
+
+    model: ModelConfig
+    options: NotRequired[dict[str, Any] | None]
+    """
+    Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+    names are the model's own and not in camelCase. One that it doesn't have is refused.
+    """
+    input: ModelGenerateInput
+    operation: Literal['generate']
+
+
+class ModelCallParamsDecide(TypedDict):
+    """
+    Answers bounded questions with probabilities.
+    """
+
+    model: ModelConfig
+    options: NotRequired[dict[str, Any] | None]
+    """
+    Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+    names are the model's own and not in camelCase. One that it doesn't have is refused.
+    """
+    input: ModelDecideInput
+    operation: Literal['decide']
+
+
+ModelCallParams: TypeAlias = (
+    ModelCallParamsGenerate
+    | ModelCallParamsDecide
+    | ModelCallParamsImage
+    | ModelCallParamsTranscribe
+)
+"""
+One question to a model, without an agent or a session.
+"""
 
 
 class RunView(TypedDict):

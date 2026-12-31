@@ -38,6 +38,8 @@ export const HELPERS = [
   ["profiles/revisions/list", "listProfileRevisions", "profileId"],
 
   ["models/list", "listModels"],
+  ["models/read", "readModel"],
+  ["models/call", "callModel"],
   ["models/defaults/read", "readModelDefaults"],
 
   ["environments/create", "createEnvironment"],

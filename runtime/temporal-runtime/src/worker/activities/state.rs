@@ -30,9 +30,10 @@ use crate::{
     worker::{BrokerSecretResolver, SessionTools},
 };
 
-use super::audio::{
-    AudioTranscoder, AudioTranscriber, OpenAiAudioTranscriber, UnavailableAudioTranscriber,
-    default_audio_transcoder_from_env, default_openai_audio_transcriber,
+use crate::audio::{
+    AudioTranscoder, AudioTranscriber, OpenAiAudioTranscriber, SpeechToText,
+    UnavailableAudioTranscriber, default_audio_transcoder_from_env,
+    default_openai_audio_transcriber,
 };
 use crate::gateway::service::ModelDiscoveryService;
 use crate::universe::DeploymentClients;
@@ -90,8 +91,7 @@ pub struct RuntimeProjectionActivityDeps {
 #[derive(Clone)]
 pub struct AudioActivityDeps {
     pub(super) blobs: Arc<dyn BlobStore>,
-    pub(super) transcriber: Arc<dyn AudioTranscriber>,
-    pub(super) transcoder: Option<Arc<dyn AudioTranscoder>>,
+    pub(super) speech: SpeechToText,
 }
 
 /// What activities need that talk to an environment themselves.
@@ -168,8 +168,10 @@ impl ActivityState {
             code_task_queue: crate::config::DEFAULT_CODE_TASK_QUEUE.to_owned(),
             audio: AudioActivityDeps {
                 blobs: blobs.clone(),
-                transcriber: Arc::new(UnavailableAudioTranscriber),
-                transcoder: None,
+                speech: SpeechToText {
+                    transcriber: Arc::new(UnavailableAudioTranscriber),
+                    transcoder: None,
+                },
             },
             environments: None,
             workflow_tool_executions: None,
@@ -184,6 +186,14 @@ impl ActivityState {
 
     pub(crate) fn with_model_discovery(mut self, discovery: Arc<ModelDiscoveryService>) -> Self {
         self.model_discovery = Some(discovery);
+        self
+    }
+
+    /// Set after [`Self::with_hosted_tools`], whose `model_call` uses them.
+    pub fn with_model_calls(mut self, model_calls: Arc<crate::model_calls::ModelCalls>) -> Self {
+        if let Some(hosted) = &mut self.tools.hosted {
+            Arc::make_mut(hosted).model_calls = Some(model_calls);
+        }
         self
     }
 
@@ -214,7 +224,7 @@ impl ActivityState {
     }
 
     pub fn with_audio_transcriber(mut self, transcriber: Arc<dyn AudioTranscriber>) -> Self {
-        self.audio.transcriber = transcriber;
+        self.audio.speech.transcriber = transcriber;
         self
     }
 
@@ -231,8 +241,7 @@ impl ActivityState {
             self.storage.sessions.clone(),
             self.storage.blobs.clone(),
             runtime,
-        )
-        .with_blob_graph(self.storage.blob_graph.clone());
+        );
         service.handles = self.preparation_store.clone();
         self.subagents = Some(SubagentActivityDeps { service });
         self
@@ -254,7 +263,7 @@ impl ActivityState {
     }
 
     pub fn with_audio_transcoder(mut self, transcoder: Arc<dyn AudioTranscoder>) -> Self {
-        self.audio.transcoder = Some(transcoder);
+        self.audio.speech.transcoder = Some(transcoder);
         self
     }
 

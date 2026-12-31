@@ -126,6 +126,9 @@ pub struct ToolInvocationBatchRequest {
     /// What the session can look up, and which machines it can choose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe_policy: Option<crate::UniverseConfig>,
+    /// Models that the session can ask with `model_call`, by the IDs of `universe_list`.
+    #[serde(default, skip_serializing_if = "crate::Selection::is_none")]
+    pub models_policy: crate::Selection,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_policy: Option<crate::CodeModeConfig>,
@@ -407,6 +410,9 @@ pub struct ToolInvocationCallRequest {
     /// What the session can look up, and which machines it can choose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub universe_policy: Option<crate::UniverseConfig>,
+    /// Models that the session can ask with `model_call`, by the IDs of `universe_list`.
+    #[serde(default, skip_serializing_if = "crate::Selection::is_none")]
+    pub models_policy: crate::Selection,
     /// Admitted code-mode grant, pinned before dispatching the script workflow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_mode_policy: Option<crate::CodeModeConfig>,
@@ -443,6 +449,7 @@ impl ToolInvocationCallRequest {
             environment_use: self.environment_use,
             agents_policy: self.agents_policy,
             universe_policy: self.universe_policy,
+            models_policy: self.models_policy,
             code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base,
             calls: vec![self.call],
@@ -480,6 +487,7 @@ impl ToolInvocationBatchRequest {
             environment_use: self.environment_use.clone(),
             agents_policy: self.agents_policy.clone(),
             universe_policy: self.universe_policy.clone(),
+            models_policy: self.models_policy.clone(),
             code_mode_policy: self.code_mode_policy,
             promise_id_base: self.promise_id_base + index as u64,
             call,
@@ -597,9 +605,6 @@ pub struct ToolInvocationResult {
     pub error_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effects: Vec<ToolEffect>,
-    /// Immutable assets supplied by this result, separate from model input and effects.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<crate::Attachment>,
     /// Wall-clock milliseconds the executing runtime spent on this call.
     /// Stamped by the execution activity; carried into the durable
     /// `ToolCallResult` unchanged.
@@ -726,6 +731,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             calls: call_ids
                 .iter()
@@ -813,7 +819,6 @@ mod tests {
                 .calls
                 .iter()
                 .map(|call| ToolInvocationResult {
-                    attachments: Vec::new(),
                     duration_ms: None,
                     output_bytes: None,
                     truncated: false,
@@ -881,6 +886,7 @@ mod promise_base_tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             promise_id_base: 7,
             calls: vec![call("a"), call("b"), call("c")],

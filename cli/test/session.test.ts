@@ -206,20 +206,20 @@ describe("one session", () => {
 });
 
 describe("the context", () => {
-  const image = entry("item_1", { type: "message", role: "user" }, { preview: "[image: chart.png]" }, { mediaHandle: "media:3f" });
+  const image = entry("item_1", { type: "message", role: "user" }, { preview: "[image: chart.png]" }, { mediaRef: "ref:3f" });
   const question = entry("item_2", { type: "message", role: "user" }, { preview: "hello" });
   const answer = entry("item_3", { type: "message", role: "assistant" }, { text: "x".repeat(100) });
   const result = entry("item_12", { type: "toolResult", callId: "call_1", isError: false }, { preview: "[tool result removed by\noperator]" });
 
   it("says what was removed, and keeps what may not be", () => {
     expect([image, question, answer, result].map(redaction)).toEqual([
-      "[image: chart.png · media:3f · removed by operator]", "[message removed by operator]", undefined, "[tool result removed by operator]",
+      "[image: chart.png · ref:3f · removed by operator]", "[message removed by operator]", undefined, "[tool result removed by operator]",
     ]);
   });
 
   it("has a line for each entry", () => {
     expect([image, answer, result, entry("item_13", { type: "toolCall", callId: "call_2", name: "shell" }), entry("item_14", { type: "reasoningState" })].map(contextLine)).toEqual([
-      "item_1  user media:3f  [image: chart.png]", `item_3  assistant  ${"x".repeat(80)}`, "item_12  tool_result call_1  [tool result removed by operator]", "item_13  tool_call shell call_2  ", "item_14  reasoningState  ",
+      "item_1  user ref:3f  [image: chart.png]", `item_3  assistant  ${"x".repeat(80)}`, "item_12  tool_result call_1  [tool result removed by operator]", "item_13  tool_call shell call_2  ", "item_14  reasoningState  ",
     ]);
   });
 

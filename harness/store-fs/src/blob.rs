@@ -7,6 +7,7 @@ use std::{
 use async_trait::async_trait;
 use harness::{
     BlobRef,
+    content_refs::RefStart,
     storage::{BlobInfo, BlobStore, BlobStoreError},
 };
 use tokio::{fs, sync::Mutex};
@@ -209,6 +210,31 @@ impl BlobStore for FsBlobStore {
             byte_len: data_metadata.len(),
         })
     }
+
+    async fn blobs_starting_with(&self, start: &RefStart) -> Result<Vec<BlobRef>, BlobStoreError> {
+        let dir = self.blob_root().join("sha256").join(&start.as_str()[..2]);
+        let failed = |error| blob_io_error("list blobs", &dir, error);
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(error)),
+        };
+        let mut found = Vec::new();
+        while let Some(entry) = entries.next_entry().await.map_err(failed)? {
+            let name = entry.file_name();
+            let digest = name.to_str().and_then(|name| name.strip_suffix(".bin"));
+            if let Some(blob_ref) = digest
+                .and_then(|digest| BlobRef::parse(format!("sha256:{digest}")).ok())
+                .filter(|blob_ref| start.matches(blob_ref))
+            {
+                found.push(blob_ref);
+                if found.len() == 2 {
+                    break;
+                }
+            }
+        }
+        Ok(found)
+    }
 }
 
 fn sha256_hex(blob_ref: &BlobRef) -> Result<&str, BlobStoreError> {
@@ -266,6 +292,20 @@ mod tests {
         assert_eq!(
             reopened.read_text(&blob_ref).await.expect("read text"),
             "hello"
+        );
+        assert_eq!(
+            reopened
+                .blobs_starting_with(&RefStart::of(&blob_ref))
+                .await
+                .expect("find blob"),
+            vec![blob_ref.clone()]
+        );
+        assert!(
+            reopened
+                .blobs_starting_with(&RefStart::of(&BlobRef::from_bytes(b"absent")))
+                .await
+                .expect("find nothing")
+                .is_empty()
         );
         assert_eq!(
             reopened.stat_blob(&blob_ref).await.expect("stat blob"),

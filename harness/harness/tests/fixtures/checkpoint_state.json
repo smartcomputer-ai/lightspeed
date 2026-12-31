@@ -21,35 +21,17 @@
               "status": {
                 "kind": "completed",
                 "result": {
-                  "attachments": [
-                    {
-                      "data": {
-                        "content_ref": "sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
-                        "handle": "media:0123456789ab",
-                        "kind": "image",
-                        "media_type": "image/png",
-                        "name": "chart.png"
-                      },
-                      "kind": "media"
-                    },
-                    {
-                      "data": {
-                        "content_ref": "sha256:3b9c358f36f0a31b6ad3e14f309c7cf198ac9246e8316f9ce543d5b19ac02b80",
-                        "handle": "file:0123456789ab",
-                        "media_type": "text/markdown",
-                        "name": "notes.md",
-                        "source": {
-                          "id": "env",
-                          "kind": "environment",
-                          "path": "/home/notes.md"
-                        }
-                      },
-                      "kind": "file"
-                    }
-                  ],
                   "call_id": "code_completed",
                   "duration_ms": 12,
                   "error_ref": "sha256:258f3bdca4fb59fe7db647a374d4841fa3d2da44b05ccefe5f65a724fbcdd0bd",
+                  "media": [
+                    {
+                      "content_ref": "sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+                      "kind": "image",
+                      "media_type": "image/png",
+                      "name": "chart.png"
+                    }
+                  ],
                   "output_bytes": 34,
                   "output_ref": "sha256:4c2194274ca590f2839440a55b1b8dcd85a756df1c7516778f9ea0e0184dc3a6",
                   "status": "failed",
@@ -502,6 +484,9 @@
           "model": "gpt-test",
           "provider_id": "openai"
         },
+        "models": [
+          "openai/openai:decisions/router"
+        ],
         "options": {
           "compaction": {
             "compact_threshold_tokens": 150000,
@@ -625,32 +610,6 @@
             "batch_id": 6,
             "results": [
               {
-                "attachments": [
-                  {
-                    "data": {
-                      "content_ref": "sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
-                      "handle": "media:0123456789ab",
-                      "kind": "image",
-                      "media_type": "image/png",
-                      "name": "chart.png"
-                    },
-                    "kind": "media"
-                  },
-                  {
-                    "data": {
-                      "content_ref": "sha256:3b9c358f36f0a31b6ad3e14f309c7cf198ac9246e8316f9ce543d5b19ac02b80",
-                      "handle": "file:0123456789ab",
-                      "media_type": "text/markdown",
-                      "name": "notes.md",
-                      "source": {
-                        "id": "env",
-                        "kind": "environment",
-                        "path": "/home/notes.md"
-                      }
-                    },
-                    "kind": "file"
-                  }
-                ],
                 "call_id": "call_finished",
                 "duration_ms": 12,
                 "effects": [
@@ -939,32 +898,6 @@
                   "tool_name": "mcp_server__search"
                 },
                 "result": {
-                  "attachments": [
-                    {
-                      "data": {
-                        "content_ref": "sha256:6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
-                        "handle": "media:0123456789ab",
-                        "kind": "image",
-                        "media_type": "image/png",
-                        "name": "chart.png"
-                      },
-                      "kind": "media"
-                    },
-                    {
-                      "data": {
-                        "content_ref": "sha256:3b9c358f36f0a31b6ad3e14f309c7cf198ac9246e8316f9ce543d5b19ac02b80",
-                        "handle": "file:0123456789ab",
-                        "media_type": "text/markdown",
-                        "name": "notes.md",
-                        "source": {
-                          "id": "env",
-                          "kind": "environment",
-                          "path": "/home/notes.md"
-                        }
-                      },
-                      "kind": "file"
-                    }
-                  ],
                   "call_id": "call_pending",
                   "duration_ms": 12,
                   "effects": [

@@ -9648,7 +9648,7 @@ export const HTTP_OPERATIONS = {
       "action": "read",
       "kind": "universe"
     },
-    "description": "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.",
+    "description": "Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.",
     "events": null,
     "group": "models",
     "method": "GET",
@@ -9665,10 +9665,29 @@ export const HTTP_OPERATIONS = {
       {
         "explode": true,
         "in": "query",
+        "name": "operation",
+        "required": false,
+        "schema": {
+          "anyOf": [
+            {
+              "$ref": "#/schemas/ModelOperation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "List the models that can be called for this operation. Without it, the list has\nwhat a session configuration or a model default can name: models that run agents,\nand models that transcribe."
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
         "name": "selectableOnly",
         "required": false,
         "schema": {
-          "description": "Omit models the catalog marks hidden. Models that cannot be used\n(denied, outside their provider's allow list or inside its deny list,\nand on agent API kinds those without tool support) are omitted from\nevery listing.",
+          "description": "Omit models the catalog marks hidden, also with an `operation`. Otherwise they are\nlisted with their `visibility`. Models that cannot be used are\nomitted from every listing: those that are denied, outside their\nprovider's allow list or inside its deny list, and, unless `operation`\nis given, those without tool support that would have to run an agent.",
           "type": "boolean"
         },
         "style": "form",
@@ -9684,6 +9703,7 @@ export const HTTP_OPERATIONS = {
     "path": "/api/v1/universes/{universe}/models",
     "pathFields": [],
     "queryFields": [
+      "operation",
       "selectableOnly"
     ],
     "result": {
@@ -9699,6 +9719,273 @@ export const HTTP_OPERATIONS = {
     "target": null,
     "transfer": "json",
     "operationId": "models/list",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "models/read": {
+    "access": {
+      "action": "read",
+      "kind": "universe"
+    },
+    "description": "Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.",
+    "events": null,
+    "group": "models",
+    "method": "GET",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "apiKind",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "model",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      },
+      {
+        "explode": true,
+        "in": "query",
+        "name": "providerId",
+        "required": true,
+        "schema": {
+          "type": "string"
+        },
+        "style": "form",
+        "x-lightspeed-encoding": "scalar"
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ModelReadParams"
+      },
+      "type": "ModelReadParams"
+    },
+    "path": "/api/v1/universes/{universe}/models/details",
+    "pathFields": [],
+    "queryFields": [
+      "apiKind",
+      "model",
+      "providerId"
+    ],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ModelReadResponse"
+      },
+      "type": "ModelReadResponse"
+    },
+    "role": "viewer",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Read a model",
+    "target": null,
+    "transfer": "json",
+    "operationId": "models/read",
+    "responses": {
+      "200": {
+        "contentTypes": [
+          "application/json"
+        ]
+      },
+      "400": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "401": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "403": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "404": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "405": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "409": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "410": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "413": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "415": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "422": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "500": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "503": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      },
+      "504": {
+        "contentTypes": [
+          "application/problem+json"
+        ]
+      }
+    }
+  },
+  "models/call": {
+    "access": {
+      "action": "useResource",
+      "kind": "universe"
+    },
+    "description": "Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.",
+    "events": null,
+    "group": "models",
+    "method": "POST",
+    "parameters": [
+      {
+        "in": "path",
+        "name": "universe",
+        "required": true,
+        "schema": {
+          "description": "Universe UUID or active handle.",
+          "type": "string"
+        }
+      }
+    ],
+    "params": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ModelCallParams"
+      },
+      "type": "ModelCallParams"
+    },
+    "path": "/api/v1/universes/{universe}/models/call",
+    "pathFields": [],
+    "queryFields": [],
+    "result": {
+      "schema": {
+        "$ref": "api.schema.json#/definitions/ModelCallResponse"
+      },
+      "type": "ModelCallResponse"
+    },
+    "role": "contributor",
+    "scope": "universe",
+    "success": "ok",
+    "summary": "Ask a model",
+    "target": null,
+    "transfer": "json",
+    "operationId": "models/call",
     "responses": {
       "200": {
         "contentTypes": [
@@ -10838,6 +11125,7 @@ export const HTTP_OPERATIONS = {
         "name": "blobRef",
         "required": true,
         "schema": {
+          "description": "The blob's hash as `sha256:` with 64 hex characters, or the reference that agents\nwrite in their answers, such as `ref:3f9a2c1d4e7b5a60/report.pdf`. Of a reference,\nonly the 16 characters count.",
           "type": "string"
         }
       }

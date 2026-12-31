@@ -487,6 +487,8 @@ mod tests {
             ("openai", "openai:responses"),
             ("openai", "openai:completions"),
             ("openai", "openai:audio-transcriptions"),
+            ("openai", "openai:decisions"),
+            ("openai", "openai:images"),
             ("anthropic", "anthropic:messages"),
         ] {
             resolve_provider_route(&resolver, provider_id, api_kind)
@@ -500,6 +502,8 @@ mod tests {
             ("anthropic", "openai:responses"),
             ("anthropic", "openai:completions"),
             ("openai", "anthropic:messages"),
+            ("openai", "openrouter:decisions"),
+            ("openai", "openrouter:images"),
         ] {
             let error = resolve_provider_route(&resolver, provider_id, api_kind)
                 .await

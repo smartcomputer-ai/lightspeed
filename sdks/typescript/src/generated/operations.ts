@@ -76,6 +76,8 @@ export const OPERATIONS = [
   "models/defaults/read",
   "models/defaults/put",
   "models/list",
+  "models/read",
+  "models/call",
   "profiles/create",
   "profiles/read",
   "profiles/list",
@@ -731,7 +733,23 @@ export const OPERATION_INFO = {
     notifications: [],
     access: {"action":"read","kind":"universe"},
     summary: "Discover available models",
-    description: "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.",
+    description: "Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.",
+  },
+  "models/read": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"read","kind":"universe"},
+    summary: "Read a model",
+    description: "Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.",
+  },
+  "models/call": {
+    scope: "universe",
+    streaming: false,
+    notifications: [],
+    access: {"action":"useResource","kind":"universe"},
+    summary: "Ask a model",
+    description: "Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.",
   },
   "profiles/create": {
     scope: "universe",
@@ -2074,11 +2092,29 @@ export interface OperationMap {
   /**
    * Discover available models
    *
-   * Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.
+   * Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.
    */
   "models/list": {
     params: Api.ModelListParams;
     result: Api.ModelListResponse;
+  };
+  /**
+   * Read a model
+   *
+   * Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.
+   */
+  "models/read": {
+    params: Api.ModelReadParams;
+    result: Api.ModelReadResponse;
+  };
+  /**
+   * Ask a model
+   *
+   * Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.
+   */
+  "models/call": {
+    params: Api.ModelCallParams;
+    result: Api.ModelCallResponse;
   };
   /**
    * Create an agent profile

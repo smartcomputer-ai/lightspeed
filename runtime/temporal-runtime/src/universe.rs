@@ -73,6 +73,8 @@ pub struct DeploymentClients {
     pub(crate) openai: Arc<oai::Client>,
     pub(crate) openai_completions: Arc<oai_completions::Client>,
     pub(crate) openai_audio: Arc<oai_audio::Client>,
+    /// Without providers. Each universe adds its own.
+    pub(crate) model_caller: llm_runtime::calls::ModelCaller,
     pub(crate) anthropic: Arc<am::Client>,
     pub(crate) oauth_token: Arc<dyn OAuthTokenClient>,
     pub(crate) github: Arc<dyn GitHubApiClient>,
@@ -110,11 +112,16 @@ impl DeploymentClients {
             HttpGitHubApiClient::new()
                 .map_err(|error| anyhow::anyhow!("construct github api client: {error}"))?,
         );
+        let model_caller = llm_runtime::calls::ModelCaller::new(Arc::new(
+            llm_runtime::StaticModelProviders::new(),
+        ))
+        .map_err(|error| anyhow::anyhow!("construct the clients for model calls: {error}"))?;
         let audio_transcoder = crate::worker::default_audio_transcoder_from_env()?;
         Ok(Self {
             openai,
             openai_completions,
             openai_audio,
+            model_caller,
             anthropic,
             oauth_token,
             github,
@@ -562,7 +569,8 @@ impl UniverseRuntime {
                 self.environment_gateway.clone(),
             )?
             .with_code_task_queue(self.task_queues.code.clone())
-            .with_model_discovery(api.model_discovery()),
+            .with_model_discovery(api.model_discovery())
+            .with_model_calls(api.model_calls()),
         );
         Ok(UniverseState {
             universe_id,
@@ -584,6 +592,11 @@ impl UniverseRuntime {
             .with_model_discovery_clients(
                 self.clients.openai.clone(),
                 self.clients.anthropic.clone(),
+            )
+            .with_model_caller(self.clients.model_caller.clone())
+            .with_audio(
+                self.clients.openai_audio.clone(),
+                self.clients.audio_transcoder.clone(),
             )
             .with_credential_vaults(self.vaults.clone())
             .with_model_discovery_cache(self.model_discovery_cache.clone())

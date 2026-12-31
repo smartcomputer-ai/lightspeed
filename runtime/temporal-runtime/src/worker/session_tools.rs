@@ -57,6 +57,7 @@ use crate::{
 };
 
 mod commands;
+pub(super) mod model_calls;
 #[cfg(test)]
 pub(super) use commands::tests::FileReader;
 
@@ -67,6 +68,7 @@ pub struct SessionTools {
     blob_graph: Option<Arc<dyn BlobGraphStore>>,
     sessions: Option<Arc<dyn SessionStore>>,
     pub(super) subagent_runtime: Option<Arc<dyn SubagentChildRuntime>>,
+    pub(super) model_calls: Option<Arc<crate::model_calls::ModelCalls>>,
     workspace_store: Arc<dyn VfsWorkspaceStore>,
     /// Machines that need no connection, by their ids. Only tests have them.
     local_environments: BTreeMap<String, RuntimeEnvironment>,
@@ -87,6 +89,7 @@ impl SessionTools {
             blob_graph: None,
             sessions: None,
             subagent_runtime: None,
+            model_calls: None,
             workspace_store,
             local_environments: BTreeMap::new(),
             environment_store: None,
@@ -725,8 +728,8 @@ impl SessionTools {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(), error.to_string())
                     .await;
             }
-            // Bound encoded arguments before materializing source. A JSON string
-            // can use six bytes per source byte when every character is escaped.
+            // Bound encoded arguments before materializing source and args. A JSON
+            // string can use six bytes per byte when every character is escaped.
             let argument_size = self
                 .blobs
                 .stat_blob(&call.arguments_ref)
@@ -736,13 +739,15 @@ impl SessionTools {
             if argument_size
                 > granted
                     .max_source_bytes
+                    .saturating_add(granted.max_request_bytes)
                     .saturating_mul(6)
                     .saturating_add(1024)
             {
                 return failed_result(
                     self.blobs.as_ref(),
                     call.call_id.clone(),
-                    "code_execute arguments exceed the admitted source budget".to_owned(),
+                    "code_execute arguments exceed the admitted budget for code and args"
+                        .to_owned(),
                 )
                 .await;
             }
@@ -750,8 +755,9 @@ impl SessionTools {
                 Ok(args) => args,
                 Err(failed) => return Ok(failed),
             };
-            let limits = match args.effective_limits(granted) {
-                Ok(limits) => limits,
+            let script = match args.admit(self.blobs.as_ref(), granted).await {
+                Ok(script) => script,
+                Err(tools::ToolError::BlobStore(error)) => return Err(map_blob_error(error)),
                 Err(error) => {
                     return failed_result(
                         self.blobs.as_ref(),
@@ -762,22 +768,18 @@ impl SessionTools {
                 }
             };
             if !matches!(binding.completion, harness::WorkflowToolCompletion::Joined { deadline_after_ms: Some(deadline_after_ms), .. }
-                if limits.timeout_ms + tools::code::CODE_EXECUTION_OVERHEAD_MS <= deadline_after_ms)
+                if script.limits.timeout_ms + tools::code::CODE_EXECUTION_OVERHEAD_MS <= deadline_after_ms)
             {
                 return failed_result(self.blobs.as_ref(), call.call_id.clone(),
                     "code execution budget exceeds the session's immutable workflow binding deadline".to_owned()).await;
             }
-            let source_ref = self
-                .blobs
-                .put_bytes(args.code.into_bytes())
-                .await
-                .map_err(map_blob_error)?;
             let context = tools::code::CodeExecutionContextV1 {
                 version: tools::code::CodeExecutionContextV1::VERSION,
                 parent_session_id: request.session_id.as_str().to_owned(),
                 parent_run_id: request.run_id.as_u64(),
-                source_ref,
-                limits,
+                source_ref: script.source_ref,
+                args_ref: script.args_ref,
+                limits: script.limits,
             };
             context.validate().map_err(io_error)?;
             let context_ref = self
@@ -788,7 +790,7 @@ impl SessionTools {
             harness::storage::record_contains_edges(
                 self.blob_graph.as_deref(),
                 &context_ref,
-                [context.source_ref],
+                std::iter::once(context.source_ref).chain(context.args_ref),
             )
             .await
             .map_err(map_blob_error)?;
@@ -901,7 +903,6 @@ impl SessionTools {
             .await
             .map_err(map_blob_error)?;
         Ok(ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: Some(output_bytes),
             truncated: false,
@@ -1171,7 +1172,7 @@ impl SessionTools {
             let fs = AttachedVfsFileSystem::new(
                 self.blobs.clone(),
                 self.workspace_store.clone(),
-                attachments.clone(),
+                attachments,
             )
             .map_err(io_error)?
             .with_blob_graph(self.blob_graph.clone())
@@ -1188,51 +1189,11 @@ impl SessionTools {
             self.blobs.clone(),
             ToolLimits::default(),
             ToolCatalog::new(),
-        )
-        .with_vfs_attachments(attachments);
+        );
         if let Some(graph) = &self.blob_graph {
             runtime = runtime.with_blob_graph(graph.clone());
         }
         Ok(runtime)
-    }
-
-    async fn with_recorded_content(
-        &self,
-        runtime: InlineToolRuntime,
-        request: &ToolInvocationBatchRequest,
-    ) -> Result<InlineToolRuntime, CoreAgentIoError> {
-        let runtime = runtime.with_call_scope(request);
-        // Process, read, and control calls do not need historical alias lookup.
-        if !request.calls.iter().any(|call| {
-            call.tool_id.as_ref().is_some_and(|id| {
-                matches!(
-                    id.as_str(),
-                    "blob.info"
-                        | "blob.read"
-                        | "blob.put"
-                        | "vfs.write_file"
-                        | "env.write_file"
-                        | "vfs.reference"
-                        | "env.reference"
-                )
-            })
-        }) {
-            return Ok(runtime);
-        }
-        let Some(sessions) = &self.sessions else {
-            return Ok(runtime);
-        };
-        let attachments = super::session_content::recorded_content_attachments(
-            sessions.as_ref(),
-            &request.session_id,
-        )
-        .await?;
-        let mut resolver =
-            tools::content::ContentResolver::new(self.blobs.clone()).with_attachments(attachments);
-        if let Some(graph) = &self.blob_graph {
-            resolver = resolver.with_blob_graph(graph.clone());
-        }
-        Ok(runtime.with_content_resolver(resolver))
     }
 }
 
@@ -1449,7 +1410,7 @@ impl CoreAgentTools for SessionTools {
         &self,
         request: harness::ToolInvocationCallRequest,
     ) -> Result<ToolInvocationResult, CoreAgentIoError> {
-        match self.invoke_call_execution(request).await? {
+        match self.invoke_call_execution(request, 1).await? {
             ToolCallExecution::Completed(result) => Ok(result),
             ToolCallExecution::EnvironmentNotReady {
                 call_id,
@@ -1523,7 +1484,7 @@ impl SessionTools {
                 Err(failed) => CodeToolCallExecution::Completed(failed),
             });
         }
-        Ok(match self.execute_call(request, false).await? {
+        Ok(match self.execute_call(request, false, 1).await? {
             ToolCallExecution::Completed(result) => CodeToolCallExecution::Completed(result),
             ToolCallExecution::EnvironmentNotReady { environment_id, .. } => {
                 CodeToolCallExecution::EnvironmentNotReady { environment_id }
@@ -1537,16 +1498,18 @@ impl SessionTools {
     pub async fn invoke_call_execution(
         &self,
         request: harness::ToolInvocationCallRequest,
+        attempt: u32,
     ) -> Result<ToolCallExecution, CoreAgentIoError> {
-        self.execute_call(request, true).await
+        self.execute_call(request, true, attempt).await
     }
 
     /// The same for a program that calls the tool, and never sees the text.
     pub async fn invoke_scripted_call_execution(
         &self,
         request: harness::ToolInvocationCallRequest,
+        attempt: u32,
     ) -> Result<ToolCallExecution, CoreAgentIoError> {
-        self.execute_call(request, false).await
+        self.execute_call(request, false, attempt).await
     }
 
     /// `for_model` says that the text of the result is read. A program reads only the
@@ -1556,6 +1519,7 @@ impl SessionTools {
         &self,
         request: harness::ToolInvocationCallRequest,
         for_model: bool,
+        attempt: u32,
     ) -> Result<ToolCallExecution, CoreAgentIoError> {
         let call = request.call.clone();
         let command = if call
@@ -1639,6 +1603,16 @@ impl SessionTools {
         {
             return self
                 .invoke_agent_rename(&request)
+                .await
+                .map(ToolCallExecution::Completed);
+        }
+        if call
+            .tool_id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == tools::model_call::MODEL_CALL_TOOL_ID)
+        {
+            return self
+                .invoke_model_call(&request, attempt)
                 .await
                 .map(ToolCallExecution::Completed);
         }
@@ -1918,10 +1892,10 @@ impl SessionTools {
         } else {
             Vec::new()
         };
-        let runtime = self
+        let mut runtime = self
             .runtime_for_domains(&request.session_id, attachments, environment)
             .await?;
-        let mut runtime = self.with_recorded_content(runtime, request).await?;
+        runtime = runtime.with_call_scope(request);
         if let Some(command) = command {
             runtime = runtime.with_command(command);
         }
@@ -2096,7 +2070,6 @@ async fn failed_result_bytes(
 ) -> Result<ToolInvocationResult, CoreAgentIoError> {
     let error_ref = blobs.put_bytes(bytes).await.map_err(map_blob_error)?;
     Ok(ToolInvocationResult {
-        attachments: Vec::new(),
         duration_ms: None,
         output_bytes: None,
         truncated: false,
@@ -2420,6 +2393,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
             calls,
@@ -2490,6 +2464,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
                 builtin: Some(test_builtin_runtime()),
@@ -2614,13 +2589,6 @@ mod tests {
             _session_id: &SessionId,
         ) -> Result<Option<String>, api::AgentApiError> {
             unreachable!("agent_close never checks liveness")
-        }
-
-        async fn session_media(
-            &self,
-            _session_id: &SessionId,
-        ) -> Result<Vec<harness::media::MediaDescriptor>, api::AgentApiError> {
-            unreachable!("agent_close never reads media")
         }
     }
 
@@ -2773,138 +2741,57 @@ mod tests {
         );
     }
 
+    /// A session keeps what it stored or used, wherever the reference came from.
     #[tokio::test(flavor = "current_thread")]
-    async fn core_blob_calls_retain_content_and_resolve_recorded_handles_without_features() {
-        use harness::storage::{AppendSessionEvents, CreateSession, InMemorySessionStore};
+    async fn a_reference_works_in_every_session_and_each_keeps_the_content() {
         let blobs = Arc::new(InMemoryBlobStore::new());
-        let sessions = Arc::new(InMemorySessionStore::new());
-        let session_id = SessionId::new("session-a");
-        sessions
-            .create_session(CreateSession {
-                session_id: session_id.clone(),
-                display_name_source: None,
-                display_name: None,
-                metadata: Default::default(),
-                origin: None,
-                delete_after_close_ms: None,
-                created_at_ms: 1,
-            })
-            .await
-            .unwrap();
-        let runtime = SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
-            .with_blob_graph(blobs.clone())
-            .with_session_store(sessions.clone());
-        let child = blobs.put_bytes(b"child content".to_vec()).await.unwrap();
-        let absent = BlobRef::from_bytes(b"absent data");
-        let payload = serde_json::json!({"answer":42, "child":child, "absent":absent});
-        let args =
-            serde_json::to_vec(&serde_json::json!({"json":payload, "name":"answer.json"})).unwrap();
-        blobs.put_bytes(args.clone()).await.unwrap();
-        let stored = runtime
-            .invoke_call(per_call_request("blob_put", &args, &[]))
-            .await
-            .unwrap();
-        assert_eq!(stored.status, ToolCallStatus::Succeeded);
-        assert!(stored.attachments.is_empty());
-        let descriptor: serde_json::Value = serde_json::from_slice(
-            &blobs
-                .read_bytes(stored.output_ref.as_ref().unwrap())
-                .await
-                .unwrap(),
+        let call = async |session: &str, name: &str, args: serde_json::Value| {
+            let args = serde_json::to_vec(&args).unwrap();
+            blobs.put_bytes(args.clone()).await.unwrap();
+            let mut request = per_call_request(name, &args, &[]);
+            request.session_id = SessionId::new(session);
+            let tools =
+                SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
+                    .with_blob_graph(blobs.clone());
+            let result = tools.invoke_call(request).await.unwrap();
+            assert_eq!(result.status, ToolCallStatus::Succeeded, "{session}");
+            let output_ref = result.output_ref.unwrap();
+            let output = blobs.read_bytes(&output_ref).await.unwrap();
+            let output: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            (output_ref, output)
+        };
+        let payload = serde_json::json!({"answer": 42});
+        let (stored, made) = call(
+            "maker",
+            "blob_put",
+            serde_json::json!({"json": payload, "name": "the answer.json"}),
         )
-        .unwrap();
-        let reference = BlobRef::parse(descriptor["content_ref"].as_str().unwrap()).unwrap();
-        assert!(descriptor.get("handle").is_none());
-        assert!(blobs.edges().contains(&BlobEdge::contains(
-            stored.output_ref.clone().unwrap(),
-            reference.clone()
-        )));
+        .await;
+        let content = BlobRef::from_bytes(&serde_json::to_vec(&payload).unwrap());
+        let start = harness::content_refs::RefStart::of(&content);
+        assert_eq!(made["ref"], format!("{start}/the-answer.json"));
         assert!(
             blobs
                 .edges()
-                .contains(&BlobEdge::contains(reference.clone(), child))
+                .contains(&BlobEdge::contains(stored, content.clone()))
         );
-        assert!(!blobs.edges().iter().any(|edge| edge.child == absent));
 
-        let args = serde_json::to_vec(&serde_json::json!({"ref":descriptor,"presentation":"file"}))
-            .unwrap();
-        blobs.put_bytes(args.clone()).await.unwrap();
-        let linked = runtime
-            .invoke_call(per_call_request("blob_info", &args, &[]))
-            .await
-            .unwrap();
-        assert_eq!(linked.status, ToolCallStatus::Succeeded);
-        assert_eq!(linked.attachments.len(), 1);
-        assert_eq!(
-            linked.model_visible_context_entries.len(),
-            1,
-            "file presentation does not add native media"
-        );
-        let handle = linked.attachments[0].handle().to_owned();
-        // The durable code completion is sufficient; the attachment need not
-        // appear in active model context or the outer code result.
-        sessions
-            .append(AppendSessionEvents {
-                session_id,
-                expected_head: None,
-                events: vec![harness::session::UncommittedStoredEvent {
-                    observed_at_ms: 1,
-                    joins: Default::default(),
-                    event: harness::CoreAgentCodec
-                        .encode_event(&harness::CoreAgentEvent::CodeTool(
-                            harness::CodeToolEvent::CallCompleted {
-                                origin: harness::CodeToolOrigin {
-                                    execution_id: "execution".into(),
-                                    request_id: "file".into(),
-                                },
-                                result: linked.into(),
-                            },
-                        ))
-                        .unwrap(),
-                }],
-            })
-            .await
-            .unwrap();
-        let fresh_runtime =
-            SessionTools::new(blobs.clone(), Arc::new(InMemoryWorkspaceStore::default()))
-                .with_blob_graph(blobs.clone())
-                .with_session_store(sessions);
-        for reference_input in [serde_json::json!(handle), serde_json::json!(reference)] {
-            let args =
-                serde_json::to_vec(&serde_json::json!({"ref":reference_input,"format":"json"}))
-                    .unwrap();
-            blobs.put_bytes(args.clone()).await.unwrap();
-            let read = fresh_runtime
-                .invoke_call(per_call_request("blob_read", &args, &[]))
-                .await
-                .unwrap();
-            assert_eq!(read.status, ToolCallStatus::Succeeded);
-            let output: serde_json::Value = serde_json::from_slice(
-                &blobs
-                    .read_bytes(read.output_ref.as_ref().unwrap())
-                    .await
-                    .unwrap(),
+        for (session, reference) in [
+            ("reader", made["ref"].clone()),
+            ("renamed", serde_json::json!(format!("{start}/other.txt"))),
+            ("script", made.clone()),
+            ("hash", serde_json::json!(content)),
+        ] {
+            let (used, output) = call(
+                session,
+                "blob_read",
+                serde_json::json!({"ref": reference, "format": "json", "max_bytes": 100 + session.len()}),
             )
-            .unwrap();
-            assert_eq!(output["json"], payload);
-            assert_eq!(output["content_ref"], reference.to_string());
-            assert_eq!(output["handle"], handle);
-            assert_eq!(output["name"], "answer.json");
-            assert!(blobs.edges().contains(&BlobEdge::contains(
-                read.output_ref.unwrap(),
-                reference.clone()
-            )));
+            .await;
+            assert_eq!(output["json"], payload, "{session}");
+            let kept = BlobEdge::contains(used, content.clone());
+            assert!(blobs.edges().contains(&kept), "{session}");
         }
-        // A full hash is usable without ever registering it with this session.
-        let independent = blobs.put_bytes(b"unregistered".to_vec()).await.unwrap();
-        let args =
-            serde_json::to_vec(&serde_json::json!({"ref":independent,"format":"text"})).unwrap();
-        blobs.put_bytes(args.clone()).await.unwrap();
-        let read = fresh_runtime
-            .invoke_call(per_call_request("blob_read", &args, &[]))
-            .await
-            .unwrap();
-        assert_eq!(read.status, ToolCallStatus::Succeeded);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -3113,6 +3000,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 calls,
             })
@@ -3258,6 +3146,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
             calls,
@@ -3382,6 +3271,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![
@@ -3488,6 +3378,7 @@ mod tests {
             environment_use: None,
             agents_policy: policy,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             workspace_attachments: Vec::new(),
             calls: vec![harness::ToolInvocationRequest {
@@ -4130,7 +4021,7 @@ mod tests {
         let request = code_batch(
             &blobs,
             &binding,
-            br#"{"code":"return 7;","timeout_ms":50}"#,
+            br#"{"code":"return 7;","args":{"n":1},"timeout_ms":50}"#,
             Some(Default::default()),
         )
         .await;
@@ -4151,6 +4042,12 @@ mod tests {
             blobs.read_text(&context.source_ref).await.unwrap(),
             "return 7;"
         );
+        let args_ref = context.args_ref.unwrap();
+        assert_eq!(blobs.read_text(&args_ref).await.unwrap(), r#"{"n":1}"#);
+        for child in [context.source_ref, args_ref] {
+            let kept = harness::storage::BlobEdge::contains(reference.clone(), child);
+            assert!(blobs.edges().contains(&kept));
+        }
         let retried = tools
             .invoke_batch(request)
             .await
@@ -4183,6 +4080,10 @@ mod tests {
             ),
             (
                 br#"{"code":"return 7;","source_ref":"forged"}"#.as_slice(),
+                Some(Default::default()),
+            ),
+            (
+                br#"{"ref":"ref:0123456789abcdef"}"#.as_slice(),
                 Some(Default::default()),
             ),
         ] {
@@ -4417,15 +4318,15 @@ mod tests {
                 let result = tools.invoke_call(request).await.unwrap();
                 let output = succeeded(&blobs, &result).await;
                 let content = BlobRef::from_bytes(b"\0content\xff");
-                assert_eq!(output["content_ref"], content.as_str());
-                assert_eq!(output["source"]["kind"], "environment");
-                assert_eq!(output["source"]["id"], "test");
-                assert_eq!(result.attachments.len(), 1);
+                assert_eq!(
+                    output["ref"],
+                    harness::content_refs::written_ref(&content, Some("source.bin"), None)
+                );
                 let kept = BlobEdge::contains(result.output_ref.unwrap(), content);
                 assert!(blobs.edges().contains(&kept));
 
                 let arguments =
-                    serde_json::json!({path_key:"created/nested/copy.bin", "content_ref":output});
+                    serde_json::json!({path_key:"created/nested/copy.bin", "ref":output});
                 let request = call("write", "write_file", arguments).await;
                 let result = tools.invoke_call(request.clone()).await.unwrap();
                 succeeded(&blobs, &result).await;
@@ -4910,6 +4811,7 @@ mod tests {
             environment_use: granted(harness::EnvironmentAccess::Exec),
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
                 builtin: Some(test_builtin_runtime()),
@@ -4928,7 +4830,7 @@ mod tests {
 
         // Hosted per-call path: the call does not run and reports not-ready.
         let execution = tools
-            .invoke_call_execution(request.clone())
+            .invoke_call_execution(request.clone(), 1)
             .await
             .expect("invoke call execution");
         assert!(matches!(
@@ -5026,6 +4928,7 @@ mod tests {
             environment_use: None,
             agents_policy: None,
             universe_policy: None,
+            models_policy: Default::default(),
             code_mode_policy: None,
             call: harness::ToolInvocationRequest {
                 builtin: Some(test_builtin_runtime()),
@@ -5073,6 +4976,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments,
                 calls: vec![harness::ToolInvocationRequest {
@@ -5119,6 +5023,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments,
                 calls: vec![harness::ToolInvocationRequest {
@@ -5178,6 +5083,7 @@ mod tests {
                 environment_use: granted(harness::EnvironmentAccess::Exec),
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments,
                 calls: vec![
@@ -5518,6 +5424,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {
@@ -5572,6 +5479,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {
@@ -5629,6 +5537,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {
@@ -5705,6 +5614,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![sleep_call("call_sleep_a"), sleep_call("call_sleep_b")],
@@ -5753,6 +5663,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {
@@ -5800,6 +5711,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 workspace_attachments: Vec::new(),
                 calls: vec![harness::ToolInvocationRequest {

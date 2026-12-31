@@ -255,19 +255,21 @@ shared with the universe. Pass `"scope": "all"` to `agent_list` to include those
 Private sessions of others stay hidden. It can't give them work,
 change them or close them.
 
-## Return file attachments
+## Pass files between agents
 
-A child can return a file even if the parent cannot read the child's workspace. Ask
-it to save the file, call `file_reference`, and cite the returned `file:` link in its final
-answer. The parent then gets the attachment with the result. Images and PDF
-files work the same way with their `media:` links.
+Agents pass each other files by reference, even if they share no workspace. Ask the child to
+save its file, call `file_reference`, and link the result in its final answer. The parent
+can then read the file, write it to its own workspace or machine, or link it for you. It
+works the same way in the other direction: a parent puts references into the `input` of a
+child, and any agent can put them into a message.
 
-- Only what the final answer cites is returned. Other files stay with the child.
-- The attachment is a fixed copy. Later changes to the file do not affect it.
-- A path or a digest in plain text is not an attachment.
+- The reference belongs to the file as it was. Later changes to the file do not affect it.
+- **An agent sees an image only when it opens it**, with `blob_read`. A link in a child's
+  answer does not show the image to the parent.
+- Installed agents such as Codex can't open references. Give them a path on their machine.
 
-See [Workspaces and skills](workspaces-and-skills.md) and [Move single
-files](../environments/files.md) for how an agent creates such references.
+See [Workspaces and skills](workspaces-and-skills.md#share-an-immutable-file-in-an-answer) and
+[Move single files](../environments/files.md) for how an agent creates such references.
 
 ## Bound the delegation tree
 

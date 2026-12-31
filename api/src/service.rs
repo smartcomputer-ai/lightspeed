@@ -8,6 +8,12 @@ pub trait AgentApiService: Send + Sync {
     ) -> Result<TranscriptionResponse, AgentApiError> {
         Err(AgentApiError::internal("transcription is unavailable"))
     }
+    async fn call_model(
+        &self,
+        _params: ModelCallParams,
+    ) -> Result<ModelCallResponse, AgentApiError> {
+        Err(AgentApiError::internal("models can't be called"))
+    }
     async fn read_transcription(
         &self,
         _params: TranscriptionReadParams,
@@ -39,6 +45,9 @@ pub trait AgentApiService: Send + Sync {
         &self,
         params: ModelListParams,
     ) -> Result<ModelListResponse, AgentApiError>;
+
+    async fn read_model(&self, params: ModelReadParams)
+    -> Result<ModelReadResponse, AgentApiError>;
 
     async fn start_session(
         &self,

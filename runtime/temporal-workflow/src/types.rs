@@ -426,7 +426,7 @@ pub struct PromiseSourcePoll {
 
 /// Ref-only snapshot of the promises joined calls completed on. The activity
 /// prepares, per promise, the context entries its payload supplies beside
-/// the call result (media a child handed up, for example).
+/// the call result (an image that a script shows, for example).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinedContextPreparationRequest {
     #[serde(default)]
@@ -444,8 +444,6 @@ pub struct AwaitMaterializationResult {
     pub visible_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub additional_context: Vec<harness::ContextEntryInput>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<harness::Attachment>,
 }
 
 /// Bounded, ref-only snapshot passed to the storage-backed await materializer.

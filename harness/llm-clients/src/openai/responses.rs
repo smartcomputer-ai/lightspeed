@@ -183,13 +183,23 @@ impl Client {
         auth: Option<crate::RequestAuth<'_>>,
         endpoint: Option<&EndpointOverride>,
     ) -> Result<ApiResponse<ModelList>, LlmApiError> {
+        self.get_model_list("models", &[], auth, endpoint).await
+    }
+
+    /// A list of models at `path` of the endpoint. Without an endpoint it is always
+    /// OpenAI's own list.
+    pub(super) async fn get_model_list(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        auth: Option<crate::RequestAuth<'_>>,
+        endpoint: Option<&EndpointOverride>,
+    ) -> Result<ApiResponse<ModelList>, LlmApiError> {
         let auth = self.transport_auth_header(auth, endpoint)?;
-        let mut request_builder = self.http.request_with_endpoint(
-            Method::GET,
-            self.models_url.clone(),
-            "models",
-            endpoint,
-        )?;
+        let mut request_builder = self
+            .http
+            .request_with_endpoint(Method::GET, self.models_url.clone(), path, endpoint)?
+            .query(query);
         if let Some(auth) = auth {
             request_builder = request_builder.header(AUTHORIZATION, auth);
         }

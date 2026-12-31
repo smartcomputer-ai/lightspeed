@@ -306,7 +306,7 @@ impl FileSystem for RemoteEnvironmentFileSystem {
         if contents.len() as u64 > self.limits.max_write_file_bytes {
             return Err(FsError::InvalidInput {
                 message: format!(
-                    "{} bytes exceed the environment's {}-byte inline write limit; write larger files from a content_ref",
+                    "{} bytes exceed the environment's {}-byte inline write limit; write larger files from a ref",
                     contents.len(),
                     self.limits.max_write_file_bytes
                 ),
@@ -339,13 +339,12 @@ impl FileSystem for RemoteEnvironmentFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        content: &crate::content::ContentDescriptor,
+        content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         if !self.writable {
             return Err(FsError::PermissionDenied { path: path.clone() });
         }
-        self.send(path, &content.content_ref, content.byte_len)
-            .await
+        self.send(path, &content.blob_ref, content.byte_len).await
     }
 
     async fn store_file(&self, path: &FsPath) -> FsResult<::vfs::VfsFile> {
@@ -2435,7 +2434,7 @@ mod tests {
             WriteFileArgs {
                 path: FsPath::new("nested/file.txt").unwrap().into(),
                 content: Some("hello\n".to_owned()),
-                content_ref: None,
+                reference: None,
             },
         )
         .await

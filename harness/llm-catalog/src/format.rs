@@ -4,6 +4,7 @@
 
 use crate::error::CatalogError;
 use crate::pattern::ModelPattern;
+use crate::policy::ModelUse;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,16 +13,6 @@ use std::marker::PhantomData;
 
 /// The only file format version this crate reads.
 pub const CATALOG_VERSION: u32 = 1;
-
-/// API kind of OpenAI's transcription endpoint; every other known kind runs agents.
-pub const TRANSCRIPTION_API_KIND: &str = "openai:audio-transcriptions";
-
-/// API kinds that run agents.
-pub const AGENT_API_KINDS: &[&str] = &[
-    "openai:responses",
-    "openai:completions",
-    "anthropic:messages",
-];
 
 /// Longest provider id accepted, the same bound vault provider ids have.
 const MAX_PROVIDER_ID_BYTES: usize = 128;
@@ -134,6 +125,8 @@ pub struct ModelEntry {
         skip_serializing_if = "Option::is_none"
     )]
     pub reasoning_efforts: Option<Vec<String>>,
+    /// The provider's API kinds that serve the model; `[]` means none that can be called,
+    /// so the model is never listed.
     #[serde(
         default,
         deserialize_with = "api_kinds",
@@ -157,6 +150,7 @@ pub enum InputType {
     Text,
     Image,
     Pdf,
+    Audio,
 }
 
 impl InputType {
@@ -165,12 +159,13 @@ impl InputType {
             Self::Text => "text",
             Self::Image => "image",
             Self::Pdf => "pdf",
+            Self::Audio => "audio",
         }
     }
 }
 
-/// Whether a model is listed. `hidden` only affects listing; `denied` also
-/// refuses the model.
+/// Whether a model is listed. `hidden` says that it isn't recommended, such as an
+/// older one, and only affects listing; `denied` also refuses the model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
@@ -707,13 +702,12 @@ where
     D: Deserializer<'de>,
 {
     checked_seq(deserializer, "a list of API kinds", |items: &[String]| {
-        if items.is_empty() {
-            return Err("apiKinds must name at least one API kind".to_owned());
-        }
         if let Some(unknown) = items.iter().find(|kind| !is_known_api_kind(kind)) {
             return Err(format!(
-                "unknown API kind {unknown:?}; expected one of {}, {TRANSCRIPTION_API_KIND}",
-                AGENT_API_KINDS.join(", ")
+                "unknown API kind {unknown:?}; expected one of {}",
+                ModelUse::CALLS
+                    .map(|usage| usage.api_kinds().join(", "))
+                    .join(", ")
             ));
         }
         no_duplicates(items, "apiKinds")
@@ -755,7 +749,7 @@ where
 }
 
 pub(crate) fn is_known_api_kind(kind: &str) -> bool {
-    kind == TRANSCRIPTION_API_KIND || AGENT_API_KINDS.contains(&kind)
+    ModelUse::of_call(kind).is_some()
 }
 
 /// A mapping whose keys are checked one by one (so an error points at the

@@ -172,8 +172,8 @@ lightspeed api deployment/sessions/purge --params purge.json
 
 ### Blob collection
 
-The seven days begin when a blob was last written or when a request last referred to
-it. Reading does not extend them. The time must be longer than anyone needs
+The seven days begin when a blob was last written, or when a request or an agent's tool
+last used it. A download does not extend them. The time must be longer than anyone needs
 between an upload and its first use. Change it with
 `LIGHTSPEED_CAS_SWEEP_GRACE_MS`. The value `0` turns collection off.
 

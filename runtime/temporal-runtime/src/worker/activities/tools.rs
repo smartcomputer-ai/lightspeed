@@ -4,7 +4,7 @@ use harness::{
     PromiseControlArgumentCallFacts, PromiseControlArgumentFacts, PromiseControlArgumentRequest,
     PromiseControlKind, ToolBatchOutcome, ToolCallStatus, ToolInvocationResult, storage::BlobStore,
 };
-use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::{ApplicationFailure, activities::ActivityError};
 use tools::concurrency::{CancelArgs, DetachArgs};
 
 use crate::worker::{
@@ -244,8 +244,7 @@ async fn store_runtime_mcp_result(
         .map_err(|error| harness::CoreAgentIoError::Failed {
             message: format!("store runtime MCP result: {error}"),
         })?;
-    // The output embeds the asset refs it was just given; the edges
-    // keep the assets alive as long as the output.
+    // The session keeps the output, and the output its assets.
     harness::storage::record_contains_edges(
         deps.blob_graph.as_deref(),
         &output_ref,
@@ -282,23 +281,19 @@ async fn store_runtime_mcp_result(
         status,
         visible_ref.clone(),
     ));
-    let mut attachments = Vec::with_capacity(media.len());
     for item in media {
         let Some(blob_ref) = asset_refs.get(item.asset_index) else {
             continue;
         };
         let descriptor = harness::media::MediaDescriptor {
-            handle: harness::media::media_handle(blob_ref),
             content_ref: blob_ref.clone(),
             media_type: item.media_type,
             kind: item.kind,
             name: item.name,
         };
         model_visible_context_entries.push(descriptor.context_entry());
-        attachments.push(harness::Attachment::Media(descriptor));
     }
     Ok(ToolInvocationResult {
-        attachments,
         duration_ms: None,
         output_bytes: Some(projection.output_bytes),
         truncated: projection.truncated,
@@ -323,14 +318,16 @@ fn completed(result: ToolInvocationResult) -> ToolInvokeCallActivityResult {
 /// can wait outside this deadline.
 pub(super) async fn invoke_call(
     deps: &ToolActivityDeps,
+    attempt: u32,
     request: crate::worker::ToolInvokeCallActivityRequest,
 ) -> Result<ToolInvokeCallActivityResult, ActivityError> {
-    execute_call(deps, request, true).await
+    execute_call(deps, attempt, request, true).await
 }
 
 /// `for_model` is false for a script, which does not see the text of the result.
 async fn execute_call(
     deps: &ToolActivityDeps,
+    attempt: u32,
     request: crate::worker::ToolInvokeCallActivityRequest,
     for_model: bool,
 ) -> Result<ToolInvokeCallActivityResult, ActivityError> {
@@ -359,8 +356,14 @@ async fn execute_call(
     let deadline = temporal_workflow::tool_call_operation_timeout(request.execution.class);
     let execution = async {
         match deps.hosted.as_ref() {
-            Some(hosted) if for_model => hosted.invoke_call_execution(request.clone()).await,
-            Some(hosted) => hosted.invoke_scripted_call_execution(request.clone()).await,
+            Some(hosted) if for_model => {
+                hosted.invoke_call_execution(request.clone(), attempt).await
+            }
+            Some(hosted) => {
+                hosted
+                    .invoke_scripted_call_execution(request.clone(), attempt)
+                    .await
+            }
             None => deps
                 .tools
                 .invoke_call(request.clone())
@@ -378,11 +381,14 @@ async fn execute_call(
         Ok(Ok(ToolCallExecution::EnvironmentNotReady { environment_id, .. })) => {
             Ok(ToolInvokeCallActivityResult::EnvironmentNotReady { environment_id })
         }
-        Ok(Err(error @ harness::CoreAgentIoError::Retryable { .. }))
-            if request.execution.retry_safe =>
-        {
-            Err(activity_error(error))
-        }
+        Ok(Err(harness::CoreAgentIoError::Retryable {
+            message,
+            retry_after,
+        })) if request.execution.retry_safe => Err(ActivityError::application(
+            ApplicationFailure::builder(anyhow::anyhow!(message))
+                .maybe_next_retry_delay(retry_after)
+                .build(),
+        )),
         // After sending a message a timeout can mean its acknowledgement was lost.
         // The recipient deduplicates retries by the original tool invocation.
         Err(elapsed)
@@ -420,6 +426,7 @@ async fn execute_call(
 /// consuming or parking its outer batch.
 pub(super) async fn invoke_code_tool(
     deps: &ToolActivityDeps,
+    attempt: u32,
     request: temporal_workflow::CodeToolInvokeActivityRequest,
 ) -> Result<temporal_workflow::CodeToolInvokeActivityResult, ActivityError> {
     use temporal_workflow::CodeToolInvokeActivityResult as Outcome;
@@ -457,6 +464,7 @@ pub(super) async fn invoke_code_tool(
         return Ok(
             match execute_call(
                 deps,
+                attempt,
                 crate::worker::ToolInvokeCallActivityRequest {
                     request: request.clone(),
                 },
@@ -738,7 +746,6 @@ mod tests {
     fn succeeded(call: &ToolInvocationRequest) -> ToolInvocationResult {
         let content_ref = BlobRef::from_bytes(call.call_id.as_str().as_bytes());
         ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,
@@ -820,6 +827,7 @@ mod tests {
                 environment_use: None,
                 agents_policy: None,
                 universe_policy: None,
+                models_policy: Default::default(),
                 code_mode_policy: None,
                 promise_id_base: 7,
                 calls,
@@ -1024,6 +1032,7 @@ mod tests {
                 .unwrap();
             let ToolInvokeCallActivityResult::Completed { result, .. } = invoke_call(
                 &deps,
+                1,
                 crate::worker::ToolInvokeCallActivityRequest {
                     request: request.clone(),
                 },
@@ -1036,6 +1045,7 @@ mod tests {
             let temporal_workflow::CodeToolInvokeActivityResult::Completed { result, .. } =
                 invoke_code_tool(
                     &deps,
+                    1,
                     temporal_workflow::CodeToolInvokeActivityRequest { request },
                 )
                 .await
@@ -1071,6 +1081,7 @@ mod tests {
                 .expect("single call");
             let outcome = invoke_code_tool(
                 &deps,
+                1,
                 temporal_workflow::CodeToolInvokeActivityRequest { request },
             )
             .await
@@ -1110,6 +1121,7 @@ mod tests {
             .expect("single call");
         let outcome = invoke_code_tool(
             &deps,
+            1,
             temporal_workflow::CodeToolInvokeActivityRequest { request },
         )
         .await
@@ -1195,6 +1207,7 @@ mod tests {
             .unwrap();
         let outcome = invoke_code_tool(
             &deps,
+            1,
             temporal_workflow::CodeToolInvokeActivityRequest { request },
         )
         .await
@@ -1270,6 +1283,7 @@ mod tests {
                 .unwrap();
             let result = invoke_call(
                 &deps,
+                1,
                 crate::worker::ToolInvokeCallActivityRequest { request },
             )
             .await;
@@ -1321,6 +1335,7 @@ mod tests {
                     .expect("single call");
                 let outcome = invoke_call(
                     &deps,
+                    1,
                     crate::worker::ToolInvokeCallActivityRequest { request },
                 )
                 .await
@@ -1356,6 +1371,7 @@ mod tests {
             .expect("single call");
         invoke_call(
             deps,
+            1,
             crate::worker::ToolInvokeCallActivityRequest { request },
         )
         .await
@@ -1596,6 +1612,7 @@ mod tests {
         deps.hosted = Some(reader.tools.clone().into());
         let outcome = invoke_code_tool(
             &deps,
+            1,
             temporal_workflow::CodeToolInvokeActivityRequest {
                 request: reader.read.clone(),
             },

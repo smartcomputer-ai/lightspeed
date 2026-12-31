@@ -81,6 +81,10 @@ export type AgentApiErrorKind =
   | "forbidden"
   | "modelDefaultUnset"
   | "modelNotAllowed"
+  | "modelAnswerRefused"
+  | "modelAnswerTruncated"
+  | "modelAnswerInvalid"
+  | "modelUnavailable"
   | "inputTypeUnsupported"
   | "sessionCapabilityUnavailable"
   | "sessionBootstrapFailed"
@@ -846,7 +850,7 @@ export type CredentialProviderStatus = "active" | "needsConfiguration" | "disabl
 /**
  * An input type a model accepts.
  */
-export type ModelInputType = "text" | "image" | "pdf";
+export type ModelInputType = "text" | "image" | "pdf" | "audio";
 /**
  * Whether pickers offer a model. `denied` also refuses it.
  */
@@ -1260,10 +1264,97 @@ export type MethodGroup =
  */
 export type MethodTarget = "sessionId";
 /**
+ * The answer to one question. Probabilities are absent if the provider gives none.
+ */
+export type ModelAnswer =
+  ModelYesNoAnswer | ModelChoiceAnswer | ModelScoreAnswer | ModelRefusedAnswer;
+export type ModelCallParams =
+  | {
+      input: ModelGenerateInput;
+      model: ModelConfig;
+      operation: "generate";
+      /**
+       * Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+       * names are the model's own and not in camelCase. One that it doesn't have is refused.
+       */
+      options?: {
+        [k: string]: unknown;
+      } | null;
+    }
+  | {
+      input: ModelDecideInput;
+      model: ModelConfig;
+      operation: "decide";
+      /**
+       * Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+       * names are the model's own and not in camelCase. One that it doesn't have is refused.
+       */
+      options?: {
+        [k: string]: unknown;
+      } | null;
+    }
+  | {
+      input: ModelImageInput;
+      model: ModelConfig;
+      operation: "image";
+      /**
+       * Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+       * names are the model's own and not in camelCase. One that it doesn't have is refused.
+       */
+      options?: {
+        [k: string]: unknown;
+      } | null;
+    }
+  | {
+      input: ModelTranscribeInput;
+      model: ModelConfig;
+      operation: "transcribe";
+      /**
+       * Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+       * names are the model's own and not in camelCase. One that it doesn't have is refused.
+       */
+      options?: {
+        [k: string]: unknown;
+      } | null;
+    };
+/**
+ * Text, or a list of parts in the order the model sees them.
+ */
+export type ModelContent = string | ModelContentPart[];
+export type ModelContentPart = ModelTextPart | ModelJsonPart | ModelFile;
+export type ModelQuestion =
+  | {
+      question: string;
+      type: "yesNo";
+    }
+  | {
+      /**
+       * 2 to 255 names to choose from, each with what it means or null. Offer a way
+       * out, such as `other`.
+       */
+      choices: {
+        [k: string]: string | null;
+      };
+      question: string;
+      type: "choice";
+    }
+  | {
+      /**
+       * 2 to 10, from the lowest to the highest.
+       */
+      levels: string[];
+      question: string;
+      type: "score";
+    };
+/**
  * A layer of model facts: data built into Lightspeed, what the provider's
  * model list reports, and the deployment's catalog files.
  */
 export type ModelFactSource = "builtIn" | "provider" | "deployment";
+/**
+ * What a direct call asks of a model. Each API kind serves one operation.
+ */
+export type ModelOperation = "generate" | "decide" | "image" | "transcribe";
 export type ModelSource = "provider";
 /**
  * Whether pickers offer a model. Denied models are never listed, so they
@@ -1711,10 +1802,6 @@ export type SessionEventKindView =
       type: "toolCallStarted";
     }
   | {
-      /**
-       * Files the call linked. Media it supplied arrives as context entries.
-       */
-      attachments?: ToolAttachmentView[];
       batchId: string;
       callId: string;
       effects?: ToolEffectView[];
@@ -1949,6 +2036,7 @@ export interface ActiveConfig {
   environmentUse?: EnvironmentUse | null;
   mcpServers?: string[];
   model: AgentModel;
+  models?: Selection;
   tools?: Tools;
   universe?: UniverseLookup | null;
   workspaces?: Workspaces | null;
@@ -2189,6 +2277,11 @@ export interface AgentConfig {
    * Omitted, the session keeps the universe's default model from its start.
    */
   model?: AgentModel | null;
+  /**
+   * Models that it can ask one question at a time with `model_call`, by the IDs that
+   * `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
+   */
+  models?: Selection;
   /**
    * What Lightspeed itself brings.
    */
@@ -2713,6 +2806,11 @@ export interface AgentProfile {
    * Omitted, the session keeps the universe's default model from its start.
    */
   model?: AgentModel | null;
+  /**
+   * Models that it can ask one question at a time with `model_call`, by the IDs that
+   * `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
+   */
+  models?: Selection;
   profileId: ProfileId;
   revision: number;
   /**
@@ -2782,6 +2880,11 @@ export interface AgentProfileInput {
    * Omitted, the session keeps the universe's default model from its start.
    */
   model?: AgentModel | null;
+  /**
+   * Models that it can ask one question at a time with `model_call`, by the IDs that
+   * `universe_list` shows: `providerId/apiKind/model`. `model` is the one that runs the agent.
+   */
+  models?: Selection;
   profileId: ProfileId;
   /**
    * What Lightspeed itself brings.
@@ -2811,14 +2914,6 @@ export interface AgentProfileSummary {
   profileId: ProfileId;
   revision: number;
   updatedAtMs: number;
-}
-/**
- * Descriptive source, independent of the attachment's immutable content identity.
- */
-export interface AttachmentSourceView {
-  id: string;
-  kind: string;
-  path: string;
 }
 export interface AvailableEnvironmentProviderListParams {}
 export interface AvailableEnvironmentProviderListResponse {
@@ -2889,6 +2984,11 @@ export interface BlobPutResult {
   bytes: number;
 }
 export interface BlobReadParams {
+  /**
+   * The blob's hash as `sha256:` with 64 hex characters, or the reference that agents
+   * write in their answers, such as `ref:3f9a2c1d4e7b5a60/report.pdf`. Of a reference,
+   * only the 16 characters count.
+   */
   blobRef: string;
 }
 export interface BlobUploadParams {
@@ -3484,13 +3584,12 @@ export interface EnvironmentProtocols {
 export interface ContentRefView {
   blobRef: string;
   /**
-   * The model-facing name of provider-native media (an admitted image or
-   * PDF): `media:` plus the first twelve hex characters of `blobRef`.
-   * The model writes it as a URL (`![…](media:3f9a2c1d4e7b)`) to refer to
-   * media it was shown; resolve it against the media of the same session.
+   * What the model calls an image or a PDF that it was shown: `ref:` plus the first 16
+   * hex characters of `blobRef`. The model writes it as a URL
+   * (`![…](ref:3f9a2c1d4e7b5a60/photo.png)`), and `blobs/read` takes it too.
    * Absent for text and other content.
    */
-  mediaHandle?: string | null;
+  mediaRef?: string | null;
   mime?: string | null;
   providerKind?: string | null;
 }
@@ -4354,7 +4453,8 @@ export interface DeploymentModelCatalogReadResponse {
  */
 export interface ModelCatalogEntryView {
   /**
-   * Absent means every API kind of the provider.
+   * Absent means every API kind of the provider, and empty that no API kind
+   * serves the model, which is then never listed.
    */
   apiKinds?: string[] | null;
   defaults?: ModelSettingDefaultsView;
@@ -6069,6 +6169,11 @@ export interface HttpProblem {
    * Present for modelNotAllowed: which model was refused, and why.
    */
   modelRefusal?: ModelRefusalView | null;
+  /**
+   * Present for modelAnswerRefused, modelAnswerTruncated and modelAnswerInvalid if the
+   * model wrote some text.
+   */
+  partialText?: string | null;
   status: number;
   submissionId?: string | null;
   title: string;
@@ -6282,6 +6387,37 @@ export interface McpServerReadResponse {
 export interface McpServerToolsDiscoverParams {
   serverId: string;
 }
+export interface ModelYesNoAnswer {
+  /**
+   * Of yes.
+   */
+  probability: number;
+}
+export interface ModelChoiceAnswer {
+  choice: string;
+  probabilities?: {
+    [k: string]: number;
+  } | null;
+}
+export interface ModelScoreAnswer {
+  /**
+   * In the order of the levels.
+   */
+  probabilities?: number[] | null;
+  /**
+   * The average level weighted by probability, counted from 0.
+   */
+  score: number;
+}
+/**
+ * The model declined this question. The other answers stay valid.
+ */
+export interface ModelRefusedAnswer {
+  /**
+   * Always true.
+   */
+  refused: boolean;
+}
 /**
  * One agent API kind and the reasoning effort values its adapter can send.
  * The union over its models, not a claim about any one model.
@@ -6289,6 +6425,130 @@ export interface McpServerToolsDiscoverParams {
 export interface ModelApiKindView {
   apiKind: string;
   reasoningEfforts?: string[];
+}
+export interface ModelGenerateInput {
+  content: ModelContent;
+  /**
+   * What to do with the content.
+   */
+  instructions?: string | null;
+  /**
+   * JSON Schema of the answer. The response then has `json` instead of `text`.
+   */
+  schema?: {
+    [k: string]: unknown;
+  } | null;
+}
+export interface ModelTextPart {
+  text: string;
+}
+export interface ModelJsonPart {
+  json: unknown;
+}
+/**
+ * A stored file: an image, a PDF or text, and audio for `transcribe`. Upload it with
+ * `blobs/upload` or `blobs/put` first. It is sent to the provider of the model.
+ */
+export interface ModelFile {
+  blobRef: string;
+  /**
+   * Only needed for a type that the first bytes don't show.
+   */
+  mediaType?: string | null;
+  name?: string | null;
+}
+export interface ModelConfig {
+  apiKind: string;
+  model: string;
+  providerId: string;
+}
+export interface ModelDecideInput {
+  content: ModelContent;
+  /**
+   * Up to 100, each by a name of the caller's choice, which its answer has too.
+   */
+  questions: {
+    [k: string]: ModelQuestion;
+  };
+}
+export interface ModelImageInput {
+  /**
+   * Images to edit or to follow, at most 16.
+   */
+  images?: ModelFile[];
+  /**
+   * PNG of the size of the first image. Its transparent parts are what may change. Not
+   * every model takes one.
+   */
+  mask?: ModelFile | null;
+  prompt: string;
+}
+export interface ModelTranscribeInput {
+  audio: ModelFile;
+  /**
+   * Such as `de`.
+   */
+  language?: string | null;
+  /**
+   * Context that helps with names and terms.
+   */
+  prompt?: string | null;
+}
+export interface ModelCallParams1 {
+  model: ModelConfig;
+  /**
+   * Settings of this model, as `optionsSchema` of `models/read` describes them. Their
+   * names are the model's own and not in camelCase. One that it doesn't have is refused.
+   */
+  options?: {
+    [k: string]: unknown;
+  } | null;
+}
+/**
+ * The complete answer: one field for its operation, and what the provider counted.
+ */
+export interface ModelCallResponse {
+  /**
+   * From `decide`, by the name of the question.
+   */
+  answers?: {
+    [k: string]: ModelAnswer;
+  } | null;
+  /**
+   * From `image`.
+   */
+  images?: ModelImage[] | null;
+  /**
+   * From `generate` with a schema, which it satisfies.
+   */
+  json?: {
+    [k: string]: unknown;
+  };
+  /**
+   * From `transcribe`, and from `generate` without a schema.
+   */
+  text?: string | null;
+  /**
+   * As the provider reports it, in its own words.
+   */
+  usage?: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * An image that the model made. Download it with `blobs/read`. Like every blob that nothing
+ * uses, it is removed after a while.
+ */
+export interface ModelImage {
+  blobRef: string;
+  bytes: number;
+  height: number;
+  mediaType: string;
+  /**
+   * A suggestion, such as `image-1.png`.
+   */
+  name: string;
+  width: number;
 }
 export interface ModelCapabilitiesView {
   /**
@@ -6314,11 +6574,6 @@ export interface ModelCapabilitiesView {
    * (`ModelListResponse.apiKinds`).
    */
   reasoningEfforts?: string[] | null;
-}
-export interface ModelConfig {
-  apiKind: string;
-  model: string;
-  providerId: string;
 }
 /**
  * Persisted universe defaults. Revision zero means no update has been made.
@@ -6354,10 +6609,17 @@ export interface ModelDefaultsResponse {
  */
 export interface ModelListParams {
   /**
-   * Omit models the catalog marks hidden. Models that cannot be used
-   * (denied, outside their provider's allow list or inside its deny list,
-   * and on agent API kinds those without tool support) are omitted from
-   * every listing.
+   * List the models that can be called for this operation. Without it, the list has
+   * what a session configuration or a model default can name: models that run agents,
+   * and models that transcribe.
+   */
+  operation?: ModelOperation | null;
+  /**
+   * Omit models the catalog marks hidden, also with an `operation`. Otherwise they are
+   * listed with their `visibility`. Models that cannot be used are
+   * omitted from every listing: those that are denied, outside their
+   * provider's allow list or inside its deny list, and, unless `operation`
+   * is given, those without tool support that would have to run an agent.
    */
   selectableOnly?: boolean;
 }
@@ -6397,12 +6659,17 @@ export interface ModelView {
   factSources?: ModelFactSource[];
   fetchedAtMs: number;
   /**
-   * Input types the model accepts, in the order text, image, pdf. Omitted
-   * when unknown, which is not the same as text only: media for such a
-   * model is sent as its API kind's defaults allow.
+   * Input types the model accepts through this API kind, in the order text,
+   * image, pdf, audio. Omitted when unknown, which is not the same as text
+   * only: media for such a model is sent as its API kind's defaults allow.
    */
   inputTypes?: ModelInputType[] | null;
   model: string;
+  /**
+   * What a direct call through this API kind does. Models that `generate`
+   * also run agents, unless `tools` is false.
+   */
+  operation: ModelOperation;
   /**
    * Prices this provider charges for the model. Shown only; never totaled
    * or charged.
@@ -6421,13 +6688,13 @@ export interface ModelView {
   source: ModelSource;
   /**
    * Whether the model supports tool calling. Omitted when unknown, which
-   * counts as supported. Never false on an agent API kind: such models are
-   * not listed there.
+   * counts as supported. A model without it can't run an agent, and is only
+   * listed for an `operation`.
    */
   tools?: boolean | null;
   /**
-   * `hidden` models appear only in listings without `selectableOnly`; a
-   * hidden model can still be named.
+   * `hidden` models are not recommended, such as older ones. They appear
+   * only in listings without `selectableOnly`, and can still be named.
    */
   visibility?: ModelVisibility;
   /**
@@ -6463,6 +6730,23 @@ export interface ModelProviderDiscoveryView {
    * universe's vaults that has one. Absent when none has.
    */
   vault?: string | null;
+}
+/**
+ * Names one model of `models/list`.
+ */
+export interface ModelReadParams {
+  apiKind: string;
+  model: string;
+  providerId: string;
+}
+export interface ModelReadResponse {
+  model: ModelView;
+  /**
+   * JSON Schema of the `options` that a direct call of this model takes.
+   */
+  optionsSchema: {
+    [k: string]: unknown;
+  };
 }
 export interface ProfileCreateParams {
   profile: AgentProfileInput;
@@ -6745,11 +7029,6 @@ export interface ToolCallView {
   arguments?: string | null;
   argumentsPreviewTruncated?: boolean;
   argumentsRef: string;
-  /**
-   * Files the call linked, which the model does not get as input. Media it supplied
-   * is in `media`.
-   */
-  attachments?: ToolAttachmentView[];
   callId: string;
   display?: ToolCallDisplayView | null;
   /**
@@ -6799,23 +7078,6 @@ export interface ToolCallView {
    */
   truncated?: boolean;
 }
-/**
- * A file a completed tool call supplied, linked by name rather than shown to the
- * model. Media a call supplied is in `media` on the call and in context entries.
- */
-export interface ToolAttachmentView {
-  /**
-   * Full immutable blob identity; read through the universe-scoped blob API.
-   */
-  blobRef: string;
-  /**
-   * Model-facing alias, resolved against recorded attachments.
-   */
-  handle: string;
-  mime?: string | null;
-  name: string;
-  source?: AttachmentSourceView | null;
-}
 export interface ToolEffectView {
   data?: {
     [k: string]: string;
@@ -6827,11 +7089,6 @@ export interface ToolEffectView {
  */
 export interface ToolCallMediaView {
   blobRef: string;
-  /**
-   * `media:` plus the first twelve hex characters of `blobRef`; what the
-   * model calls this item.
-   */
-  handle: string;
   kind: MediaKind;
   mime: string;
   name?: string | null;

@@ -955,6 +955,7 @@ async fn temporal_live_openai_run_uses_a_provider_from_an_attached_shared_vault(
             let models = api
                 .list_models(api::ModelListParams {
                     selectable_only: true,
+                    ..Default::default()
                 })
                 .await?;
             let openai = models
@@ -2601,7 +2602,7 @@ async fn run_provider_rejection_live_client(
     assert!(
         active
             .iter()
-            .all(|entry| !input.contains(&entry.id) && entry.content.media_handle.is_none()),
+            .all(|entry| !input.contains(&entry.id) && entry.content.media_ref.is_none()),
         "the image is no longer in the active context"
     );
 

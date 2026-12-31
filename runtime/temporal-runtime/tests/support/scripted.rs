@@ -20,6 +20,7 @@ use harness::{
 use serde_json::Value;
 use temporal_runtime::{
     DeploymentStores, UniverseRuntime,
+    agents::AgentApiSubagentRuntime,
     environments::gateway::EnvironmentGatewayClientConfig,
     gateway::GatewayAgentApi,
     worker::{
@@ -43,6 +44,14 @@ pub enum Say {
 
 pub fn call(tool: &'static str, arguments: Value) -> Say {
     Say::Calls(vec![(tool, arguments)])
+}
+
+/// The reference that `file_reference` shows to a model.
+pub fn shown_reference(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default();
+    line.strip_prefix("Reference: ")
+        .unwrap_or_else(|| panic!("no reference: {text}"))
+        .to_owned()
 }
 
 /// The context of one model call: what kind of entry it is, and its text.
@@ -358,6 +367,8 @@ pub async fn serve(
     });
     let state = ActivityState::from_pg_store(store, llm, tools.clone())
         .with_hosted_tools(tools)
+        .with_model_calls(api.model_calls())
+        .with_subagent_runtime(Arc::new(AgentApiSubagentRuntime::new(api.clone())))
         .with_workflow_tool_executions(client.clone())
         .with_code_task_queue(setup.code_queue.clone())
         .with_environment_gateway(setup.gateway);

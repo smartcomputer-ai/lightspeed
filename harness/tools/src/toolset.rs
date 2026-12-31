@@ -28,6 +28,8 @@ pub struct ToolsetConfig {
     pub agent_configure: bool,
     pub universe: bool,
     pub environment_read: bool,
+    /// `model_call`, and the tools that find the models for it.
+    pub model_call: bool,
     /// Scripts store contents of their own and publish them. Elsewhere, the file tools
     /// do that, and only `blob_read` is offered.
     pub code_mode: bool,
@@ -46,6 +48,7 @@ impl ToolsetConfig {
             agent_configure: false,
             universe: false,
             environment_read: false,
+            model_call: false,
             code_mode: false,
         }
     }
@@ -482,7 +485,15 @@ pub fn register_toolset(config: &ToolsetConfig) -> ToolResult<RegisteredToolset>
             ToolExecutionSpec::new(ToolExecutionClass::RemoteInteractive, false),
         ))?;
     }
-    if config.universe {
+    if config.model_call {
+        add(register(
+            crate::model_call::MODEL_CALL_TOOL_ID,
+            BuiltinSettings::default(),
+            ToolParallelism::ParallelSafe,
+            ToolExecutionSpec::new(ToolExecutionClass::ModelCall, true),
+        ))?;
+    }
+    if config.universe || config.model_call {
         for id in [
             crate::universe::UNIVERSE_LIST_TOOL_ID,
             crate::universe::UNIVERSE_READ_TOOL_ID,
@@ -1068,6 +1079,32 @@ mod tests {
         config.environment_read = true;
         let read_only = present_toolset(&target, &config).expect("environment read toolset");
         assert_eq!(optional_tool_names(&read_only), vec!["environment_read"]);
+    }
+
+    #[test]
+    fn model_calls_bring_the_tools_that_find_models() {
+        let mut config = ToolsetConfig::empty();
+        config.model_call = true;
+        for api_kind in [
+            ProviderApiKind::OpenAiResponses,
+            ProviderApiKind::OpenAiCompletions,
+            ProviderApiKind::AnthropicMessages,
+        ] {
+            for universe in [false, true] {
+                config.universe = universe;
+                let toolset = present_toolset(&target(api_kind.clone()), &config).unwrap();
+                assert_eq!(
+                    optional_tool_names(&toolset),
+                    ["model_call", "universe_list", "universe_read"]
+                );
+            }
+        }
+        let tool = &super::register_toolset(&config).unwrap().tools[&ToolId::new("model.call")];
+        assert_eq!(
+            tool.execution,
+            harness::ToolExecutionSpec::new(harness::ToolExecutionClass::ModelCall, true)
+        );
+        assert_eq!(tool.parallelism, harness::ToolParallelism::ParallelSafe);
     }
 
     #[test]

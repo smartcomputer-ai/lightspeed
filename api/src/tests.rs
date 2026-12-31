@@ -600,10 +600,14 @@ fn model_list_params_default_to_the_unfiltered_provider_list() {
     assert_eq!(
         serde_json::to_value(ModelListParams {
             selectable_only: true,
+            ..ModelListParams::default()
         })
         .expect("serialize"),
         json!({ "selectableOnly": true })
     );
+    let params: ModelListParams =
+        serde_json::from_value(json!({ "operation": "decide" })).expect("params");
+    assert_eq!(params.operation, Some(ModelOperation::Decide));
 }
 
 #[test]
@@ -710,7 +714,7 @@ fn session_event_serializes_with_cursor_and_kind() {
                 blob_ref: "sha256:abc".to_owned(),
                 mime: Some("text/plain".to_owned()),
                 provider_kind: None,
-                media_handle: None,
+                media_ref: None,
             }),
         },
     };
@@ -785,7 +789,7 @@ fn provider_context_entry_serializes_debug_metadata() {
             blob_ref: "sha256:compact".to_owned(),
             mime: Some("application/json".to_owned()),
             provider_kind: Some("openai.responses.compaction".to_owned()),
-            media_handle: None,
+            media_ref: None,
         },
         origin: None,
         provenance_ref: None,
@@ -832,7 +836,7 @@ fn provider_context_entry_serializes_mcp_display() {
             blob_ref: "sha256:mcp".to_owned(),
             mime: Some("application/json".to_owned()),
             provider_kind: Some("openai.responses.mcp_call".to_owned()),
-            media_handle: None,
+            media_ref: None,
         },
         origin: None,
         provenance_ref: None,
@@ -904,7 +908,6 @@ fn run_view_can_expose_tool_batches() {
             turn_id: "turn_1".to_owned(),
             status: ToolItemStatus::Succeeded,
             calls: vec![ToolCallView {
-                attachments: Vec::new(),
                 tool_id: None,
                 started_at_ms: None,
                 finished_at_ms: None,

@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use harness::{Attachment, BlobRef, ToolCallId, ToolId, ToolName, WorkflowToolInvocationId};
+use harness::{BlobRef, ToolCallId, ToolId, ToolName, WorkflowToolInvocationId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use temporalio_client::{
@@ -107,8 +107,9 @@ pub struct CodeToolCallOutcome {
     pub output_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_ref: Option<BlobRef>,
+    /// Images and PDFs that the call loaded, which the script can show.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<Attachment>,
+    pub media: Vec<harness::media::MediaDescriptor>,
 }
 
 impl From<&harness::CodeToolCall> for CodeToolCallOutcome {
@@ -119,7 +120,7 @@ impl From<&harness::CodeToolCall> for CodeToolCallOutcome {
             status: CodeToolCallOutcomeStatus::Pending,
             output_ref: None,
             error_ref: None,
-            attachments: Vec::new(),
+            media: Vec::new(),
         };
         match &call.status {
             harness::CodeToolCallStatus::Pending => {}
@@ -135,7 +136,7 @@ impl From<&harness::CodeToolCall> for CodeToolCallOutcome {
                 };
                 outcome.output_ref = result.output_ref.clone();
                 outcome.error_ref = result.error_ref.clone();
-                outcome.attachments = result.attachments.clone();
+                outcome.media = result.media.clone();
             }
         }
         outcome

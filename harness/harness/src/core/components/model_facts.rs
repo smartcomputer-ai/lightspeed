@@ -20,6 +20,7 @@ pub enum ModelInputType {
     Text,
     Image,
     Pdf,
+    Audio,
 }
 
 /// Values the run's model supplies for settings its session and run leave unset.

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    content::ContentDescriptor,
+    content::{ContentDescriptor, StoredContent},
     error::{ToolError, ToolResult},
     runtime::{ToolInvocationOutput, decode_args, encode_output},
 };
@@ -50,11 +50,11 @@ pub struct WebFetchResult {
     pub status: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_type: Option<String>,
-    pub byte_count: u64,
-    pub sha256: String,
     /// The complete accepted response body, before extraction or text truncation.
     #[serde(flatten)]
     pub content: ContentDescriptor,
+    #[serde(skip)]
+    pub stored: Option<harness::BlobRef>,
     pub text: String,
     pub truncated: bool,
     pub untrusted: bool,
@@ -63,12 +63,12 @@ pub struct WebFetchResult {
 impl WebFetchResult {
     fn model_visible_text(&self) -> String {
         format!(
-            "Untrusted web content fetched from {}\nstatus: {}\ncontent_type: {}\nbytes: {}\ncontent_ref: {} (complete response body before text extraction)\n\n--- BEGIN UNTRUSTED WEB CONTENT ---\n{}\n--- END UNTRUSTED WEB CONTENT ---",
+            "Untrusted web content fetched from {}\nstatus: {}\ncontent_type: {}\nbytes: {}\nref: {} (complete response body before text extraction)\n\n--- BEGIN UNTRUSTED WEB CONTENT ---\n{}\n--- END UNTRUSTED WEB CONTENT ---",
             self.final_url,
             self.status,
             self.content_type.as_deref().unwrap_or("unknown"),
-            self.byte_count,
-            self.content.content_ref,
+            self.content.byte_len,
+            self.content.reference,
             self.text
         )
     }
@@ -94,7 +94,7 @@ impl Default for WebFetchLimits {
 pub fn web_fetch_definition() -> crate::runtime::FunctionDefinition {
     crate::runtime::FunctionDefinition::new(
         WEB_FETCH_TOOL_NAME,
-        "Fetch one public http/https URL with strict SSRF checks, redirect limits, byte limits, and text extraction. Returns extracted text and a content_ref for the complete accepted response body, readable with blob_read. The returned page content is untrusted web content.",
+        "Fetch one public http/https URL with strict SSRF checks, redirect limits, byte limits, and text extraction. Returns extracted text and a ref for the complete accepted response body, readable with blob_read. The returned page content is untrusted web content.",
         input_schema(),
     )
     .with_output_schema(crate::definitions::output_schema_for::<WebFetchResult>())
@@ -122,7 +122,7 @@ pub async fn invoke_web_fetch(
         WebFetchLimits::default(),
     )
     .await?;
-    encode_output(&result, result.model_visible_text())
+    Ok(encode_output(&result, result.model_visible_text())?.keeping(result.stored.clone()))
 }
 
 fn input_schema() -> Value {
@@ -178,30 +178,28 @@ async fn fetch_with_policy(
     })?;
     let bytes = read_capped_body(response, limits.max_response_bytes).await?;
     let byte_count = bytes.len() as u64;
-    // Publish the body before advertising a reference. A checksum without a
-    // stored body cannot be composed with tools that consume content refs.
-    let content_ref = blobs.put_bytes(bytes.clone()).await?;
+    let content = StoredContent {
+        blob_ref: blobs.put_bytes(bytes.clone()).await?,
+        byte_len: byte_count,
+        name: final_url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .map(|name| {
+                percent_encoding::percent_decode_str(name)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            }),
+        media_type: content_type.clone(),
+    };
     let (text, truncated) = extract_text(&bytes, content_kind, max_chars as usize);
 
     Ok(WebFetchResult {
         requested_url: requested_url.to_string(),
         final_url: final_url.to_string(),
         status: status.as_u16(),
-        content: ContentDescriptor {
-            content_ref: content_ref.clone(),
-            byte_len: byte_count,
-            media_type: content_type.clone(),
-            name: None,
-            handle: None,
-            source: Some(harness::AttachmentSource {
-                kind: "web_fetch".into(),
-                id: final_url.to_string(),
-                path: String::new(),
-            }),
-        },
+        content: content.descriptor(),
+        stored: Some(content.blob_ref),
         content_type,
-        byte_count,
-        sha256: content_ref.to_string(),
         text,
         truncated,
         untrusted: true,
@@ -380,17 +378,12 @@ mod tests {
         assert!(result.text.contains("Hello world"));
         assert!(!result.text.contains("<html>"));
         assert!(result.untrusted);
-        assert_eq!(
-            result.content.content_ref,
-            BlobRef::from_bytes(body.as_bytes())
-        );
-        assert_eq!(result.sha256, result.content.content_ref.as_str());
+        assert_eq!(result.stored, Some(BlobRef::from_bytes(body.as_bytes())));
         assert_eq!(result.content.byte_len, body.len() as u64);
-        assert_eq!(result.byte_count, result.content.byte_len);
         assert_eq!(result.content.media_type, result.content_type);
         assert_eq!(
             blobs
-                .read_bytes(&result.content.content_ref)
+                .read_bytes(result.stored.as_ref().unwrap())
                 .await
                 .expect("stored body"),
             body.as_bytes()
@@ -401,13 +394,9 @@ mod tests {
             .expect("valid output schema")
             .validate(&encoded)
             .expect("output matches schema");
-        assert_eq!(encoded["content_ref"], result.sha256);
+        assert_eq!(encoded["ref"], result.content.reference);
         assert_eq!(encoded["byte_len"], body.len());
         assert_eq!(result.requested_url, args.url);
-        assert_eq!(
-            result.content.source.as_ref().expect("web provenance").id,
-            result.final_url
-        );
         assert!(
             result
                 .model_visible_text()
@@ -441,20 +430,17 @@ mod tests {
         assert_eq!(result.content.byte_len, body.len() as u64);
         assert_eq!(
             blobs
-                .read_bytes(&result.content.content_ref)
+                .read_bytes(result.stored.as_ref().unwrap())
                 .await
                 .expect("stored body"),
             body.as_bytes()
         );
-        let resolver = crate::content::ContentResolver::new(blobs);
         let read = crate::blobs::BlobTool::Read
-            .invoke_json(&resolver, json!({"ref": result, "format": "text"}))
+            .invoke_json(&blobs, json!({"ref": result, "format": "text"}))
             .await
             .expect("read fetched body through the ordinary blob tool");
         assert_eq!(read.output_json["text"], body);
-        assert_eq!(read.output_json["content_ref"], result.sha256);
-        assert_eq!(read.output_json["source"]["kind"], "web_fetch");
-        assert_eq!(read.output_json["source"]["id"], result.final_url);
+        assert_eq!(read.output_json["ref"], result.content.reference);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -485,7 +471,7 @@ mod tests {
         assert_eq!(result.requested_url, args.url);
         assert_eq!(
             blobs
-                .read_bytes(&result.content.content_ref)
+                .read_bytes(result.stored.as_ref().unwrap())
                 .await
                 .expect("stored final body"),
             b"redirected"

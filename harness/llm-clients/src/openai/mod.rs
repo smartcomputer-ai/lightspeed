@@ -3,6 +3,8 @@
 pub mod audio;
 pub mod completions;
 mod config;
+pub mod decisions;
+pub mod images;
 pub mod model_facts;
 pub mod responses;
 

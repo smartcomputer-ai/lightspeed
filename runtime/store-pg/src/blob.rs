@@ -6,6 +6,7 @@ use futures_util::{
 };
 use harness::{
     BlobRef,
+    content_refs::RefStart,
     storage::{BlobEdge, BlobGraphStore, BlobInfo, BlobSource, BlobStore, BlobStoreError},
 };
 use sqlx::Row;
@@ -865,6 +866,29 @@ impl BlobStore for PgStore {
             byte_len: i64_to_u64(byte_len, "blob byte length")
                 .map_err(|message| BlobStoreError::Store { message })?,
         })
+    }
+
+    /// A range of the primary key: as much work as the lookup of one hash.
+    async fn blobs_starting_with(&self, start: &RefStart) -> Result<Vec<BlobRef>, BlobStoreError> {
+        let found: Vec<String> = sqlx::query_scalar(
+            "SELECT blob_ref FROM cas_blobs
+             WHERE universe_id = $1 AND digest BETWEEN $2 AND $3
+             ORDER BY digest LIMIT 2",
+        )
+        .bind(self.config.universe_id)
+        .bind(format!("{:0<64}", start.as_str()))
+        .bind(format!("{:f<64}", start.as_str()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|error| blob_sql_error("find blobs by the start of their hash", error))?;
+        found
+            .into_iter()
+            .map(|blob_ref| {
+                BlobRef::parse(blob_ref).map_err(|error| BlobStoreError::Store {
+                    message: error.to_string(),
+                })
+            })
+            .collect()
     }
 }
 

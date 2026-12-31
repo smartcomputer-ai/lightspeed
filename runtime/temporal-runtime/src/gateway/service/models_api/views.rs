@@ -3,29 +3,43 @@
 use std::collections::BTreeSet;
 
 use api::{
-    ModelApiKindView, ModelCapabilitiesView, ModelFactSource, ModelInputType, ModelPricing,
-    ModelRefusalCause, ModelRefusalView, ModelSettingDefaultsView, ModelSource, ModelView,
-    ModelVisibility,
+    ModelApiKindView, ModelCapabilitiesView, ModelFactSource, ModelInputType, ModelOperation,
+    ModelPricing, ModelRefusalCause, ModelRefusalView, ModelSettingDefaultsView, ModelSource,
+    ModelView, ModelVisibility,
 };
 use llm_catalog::{
-    CompactionDefault, FactSource, InputType, ModelRefusal, Pricing, RefusalCause, ResolvedModel,
-    SettingDefaults, Visibility,
+    CompactionDefault, FactSource, InputType, ModelRefusal, ModelUse, Pricing, RefusalCause,
+    ResolvedModel, SettingDefaults, Visibility,
 };
 
-use super::ListedModel;
+use super::{ListedModel, ProviderListing};
 
 /// One listed model under one of its API kinds.
 pub(super) fn model_view(
-    provider_id: &str,
+    listing: &ProviderListing,
     api_kind: &str,
+    usage: ModelUse,
     listed: &ListedModel,
     resolved: &ResolvedModel,
-    fetched_at_ms: i64,
 ) -> ModelView {
     let facts = &resolved.facts;
+    let mut pricing = facts.pricing.clone();
+    // What a deployment file says about the price still wins.
+    if usage == ModelUse::Image
+        && listed.image_price.is_some()
+        && pricing.output == listed.reported.pricing.output
+    {
+        pricing.output.clone_from(&listed.image_price);
+    }
     ModelView {
-        provider_id: provider_id.to_owned(),
+        provider_id: listing.provider_id.clone(),
         api_kind: api_kind.to_owned(),
+        operation: match usage {
+            ModelUse::Agent | ModelUse::Generate => ModelOperation::Generate,
+            ModelUse::Decide => ModelOperation::Decide,
+            ModelUse::Image => ModelOperation::Image,
+            ModelUse::Transcribe => ModelOperation::Transcribe,
+        },
         model: listed.id.clone(),
         display_name: facts
             .name
@@ -40,11 +54,11 @@ pub(super) fn model_view(
         },
         created_at_ms: listed.created_at_ms,
         source: ModelSource::Provider,
-        fetched_at_ms,
-        input_types: facts.input.as_ref().map(input_types_view),
+        fetched_at_ms: listing.status.fetched_at_ms.unwrap_or_default(),
+        input_types: resolved.input_types(usage).as_ref().map(input_types_view),
         tools: facts.tools,
         released_at: facts.released.map(|date| date.to_string()),
-        pricing: pricing_view(&facts.pricing),
+        pricing: pricing_view(&pricing),
         visibility: match resolved.visibility() {
             Visibility::Hidden => ModelVisibility::Hidden,
             // Denied models are never listed.
@@ -64,7 +78,16 @@ pub(super) fn model_view(
     }
 }
 
-/// Input types in the wire order: text, image, pdf.
+pub(super) fn operation_use(operation: ModelOperation) -> ModelUse {
+    match operation {
+        ModelOperation::Generate => ModelUse::Generate,
+        ModelOperation::Decide => ModelUse::Decide,
+        ModelOperation::Image => ModelUse::Image,
+        ModelOperation::Transcribe => ModelUse::Transcribe,
+    }
+}
+
+/// Input types in the wire order: text, image, pdf, audio.
 pub(super) fn input_types_view(input: &BTreeSet<InputType>) -> Vec<ModelInputType> {
     input
         .iter()
@@ -72,6 +95,7 @@ pub(super) fn input_types_view(input: &BTreeSet<InputType>) -> Vec<ModelInputTyp
             InputType::Text => ModelInputType::Text,
             InputType::Image => ModelInputType::Image,
             InputType::Pdf => ModelInputType::Pdf,
+            InputType::Audio => ModelInputType::Audio,
         })
         .collect()
 }

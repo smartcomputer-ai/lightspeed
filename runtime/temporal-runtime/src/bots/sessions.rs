@@ -209,6 +209,9 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         | AgentApiErrorKind::SessionCapabilityUnavailable
         | AgentApiErrorKind::ModelDefaultUnset
         | AgentApiErrorKind::ModelNotAllowed
+        | AgentApiErrorKind::ModelAnswerRefused
+        | AgentApiErrorKind::ModelAnswerTruncated
+        | AgentApiErrorKind::ModelAnswerInvalid
         | AgentApiErrorKind::InputTypeUnsupported
         | AgentApiErrorKind::AudioBlobTooLarge
         | AgentApiErrorKind::ResponseTooLarge => Ok(BotStartRunResult::Refused { message }),
@@ -217,6 +220,7 @@ fn start_run_failure(error: AgentApiError) -> Result<BotStartRunResult, Activity
         }
         AgentApiErrorKind::Rejected
         | AgentApiErrorKind::Conflict
+        | AgentApiErrorKind::ModelUnavailable
         | AgentApiErrorKind::EnvironmentNotReady
         | AgentApiErrorKind::SessionBootstrapFailed
         | AgentApiErrorKind::OperationPending => Ok(BotStartRunResult::Retry { message }),

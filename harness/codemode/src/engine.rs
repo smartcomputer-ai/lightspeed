@@ -32,14 +32,7 @@ struct State {
     startup_micros: u64,
 }
 
-#[derive(Clone, Copy)]
-enum HelperKind {
-    Media,
-    File,
-}
-
 struct HelperCall {
-    kind: HelperKind,
     /// Present only after the actual host completion succeeded. The guest
     /// cannot lower this count by replacing or editing its returned descriptor.
     result_bytes: Option<u64>,
@@ -109,6 +102,11 @@ fn validate(input: &ExecutionInput) -> Result<(), StartError> {
     if input.source.len() as u64 > limits.max_source_bytes {
         return Err(StartError::InvalidInput(
             "source exceeds source byte limit".into(),
+        ));
+    }
+    if serialized_len(&input.args) > limits.max_request_bytes {
+        return Err(StartError::InvalidInput(
+            "args exceed request byte limit".into(),
         ));
     }
     if serialized_len(&input.bindings) > limits.max_catalog_bytes {
@@ -294,20 +292,13 @@ fn run_context<'js>(
                     error(ExecutionErrorKind::Internal, "invalid bridge JSON"),
                 )
             })?;
-            let helper_kind = match selection.as_str() {
-                "" => None,
+            let shows_media = match selection.as_str() {
+                "" => false,
                 "media"
                     if allowed.get(&binding_id).map(String::as_str) == Some("blob_read")
                         && arguments.get("format").and_then(Value::as_str) == Some("media") =>
                 {
-                    Some(HelperKind::Media)
-                }
-                "file"
-                    if allowed.get(&binding_id).map(String::as_str) == Some("blob_info")
-                        && arguments.get("presentation").and_then(Value::as_str)
-                            == Some("file") =>
-                {
-                    Some(HelperKind::File)
+                    true
                 }
                 _ => {
                     return Err(fail_callback(
@@ -343,14 +334,10 @@ fn run_context<'js>(
             }
             state.calls += 1;
             state.pending.insert(request_id.clone());
-            if let Some(kind) = helper_kind {
-                state.helper_calls.insert(
-                    request_id.clone(),
-                    HelperCall {
-                        kind,
-                        result_bytes: None,
-                    },
-                );
+            if shows_media {
+                state
+                    .helper_calls
+                    .insert(request_id.clone(), HelperCall { result_bytes: None });
             }
             Ok(request_id)
         },
@@ -433,13 +420,8 @@ fn run_context<'js>(
                     ),
                 ));
             };
-            let selection = match call.kind {
-                HelperKind::Media => OutputSelection::Media {
-                    request_id: request_id.clone(),
-                },
-                HelperKind::File => OutputSelection::File {
-                    request_id: request_id.clone(),
-                },
+            let selection = OutputSelection::Media {
+                request_id: request_id.clone(),
             };
             let bytes = result_bytes
                 .saturating_add(serialized_len(&selection))
@@ -479,13 +461,15 @@ fn run_context<'js>(
     let serialize: Function = controls
         .get("serialize")
         .map_err(|failure| js_error(&ctx, failure))?;
+    let args = serde_json::to_string(&input.args)
+        .map_err(|failure| error(ExecutionErrorKind::Internal, failure.to_string()))?;
     // Compile the complete function before any guest statement can emit effects.
     let program: Function = compile
         .call((&input.source,))
         .map_err(|failure| js_error(&ctx, failure))?;
     state.borrow_mut().startup_micros = elapsed_micros(started);
     let promise: Promise = program
-        .call(())
+        .call((args,))
         .map_err(|failure| js_error(&ctx, failure))?;
     loop {
         if let Some(reason) = stop_reason(cancellation, deadline) {

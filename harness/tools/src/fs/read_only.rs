@@ -65,7 +65,7 @@ impl FileSystem for ReadOnlyFileSystem {
     async fn write_file_ref(
         &self,
         path: &FsPath,
-        _content: &crate::content::ContentDescriptor,
+        _content: &crate::content::StoredContent,
     ) -> FsResult<()> {
         Err(self.deny_write(path))
     }

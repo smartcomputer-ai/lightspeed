@@ -23,8 +23,7 @@ pub(super) async fn download_operation(
                 .await?;
             let params: api::BlobReadParams =
                 serde_json::from_value(params).map_err(invalid_json)?;
-            BlobRef::parse(&params.blob_ref)
-                .map_err(|error| AgentApiError::invalid_request(error.to_string()))?
+            find_blob(service.store().as_ref(), &params.blob_ref).await?
         }
         api::METHOD_VFS_WORKSPACES_FILES_READ => {
             service
@@ -35,10 +34,33 @@ pub(super) async fn download_operation(
     };
     download(
         service.store().clone(),
-        blob_ref,
+        blob_ref.clone(),
         headers.get(header::RANGE),
     )
     .await
+    .map(|mut response| {
+        // Whoever asked with a short reference learns the hash. Not for a file of a
+        // workspace: its content can change, and a range doesn't check the version.
+        if operation == api::METHOD_BLOBS_READ {
+            let etag = HeaderValue::from_str(&format!("\"{blob_ref}\"")).expect("a hash is ASCII");
+            response.headers_mut().insert(header::ETAG, etag);
+        }
+        response
+    })
+}
+
+/// A blob by its hash, or by the reference that agents write.
+async fn find_blob(store: &dyn BlobStore, reference: &str) -> Result<BlobRef, Failure> {
+    use tools::{ToolError, content::ContentError};
+
+    match tools::content::find_content(store, reference).await {
+        Ok((blob_ref, _)) => Ok(blob_ref),
+        Err(ToolError::Content(error @ ContentError::UnknownReference { .. })) => {
+            Err(AgentApiError::not_found(error.to_string()).into())
+        }
+        Err(ToolError::BlobStore(error)) => Err(blob_error(error).into()),
+        Err(error) => Err(AgentApiError::invalid_request(error.to_string()).into()),
+    }
 }
 
 /// One satisfiable byte range of a blob, `start..end` (end exclusive).
@@ -185,6 +207,11 @@ async fn download(
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    // The bytes come from anywhere. No browser may guess that they are a page.
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     Ok(response)
 }
 
@@ -431,6 +458,30 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.error.kind, AgentApiErrorKind::NotFound);
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_download_takes_the_reference_of_an_agent() {
+        let store = harness::storage::InMemoryBlobStore::new();
+        let blob_ref = store.put_bytes(b"a report".to_vec()).await.unwrap();
+        let written = harness::content_refs::written_ref(&blob_ref, Some("report.pdf"), None);
+        for reference in [blob_ref.as_str(), &written, &written[..20]] {
+            assert_eq!(find_blob(&store, reference).await.unwrap(), blob_ref);
+        }
+        for (reference, kind) in [
+            ("ref:0123456789abcdef", AgentApiErrorKind::NotFound),
+            ("ref:0123", AgentApiErrorKind::InvalidRequest),
+            ("report.pdf", AgentApiErrorKind::InvalidRequest),
+        ] {
+            let error = find_blob(&store, reference).await.unwrap_err();
+            assert_eq!(error.error.kind, kind, "{reference}");
+        }
+        let response = download(Arc::new(store), blob_ref.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
     }
     #[test]
     fn byte_range_honours_one_range_and_ignores_the_rest() {

@@ -79,6 +79,8 @@ OPERATIONS = (
     'models/defaults/read',
     'models/defaults/put',
     'models/list',
+    'models/read',
+    'models/call',
     'profiles/create',
     'profiles/read',
     'profiles/list',
@@ -252,7 +254,9 @@ OPERATION_INFO = {
     'transcriptions/cancel': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Cancel transcription', 'description': 'Cancel unfinished transcription. Repeated cancellation is safe; completed results remain unchanged. Caller ownership is enforced by the external gate.', 'streaming': False, 'notifications': []},
     'models/defaults/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read universe model defaults', 'description': "Returns the revision and the universe's agentRun and speechToText selections; an unset slot is null. Revision zero means no update has been made. Does not contact model providers.", 'streaming': False, 'notifications': []},
     'models/defaults/put': {'scope': 'universe', 'access': {'action': 'configureResource', 'kind': 'universe'}, 'summary': 'Set a universe model default', 'description': 'Sets or explicitly clears one purpose slot; once cleared, a session naming no model is refused with modelDefaultUnset. With expectedRevision the write is refused if the defaults changed since. Existing sessions and admitted work keep their model. A model the deployment does not allow is refused with modelNotAllowed. Does not contact provider discovery.', 'streaming': False, 'notifications': []},
-    'models/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Discover available models', 'description': "Queries each provider directly, with a brief process-local cache, and merges the model facts of built-in data, the provider and the deployment's catalog files. Denied and disallowed models, and on agent APIs models without tool support, are never listed. Each provider names the vault it resolved from; one provider failure does not discard the others.", 'streaming': False, 'notifications': []},
+    'models/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Discover available models', 'description': 'Queries each provider directly, with a brief process-local cache, and adds what the model catalog knows. Without an operation, it lists models that run agents or transcribe; with one, all that can be called for it. Models that may not be used are never listed. Each provider names the vault it resolved from; one that fails does not discard the others.', 'streaming': False, 'notifications': []},
+    'models/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read a model', 'description': 'Returns one listed model, hidden or not, with the schema of the options that a direct call of it takes. A model that its provider does not list under this API kind is not found.', 'streaming': False, 'notifications': []},
+    'models/call': {'scope': 'universe', 'access': {'action': 'useResource', 'kind': 'universe'}, 'summary': 'Ask a model', 'description': 'Runs one operation of a model without an agent or a session and answers when it has: text, JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may pass is followed by up to two more attempts while there is time, so a call can cost more than once. Closing the connection cancels it. An incomplete answer is an error.', 'streaming': False, 'notifications': []},
     'profiles/create': {'scope': 'universe', 'access': {'action': 'createProfile', 'kind': 'universe'}, 'summary': 'Create an agent profile', 'description': 'Creates a new universe-scoped reusable profile document; use profiles/put for create-or-replace revision semantics.', 'streaming': False, 'notifications': []},
     'profiles/read': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'Read an agent profile', 'description': 'Returns the complete profile document, of the current revision or of an earlier one. The revisions of a deleted profile stay readable.', 'streaming': False, 'notifications': []},
     'profiles/list': {'scope': 'universe', 'access': {'action': 'read', 'kind': 'universe'}, 'summary': 'List agent profiles', 'description': 'Returns lightweight summaries of universe-scoped reusable profiles.', 'streaming': False, 'notifications': []},
@@ -372,6 +376,8 @@ CLIENT_HELPERS = {
     'delete_profile': 'profiles/delete',
     'list_profile_revisions': 'profiles/revisions/list',
     'list_models': 'models/list',
+    'read_model': 'models/read',
+    'call_model': 'models/call',
     'read_model_defaults': 'models/defaults/read',
     'create_environment': 'environments/create',
     'read_environment': 'environments/read',
@@ -732,6 +738,12 @@ class GeneratedClient:
     @overload
     async def call(self, method: Literal['models/list'], params: Api.ModelListParams | None = None,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ModelListResponse: ...
+    @overload
+    async def call(self, method: Literal['models/read'], params: Api.ModelReadParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ModelReadResponse: ...
+    @overload
+    async def call(self, method: Literal['models/call'], params: Api.ModelCallParams,
+                   *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ModelCallResponse: ...
     @overload
     async def call(self, method: Literal['profiles/create'], params: Api.ProfileCreateParams,
                    *, headers: HeadersInput | None = None, body: bytes | AsyncIterator[bytes] | None = None, content_length: int | None = None) -> Api.ProfileCreateResponse: ...
@@ -1517,23 +1529,52 @@ class GeneratedClient:
         params['profileId'] = profile_id
         return cast(Api.ProfileRevisionListResponse, await self._invoke('profiles/revisions/list', params, headers))
 
-    async def list_models(self, *, selectable_only: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ModelListResponse:
+    async def list_models(self, *, operation: Api.ModelOperation | None | Unset = UNSET, selectable_only: bool | Unset = UNSET, headers: HeadersInput | None = None) -> Api.ModelListResponse:
         """Discover available models
 
-        Queries each provider directly, with a brief process-local cache, and merges the model facts
-        of built-in data, the provider and the deployment's catalog files. Denied and disallowed
-        models, and on agent APIs models without tool support, are never listed. Each provider names
-        the vault it resolved from; one provider failure does not discard the others.
+        Queries each provider directly, with a brief process-local cache, and adds what the model
+        catalog knows. Without an operation, it lists models that run agents or transcribe; with
+        one, all that can be called for it. Models that may not be used are never listed. Each
+        provider names the vault it resolved from; one that fails does not discard the others.
 
         Args:
-            selectable_only: Omit models the catalog marks hidden. Models that cannot be used
-                (denied, outside their provider's allow list or inside its deny list, and on agent
-                API kinds those without tool support) are omitted from every listing.
+            operation: List the models that can be called for this operation. Without it, the list
+                has what a session configuration or a model default can name: models that run
+                agents, and models that transcribe.
+            selectable_only: Omit models the catalog marks hidden, also with an `operation`.
+                Otherwise they are listed with their `visibility`. Models that cannot be used are
+                omitted from every listing: those that are denied, outside their provider's allow
+                list or inside its deny list, and, unless `operation` is given, those without tool
+                support that would have to run an agent.
         """
         params: dict[str, Any] = {}
+        if operation is not UNSET:
+            params['operation'] = operation
         if selectable_only is not UNSET:
             params['selectableOnly'] = selectable_only
         return cast(Api.ModelListResponse, await self._invoke('models/list', params, headers))
+
+    async def read_model(self, *, api_kind: str, model: str, provider_id: str, headers: HeadersInput | None = None) -> Api.ModelReadResponse:
+        """Read a model
+
+        Returns one listed model, hidden or not, with the schema of the options that a direct call
+        of it takes. A model that its provider does not list under this API kind is not found.
+        """
+        params: dict[str, Any] = {}
+        params['apiKind'] = api_kind
+        params['model'] = model
+        params['providerId'] = provider_id
+        return cast(Api.ModelReadResponse, await self._invoke('models/read', params, headers))
+
+    async def call_model(self, params: Api.ModelCallParams, *, headers: HeadersInput | None = None) -> Api.ModelCallResponse:
+        """Ask a model
+
+        Runs one operation of a model without an agent or a session and answers when it has: text,
+        JSON, decisions, images or a transcript. That takes at most five minutes. A failure that may
+        pass is followed by up to two more attempts while there is time, so a call can cost more
+        than once. Closing the connection cancels it. An incomplete answer is an error.
+        """
+        return cast(Api.ModelCallResponse, await self._invoke('models/call', cast(dict[str, Any], params), headers))
 
     async def read_model_defaults(self, *, headers: HeadersInput | None = None) -> Api.ModelDefaultsResponse:
         """Read universe model defaults

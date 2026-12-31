@@ -46,12 +46,7 @@ pub fn event_blob_roots(event: &StoredEvent) -> Result<BTreeSet<BlobRef>, Sessio
 
 /// String fields where a digest is someone's text and not a ref, named by the end
 /// of their path through the event.
-const FREE_TEXT_PATHS: &[&[&str]] = &[
-    &["preview"],
-    &["submission_id"],
-    // Describes where an attachment came from; nothing resolves it.
-    &["source", "id"],
-];
+const FREE_TEXT_PATHS: &[&[&str]] = &[&["preview"], &["submission_id"]];
 
 /// Fails when a string shaped like a ref sits somewhere the typed walk does not
 /// look: that string would retain nothing, and the blob it names would be collected
@@ -487,7 +482,6 @@ mod tests {
                 model_visible_context_entries: Vec::new(),
                 error_ref: None,
                 effects: vec![effect],
-                attachments: Vec::new(),
                 duration_ms: None,
                 output_bytes: None,
                 truncated: false,

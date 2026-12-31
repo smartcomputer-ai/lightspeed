@@ -803,6 +803,7 @@ fn tool_call(
         environment_use: None,
         agents_policy: None,
         universe_policy: None,
+        models_policy: Default::default(),
         code_mode_policy: None,
         promise_id_base: 1,
         call: harness::ToolInvocationRequest {

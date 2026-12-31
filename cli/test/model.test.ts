@@ -1,9 +1,14 @@
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it } from "vitest";
 import { requestHeaders } from "../src/commands/flags.js";
 import { modelCommand } from "../src/commands/model.js";
 import { UsageError } from "../src/output.js";
 import { GITHUB_APP, OPENAI, providerView, Refusal, SHARED, commandRuntime, UNIVERSE, universeVaults } from "./command-runtime.js";
 
+const PNG = Buffer.from("png");
+const PNG_REF = `sha256:${createHash("sha256").update(PNG).digest("hex")}`;
 const ENDPOINT = ["--base-url", "https://router.example/v1", "--api-kind", "openai:completions"];
 
 it("lists models, and says which providers could not be asked", async () => {
@@ -11,7 +16,9 @@ it("lists models, and says which providers could not be asked", async () => {
   const { calls, json, runWith } = await commandRuntime(modelCommand, { "models/list": () => response });
   expect(await runWith({}, "models", "list")).toEqual({ out: "PROVIDER  API               MODEL\nopenai    openai:responses  gpt\n", err: "router: unreachable\\u{1b}[2J\n" });
   expect(await json("model", "list", "--all")).toEqual(response);
-  expect(calls).toEqual([{ operation: "models/list", universe: UNIVERSE, params: { selectableOnly: "true" } }, { operation: "models/list", universe: UNIVERSE, params: {} }]);
+  expect(await json("model", "list", "--operation", "image")).toEqual(response);
+  expect(await json("model", "list", "--operation", "image", "--all")).toEqual(response);
+  expect(calls.map(({ operation, params }) => [operation, params])).toEqual([["models/list", { selectableOnly: "true" }], ["models/list", {}], ["models/list", { operation: "image", selectableOnly: "true" }], ["models/list", { operation: "image" }]]);
 });
 
 it("declares each kind of provider", async () => {
@@ -141,4 +148,65 @@ it("builds request headers, and never repeats a value in an error", () => {
     expect(refusal([`${name}=sk-plain`])).not.toContain("sk-plain");
     expect(requestHeaders([], [`${name}=cred_1`])).toEqual({ [name]: { type: "credential", credentialId: "cred_1" } });
   }
+});
+
+it("asks a model with a prompt and files, and prints its answer", async () => {
+  let response: Record<string, unknown> = { text: "A red\u001b[2J square\nand more" };
+  const { calls, json, runWith } = await commandRuntime(modelCommand, { "models/call": () => response });
+  const sent = async (...args: string[]) => { const { out } = await runWith({}, "model", "call", ...args); return { out, params: calls.at(-1)!.params }; };
+  expect(await sent("openai/openai:responses/gpt", "Hello", "there")).toEqual({
+    out: "A red\\u{1b}[2J square\nand more\n",
+    params: { model: { providerId: "openai", apiKind: "openai:responses", model: "gpt" }, operation: "generate", input: { content: [{ text: "Hello there" }] } },
+  });
+  response = { answers: { down: { probability: 0.9 } } };
+  const questions = { down: { type: "yesNo", question: "Is it down?" } };
+  const decided = await sent("openrouter/openrouter:decisions/typesafe/jev", "--input", JSON.stringify({ content: "Look", questions }), "It is slow", "--options", '{"seed":1}');
+  expect(JSON.parse(decided.out)).toEqual(response.answers);
+  expect(decided.params).toEqual({
+    model: { providerId: "openrouter", apiKind: "openrouter:decisions", model: "typesafe/jev" }, operation: "decide",
+    input: { content: [{ text: "Look" }, { text: "It is slow" }], questions }, options: { seed: 1 },
+  });
+  response = { json: { total: 3 } };
+  expect(await json("model", "call", "a/openai:responses/m", "--input", '{"content":"3","schema":{"type":"object"}}')).toEqual(response);
+});
+
+it("uploads files, and saves images without replacing earlier ones", async () => {
+  const image = { blobRef: PNG_REF, mediaType: "image/png", name: "image-1.png", bytes: 3, width: 8, height: 9 };
+  let images = [image];
+  const { calls, directory, runWith, write } = await commandRuntime(modelCommand, {
+    "models/call": () => ({ images }), "blobs/has": () => ({ results: [] }), "blobs/upload": () => ({ blobRef: PNG_REF, bytes: 3 }), "blobs/read": () => PNG,
+  });
+  await write("photo.png", PNG);
+  const run = (...args: string[]) => runWith({}, "model", "call", "openai/openai:images/gpt-image", "A fox", ...args);
+  expect((await run("--file", "photo.png")).out).toBe("image-1.png  8x9\n");
+  expect(calls.find(call => call.operation === "models/call")!.params).toMatchObject({ operation: "image", input: { prompt: "A fox", images: [{ blobRef: PNG_REF, name: "photo.png" }] } });
+  expect(await readFile(join(directory, "image-1.png"))).toEqual(PNG);
+  expect((await run()).out).toBe("image-1-2.png  8x9\n");
+  images = [image, image];
+  expect((await run("--output", "fox.png")).out).toBe("fox-1.png  8x9\nfox-2.png  8x9\n");
+  images = [{ ...image, name: "../../escape.png" }];
+  expect((await run()).out).toBe("escape.png  8x9\n");
+});
+
+it("names every image that it could not save, and saves the others", async () => {
+  const lost = `sha256:${"0".repeat(64)}`;
+  const image = { mediaType: "image/png", name: "image-1.png", bytes: 3, width: 8, height: 9 };
+  const response = { images: [{ ...image, blobRef: lost }, { ...image, blobRef: PNG_REF }] };
+  const { directory, runWith } = await commandRuntime(modelCommand, {
+    "models/call": () => response, "blobs/read": ({ blobRef }) => { if (blobRef === lost) throw new Refusal(404, "notFound", "gone"); return PNG; },
+  });
+  const output: string[] = [];
+  await expect(runWith({ output }, "model", "call", "openai/openai:images/gpt-image", "A fox", "--json")).rejects.toThrow(lost);
+  expect(JSON.parse(output.join(""))).toEqual(response);
+  expect(await readFile(join(directory, "image-1.png"))).toEqual(PNG);
+});
+
+it("shows what arrived of an incomplete answer, and refuses a call that names no model", async () => {
+  const { runWith, requests } = await commandRuntime(modelCommand, { "models/call": () => { throw new Refusal(422, "modelAnswerTruncated", "cut off", { partialText: "The first" }); } });
+  for (const id of ["gpt", "openai/gpt", "openai//gpt"]) await expect(runWith({}, "model", "call", id, "Hi")).rejects.toThrow(UsageError);
+  await expect(runWith({}, "model", "call", "a/b/c", "--input", "[1]")).rejects.toThrow("--input needs a JSON object");
+  expect(requests()).toBe(0);
+  const errors: string[] = [];
+  await expect(runWith({ errors }, "model", "call", "a/openai:responses/m", "Hi")).rejects.toThrow("cut off");
+  expect(errors.join("")).toContain("The first");
 });

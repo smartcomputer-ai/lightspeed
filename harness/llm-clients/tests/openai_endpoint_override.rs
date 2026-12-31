@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
-use llm_clients::openai::{audio, completions, responses};
+use llm_clients::openai::{audio, completions, decisions, images, responses};
+use llm_clients::openrouter;
 use llm_clients::{EndpointOverride, LlmApiError, RequestAuth, ScopedBearer};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
@@ -70,6 +71,18 @@ async fn default_openai_headers_preserve_each_clients_path_and_content_type() {
             "application/json",
         ),
         (
+            "decisions",
+            r#"{"answers":[]}"#,
+            "/v1/decisions",
+            "application/json",
+        ),
+        (
+            "images",
+            r#"{"data":[]}"#,
+            "/v1/images/generations",
+            "application/json",
+        ),
+        (
             "responses",
             r#"{"id":"resp_test","object":"response","status":"completed","output":[]}"#,
             "/v1/responses",
@@ -94,6 +107,25 @@ async fn default_openai_headers_preserve_each_clients_path_and_content_type() {
                     ))
                     .await
                     .expect("transcription");
+            }
+            "decisions" | "images" => {
+                let mut config = decisions::Config::new("test-key");
+                config.base_url = base_url;
+                config.organization = Some("org-test".into());
+                config.project = Some("project-test".into());
+                if kind == "decisions" {
+                    decisions::Client::new(config)
+                        .expect("client")
+                        .create(&question(), None, None)
+                        .await
+                        .expect("decision");
+                } else {
+                    images::Client::new(config)
+                        .expect("client")
+                        .generate(&images::ImageRequest::default(), None, None)
+                        .await
+                        .expect("images");
+                }
             }
             "completions" => {
                 let mut config = completions::Config::new("test-key");
@@ -147,6 +179,72 @@ async fn default_openai_headers_preserve_each_clients_path_and_content_type() {
             "{kind}"
         );
         server.await.expect("server");
+    }
+}
+
+fn question() -> decisions::CreateDecisionRequest {
+    decisions::CreateDecisionRequest {
+        model: "test".into(),
+        input: Vec::new(),
+        questions: Vec::new(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn decisions_and_images_never_leave_the_route_or_its_credential() {
+    let mut config = decisions::Config::new("must-not-leak");
+    config.organization = Some("org-must-not-leak".to_owned());
+    let openai = decisions::Client::new(config).expect("client");
+    let router =
+        openrouter::images::Client::new(openrouter::Config::new("must-not-leak")).expect("client");
+    for (path, body) in [
+        ("decisions", r#"{"answers":[]}"#),
+        ("images", r#"{"data":[]}"#),
+    ] {
+        for auth in [RequestAuth::None, RequestAuth::Bearer("route-key")] {
+            let (base_url, request, server) = one_request_server(body).await;
+            let endpoint =
+                EndpointOverride::from_parts(&base_url, &BTreeMap::new()).expect("endpoint");
+            if path == "decisions" {
+                openai
+                    .create(&question(), Some(auth), Some(&endpoint))
+                    .await
+                    .expect("decision");
+            } else {
+                router
+                    .create(&Default::default(), Some(auth), Some(&endpoint))
+                    .await
+                    .expect("images");
+            }
+            let request = request.await.expect("request").to_ascii_lowercase();
+            assert!(request.starts_with(&format!("post /v1/{path} http/1.1")));
+            assert!(!request.contains("must-not-leak"));
+            assert_eq!(
+                request.contains("authorization: bearer route-key"),
+                auth != RequestAuth::None
+            );
+            assert_eq!(
+                request.contains("authorization:"),
+                auth != RequestAuth::None
+            );
+            server.await.expect("server");
+        }
+    }
+
+    // Nothing goes to the default address without a credential for it.
+    let keyless = decisions::Client::new(decisions::Config::without_api_key()).expect("client");
+    for auth in [
+        None,
+        Some(RequestAuth::None),
+        Some(RequestAuth::ScopedBearer(ScopedBearer::new(
+            "token",
+            "https://router.example/v1",
+        ))),
+    ] {
+        assert!(matches!(
+            keyless.create(&question(), auth, None).await,
+            Err(LlmApiError::Configuration(_))
+        ));
     }
 }
 

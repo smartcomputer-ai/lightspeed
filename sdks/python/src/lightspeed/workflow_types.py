@@ -12,16 +12,6 @@ Session emission, workflow-tool, and code tool invocation protocol types.
 """
 
 
-class AttachmentSource(TypedDict):
-    """
-    Descriptive origin only; never an authority for resolving attachment bytes.
-    """
-
-    id: str
-    kind: str
-    path: str
-
-
 class AttributionActor(TypedDict):
     """
     The actor the caller named for its request.
@@ -227,14 +217,6 @@ class EmissionProducerWorkflow(TypedDict):
     workflow_id: str
 
 
-class FileAttachment(TypedDict):
-    content_ref: str
-    handle: str
-    media_type: NotRequired[str | None]
-    name: str
-    source: NotRequired[AttachmentSource | None]
-
-
 class InvokeCodeToolRequest(TypedDict):
     """
     Small request forwarded by a trusted host after serializing guest arguments.
@@ -404,11 +386,6 @@ class WorkflowToolRecoveryResult(TypedDict):
     resolutions: NotRequired[dict[str, PromiseResolution]]
 
 
-class AttachmentFile(TypedDict):
-    data: FileAttachment
-    kind: Literal['file']
-
-
 class CodeExecutionDescriptor(TypedDict):
     """
     Small, immutable input shared by code-execution orchestration and its runner.
@@ -418,6 +395,10 @@ class CodeExecutionDescriptor(TypedDict):
     or admitting an execution; deserialization alone is not validation.
     """
 
+    args_ref: NotRequired[str | None]
+    """
+    The JSON value that the source reads as `args`. Without it, that is `{}`.
+    """
     catalog_ref: str
     """
     Immutable matched callable specifications and bindings in the same CAS.
@@ -525,16 +506,12 @@ Durable producer identity carried with every emission.
 
 class MediaDescriptor(TypedDict):
     """
-    A media asset named for a consumer that did not see it enter context: the
-    parent of a sub-agent, an awaited promise's holder. Carries everything
-    needed to append a media entry without reading the bytes.
+    A media asset for a consumer that did not see it enter context, such as a script that
+    shows it to its agent. Carries everything needed to append a media entry without
+    reading the bytes.
     """
 
     content_ref: str
-    handle: str
-    """
-    `media:` plus the first twelve hex characters of `content_ref`.
-    """
     kind: MediaKind
     media_type: str
     name: NotRequired[str | None]
@@ -632,14 +609,6 @@ class WorkflowToolStartArgs(TypedDict):
     universe_id: str
 
 
-class AttachmentMedia(TypedDict):
-    data: MediaDescriptor
-    kind: Literal['media']
-
-
-Attachment: TypeAlias = AttachmentMedia | AttachmentFile
-
-
 class CodeExecutionSnapshot(TypedDict):
     """
     Queryable durable orchestration state; no JavaScript heap or raw outputs.
@@ -657,9 +626,12 @@ class CodeToolCallOutcome(TypedDict):
     activity configuration remain private to the owning session.
     """
 
-    attachments: NotRequired[list[Attachment]]
     call_id: ToolCallId
     error_ref: NotRequired[str | None]
+    media: NotRequired[list[MediaDescriptor]]
+    """
+    Images and PDFs that the call loaded, which the script can show.
+    """
     output_ref: NotRequired[str | None]
     request_id: str
     status: CodeToolCallOutcomeStatus

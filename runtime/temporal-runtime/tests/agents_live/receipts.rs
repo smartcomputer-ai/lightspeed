@@ -13,6 +13,7 @@ pub(super) fn call(sender: &SessionId, id: &str) -> harness::ToolInvocationCallR
         environment_use: None,
         agents_policy: None,
         universe_policy: None,
+        models_policy: Default::default(),
         code_mode_policy: None,
         promise_id_base: 0,
         call: harness::ToolInvocationRequest {

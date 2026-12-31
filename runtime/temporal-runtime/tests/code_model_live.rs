@@ -163,7 +163,10 @@ async fn run_model_scenario(
         .entries
         .iter()
         .filter_map(|entry| match &entry.kind {
-            ContextEntryKind::ToolCall { name, .. } => Some(name.as_str()),
+            // A model may name its session whenever it likes.
+            ContextEntryKind::ToolCall { name, .. } if name.as_str() != "agent_rename" => {
+                Some(name.as_str())
+            }
             _ => None,
         })
         .collect();
@@ -205,7 +208,6 @@ async fn run_model_scenario(
     assert_eq!(result["output_available"], true);
     assert_eq!(result["output"], json!([{"resolved": 2}]));
     assert_eq!(result["return_value"], json!({"resolved": 2}));
-    assert_eq!(result["calls"], json!({"succeeded": 3}));
     assert!(result["error"].is_null(), "{result}");
     assert!(result["cleanup_error"].is_null(), "{result}");
     assert!(
@@ -213,15 +215,10 @@ async fn run_model_scenario(
         "model report should retain selected output only"
     );
     assert!(result.get("scope").is_none());
-    let report_ref = BlobRef::parse(
-        result["report_ref"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("missing report_ref"))?,
-    )?;
+    let report_ref = support::live::referenced(store, &result["report_ref"]).await?;
     let detailed: Value = serde_json::from_slice(&store.read_bytes(&report_ref).await?)?;
     let scope: CodeToolScopeReport = serde_json::from_value(detailed["scope"].clone())?;
     assert!(scope.closed);
-    assert_eq!(scope.calls.len(), 3);
     assert!(
         scope
             .calls
@@ -232,6 +229,7 @@ async fn run_model_scenario(
     let mut code_tool_names: Vec<_> = durable_calls
         .iter()
         .map(|call| call.tool_id.as_str())
+        .filter(|tool| *tool != tools::agent_rename::AGENT_RENAME_TOOL_ID)
         .collect();
     code_tool_names.sort_unstable();
     assert_eq!(
@@ -263,6 +261,7 @@ async fn run_media_model_scenario(
     model: &harness::ModelSelection,
 ) -> anyhow::Result<()> {
     let image = code_media::png(false);
+    let image_reference = support::live::named(&image, "sample.png");
     let image_ref = store.put_bytes(image).await?;
     api.start_session(api::SessionStartParams {
         session_id: Some(session_id.to_string()),
@@ -272,12 +271,12 @@ async fn run_media_model_scenario(
     .await?;
     let run = start_text_run(api, session_id, &format!(
         "Use code_execute exactly once. In its JavaScript, use the awaitable media() helper to show \
-         the image at reference {image_ref}, with name sample.png. Also use the awaitable file() helper \
-         to create a downloadable file named note.txt containing exactly 'media helper live report'. \
-         Emit those two selections only, without text(), and return the file descriptor. \
+         the image {image_reference}. Also store a file named note.txt containing exactly \
+         'media helper live report' with blob_put, and return its result. \
+         Emit nothing with text(). \
          Do not call tools outside code_execute. After the execution result shows the image, \
          inspect its actual dominant color. Reply with MEDIA_COLOR=<color in uppercase>, followed \
-         by a Markdown download link to note.txt using its returned file handle. Do not guess the color \
+         by a Markdown download link to note.txt using its ref. Do not guess the color \
          before viewing the image."
     )).await?;
     let run =
@@ -290,14 +289,10 @@ async fn run_media_model_scenario(
         "model must consume the selected native image: {reply}"
     );
     let file_ref = BlobRef::from_bytes(b"media helper live report");
-    let file = harness::FileAttachment::new(
-        file_ref.clone(),
-        "note.txt".into(),
-        Some("text/plain".into()),
-    );
+    let file = support::live::named(b"media helper live report", "note.txt");
     assert!(
-        reply.contains(&format!("]({})", file.handle)),
-        "model should link the selected file: {reply}"
+        reply.contains(&format!("]({file})")),
+        "model should link the stored file: {reply}"
     );
     assert_eq!(
         store.read_bytes(&file_ref).await?,
@@ -309,7 +304,10 @@ async fn run_media_model_scenario(
         .entries
         .iter()
         .filter_map(|entry| match &entry.kind {
-            ContextEntryKind::ToolCall { name, .. } => Some(name.as_str()),
+            // A model may name its session whenever it likes.
+            ContextEntryKind::ToolCall { name, .. } if name.as_str() != "agent_rename" => {
+                Some(name.as_str())
+            }
             _ => None,
         })
         .collect::<Vec<_>>();
@@ -351,17 +349,10 @@ async fn run_media_model_scenario(
     };
     let result: Value = serde_json::from_slice(&store.read_bytes(&reference).await?)?;
     assert_eq!(result["status"], "succeeded", "{result}");
-    assert_eq!(result["return_value"]["content_ref"], file_ref.as_str());
-    let selected: Vec<harness::Attachment> = serde_json::from_value(result["attachments"].clone())?;
-    assert_eq!(selected.len(), 2);
-    assert!(selected.iter().any(|attachment| matches!(attachment, harness::Attachment::Media(media) if media.content_ref == image_ref)));
-    assert!(selected.iter().any(|attachment| matches!(attachment, harness::Attachment::File(file) if file.content_ref == file_ref && file.name == "note.txt")));
-    assert_eq!(result["output"].as_array().unwrap().len(), 2);
-    let report_ref = BlobRef::parse(
-        result["report_ref"]
-            .as_str()
-            .expect("detailed report reference"),
-    )?;
+    assert_eq!(result["return_value"]["ref"], file);
+    assert_eq!(result["media"], json!([image_reference]));
+    assert_eq!(result["output"].as_array().unwrap().len(), 1);
+    let report_ref = support::live::referenced(store, &result["report_ref"]).await?;
     let detail: Value = serde_json::from_slice(&store.read_bytes(&report_ref).await?)?;
     assert_eq!(detail["scope"]["closed"], true);
     Ok(())

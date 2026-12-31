@@ -7,7 +7,10 @@
 //! The same operation catalog also exports resource HTTP metadata and OpenAPI
 //! 3.1, with a separate JSON Schema 2020-12 view of the authored Rust types.
 
-use std::{collections::BTreeMap, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use schemars::generate::SchemaSettings;
 use serde_json::{Value, json};
@@ -185,10 +188,15 @@ fn render_http_reference(manifest: &Value) -> String {
             let body = if operation["transfer"] == "binaryUpload" {
                 "`application/octet-stream`; `Content-Length` required".to_owned()
             } else if let Some(properties) = operation["body"]["properties"].as_object() {
-                let fields: Vec<_> = properties
-                    .keys()
+                // A tagged union has fields of its variants next to the common ones.
+                let variants = operation["body"]["oneOf"].as_array().into_iter().flatten();
+                let fields: BTreeSet<_> = variants
+                    .filter_map(|variant| variant["properties"].as_object())
+                    .chain([properties])
+                    .flat_map(|properties| properties.keys())
                     .map(|field| format!("`{field}`"))
                     .collect();
+                let fields: Vec<_> = fields.into_iter().collect();
                 if fields.is_empty() {
                     "empty JSON object or no body".into()
                 } else {
@@ -256,7 +264,7 @@ mod tests {
         methods.sort_unstable();
         methods.dedup();
         assert_eq!(methods.len(), total, "duplicate method in manifest");
-        assert_eq!(total, 157);
+        assert_eq!(total, 159);
         let streaming: Vec<_> = manifest
             .iter()
             .filter(|spec| !spec.notifications.is_empty())

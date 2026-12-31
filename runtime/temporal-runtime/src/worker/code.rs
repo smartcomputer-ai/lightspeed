@@ -25,6 +25,7 @@ use tokio::sync::Semaphore;
 use tools::code::{
     CODE_EXECUTE_WORKFLOW_SEMANTIC_TYPE, CODE_EXECUTE_WORKFLOW_TOOL_ID, CodeExecutionContextV1,
 };
+use tools::content::StoredContent;
 
 use super::universes::WorkerUniverses;
 use crate::{
@@ -322,6 +323,7 @@ async fn prepare(
         execution_id: start.execution_id.clone(),
         session_workflow_id: start.holder_workflow_id.clone(),
         source_ref: context.source_ref,
+        args_ref: context.args_ref,
         catalog_ref,
         limits,
     })
@@ -384,16 +386,13 @@ fn report_children(report: &DetailedCodeReport) -> Vec<BlobRef> {
             descriptor.source_ref.clone(),
             descriptor.catalog_ref.clone(),
         ]);
+        children.extend(descriptor.args_ref.clone());
     }
     if let Some(scope) = &report.scope {
         for call in scope.calls.values() {
             children.extend(call.output_ref.iter().cloned());
             children.extend(call.error_ref.iter().cloned());
-            children.extend(
-                call.attachments
-                    .iter()
-                    .map(|attachment| attachment.content_ref().clone()),
-            );
+            children.extend(call.media.iter().map(|media| media.content_ref.clone()));
         }
     }
     children
@@ -533,7 +532,7 @@ async fn finalize(
             .await
             .map_err(|error| retryable(error.message))?;
         let diagnostic = serde_json::json!({
-            "status": "rejected", "error": String::from_utf8_lossy(&error_bytes), "report_ref": report_ref,
+            "status": "rejected", "error": String::from_utf8_lossy(&error_bytes), "report_ref": report_reference(&report_ref),
         });
         let reference = api
             .store()
@@ -551,12 +550,7 @@ async fn finalize(
     let report_ref = store_report(api.store().as_ref(), &report).await?;
     let selected = prepare_code_output(api.store().as_ref(), &report).await?;
     let children: Vec<_> = std::iter::once(report_ref.clone())
-        .chain(
-            selected
-                .attachments
-                .iter()
-                .map(|attachment| attachment.content_ref().clone()),
-        )
+        .chain(selected.media.iter().map(|media| media.blob_ref.clone()))
         .collect();
     let model = model_report_with_output(&report, &report_ref, selected);
     let payload_ref = api
@@ -573,10 +567,14 @@ async fn finalize(
     })
 }
 
+fn report_reference(report_ref: &BlobRef) -> String {
+    harness::content_refs::written_ref(report_ref, Some("report.json"), None)
+}
+
 #[derive(Debug, Default)]
 struct PreparedCodeOutput {
     output: Vec<Value>,
-    attachments: Vec<harness::Attachment>,
+    media: Vec<StoredContent>,
     errors: Vec<CodeOutputError>,
 }
 
@@ -598,8 +596,8 @@ enum CodeOutputAdmissionError {
 }
 
 /// Only private interpreter selections promote a completed ordinary tool's
-/// authoritative attachments. Text and return values are never interpreted as
-/// attachment envelopes, even when their JSON has an identical shape.
+/// media. Text and return values are never interpreted as media, even when their JSON
+/// has an identical shape.
 async fn prepare_code_output(
     blobs: &dyn BlobStore,
     report: &DetailedCodeReport,
@@ -617,9 +615,8 @@ async fn prepare_code_output(
     }
     let mut prepared = PreparedCodeOutput::default();
     let mut media_remaining = harness::media::MAX_TOOL_MEDIA_ITEMS;
-    let mut files_remaining = tools::attachments::MAX_FILE_ATTACHMENTS;
     for (selection_index, selection) in execution.selections.iter().enumerate() {
-        let (kind, request_id) = match selection {
+        let request_id = match selection {
             codemode::OutputSelection::Text { index } => {
                 match execution.output.get(*index) {
                     Some(value) => prepared.output.push(value.clone()),
@@ -632,8 +629,7 @@ async fn prepare_code_output(
                 }
                 continue;
             }
-            codemode::OutputSelection::Media { request_id } => ("media", request_id),
-            codemode::OutputSelection::File { request_id } => ("file", request_id),
+            codemode::OutputSelection::Media { request_id } => request_id,
         };
         let admit = async {
             let scope = report
@@ -659,44 +655,27 @@ async fn prepare_code_output(
                     "selected tool request did not succeed".into(),
                 ));
             }
-            let mut matching = call.attachments.iter().filter(|attachment| {
-                matches!(
-                    (kind, attachment),
-                    ("media", harness::Attachment::Media(_))
-                        | ("file", harness::Attachment::File(_))
-                )
-            });
-            let attachment = matching.next().cloned().ok_or_else(|| {
-                CodeOutputAdmissionError::Invalid(format!(
-                    "selected tool request has no admitted {kind} attachment"
-                ))
-            })?;
-            if matching.next().is_some() {
-                return Err(CodeOutputAdmissionError::Invalid(format!(
-                    "selected tool request has ambiguous {kind} attachments"
-                )));
-            }
-            let remaining = if kind == "media" {
-                &mut media_remaining
-            } else {
-                &mut files_remaining
+            let [media] = &call.media[..] else {
+                return Err(CodeOutputAdmissionError::Invalid(
+                    "selected tool request loaded no media".into(),
+                ));
             };
-            if *remaining == 0 {
-                return Err(CodeOutputAdmissionError::Invalid(format!(
-                    "selected {kind} output exceeds the per-result attachment limit"
-                )));
+            if media_remaining == 0 {
+                return Err(CodeOutputAdmissionError::Invalid(
+                    "selected media exceeds the limit of one result".into(),
+                ));
             }
-            validate_selected_attachment(blobs, &attachment).await?;
-            *remaining -= 1;
-            Ok(attachment)
+            let media = admit_selected_media(blobs, media).await?;
+            media_remaining -= 1;
+            Ok(media)
         }
         .await;
         match admit {
-            Ok(attachment) => {
+            Ok(media) => {
                 prepared
                     .output
-                    .push(serde_json::to_value(&attachment).expect("attachment serializes"));
-                prepared.attachments.push(attachment);
+                    .push(serde_json::to_value(media.descriptor()).expect("a result serializes"));
+                prepared.media.push(media);
             }
             // Finalization is retryable and consumes an existing runner receipt;
             // recovering storage here never reruns the script or its effects.
@@ -705,7 +684,7 @@ async fn prepare_code_output(
             }
             Err(error) => prepared.errors.push(CodeOutputError {
                 selection_index,
-                kind,
+                kind: "media",
                 request_id: Some(request_id.clone()),
                 message: error.to_string(),
             }),
@@ -714,45 +693,24 @@ async fn prepare_code_output(
     Ok(prepared)
 }
 
-async fn validate_selected_attachment(
+async fn admit_selected_media(
     blobs: &dyn BlobStore,
-    attachment: &harness::Attachment,
-) -> Result<(), CodeOutputAdmissionError> {
-    let info = blobs.stat_blob(attachment.content_ref()).await?;
-    match attachment {
-        harness::Attachment::Media(media) => {
-            let canonical = harness::media::MediaDescriptor::new(
-                media.content_ref.clone(),
-                &media.media_type,
-                media.name.as_deref(),
-            )
-            .ok_or_else(|| {
-                CodeOutputAdmissionError::Invalid("selected media type is unsupported".into())
-            })?;
-            if canonical != *media {
-                return Err(CodeOutputAdmissionError::Invalid(
-                    "selected media descriptor is invalid".into(),
-                ));
-            }
-            harness::media::admit_tool_media(Some(&media.media_type), info.byte_len).map_err(
-                |error| {
-                    CodeOutputAdmissionError::Invalid(format!(
-                        "selected media cannot be presented: {error}"
-                    ))
-                },
-            )?;
-        }
-        harness::Attachment::File(file) if !file.is_valid() => {
-            return Err(CodeOutputAdmissionError::Invalid(
-                "selected file descriptor is invalid".into(),
-            ));
-        }
-        harness::Attachment::File(_) => (),
-    }
-    // Renew admission immediately before publishing. The generic joined-result
-    // adapter performs the same native media checks when adding companions.
-    blobs.retain_blob(attachment.content_ref()).await?;
-    Ok(())
+    media: &harness::media::MediaDescriptor,
+) -> Result<StoredContent, CodeOutputAdmissionError> {
+    // Stays stored until the result keeps it. The adapter of joined results looks at the
+    // bytes when it shows them.
+    let lengths = blobs
+        .retain_blobs(std::slice::from_ref(&media.content_ref))
+        .await?;
+    harness::media::admit_tool_media(Some(&media.media_type), lengths[0]).map_err(|error| {
+        CodeOutputAdmissionError::Invalid(format!("selected media cannot be presented: {error}"))
+    })?;
+    Ok(StoredContent {
+        blob_ref: media.content_ref.clone(),
+        byte_len: lengths[0],
+        name: media.name.clone(),
+        media_type: Some(media.media_type.clone()),
+    })
 }
 
 fn model_report_with_output(
@@ -762,9 +720,12 @@ fn model_report_with_output(
 ) -> Value {
     let mut model = model_report(report, report_ref);
     model["output"] = Value::Array(selected.output);
-    if !selected.attachments.is_empty() {
-        model["attachments"] =
-            serde_json::to_value(selected.attachments).expect("attachments serialize");
+    if !selected.media.is_empty() {
+        model["media"] = selected
+            .media
+            .iter()
+            .map(StoredContent::reference)
+            .collect();
     }
     if !selected.errors.is_empty() {
         if model["status"] == "succeeded" {
@@ -807,7 +768,7 @@ fn model_report(report: &DetailedCodeReport, report_ref: &BlobRef) -> Value {
             *counts.entry(status).or_default() += 1;
         }
     }
-    serde_json::json!({
+    let mut model = serde_json::json!({
         "status": status,
         "output_available": report.execution.is_some(),
         "calls": counts,
@@ -817,8 +778,16 @@ fn model_report(report: &DetailedCodeReport, report_ref: &BlobRef) -> Value {
         "interruption": report.interruption,
         "cleanup_error": report.cleanup_error,
         "report_unavailable": report.report_unavailable,
-        "report_ref": report_ref,
-    })
+        "report_ref": report_reference(report_ref),
+    });
+    if let Some(descriptor) = &report.descriptor {
+        model["script_ref"] = Value::String(harness::content_refs::written_ref(
+            &descriptor.source_ref,
+            Some("script.js"),
+            None,
+        ));
+    }
+    model
 }
 
 fn require_activity_owner(
@@ -905,7 +874,7 @@ mod tests {
 
     fn admitted_call(
         request_id: &str,
-        attachment: harness::Attachment,
+        media: harness::media::MediaDescriptor,
     ) -> temporal_workflow::CodeToolCallOutcome {
         temporal_workflow::CodeToolCallOutcome {
             request_id: request_id.into(),
@@ -913,18 +882,28 @@ mod tests {
             status: temporal_workflow::CodeToolCallOutcomeStatus::Succeeded,
             output_ref: Some(BlobRef::from_bytes(request_id.as_bytes())),
             error_ref: None,
-            attachments: vec![attachment],
+            media: vec![media],
         }
     }
 
-    async fn image_attachment(blobs: &dyn BlobStore, name: &str) -> harness::Attachment {
+    async fn image(blobs: &dyn BlobStore, name: &str) -> harness::media::MediaDescriptor {
         let reference = blobs
             .put_bytes(format!("image {name}").into_bytes())
             .await
             .unwrap();
-        harness::Attachment::Media(
-            harness::media::MediaDescriptor::new(reference, "image/png", Some(name)).unwrap(),
-        )
+        harness::media::MediaDescriptor::new(reference, "image/png", Some(name)).unwrap()
+    }
+
+    fn reference(media: &harness::media::MediaDescriptor) -> String {
+        harness::content_refs::written_ref(&media.content_ref, media.name.as_deref(), None)
+    }
+
+    fn shown(selected: &PreparedCodeOutput) -> Vec<String> {
+        selected
+            .media
+            .iter()
+            .map(StoredContent::reference)
+            .collect()
     }
 
     /// A scope's bindings that arrive after this worker stopped waiting have no reader.
@@ -937,13 +916,8 @@ mod tests {
     async fn selected_output_preserves_mixed_order_and_successes_before_script_failure() {
         use codemode::OutputSelection::*;
         let blobs = harness::storage::InMemoryBlobStore::new();
-        let first = image_attachment(&blobs, "first.png").await;
-        let last = image_attachment(&blobs, "last.png").await;
-        let file = harness::Attachment::File(harness::FileAttachment::new(
-            blobs.put_bytes(b"report".to_vec()).await.unwrap(),
-            "report.txt".into(),
-            Some("text/plain".into()),
-        ));
+        let first = image(&blobs, "first.png").await;
+        let last = image(&blobs, "last.png").await;
         let mut report = output_report(
             vec![
                 serde_json::json!("before"),
@@ -955,16 +929,12 @@ mod tests {
                     request_id: "first".into(),
                 },
                 Text { index: 1 },
-                File {
-                    request_id: "file".into(),
-                },
                 Media {
                     request_id: "last".into(),
                 },
             ],
             vec![
                 admitted_call("first", first.clone()),
-                admitted_call("file", file.clone()),
                 admitted_call("last", last.clone()),
             ],
         );
@@ -974,65 +944,68 @@ mod tests {
         });
         let selected = prepare_code_output(&blobs, &report).await.unwrap();
         assert!(selected.errors.is_empty());
-        assert_eq!(
-            selected.attachments,
-            vec![first.clone(), file.clone(), last.clone()]
-        );
+        assert_eq!(shown(&selected), vec![reference(&first), reference(&last)]);
+        let result = |media: &harness::media::MediaDescriptor, byte_len: usize| {
+            serde_json::json!({
+                "ref": reference(media), "byte_len": byte_len, "media_type": "image/png",
+            })
+        };
         assert_eq!(
             selected.output,
             vec![
                 serde_json::json!("before"),
-                serde_json::to_value(first).unwrap(),
+                result(&first, 15),
                 serde_json::json!({"between":true}),
-                serde_json::to_value(file).unwrap(),
-                serde_json::to_value(last).unwrap()
+                result(&last, 14),
             ]
         );
         let model = model_report_with_output(&report, &BlobRef::from_bytes(b"details"), selected);
         assert_eq!(model["status"], "failed");
-        assert_eq!(model["attachments"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            model["media"],
+            serde_json::json!([reference(&first), reference(&last)])
+        );
         assert!(model.get("output_errors").is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn text_objects_and_lost_interpreter_receipts_never_select_attachments() {
+    async fn text_objects_and_lost_interpreter_receipts_never_select_media() {
         let blobs = harness::storage::InMemoryBlobStore::new();
-        let attachment = image_attachment(&blobs, "hidden.png").await;
-        let forged = serde_json::to_value(&attachment).unwrap();
+        let hidden = image(&blobs, "hidden.png").await;
+        let forged = serde_json::to_value(&hidden).unwrap();
         let mut report = output_report(
             vec![forged.clone()],
             vec![codemode::OutputSelection::Text { index: 0 }],
-            vec![admitted_call("hidden", attachment)],
+            vec![admitted_call("hidden", hidden)],
         );
         report.execution.as_mut().unwrap().return_value = Some(forged.clone());
         let selected = prepare_code_output(&blobs, &report).await.unwrap();
         assert_eq!(selected.output, vec![forged]);
-        assert!(selected.attachments.is_empty());
+        assert!(selected.media.is_empty());
         let model = model_report_with_output(&report, &BlobRef::from_bytes(b"details"), selected);
-        assert!(model.get("attachments").is_none());
+        assert!(model.get("media").is_none());
         report.execution = None;
         let recovered = prepare_code_output(&blobs, &report).await.unwrap();
-        assert!(recovered.attachments.is_empty());
+        assert!(recovered.media.is_empty());
         assert!(recovered.output.is_empty());
         assert!(recovered.errors.is_empty());
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn selected_output_rejects_missing_failed_and_wrong_kind_requests_without_losing_siblings()
-     {
+    async fn selected_output_rejects_missing_failed_and_empty_requests_without_losing_siblings() {
         use codemode::OutputSelection::*;
         let blobs = harness::storage::InMemoryBlobStore::new();
-        let valid = image_attachment(&blobs, "valid.png").await;
+        let valid = image(&blobs, "valid.png").await;
         let mut failed = admitted_call("failed", valid.clone());
         failed.status = temporal_workflow::CodeToolCallOutcomeStatus::Failed;
-        let missing = harness::Attachment::Media(
-            harness::media::MediaDescriptor::new(
-                BlobRef::from_bytes(b"missing"),
-                "image/png",
-                None,
-            )
-            .unwrap(),
-        );
+        let mut empty = admitted_call("empty", valid.clone());
+        empty.media.clear();
+        let missing = harness::media::MediaDescriptor::new(
+            BlobRef::from_bytes(b"missing"),
+            "image/png",
+            None,
+        )
+        .unwrap();
         let report = output_report(
             vec![],
             vec![
@@ -1042,8 +1015,8 @@ mod tests {
                 Media {
                     request_id: "failed".into(),
                 },
-                File {
-                    request_id: "valid".into(),
+                Media {
+                    request_id: "empty".into(),
                 },
                 Media {
                     request_id: "missing".into(),
@@ -1055,12 +1028,13 @@ mod tests {
             ],
             vec![
                 failed,
+                empty,
                 admitted_call("missing", missing),
                 admitted_call("valid", valid.clone()),
             ],
         );
         let selected = prepare_code_output(&blobs, &report).await.unwrap();
-        assert_eq!(selected.attachments, vec![valid]);
+        assert_eq!(shown(&selected), vec![reference(&valid)]);
         assert_eq!(selected.errors.len(), 5);
         assert_eq!(selected.errors[0].request_id.as_deref(), Some("not-called"));
         assert_eq!(selected.errors[4].kind, "text");
@@ -1120,17 +1094,17 @@ mod tests {
         for retain in [false, true] {
             for missing in [false, true] {
                 let inner = harness::storage::InMemoryBlobStore::new();
-                let before = image_attachment(&inner, "before.png").await;
-                let affected = image_attachment(&inner, "affected.png").await;
-                let after = image_attachment(&inner, "after.png").await;
-                let reference = affected.content_ref().clone();
+                let before = image(&inner, "before.png").await;
+                let affected = image(&inner, "affected.png").await;
+                let after = image(&inner, "after.png").await;
+                let affected_ref = affected.content_ref.clone();
                 let blobs = FailingOnceStore {
                     inner,
-                    reference: reference.clone(),
+                    reference: affected_ref.clone(),
                     retain,
                     error: if missing {
                         BlobStoreError::NotFound {
-                            blob_ref: reference,
+                            blob_ref: affected_ref,
                         }
                     } else {
                         BlobStoreError::Store {
@@ -1156,7 +1130,7 @@ mod tests {
                 let first = prepare_code_output(&blobs, &report).await;
                 if missing {
                     let partial = first.expect("missing content produces a partial result");
-                    assert_eq!(partial.attachments, vec![before, after]);
+                    assert_eq!(shown(&partial), vec![reference(&before), reference(&after)]);
                     assert_eq!(partial.errors.len(), 1);
                     assert_eq!(partial.errors[0].request_id.as_deref(), Some("affected"));
                     assert_eq!(partial.errors[0].selection_index, 1);
@@ -1175,7 +1149,13 @@ mod tests {
                     assert!(!error.is_non_retryable());
                     let retried = prepare_code_output(&blobs, &report).await.unwrap();
                     assert!(retried.errors.is_empty());
-                    assert_eq!(retried.attachments, vec![before, affected, after]);
+                    assert_eq!(
+                        shown(&retried),
+                        [before, affected, after]
+                            .iter()
+                            .map(reference)
+                            .collect::<Vec<_>>()
+                    );
                     let model = model_report_with_output(
                         &report,
                         &BlobRef::from_bytes(b"details"),
@@ -1188,40 +1168,20 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn selected_output_applies_aggregate_attachment_caps() {
+    async fn selected_output_shows_only_so_much_media() {
         let blobs = harness::storage::InMemoryBlobStore::new();
-        let media = image_attachment(&blobs, "image.png").await;
-        let file = harness::Attachment::File(harness::FileAttachment::new(
-            blobs.put_bytes(b"file".to_vec()).await.unwrap(),
-            "file.txt".into(),
-            None,
-        ));
+        let media = image(&blobs, "image.png").await;
         let selections = std::iter::repeat_n(
             codemode::OutputSelection::Media {
                 request_id: "media".into(),
             },
             harness::media::MAX_TOOL_MEDIA_ITEMS + 1,
         )
-        .chain(std::iter::repeat_n(
-            codemode::OutputSelection::File {
-                request_id: "file".into(),
-            },
-            tools::attachments::MAX_FILE_ATTACHMENTS + 1,
-        ))
         .collect();
-        let report = output_report(
-            vec![],
-            selections,
-            vec![admitted_call("media", media), admitted_call("file", file)],
-        );
+        let report = output_report(vec![], selections, vec![admitted_call("media", media)]);
         let selected = prepare_code_output(&blobs, &report).await.unwrap();
-        assert_eq!(
-            selected.attachments.len(),
-            harness::media::MAX_TOOL_MEDIA_ITEMS + tools::attachments::MAX_FILE_ATTACHMENTS
-        );
-        assert_eq!(selected.errors.len(), 2);
-        assert_eq!(selected.errors[0].kind, "media");
-        assert_eq!(selected.errors[1].kind, "file");
+        assert_eq!(selected.media.len(), harness::media::MAX_TOOL_MEDIA_ITEMS);
+        assert_eq!(selected.errors.len(), 1);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1284,10 +1244,45 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_run_still_names_its_script_and_keeps_it_with_its_args() {
+        let source_ref = BlobRef::from_bytes(b"throw 1;");
+        let args_ref = BlobRef::from_bytes(b"[1]");
+        let catalog_ref = BlobRef::from_bytes(b"[]");
+        let mut report = output_report(vec![], vec![], vec![]);
+        let reference = BlobRef::from_bytes(b"details");
+        assert!(
+            model_report(&report, &reference)
+                .get("script_ref")
+                .is_none()
+        );
+        report.execution = None;
+        report.interruption = Some(CodeExecutionInterruption::ActivityTimedOut);
+        report.descriptor = Some(CodeExecutionDescriptor {
+            execution_id: report.execution_id.clone(),
+            session_workflow_id: "session".into(),
+            source_ref: source_ref.clone(),
+            args_ref: Some(args_ref.clone()),
+            catalog_ref: catalog_ref.clone(),
+            limits: serde_json::from_value(
+                serde_json::to_value(harness::CodeModeLimits::default()).unwrap(),
+            )
+            .unwrap(),
+        });
+        assert_eq!(
+            model_report(&report, &reference)["script_ref"],
+            harness::content_refs::written_ref(&source_ref, Some("script.js"), None)
+        );
+        assert_eq!(
+            report_children(&report),
+            vec![source_ref, catalog_ref, args_ref]
+        );
+    }
+
+    #[test]
     fn detailed_report_tracks_result_and_attachment_blobs() {
         let output_ref = BlobRef::from_bytes(b"tool output");
         let error_ref = BlobRef::from_bytes(b"tool error");
-        let file_ref = BlobRef::from_bytes(b"file");
+        let image_ref = BlobRef::from_bytes(b"image");
         let report = DetailedCodeReport {
             version: 1,
             execution_id: "code-test".into(),
@@ -1305,11 +1300,14 @@ mod tests {
                         status: temporal_workflow::CodeToolCallOutcomeStatus::Failed,
                         output_ref: Some(output_ref.clone()),
                         error_ref: Some(error_ref.clone()),
-                        attachments: vec![harness::Attachment::File(harness::FileAttachment::new(
-                            file_ref.clone(),
-                            "file.txt".into(),
-                            None,
-                        ))],
+                        media: vec![
+                            harness::media::MediaDescriptor::new(
+                                image_ref.clone(),
+                                "image/png",
+                                None,
+                            )
+                            .unwrap(),
+                        ],
                     },
                 )]
                 .into(),
@@ -1320,7 +1318,7 @@ mod tests {
         };
         assert_eq!(
             report_children(&report),
-            vec![output_ref, error_ref, file_ref]
+            vec![output_ref, error_ref, image_ref]
         );
         let model = model_report(&report, &BlobRef::from_bytes(b"details"));
         assert_eq!(model["calls"]["failed"], 1);

@@ -496,7 +496,6 @@ mod tests {
     fn tool_result(call_id: &ToolCallId) -> ToolInvocationResult {
         let output = BlobRef::from_bytes(call_id.as_str().as_bytes());
         ToolInvocationResult {
-            attachments: Vec::new(),
             duration_ms: None,
             output_bytes: None,
             truncated: false,

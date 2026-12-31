@@ -83,7 +83,7 @@ pub(super) async fn process_satisfied_await(
     let delivered = delivered_by(&request.results);
 
     // The runtime prepares what the resolved payloads supply beside the
-    // results (a sub-agent's linked images, for example); the harness only
+    // results (an image that a script shows, for example); the harness only
     // records and sequences those entries.
     let has_resolved_payload = request
         .results
@@ -104,7 +104,6 @@ pub(super) async fn process_satisfied_await(
                 visible_ref: materialized.visible_ref,
                 result_ref: materialized.result_ref,
                 additional_context: materialized.additional_context,
-                attachments: materialized.attachments,
             }
         }
         harness::ToolBatchSuspension::JoinedWorkflowCalls { .. } => {
